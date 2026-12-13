@@ -2,10 +2,8 @@
 //! `ExecuteGrantStmt`, `ExecGrant_Relation`, `ExecGrant_Attribute`,
 //! `ExecGrant_common`, `restrict_and_check_grant`).
 //!
-//! Tables, sequences, columns, schemas, databases, functions, procedures,
-//! routines, types, domains and languages. Not here yet: tablespaces,
-//! foreign data wrappers and servers, large objects, parameters, ALTER
-//! DEFAULT PRIVILEGES.
+//! Every object kind, large objects and parameters (`ExecGrant_Parameter`,
+//! rows in pg_parameter_acl) included, and ALTER DEFAULT PRIVILEGES.
 
 use crate::QueryCtx;
 use crate::aclchk::aclcheck_error;
@@ -281,7 +279,6 @@ fn target_oids(cx: &Cx, g: &GrantStmt) -> Result<Vec<Oid>> {
                 }
             },
             (ObjectType::Largeobject, _) => return Err(not_supported("large objects")),
-            (ObjectType::ParameterAcl, _) => return Err(not_supported("parameters")),
             _ => return Err(not_supported("this object")),
         });
     }
@@ -299,7 +296,7 @@ struct Grant<'a, 'b> {
     privileges: AclMode,
     /// ACLs written by this statement (`None` = NULL), over the catalog's.
     pending: HashMap<(Oid, Oid, i16), Option<Acl>>,
-    /// The owner and ACL of the large object being granted on.
+    /// The owner and ACL of the large object or parameter being granted on.
     lo_acl: Option<(Oid, Acl)>,
     notices: &'a mut Vec<PgError>,
 }
@@ -343,7 +340,7 @@ impl Grant<'_, '_> {
                 AclKind::Table | AclKind::Sequence => {
                     cat.pg_class_aclmask(objid, grantor, m, MaskHow::Any)
                 }
-                AclKind::LargeObject => match &self.lo_acl {
+                AclKind::LargeObject | AclKind::Parameter => match &self.lo_acl {
                     Some((owner, acl)) => cat.aclmask(acl, grantor, *owner, m, MaskHow::Any),
                     None => 0,
                 },
@@ -439,6 +436,22 @@ impl Grant<'_, '_> {
         Ok(this)
     }
 
+    /// `recordExtensionInitPriv`: inside an extension script, the new ACL
+    /// is also the object's initial one.
+    fn init_priv(&self, classid: Oid, objid: Oid, subid: i16, acl: Option<&Acl>) -> Result<()> {
+        if self.ctx.session.creating_extension.get() == 0 {
+            return Ok(());
+        }
+        // pg_init_privs keys columns by their table
+        let classid = if classid == PG_ATTRIBUTE_RELID {
+            PG_CLASS_RELID
+        } else {
+            classid
+        };
+        let cat = self.cat();
+        cat.record_ext_init_priv(self.ctx.xact, classid, objid, subid.into(), acl)
+    }
+
     fn merge(
         &self,
         old: &[catalog::AclItem],
@@ -499,6 +512,7 @@ impl Grant<'_, '_> {
         let new = self.merge(&old, this, grantor, owner)?;
         cat.write_acl(x, classid, objid, 0, owner, stored.as_ref(), Some(&new))?;
         cat.unlock_acl_row(x, classid, tid)?;
+        self.init_priv(classid, objid, 0, Some(&new))?;
         self.pending.insert((classid, objid, 0), Some(new));
         self.ctx.xact.command_counter_increment()
     }
@@ -537,6 +551,7 @@ impl Grant<'_, '_> {
         )?;
         let new = self.merge(&old, this, grantor, t.spcowner)?;
         cat.write_acl(x, class, spc, 0, t.spcowner, stored.as_ref(), Some(&new))?;
+        self.init_priv(class, spc, 0, Some(&new))?;
         self.pending.insert((class, spc, 0), Some(new));
         x.command_counter_increment()
     }
@@ -574,6 +589,47 @@ impl Grant<'_, '_> {
         )?;
         let new = self.merge(&old, this, grantor, m.owner)?;
         cat.lo_set_acl(x, loid, m.owner, m.acl.as_ref(), Some(&new))?;
+        self.init_priv(2613, loid, 0, Some(&new))?;
+        x.command_counter_increment()
+    }
+
+    /// `ExecGrant_Parameter`: parameters belong to the bootstrap superuser;
+    /// an ACL back to the default drops the row.
+    fn parameter(&mut self, id: Oid) -> Result<()> {
+        let (cat, x) = (self.ctx.catalog, self.ctx.xact);
+        let Some((_, parname, stored)) = (cat.parameter_acls(x)?.into_iter()).find(|r| r.0 == id)
+        else {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for parameter ACL %u", id
+            ));
+        };
+        let owner = 10; // BOOTSTRAP_SUPERUSERID
+        let privileges = if self.all_privs && self.privileges == 0 {
+            catalog::ACL_ALL_RIGHTS_PARAMETER
+        } else {
+            self.privileges
+        };
+        let default = acl_default(AclKind::Parameter, owner);
+        let old = stored.clone().unwrap_or_else(|| default.clone());
+        let (grantor, avail) =
+            cat.select_best_grantor(self.ctx.role, self.grantor, privileges, &old, owner)?;
+        self.lo_acl = Some((owner, old.clone()));
+        let this = self.restrict_and_check(
+            avail,
+            self.all_privs,
+            privileges,
+            id,
+            grantor,
+            AclKind::Parameter,
+            &parname,
+            0,
+            None,
+        )?;
+        let new = self.merge(&old, this, grantor, owner)?;
+        let row = (new != default).then(|| new.clone());
+        cat.set_parameter_acl(x, id, stored.as_ref(), row.as_ref())?;
+        self.init_priv(catalog::PG_PARAMETER_ACL, id, 0, Some(&new))?;
         x.command_counter_increment()
     }
 
@@ -623,6 +679,7 @@ impl Grant<'_, '_> {
                 stored.as_ref(),
                 new_opt.as_ref(),
             )?;
+            self.init_priv(PG_ATTRIBUTE_RELID, relid, attnum, new_opt.as_ref())?;
             self.pending
                 .insert((PG_ATTRIBUTE_RELID, relid, attnum), new_opt);
         }
@@ -741,6 +798,7 @@ impl Grant<'_, '_> {
                 stored.as_ref(),
                 Some(&new),
             )?;
+            self.init_priv(PG_CLASS_RELID, relid, 0, Some(&new))?;
             self.pending.insert((PG_CLASS_RELID, relid, 0), Some(new));
         }
         cat.unlock_acl_row(x, PG_CLASS_RELID, tid)?;
@@ -819,7 +877,7 @@ fn objtype_of(kind: AclKind) -> ObjectType {
         AclKind::Fdw => ObjectType::Fdw,
         AclKind::ForeignServer => ObjectType::ForeignServer,
         AclKind::LargeObject => ObjectType::Largeobject,
-        _ => ObjectType::Table,
+        AclKind::Parameter => ObjectType::ParameterAcl,
     }
 }
 
@@ -878,6 +936,23 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             v.push(t.oid);
         }
         v
+    } else if g.objtype == ObjectType::ParameterAcl {
+        // objectNamesToOids: a GRANT makes the missing pg_parameter_acl
+        // rows; a REVOKE skips parameters without one
+        let mut v = Vec::new();
+        for n in &g.objects {
+            let parname = guc::name_for_parameter_acl(node_string(n));
+            let rows = ctx.catalog.parameter_acls(ctx.xact)?;
+            match rows.iter().find(|r| r.1 == parname) {
+                Some(r) => v.push(r.0),
+                None if g.is_grant => {
+                    ctx.guc.guc().check_name_for_parameter_acl(node_string(n))?;
+                    v.push(ctx.catalog.create_parameter_acl(ctx.xact, &parname)?);
+                }
+                None => {}
+            }
+        }
+        v
     } else if g.objtype == ObjectType::Largeobject {
         // objectNamesToOids: each must exist
         let mut v = Vec::new();
@@ -913,6 +988,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         ObjectType::Fdw => (ACL_USAGE, "foreign-data wrapper"),
         ObjectType::ForeignServer => (ACL_USAGE, "foreign server"),
         ObjectType::Largeobject => (catalog::ACL_SELECT | catalog::ACL_UPDATE, "large object"),
+        ObjectType::ParameterAcl => (catalog::ACL_ALL_RIGHTS_PARAMETER, "parameter"),
         _ => return Err(not_supported("this object type")),
     };
     let (mut all_privs, mut privileges) = (false, 0);
@@ -988,6 +1064,10 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                     "large object" => error!(
                         sqlstate::INVALID_GRANT_OPERATION,
                         "invalid privilege type %s for large object", pn
+                    ),
+                    "parameter" => error!(
+                        sqlstate::INVALID_GRANT_OPERATION,
+                        "invalid privilege type %s for parameter", pn
                     ),
                     _ => error!(
                         sqlstate::INVALID_GRANT_OPERATION,
@@ -1080,6 +1160,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                 gr.common(catalog::PG_FOREIGN_SERVER_RELID, o, ACL_USAGE)?
             }
             ObjectType::Largeobject => gr.large_object(o)?,
+            ObjectType::ParameterAcl => gr.parameter(o)?,
             _ => unreachable!(),
         }
     }

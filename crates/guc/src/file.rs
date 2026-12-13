@@ -494,7 +494,7 @@ fn make_absolute(p: &Path) -> String {
 impl Guc {
     /// `AlterSystemSetConfigFile`: set (`value`), remove (`None`) or, with
     /// `name: None`, remove every entry of `postgresql.auto.conf`.
-    // ponytail: superusers only (no pg_parameter_acl ALTER SYSTEM grants);
+    // ponytail: superusers only (pg_parameter_acl ALTER SYSTEM grants aren't consulted);
     // no AutoFileLock, two concurrent ALTER SYSTEMs can lose one's change
     // (each write is still atomic by rename).
     pub fn alter_system(

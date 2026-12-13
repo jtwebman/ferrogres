@@ -1330,6 +1330,7 @@ impl CatalogSnapshot {
         cur.delete_where(x, crate::ddl::PG_DESCRIPTION, 2, |v| {
             doomed.contains(&(o(v, 1), o(v, 0)))
         })?;
+        cur.delete_init_privs(x, &doomed)?;
         for n in ids(2615) {
             cur = cur.drop_schema_row(x, n)?;
         }

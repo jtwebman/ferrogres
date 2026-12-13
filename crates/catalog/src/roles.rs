@@ -20,7 +20,7 @@ const PG_AUTHID: Oid = 1260;
 const PG_AUTH_MEMBERS: Oid = 1261;
 const PG_SHDEPEND: Oid = 1214;
 const PG_DB_ROLE_SETTING: Oid = 2964;
-const SHARED_CLASSES: [Oid; 4] = [1262, 1213, PG_AUTHID, PG_AUTH_MEMBERS];
+const SHARED_CLASSES: [Oid; 5] = [1262, 1213, PG_AUTHID, PG_AUTH_MEMBERS, 6243];
 
 /// What CREATE ROLE stores.
 #[derive(Clone, Debug, Default)]
@@ -347,6 +347,36 @@ impl CatalogSnapshot {
         old: &[Oid],
         new: &[Oid],
     ) -> Result<()> {
+        self.update_acl_deps_worker(x, classid, objid, subid, owner, b'a', old, new)
+    }
+
+    /// `updateInitAclDependencies`: the same for an initial ACL
+    /// (`pg_init_privs`, deptype 'i').
+    pub fn update_init_acl_dependencies(
+        &self,
+        x: &Transaction,
+        classid: Oid,
+        objid: Oid,
+        subid: i32,
+        old: &[Oid],
+        new: &[Oid],
+    ) -> Result<()> {
+        self.update_acl_deps_worker(x, classid, objid, subid, 0, b'i', old, new)
+    }
+
+    /// `updateAclDependenciesWorker`.
+    #[allow(clippy::too_many_arguments)]
+    fn update_acl_deps_worker(
+        &self,
+        x: &Transaction,
+        classid: Oid,
+        objid: Oid,
+        subid: i32,
+        owner: Oid,
+        deptype: u8,
+        old: &[Oid],
+        new: &[Oid],
+    ) -> Result<()> {
         let w = Writer { snap: self, x };
         let skip = |r: Oid| r == owner || is_pinned(PG_AUTHID, r);
         for &r in new.iter().filter(|r| !old.contains(r)) {
@@ -362,7 +392,7 @@ impl CatalogSnapshot {
                     ("objsubid", int4(subid)),
                     ("refclassid", oid(PG_AUTHID)),
                     ("refobjid", oid(r)),
-                    ("deptype", ch(b'a')),
+                    ("deptype", ch(deptype)),
                 ],
             )?;
         }
@@ -375,7 +405,7 @@ impl CatalogSnapshot {
                     && o(v, 2) == objid
                     && v[3].as_ref().map(|d| d.as_i32()) == Some(subid)
                     && o(v, 5) == r
-                    && v[6].as_ref().map(|d| d.as_char()) == Some(b'a')
+                    && v[6].as_ref().map(|d| d.as_char()) == Some(deptype)
             })?;
         }
         Ok(())

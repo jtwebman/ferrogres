@@ -1,9 +1,6 @@
 //! The ACL SQL functions of acl.c: `has_*_privilege`, `pg_has_role`,
 //! `aclexplode`, `makeaclitem`, `acldefault`, `aclcontains` (`aclitem_eq` and its hashes are catalog-free builtins).
 //! Looked up by `pg_proc.prosrc` from [`super::funcs::native`].
-//!
-//! Parameters (`has_parameter_privilege`) are superuser-only: there is no
-//! pg_parameter_acl catalog yet.
 
 use super::funcs::{FnCx, Native, Rows};
 use super::typeio::{self, oid};
@@ -350,10 +347,16 @@ fn call(cx: &FnCx, kind: Kind, variant: &str, a: &[Option<Datum>]) -> Result<Opt
                 }
             }
         }
-        // pg_parameter_aclmask: superusers only, no pg_parameter_acl yet
+        // pg_parameter_aclmask (a NULL ACL or no row: nothing for non-superusers)
         Kind::Parameter => {
-            parse(&privs, PARAMETER)?;
-            cat.is_superuser(user)
+            let mode = parse(&privs, PARAMETER)?;
+            cat.is_superuser(user) || {
+                let name = guc::name_for_parameter_acl(&text_of(a[i - 1].as_ref().unwrap()));
+                (cat.parameter_acls(cx.env()?.xact)?.into_iter())
+                    .find(|r| r.1 == name)
+                    .and_then(|r| r.2)
+                    .is_some_and(|acl| cat.aclmask(&acl, user, 10, mode, MaskHow::Any) != 0)
+            }
         }
     };
     Ok(Some(Datum::from_bool(ok)))

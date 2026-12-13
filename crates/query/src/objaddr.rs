@@ -496,7 +496,6 @@ pub(crate) const PG_CAST: Oid = 2605;
 pub(crate) const PG_CONSTRAINT: Oid = 2606;
 pub(crate) const PG_ATTRDEF: Oid = 2604;
 const PG_AUTH_MEMBERS: Oid = 1261;
-const PG_PARAMETER_ACL: Oid = 6243;
 
 /// `getObjectTypeDescription` with `missing_ok`: the type of an object that
 /// may not exist (a missing relation is "relation", a missing procedure a
