@@ -4268,7 +4268,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: TAP subscription/035 reaches update_deleted (tests 5-12, 14 and the no-tables xmin advance pass).
 
 ### P9-42 update_deleted conflict
-- status: doing (p9-42)
+- status: done (p9-42: query::recently_deleted dead-tuple scan (satisfies_vacuum vs oldest_nonremovable_xid, commit_ts), apply find_deleted matches with the apply's own = via $N params, stock DETAIL lines, confl_update_deleted; TAP 035 31/31, subscription 612/612; stock test logical_replication_update_deleted. Gap: always a seq scan (stock uses the RI index when older than the xmin))
 - deps: P9-41
 - owns: crates/server/src/logrep.rs, crates/query (a dead-tuple search the apply can call)
 - do: worker.c FindDeletedTupleInLocalRel: an UPDATE that finds no row looks (with SnapshotAny, through the RI/usable index if it existed before the slot's xmin, else sequentially; a lossy index match rechecked, a deferrable PK never used) for a recently dead tuple matching the key deleted by a transaction with a commit timestamp; reports conflict=update_deleted "The row to be updated was deleted locally in transaction %u at %s." / "...by a different origin...", else update_missing. pg_stat_subscription_stats.confl_update_deleted.
@@ -4361,6 +4361,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-12 P9-42: update_deleted conflict detection; subscription TAP 612/612.
 - 2026-12-12 P1-340r: RTEs only for partitions surviving initial pruning; postgres_fdw hunk 10587 gone.
 - 2026-12-12 P9-41: retain_dead_tuples slot and xmin advancement; subscription TAP 610/612.
 - 2026-12-12 P1-396: cursors plan for cursor_tuple_fraction (DECLARE, PL/pgSQL cursors); postgres_fdw hunk 6531 gone.
