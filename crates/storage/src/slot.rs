@@ -96,6 +96,8 @@ pub struct WalSnds {
     pub stop: std::sync::atomic::AtomicU8,
     /// WAL pages walsenders read (`pg_stat_io` walsender/wal/normal reads).
     pub wal_reads: std::sync::atomic::AtomicU64,
+    /// WAL writes by the walreceiver (`pg_stat_io` walreceiver/wal writes).
+    pub wal_rcv_writes: std::sync::atomic::AtomicU64,
 }
 
 impl WalSnds {

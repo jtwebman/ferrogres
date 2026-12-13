@@ -593,6 +593,7 @@ fn io_count(bk: &str, obj: usize, ctx: usize, op: usize, v: &IoView) -> i64 {
         ("client backend", 2, 3, 7) => v.wal_writes,
         ("client backend", 2, 3, 1) => v.wal_fsyncs,
         ("walsender", 2, 3, 6) => v.wal_sender_reads,
+        ("walreceiver", 2, 3, 7) => v.wal_receiver_writes,
         ("checkpointer", 0, 3, 7) => v.writes,
         ("checkpointer", 0, 3, 1) => v.fsyncs,
         // localbuf.c's pgstat_count_io_op(IOOBJECT_TEMP_RELATION, ...)
@@ -1050,8 +1051,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_db_conflict_all" => {
             Scalar(|cx, a| db_i64(cx, a, |e| e.conflicts.iter().sum()))
         }
+        "pg_stat_get_db_checksum_failures" => Scalar(|cx, a| {
+            if !cx.env()?.xact.cluster().checksums() {
+                return Ok(None);
+            }
+            db_i64(cx, a, |e| e.checksum_failures)
+        }),
         "pg_stat_get_db_deadlocks"
-        | "pg_stat_get_db_checksum_failures"
         | "pg_stat_get_db_sessions_abandoned"
         | "pg_stat_get_db_sessions_fatal"
         | "pg_stat_get_db_sessions_killed" => Scalar(zero_i64),

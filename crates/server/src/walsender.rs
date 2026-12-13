@@ -675,12 +675,32 @@ fn exec_command<S: Read + Write>(
             "ALTER_REPLICATION_SLOT"
         }
         Command::BaseBackup(options) => {
+            // SendBaseBackup: not with pg_backup_start's backup running
+            if sess
+                .as_ref()
+                .is_some_and(|x| x.query.backup.borrow().is_some())
+            {
+                return Err(error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "a backup is already in progress in this session"
+                ));
+            }
             // bbsink_server_new's check, for TARGET 'server'
             let may_write = || {
                 let cat = s.shared.catalogs().shared()?;
                 Ok(cat.has_privs_of_role(s.role, catalog::ROLE_PG_WRITE_SERVER_FILES))
             };
-            crate::basebackup::base_backup(c, &s.cluster, &s.guc, s.pid, &options, &may_write)?;
+            let canceled = || (s.flags.as_ref()).is_some_and(|f| f.cancel.load(Ordering::SeqCst));
+            crate::basebackup::base_backup(
+                c,
+                &s.cluster,
+                &s.guc,
+                s.pid,
+                &s.shared.stats,
+                &canceled,
+                &options,
+                &may_write,
+            )?;
             s.cluster.walsnds.update(s.pid, |w| w.state = "startup");
             "BASE_BACKUP"
         }

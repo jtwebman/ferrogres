@@ -16533,6 +16533,28 @@ fn ferro_standby_streams_and_promotes() {
         "select active, xmin is not null from pg_replication_slots",
         "t|t\n",
     );
+    // P9-52a: feedback off clears the slot's xmin (one message with
+    // invalid xmins); the walreceiver's WAL writes show in pg_stat_io
+    standby.psql(&[
+        "-c",
+        "alter system set hot_standby_feedback = off",
+        "-c",
+        "select pg_reload_conf()",
+    ]);
+    ours.psql(&["-c", "insert into t2 values ('feedback off')"]);
+    poll_until(
+        &ours,
+        "select active, xmin is null from pg_replication_slots",
+        "t|t\n",
+    );
+    assert_eq!(
+        standby.psql(&[
+            "-At",
+            "-c",
+            "select sum(writes) > 0 from pg_stat_io where backend_type = 'walreceiver' and object = 'wal'"
+        ]),
+        "t\n"
+    );
     assert_eq!(
         ours.psql(&["-At", "-c", "select pg_promote()"]),
         "ERROR:  recovery is not in progress\nHINT:  Recovery control functions can only be executed during recovery.\n"
@@ -17528,6 +17550,161 @@ fn base_backup_standby() {
     }
     assert!(standby.dir.join("data/backup_label.old").exists());
     assert!(!standby.dir.join("data/backup_label").exists());
+}
+
+/// P9-52a (pg_basebackup/010): BASE_BACKUP verifies relation page
+/// checksums (basebackup.c verify_page_checksum): a corrupted page makes
+/// stock pg_basebackup fail with the WARNINGs and counts in
+/// pg_stat_database.checksum_failures; --no-verify-checksums passes.
+#[test]
+fn base_backup_checksum_failure() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    let path = ours.psql(&[
+        "-At",
+        "-c",
+        "create table corrupt1 as select a from generate_series(1, 10000) a",
+        "-c",
+        "select pg_relation_filepath('corrupt1')",
+    ]);
+    stop(&bin, &mut ours);
+    // corrupt_page_checksum: flip pd_checksum of block 0
+    let file = ours.dir.join("data").join(path.lines().last().unwrap());
+    let mut b = std::fs::read(&file).unwrap();
+    b[8] ^= 0xff;
+    std::fs::write(&file, b).unwrap();
+    restart(&bin, &mut ours, false);
+    let dir = PathBuf::from(format!("/tmp/fgst-{}-{}b", std::process::id(), next_tag()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (host, port) = (ours.dir.display().to_string(), ours.port.to_string());
+    let backup = |name: &str, extra: &[&str]| {
+        let out = Command::new(bin.join("pg_basebackup"))
+            .args(["-h", &host, "-p", &port, "-U", "postgres", "-c", "fast"])
+            .arg("-D")
+            .arg(dir.join(name))
+            .args(extra)
+            .output_l()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (ok, err) = backup("a", &[]);
+    assert!(!ok, "{err}");
+    for l in [
+        "WARNING:  checksum verification failed in file \"./base/",
+        "WARNING:  file \"./base/",
+        "has a total of 1 checksum verification failure\n",
+        "WARNING:  1 total checksum verification failure\n",
+        "pg_basebackup: error: checksum error occurred",
+    ] {
+        assert!(err.contains(l), "{l}\n{err}");
+    }
+    assert_eq!(
+        ours.psql(&[
+            "-At",
+            "-c",
+            "select checksum_failures from pg_stat_database where datname = 'postgres'"
+        ]),
+        "1\n"
+    );
+    let (ok, err) = backup("b", &["--no-verify-checksums"]);
+    assert!(ok, "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+    stop(&bin, &mut ours);
+}
+
+/// P9-52a (recovery/001): in a `replication=database` session BASE_BACKUP
+/// is refused while pg_backup_start's backup runs; a throttled one shows
+/// in pg_stat_progress_basebackup and pg_cancel_backend ends it (the
+/// session's next pg_backup_stop finds no backup).
+#[test]
+fn base_backup_session_cancel() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    let conn = format!(
+        "host={} port={} dbname=postgres user=postgres replication=database",
+        ours.dir.display(),
+        ours.port
+    );
+    let psql = |cmds: &[&str]| {
+        let mut c = Command::new(bin.join("psql"));
+        c.args(["-X", "-At", "-d", &conn]);
+        for q in cmds {
+            c.args(["-c", q]);
+        }
+        c
+    };
+    let out = psql(&[
+        "SELECT pg_backup_start('backup', true) > '0/0'",
+        "BASE_BACKUP",
+    ])
+    .output_l()
+    .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("ERROR:  a backup is already in progress in this session"),
+        "{err}"
+    );
+    let child = psql(&[
+        "BASE_BACKUP (CHECKPOINT 'fast', MAX_RATE 32)",
+        "SELECT pg_backup_stop()",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .spawn_l()
+    .unwrap();
+    poll_until(
+        &ours,
+        "select pg_cancel_backend(a.pid) from pg_stat_activity a, pg_stat_progress_basebackup b \
+         where a.pid = b.pid and a.query ~ 'BASE_BACKUP' and b.phase = 'streaming database files' \
+         and b.backup_streamed > 0 and b.tablespaces_total = 1 and b.backup_type = 'full'",
+        "t\n",
+    );
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("ERROR:  canceling statement due to user request")
+            && err.contains("ERROR:  backup is not in progress"),
+        "{err}"
+    );
+    // 010_pg_basebackup: pg_terminate_backend of the physical walsender
+    // streaming pg_basebackup's WAL ends it
+    let dir = PathBuf::from(format!("/tmp/fgst-{}-{}b", std::process::id(), next_tag()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let child = Command::new(bin.join("pg_basebackup"))
+        .args([
+            "-h",
+            &ours.dir.display().to_string(),
+            "-p",
+            &ours.port.to_string(),
+        ])
+        .args(["-U", "postgres", "-X", "stream", "-r", "32", "-D"])
+        .arg(&dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn_l()
+        .unwrap();
+    poll_until(
+        &ours,
+        "select pg_terminate_backend(pid) from pg_stat_activity          where backend_type = 'walsender' and query ~ 'START_REPLICATION'",
+        "t\n",
+    );
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("background process terminated unexpectedly"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    stop(&bin, &mut ours);
 }
 
 /// P9-4c: stock pg_basebackup of our standby (BACKUP FROM: standby, the

@@ -134,7 +134,19 @@ impl Session {
                 return sh.logger.rotate();
             }
             let s = sh.sessions.lock().unwrap();
-            let Some(h) = s.get(&pid) else { return false };
+            let Some(h) = s.get(&pid) else {
+                // a physical walsender (not a session): SIGTERM ends it
+                // ponytail: SIGINT is ignored (it streams, no statement to cancel)
+                let cluster = sh.cluster();
+                if !cluster.walsnds.list().iter().any(|w| w.pid == pid) {
+                    return false;
+                }
+                if sig == query::Sig::Terminate {
+                    cluster.walsnds.update(pid, |w| w.terminate = true);
+                    cluster.wal_wakeup().wake();
+                }
+                return true;
+            };
             if sig != query::Sig::Exists {
                 if sig == query::Sig::Terminate {
                     h.flags.terminate.store(true, Ordering::SeqCst);

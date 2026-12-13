@@ -13,8 +13,6 @@ pub(crate) const XLOG_PAGE_MAGIC: u16 = 0xD122;
 const XLP_FIRST_IS_CONTRECORD: u16 = 0x0001;
 const XLP_LONG_HEADER: u16 = 0x0002;
 const XLP_ALL_FLAGS: u16 = 0x0007;
-/// `XLogRecordMaxSize`.
-const MAX_RECORD: usize = 1020 * 1024 * 1024;
 
 // xlogrecord.h
 const BKPBLOCK_HAS_IMAGE: u8 = 0x10;
@@ -399,12 +397,6 @@ impl<'a> Reader<'a> {
                 errors::args![hi(start), lo(start), RECORD_HEADER as u32, total as u32],
             )));
         }
-        if total > MAX_RECORD {
-            return Ok(Err(log(
-                "record length %u at %X/%08X too long",
-                errors::args![total as u32, hi(start), lo(start)],
-            )));
-        }
         // ValidXLogRecordHeader, as soon as the header is read (before a
         // garbage length sends us reading on).
         let header = |rec: &[u8]| {
@@ -416,7 +408,8 @@ impl<'a> Reader<'a> {
                 ));
             }
             let xl_prev = u64_at(rec, 8);
-            if prev.is_some_and(|p| p != xl_prev) {
+            // random access (no previous record): it must at least be older
+            if prev.map_or(xl_prev >= start, |p| p != xl_prev) {
                 return Some(log(
                     "record with incorrect prev-link %X/%08X at %X/%08X",
                     errors::args![hi(xl_prev), lo(xl_prev), hi(start), lo(start)],
@@ -441,14 +434,14 @@ impl<'a> Reader<'a> {
             if u16_at(p, 2) & XLP_FIRST_IS_CONTRECORD == 0 {
                 return Ok(Err(log(
                     "there is no contrecord flag at %X/%08X",
-                    errors::args![hi(cur), lo(cur)],
+                    errors::args![hi(start), lo(start)],
                 )));
             }
             let rem = u32_at(p, 16) as usize;
             if rem == 0 || rem != total - rec.len() {
                 return Ok(Err(log(
                     "invalid contrecord length %u (expected %lld) at %X/%08X",
-                    errors::args![rem as u32, (total - rec.len()) as i64, hi(cur), lo(cur)],
+                    errors::args![rem as u32, (total - rec.len()) as i64, hi(start), lo(start)],
                 )));
             }
             let at = hdr_len(cur, self) as usize;

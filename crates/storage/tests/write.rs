@@ -976,6 +976,36 @@ fn recovery_stops_at_a_torn_record() {
     assert!(log.iter().any(|l| l.starts_with("redo done at")), "{log:?}");
     assert_eq!(name_counts(&c, &t), "a|10\nb|10\nc|10\nstock|100\n");
     ins(&c, 5001..=5001, "later");
+    std::mem::forget(c);
+
+    // 039_end_of_wal: a garbage header after the last record, its length
+    // asking for more pages: the prev-link check ends WAL first.
+    let (recs, seg_size) = records_after_checkpoint(&s.dir);
+    let end = recs.last().unwrap().end;
+    assert!(end % 8192 <= 8192 - 24, "header must fit on its page");
+    {
+        use std::io::{Seek, Write};
+        let segno = end / seg_size;
+        let name = format!("{:08X}{:08X}{:08X}", 1, 0, segno);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(s.dir.join("pg_wal").join(name))
+            .unwrap();
+        f.seek(std::io::SeekFrom::Start(end % seg_size)).unwrap();
+        let mut h = Vec::new();
+        h.extend(0x8000_0000u32.to_ne_bytes()); // xl_tot_len 2 GB
+        h.extend(0u32.to_ne_bytes()); // xl_xid
+        h.extend(0xdead_beefu64.to_ne_bytes()); // xl_prev
+        h.extend([0u8; 8]); // info, rmid, pad, crc
+        f.write_all(&h).unwrap();
+    }
+    let mut log = Vec::new();
+    let c = startup(&mut log);
+    assert!(
+        log.iter()
+            .any(|l| l.starts_with("record with incorrect prev-link 0/DEADBEEF")),
+        "{log:?}"
+    );
     c.shutdown().unwrap();
     drop(c);
 
