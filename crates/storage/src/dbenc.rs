@@ -442,7 +442,6 @@ impl Cx<'_> {
     }
 }
 
-/// Whether `a`'s value `v` may hold text to convert.
 /// `name` values (and name_ops cstring keys) clipped to 63 bytes of `enc`,
 /// as `namein` would. Only a name typed in a database of another encoding
 /// than a shared catalog's is longer (P9-45: 63 LATIN1 bytes of a LATIN1
@@ -473,6 +472,7 @@ fn clip_names<'a>(
     out
 }
 
+/// Whether `a`'s value `v` may hold text to convert.
 fn needs(a: &Attr, v: &Option<Datum>) -> bool {
     (is_text(a.typid) || (!a.byval && a.typid != 0))
         && v.as_ref().is_some_and(|d| !d.as_bytes().is_ascii())
