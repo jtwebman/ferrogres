@@ -576,7 +576,31 @@ pub(crate) fn supports_backward(p: &crate::nodes::Plan) -> bool {
 /// `PerformCursorOpen` (with `transformDeclareCursorStmt`'s checks). The
 /// caller checked the transaction block (`RequireTransactionBlock`).
 pub fn declare(sql: &str, d: &DeclareCursorStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
-    declare_with(sql, d, ctx, None, Vec::new())
+    // a protocol portal's parameters (DECLARE .. WHERE x = $1 through Parse/Bind)
+    let Some((types, vals)) = ctx.session.call_params.take() else {
+        return declare_with(sql, d, ctx, None, Vec::new());
+    };
+    let pp = crate::analyze::ParseParams {
+        types: std::cell::RefCell::new(types),
+        variable: false,
+    };
+    declare_with(sql, d, ctx, Some(&pp), vals)
+}
+
+/// Parse of DECLARE CURSOR: the types of the `$n` of its query
+/// (`transformDeclareCursorStmt` analyzes it with the Parse's parameters).
+pub fn declare_param_types(
+    sql: &str,
+    d: &DeclareCursorStmt,
+    ctx: &QueryCtx,
+    given: &[Oid],
+) -> Result<Vec<Oid>> {
+    let raw = RawStmt {
+        stmt: (*d.query).clone(),
+        stmt_location: 0,
+        stmt_len: 0,
+    };
+    crate::prepare_for_bind_params(sql, &raw, ctx, given).map(|(_, t)| t)
 }
 
 /// DECLARE CURSOR in a function body: `$n` are resolved by `hooks` and

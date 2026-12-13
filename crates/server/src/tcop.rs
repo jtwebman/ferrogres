@@ -2368,6 +2368,10 @@ impl Session {
                 result = self.with_query_ctx(|ctx| {
                     query::funccmds::call_columns(sql, &c.funccall, ctx, &mut param_types)
                 })?;
+            } else if let Stmt::DeclareCursor(d) = &raw.stmt {
+                param_types = self.with_query_ctx(|ctx| {
+                    query::portalcmds::declare_param_types(sql, d, ctx, &param_types)
+                })?;
             } else if let Stmt::Fetch(f) = &raw.stmt {
                 result = self.with_query_ctx(|ctx| Ok(query::portalcmds::fetch_columns(f, ctx)))?;
             } else if let Stmt::Wait(_) = &raw.stmt {
@@ -2761,7 +2765,7 @@ impl Session {
                     }
                     stmt => {
                         self.active_portal = Some(name.to_vec());
-                        if matches!(stmt, Stmt::Call(_)) {
+                        if matches!(stmt, Stmt::Call(_) | Stmt::DeclareCursor(_)) {
                             let types = self.portal(name).map(|p| p.stmt.param_types.clone());
                             *self.query.call_params.borrow_mut() =
                                 Some((types.unwrap_or_default(), ext.clone()));
