@@ -371,7 +371,22 @@ impl CatalogSnapshot {
             .proc(proc)
             .ok_or_else(|| cache_lookup_failed(proc))?
             .clone();
-        let row = self.update_proc_row(x, proc, vals)?;
+        // a new owner takes over the ACL entries of the old one (aclnewowner)
+        let new_owner = vals
+            .iter()
+            .find(|(c, _)| *c == "proowner")
+            .and_then(|(_, v)| v.as_ref().map(|d| d.as_oid()))
+            .filter(|&n| n != old.proowner);
+        let old_acl = new_owner.and_then(|_| self.acl(PG_PROC, proc, 0).cloned());
+        let new_acl = old_acl
+            .as_ref()
+            .zip(new_owner)
+            .map(|(a, n)| CatalogSnapshot::aclnewowner(a, old.proowner, n));
+        let mut vals = vals.clone();
+        if let Some(a) = &new_acl {
+            vals.push(("proacl", Some(crate::acl_to_datum(a))));
+        }
+        let row = self.update_proc_row(x, proc, &vals)?;
         if row.pronamespace != old.pronamespace {
             self.delete_where(x, PG_DEPEND, 5, |v| {
                 o_(v, 0) == PG_PROC && o_(v, 1) == proc && o_(v, 3) == PG_NAMESPACE
@@ -388,7 +403,25 @@ impl CatalogSnapshot {
             })?;
             Writer { snap: self, x }.owner_dep(proc, row.proowner)?;
         }
-        Ok(self.with_proc(row, None))
+        let mut snap = self.with_proc(row, None);
+        if let (Some(o), Some(n), Some(no)) = (&old_acl, &new_acl, new_owner) {
+            let strip = |a: &[crate::AclItem], who: Oid| -> Vec<Oid> {
+                let mut m = CatalogSnapshot::aclmembers(a);
+                m.retain(|&r| r != who);
+                m
+            };
+            self.update_acl_dependencies(
+                x,
+                PG_PROC,
+                proc,
+                0,
+                0,
+                &strip(o, old.proowner),
+                &strip(n, no),
+            )?;
+            snap.rows.acls.insert((PG_PROC, proc, 0), n.clone());
+        }
+        Ok(snap)
     }
 
     /// What depends on function `proc`: pg_depend rows referencing it,

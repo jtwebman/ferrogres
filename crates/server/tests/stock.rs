@@ -4937,7 +4937,21 @@ fn role_setting_in_plpgsql_drop_owned_initprivs() {
         select count(*) from pg_init_privs i, aclexplode(i.initprivs) a\n\
           where i.privtype = 'e' and a.grantor::regrole::text = 'regress_p13c_s';\n\
         select count(*) from pg_shdepend s where s.deptype in ('i', 'o') and s.refobjid = 'regress_p13c_s'::regrole;\n\
-        drop role regress_p13c_s;\n";
+        drop role regress_p13c_s;\n\
+        create role regress_p13c_o;\n\
+        create function p13f() returns int language sql as 'select 1';\n\
+        grant execute on function p13f() to regress_p13c_b;\n\
+        alter function p13f() owner to regress_p13c_o;\n\
+        select proacl from pg_proc where proname = 'p13f';\n\
+        drop owned by regress_p13c_b;\n\
+        select proacl from pg_proc where proname = 'p13f';\n\
+        create type p13ct as (a int);\n\
+        grant usage on type p13ct to regress_p13c_b;\n\
+        alter type p13ct owner to regress_p13c_o;\n\
+        select typacl from pg_type where typname = 'p13ct';\n\
+        drop owned by regress_p13c_b;\n\
+        select typacl from pg_type where typname = 'p13ct';\n\
+        select count(*) from pg_shdepend where refobjid = 'regress_p13c_b'::regrole;\n";
     let (a, b) = std::thread::scope(|s| {
         let a = s.spawn(|| psql_sql(&stock, "p013c.sql", sql));
         let b = s.spawn(|| psql_sql(&ours, "p013c.sql", sql));
