@@ -721,6 +721,7 @@ fn start(
             log(&e);
         }
     }
+    slot_hooks(&shared);
     // shmem_startup_hook of the preloaded libraries
     server_hooks(&shared, true, &log);
     {
@@ -871,7 +872,9 @@ fn start(
     loop {
         match signals.wait() {
             Ok(SIGUSR2) => {
-                if !crash_restart(&shared, &data_dir, &lock) {
+                let restarted = crash_restart(&shared, &data_dir, &lock);
+                slot_hooks(&shared);
+                if !restarted {
                     for f in &socket_files {
                         let _ = std::fs::remove_file(f);
                     }
@@ -1096,6 +1099,8 @@ fn wal_settings(guc: &Guc) -> storage::xlog::WalSettings {
         max_wal_size_mb: guc.int("max_wal_size") as u64,
         min_wal_size_mb: guc.int("min_wal_size") as u64,
         wal_keep_size_mb: guc.int("wal_keep_size") as u64,
+        max_slot_wal_keep_size_mb: guc.int("max_slot_wal_keep_size") as i64,
+        idle_slot_timeout_secs: guc.int("idle_replication_slot_timeout") as u32,
         completion_target: guc.real("checkpoint_completion_target"),
         recycle: guc.bool("wal_recycle"),
         archive_mode: pgarch::mode(guc),
@@ -1391,6 +1396,25 @@ fn end_sessions(shared: &Shared, walsenders: bool) -> bool {
         }
     }
     true
+}
+
+/// What slot invalidation at a checkpoint needs from us
+/// ([`storage::slot::SlotHooks`]): the log, SIGTERM to the session
+/// holding a slot, and `-b`.
+fn slot_hooks(shared: &Arc<Shared>) {
+    let logger = shared.logger.clone();
+    let weak = Arc::downgrade(shared);
+    shared.cluster().slots.set_hooks(storage::slot::SlotHooks {
+        log: Box::new(move |e| elog::Log::new(logger.clone(), "checkpointer").log(&e)),
+        terminate: Box::new(move |pid| {
+            if let Some(sh) = weak.upgrade()
+                && let Some(h) = sh.sessions.lock().unwrap().get(&pid)
+            {
+                terminate(h);
+            }
+        }),
+        binary_upgrade: shared.binary_upgrade,
+    });
 }
 
 /// SIGTERM to a session: it ends with a FATAL.

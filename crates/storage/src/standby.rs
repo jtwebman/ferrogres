@@ -358,6 +358,11 @@ impl Cluster {
         if w.settings.archive_mode != crate::xlogarchive::ARCHIVE_MODE_ALWAYS {
             w.settings.archive_mode = crate::xlogarchive::ARCHIVE_MODE_OFF;
         }
+        // KeepLogSeg + InvalidateObsoleteReplicationSlots (CreateRestartPoint)
+        if !shutdown {
+            let (oldest, idle) = w.slot_limits(redo, end, self.slots.min_restart_lsn());
+            (self.slots).invalidate_obsolete(&self.smgr, oldest, idle, true);
+        }
         w.slot_min_lsn = self.slots.checkpoint(&self.smgr)?;
         self.origins.checkpoint(&self.smgr)?;
         w.remove_before(&self.smgr, redo, end);

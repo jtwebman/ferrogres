@@ -270,10 +270,46 @@ pub fn validate_name(name: &str) -> Result<()> {
 /// (launcher.c).
 pub const CONFLICT_DETECTION_SLOT: &str = "pg_conflict_detection";
 
+/// `ReplicationSlotInvalidationCause` values (bit flags in slot.h).
+pub const RS_INVAL_WAL_REMOVED: u32 = 1;
+pub const RS_INVAL_HORIZON: u32 = 2;
+pub const RS_INVAL_WAL_LEVEL: u32 = 4;
+pub const RS_INVAL_IDLE_TIMEOUT: u32 = 8;
+
+/// slot.c `GetSlotInvalidationCauseName` (`SlotInvalidationCauses`).
+pub fn invalidation_cause_name(cause: u32) -> &'static str {
+    match cause {
+        RS_INVAL_WAL_REMOVED => "wal_removed",
+        RS_INVAL_HORIZON => "rows_removed",
+        RS_INVAL_WAL_LEVEL => "wal_level_insufficient",
+        RS_INVAL_IDLE_TIMEOUT => "idle_timeout",
+        _ => "none",
+    }
+}
+
+/// What the server lends the slots for invalidation: LOG a message, and
+/// end a process holding a slot (slot.c's `kill(active_pid, SIGTERM)`).
+pub struct SlotHooks {
+    pub log: Box<dyn Fn(PgError) + Send + Sync>,
+    pub terminate: Box<dyn Fn(i32) + Send + Sync>,
+    /// `IsBinaryUpgrade`: logical slots are never invalidated.
+    pub binary_upgrade: bool,
+}
+
+impl std::fmt::Debug for SlotHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("SlotHooks")
+    }
+}
+
 /// The slots (`ReplicationSlotCtl`).
 #[derive(Debug, Default)]
 pub struct Slots {
     slots: Mutex<Vec<Slot>>,
+    /// Notified when a slot is released or dropped (`active_cv`).
+    released: std::sync::Condvar,
+    /// Set by the server once ([`Slots::set_hooks`]).
+    hooks: std::sync::OnceLock<SlotHooks>,
     /// `wal_level` is `logical` ([`Slots::set_wal_level_logical`]).
     wal_logical: std::sync::atomic::AtomicBool,
     /// How many logical slots exist: with one, `wal_level` `replica`
@@ -558,6 +594,185 @@ impl Slots {
         Ok(s.clone())
     }
 
+    /// [`Slots::acquire`] with `error_if_invalid`: an invalidated slot is
+    /// refused.
+    pub fn acquire_valid(&self, name: &str, pid: i32) -> Result<Slot> {
+        let s = self.acquire(name, pid)?;
+        if s.invalidated() != 0 {
+            self.release(name, pid);
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "can no longer access replication slot \"%s\"", name
+            )
+            .detail(
+                "This replication slot has been invalidated due to \"%s\".",
+                errors::args![invalidation_cause_name(s.invalidated())],
+            ));
+        }
+        Ok(s)
+    }
+
+    /// The server's logging and process ending, and `-b`
+    /// ([`Slots::invalidate_obsolete`]). Set once.
+    pub fn set_hooks(&self, hooks: SlotHooks) {
+        let _ = self.hooks.set(hooks);
+    }
+
+    /// `XLogGetReplicationSlotMinimumLSN`: the valid slots' oldest
+    /// `restart_lsn` (0: none).
+    pub fn min_restart_lsn(&self) -> Lsn {
+        (lk(&self.slots).iter())
+            .filter(|s| s.invalidated() == 0 && s.restart_lsn() != 0)
+            .map(|s| s.restart_lsn())
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// slot.c `InvalidateObsoleteReplicationSlots` for `wal_removed`
+    /// (slots needing WAL before `oldest_lsn`, 0: no check) and
+    /// `idle_timeout` (`idle_secs`, 0: off): an inactive slot is marked
+    /// invalidated and saved; the process holding one is told to end
+    /// (LOGged once) and waited for. `in_recovery`: synced slots don't
+    /// time out. True if any slot was invalidated.
+    pub fn invalidate_obsolete(
+        &self,
+        smgr: &Smgr,
+        oldest_lsn: Lsn,
+        idle_secs: u32,
+        in_recovery: bool,
+    ) -> bool {
+        let hooks = self.hooks.get();
+        let log = |e: PgError| {
+            if let Some(h) = hooks {
+                (h.log)(e)
+            }
+        };
+        let binary_upgrade = hooks.is_some_and(|h| h.binary_upgrade);
+        let names: Vec<String> = lk(&self.slots).iter().map(|s| s.name()).collect();
+        let mut invalidated = false;
+        for name in names {
+            let mut last_signaled = 0;
+            let mut slots = lk(&self.slots);
+            loop {
+                let Some(s) = slots.iter_mut().find(|s| s.name() == name) else {
+                    break;
+                };
+                // Prevent invalidation of logical slots during binary upgrade
+                if s.invalidated() != 0 || (s.database() != 0 && binary_upgrade) {
+                    break;
+                }
+                let now = crate::xlog::timestamp_now();
+                let restart = s.restart_lsn();
+                // DetermineSlotInvalidationCause
+                let cause = if oldest_lsn != 0 && restart != 0 && restart < oldest_lsn {
+                    RS_INVAL_WAL_REMOVED
+                } else if idle_secs != 0
+                    && restart != 0
+                    && s.inactive_since > 0
+                    && !(in_recovery && s.synced())
+                    && (now - s.inactive_since) / 1_000_000 >= idle_secs as i64
+                {
+                    RS_INVAL_IDLE_TIMEOUT
+                } else {
+                    break;
+                };
+                let idle = (now - s.inactive_since) / 1_000_000;
+                let report = |terminating: Option<i32>| {
+                    // ReportSlotInvalidation
+                    let mut e = match terminating {
+                        Some(pid) => errors::report!(
+                            Log,
+                            sqlstate::SUCCESSFUL_COMPLETION,
+                            "terminating process %d to release replication slot \"%s\"",
+                            pid,
+                            name.as_str()
+                        ),
+                        None => errors::report!(
+                            Log,
+                            sqlstate::SUCCESSFUL_COMPLETION,
+                            "invalidating obsolete replication slot \"%s\"",
+                            name.as_str()
+                        ),
+                    };
+                    if cause == RS_INVAL_WAL_REMOVED {
+                        let ex = oldest_lsn - restart;
+                        e.detail = Some(errors::Msg::plural(
+                            "The slot's restart_lsn %X/%08X exceeds the limit by %llu byte.",
+                            "The slot's restart_lsn %X/%08X exceeds the limit by %llu bytes.",
+                            ex,
+                            errors::args![(restart >> 32) as u32, restart as u32, ex],
+                        ));
+                        e = e.hint(
+                            "You might need to increase \"%s\".",
+                            errors::args!["max_slot_wal_keep_size"],
+                        );
+                    } else {
+                        e = e
+                            .detail(
+                                "The slot's idle time of %lds exceeds the configured \"%s\" duration of %ds.",
+                                errors::args![
+                                    idle,
+                                    "idle_replication_slot_timeout",
+                                    idle_secs as i32
+                                ],
+                            )
+                            .hint(
+                                "You might need to increase \"%s\".",
+                                errors::args!["idle_replication_slot_timeout"],
+                            );
+                    }
+                    e
+                };
+                match s.active_pid {
+                    None => {
+                        s.set_u32(88, cause);
+                        if cause == RS_INVAL_WAL_REMOVED {
+                            s.set_restart_lsn(0);
+                        }
+                        // the invalidated state persists across a restart
+                        if !s.temporary() {
+                            let dir = format!("{DIR}/{name}");
+                            let path = (format!("{dir}/state.tmp"), format!("{dir}/state"));
+                            if let Err(e) = smgr.replace_file(&path.0, &path.1, &s.on_disk()) {
+                                let mut e = e;
+                                e.severity = errors::Severity::Log;
+                                log(e);
+                            } else {
+                                s.dirty = false;
+                            }
+                        }
+                        let e = report(None);
+                        drop(slots);
+                        log(e);
+                        invalidated = true;
+                        break;
+                    }
+                    // nobody to end it (no server): left for later
+                    Some(_) if hooks.is_none() => break,
+                    Some(pid) => {
+                        if last_signaled != pid {
+                            let e = report(Some(pid));
+                            drop(slots);
+                            log(e);
+                            if let Some(h) = hooks {
+                                (h.terminate)(pid);
+                            }
+                            last_signaled = pid;
+                            slots = lk(&self.slots);
+                            continue;
+                        }
+                        // wait until the slot is released, then look again
+                        let wait = std::time::Duration::from_millis(100);
+                        slots = (self.released.wait_timeout(slots, wait))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
+                }
+            }
+        }
+        invalidated
+    }
+
     /// `ReplicationSlotRelease`: a persistent slot becomes inactive; a
     /// temporary one stays its owner's until [`Slots::cleanup`].
     pub fn release(&self, name: &str, pid: i32) {
@@ -569,6 +784,7 @@ impl Slots {
                 s.active_pid = None;
             }
             s.inactive_since = crate::xlog::timestamp_now();
+            self.released.notify_all();
         }
     }
 
@@ -590,6 +806,7 @@ impl Slots {
             s.active_pid = None;
             s.inactive_since = crate::xlog::timestamp_now();
         }
+        self.released.notify_all();
     }
 
     /// `ReplicationSlotDrop` (nowait): the slot must not be in use by
@@ -605,6 +822,7 @@ impl Slots {
         if s.database() != 0 {
             (self.logical).fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
+        self.released.notify_all();
         remove_dir(smgr, name)
     }
 
@@ -770,7 +988,7 @@ impl Slots {
                 s.dirty = false;
             }
             let l = s.restart_lsn();
-            if l != 0 && (min == 0 || l < min) {
+            if s.invalidated() == 0 && l != 0 && (min == 0 || l < min) {
                 min = l;
             }
         }

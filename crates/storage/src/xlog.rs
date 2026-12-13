@@ -455,6 +455,16 @@ pub struct Wal {
     pub(crate) slot_min_lsn: Lsn,
 }
 
+/// xlog.h `WALAvailability`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalAvailability {
+    InvalidLsn,
+    Reserved,
+    Extended,
+    Unreserved,
+    Removed,
+}
+
 /// `max_wal_size`, `min_wal_size`, `wal_keep_size` (MB),
 /// `checkpoint_completion_target` and `wal_recycle`.
 #[derive(Clone, Copy, Debug)]
@@ -462,6 +472,10 @@ pub struct WalSettings {
     pub max_wal_size_mb: u64,
     pub min_wal_size_mb: u64,
     pub wal_keep_size_mb: u64,
+    /// `max_slot_wal_keep_size` (MB; -1: no limit).
+    pub max_slot_wal_keep_size_mb: i64,
+    /// `idle_replication_slot_timeout` (seconds; 0: off).
+    pub idle_slot_timeout_secs: u32,
     pub completion_target: f64,
     pub recycle: bool,
     /// `archive_mode` ([`crate::xlogarchive::ARCHIVE_MODE_OFF`] ...).
@@ -476,6 +490,8 @@ impl Default for WalSettings {
             max_wal_size_mb: 1024,
             min_wal_size_mb: 80,
             wal_keep_size_mb: 0,
+            max_slot_wal_keep_size_mb: -1,
+            idle_slot_timeout_secs: 0,
             completion_target: 0.9,
             recycle: true,
             archive_mode: 0,
@@ -962,6 +978,9 @@ impl Wal {
         r.main.u32(self.wal_level());
         self.insert_simple(smgr, &r)?;
         self.redo = self.prev;
+        // this checkpoint serves the WAL-volume requests made so far (the
+        // checkpointer absorbs pending requests into the one it starts)
+        self.checkpoint_wanted = false;
         Ok(self.redo)
     }
 
@@ -1100,22 +1119,104 @@ impl Wal {
     }
 
     /// Old segments go: those before the redo point `redo`, less
-    /// wal_keep_size and what replication slots need (KeepLogSeg; no
-    /// max_slot_wal_keep_size or WAL summarizer here); `recptr`: the
-    /// checkpoint (or restartpoint) record.
+    /// wal_keep_size and what (valid) replication slots need (KeepLogSeg
+    /// without max_slot_wal_keep_size: the slots past it were invalidated
+    /// before, [`crate::Cluster::invalidate_obsolete_slots`]; no WAL
+    /// summarizer here); `recptr`: the checkpoint (or restartpoint) record.
     pub(crate) fn remove_before(&self, smgr: &Smgr, redo: Lsn, recptr: Lsn) {
-        let curr = recptr / self.seg_size;
-        let mut keep = redo / self.seg_size;
-        if self.slot_min_lsn != 0 && self.slot_min_lsn < recptr {
-            keep = keep.min(self.slot_min_lsn / self.seg_size);
-        }
-        let keep_segs = self.mb_to_segs(self.settings.wal_keep_size_mb);
-        if keep_segs > 0 {
-            keep = keep.min(curr.saturating_sub(keep_segs).max(1));
-        }
+        let keep = self.keep_log_seg(recptr, redo / self.seg_size, self.slot_min_lsn, -1);
         if let Some(last) = keep.checked_sub(1) {
             self.remove_old_segments(smgr, last, recptr);
         }
+    }
+
+    /// xlog.c `KeepLogSeg`: `segno` moved back to the oldest segment that
+    /// replication slots (oldest `restart_lsn` `slot_min`, 0: none; at most
+    /// `max_slot_mb` back from `recptr` unless -1) or wal_keep_size keep.
+    pub(crate) fn keep_log_seg(
+        &self,
+        recptr: Lsn,
+        segno: u64,
+        slot_min: Lsn,
+        max_slot_mb: i64,
+    ) -> u64 {
+        let curr = recptr / self.seg_size;
+        let mut seg = curr;
+        if slot_min != 0 && slot_min < recptr {
+            seg = slot_min / self.seg_size;
+            if max_slot_mb >= 0 {
+                let slot_keep = self.mb_to_segs(max_slot_mb as u64);
+                if curr - seg > slot_keep {
+                    seg = curr - slot_keep;
+                }
+            }
+        }
+        let keep_segs = self.mb_to_segs(self.settings.wal_keep_size_mb);
+        if keep_segs > 0 && curr - seg < keep_segs {
+            seg = if curr <= keep_segs {
+                1
+            } else {
+                curr - keep_segs
+            };
+        }
+        seg.min(segno)
+    }
+
+    /// `pg_get_replication_slots`'s safe_wal_size of a slot at `target`:
+    /// bytes of WAL left before it loses its segment (None without
+    /// max_slot_wal_keep_size).
+    pub fn safe_wal_size(&self, target: Lsn) -> Option<i64> {
+        let s = &self.settings;
+        if s.max_slot_wal_keep_size_mb < 0 {
+            return None;
+        }
+        let slot_keep = self.mb_to_segs(s.max_slot_wal_keep_size_mb as u64);
+        let keep = self.mb_to_segs(s.wal_keep_size_mb);
+        let fail = (target / self.seg_size + slot_keep.max(keep) + 1) * self.seg_size;
+        Some(fail as i64 - self.end_lsn() as i64)
+    }
+
+    /// What CreateCheckPoint's `InvalidateObsoleteReplicationSlots` gets:
+    /// the start of the oldest segment kept (KeepLogSeg from the redo point
+    /// `redo`, as of `recptr`, with max_slot_wal_keep_size; 0 when no slot
+    /// needs more) and `idle_replication_slot_timeout`.
+    pub(crate) fn slot_limits(&self, redo: Lsn, recptr: Lsn, slot_min: Lsn) -> (Lsn, u32) {
+        let s = &self.settings;
+        let seg = self.keep_log_seg(
+            recptr,
+            redo / self.seg_size,
+            slot_min,
+            s.max_slot_wal_keep_size_mb,
+        );
+        (seg * self.seg_size, s.idle_slot_timeout_secs)
+    }
+
+    /// xlog.c `GetWALAvailability` of a slot's `restart_lsn` `target`, with
+    /// the valid slots' oldest `restart_lsn` `slot_min` (0: none).
+    // ponytail: the oldest segment left is taken as 1 (stock's value until
+    // its first removal since start): removal never passes a valid slot's
+    // restart_lsn here, so a valid slot is never "lost" (REMOVED).
+    pub fn wal_availability(&self, target: Lsn, slot_min: Lsn) -> WalAvailability {
+        if target == 0 {
+            return WalAvailability::InvalidLsn;
+        }
+        let currpos = self.end_lsn();
+        let curr = currpos / self.seg_size;
+        let max_slot = self.settings.max_slot_wal_keep_size_mb;
+        let oldest_slot_seg = self.keep_log_seg(currpos, curr, slot_min, max_slot);
+        let keep = self.mb_to_segs(self.settings.max_wal_size_mb) + 1;
+        let oldest_max_wal = if curr > keep { curr - keep } else { 1 };
+        let target_seg = target / self.seg_size;
+        if target_seg >= oldest_slot_seg {
+            if target_seg >= oldest_max_wal {
+                return WalAvailability::Reserved;
+            }
+            return WalAvailability::Extended;
+        }
+        if target_seg >= 1 {
+            return WalAvailability::Unreserved;
+        }
+        WalAvailability::Removed
     }
 
     /// `XLOGfileslop`: the last segment number worth recycling into.
@@ -1575,5 +1676,29 @@ mod tests {
         let n = std::fs::read_dir(dir.join("pg_wal")).unwrap().count();
         assert_eq!(n, 1);
         let _ = std::fs::remove_dir_all(&dir);
+
+        // KeepLogSeg / GetWALAvailability: at segment 20, max_wal_size 2
+        // segments, max_slot_wal_keep_size 6 segments (96 MB).
+        use WalAvailability::*;
+        w.tail_start = 20 * seg;
+        w.settings.max_wal_size_mb = 32;
+        w.settings.max_slot_wal_keep_size_mb = 96;
+        let at = |s: u64| s * seg + 8;
+        assert_eq!(w.keep_log_seg(at(20), 20, at(10), -1), 10);
+        assert_eq!(w.keep_log_seg(at(20), 20, at(10), 96), 14);
+        assert_eq!(w.wal_availability(0, at(18)), InvalidLsn);
+        assert_eq!(w.wal_availability(at(18), at(18)), Reserved);
+        assert_eq!(w.wal_availability(at(15), at(15)), Extended);
+        assert_eq!(w.wal_availability(at(10), at(10)), Unreserved);
+        assert_eq!(
+            w.safe_wal_size(at(15)),
+            Some(22 * seg as i64 - 20 * seg as i64)
+        );
+        // wal_keep_size keeps more than the slot limit allows
+        w.settings.wal_keep_size_mb = 160;
+        assert_eq!(w.wal_availability(at(10), at(10)), Extended);
+        // a checkpoint at segment 20, redo in 19: slots before 14 go
+        w.settings.wal_keep_size_mb = 0;
+        assert_eq!(w.slot_limits(at(19), at(20), at(10)), (14 * seg, 0));
     }
 }

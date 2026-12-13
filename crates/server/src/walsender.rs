@@ -719,7 +719,7 @@ fn exec_command<S: Read + Write>(
             ..
         } => {
             if let Some(n) = &slot {
-                let sl = s.cluster.slots.acquire(n, s.pid)?;
+                let sl = s.cluster.slots.acquire_valid(n, s.pid)?;
                 if sl.database() != 0 {
                     s.cluster.slots.release(n, s.pid);
                     return Err(error!(
@@ -1053,7 +1053,7 @@ fn start_logical<S: Read + Write>(
     options: &[(String, Option<String>)],
 ) -> Result<Flow, PgError> {
     query::exec::slotfuncs::check_slot_requirements(&s.guc)?;
-    let sl = s.cluster.slots.acquire(slot, s.pid)?;
+    let sl = s.cluster.slots.acquire_valid(slot, s.pid)?;
     if sl.database() == 0 {
         return Err(error!(
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
