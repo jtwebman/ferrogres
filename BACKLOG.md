@@ -4353,7 +4353,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - note (p9-46): 001 was already 465/474 on main; now 474/474 (002 stays 207/207). Fixed: CREATE TYPE/DOMAIN pg_temp.x makes the temp namespace (typecmds::type_creation_namespace_temp; range/shell type/CREATE FUNCTION pg_temp.x still do not), log_parameter_max_length_on_error (bind "parameter $n = ..." value, "portal with parameters" context while binding/running, ellipsis on cut values). Binary params in those strings are hex, not type output. Stock test bind_param_error_context.
 
 ### P9-47 pg_upgrade of logical replication slots
-- status: doing (p9-47)
+- status: done (p9-47: binary_upgrade_check_logical_slot_pending_wal via a read-only decode pass (decoder `pending`, logicalfuncs pending_wal); slots recreated by pg_upgrade unchanged; TAP pg_upgrade/003 20/20, 004 19/19; pg_upgrade_binary_upgrade_keeps_oids checks a pgoutput two_phase+failover slot. Gaps: no error for a physical slot; we never invalidate slots, so stock's -b skip has nothing to guard (add it if invalidation lands))
 - deps: none
 - owns: crates/query/src/exec/upgradefuncs.rs, crates/server (slots)
 - do: from P9-43: binary_upgrade_check_logical_slot_pending_wal (and slot creation on the new cluster) not implemented; TAP pg_upgrade/003_logical_slots not tried.
@@ -4390,6 +4390,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 P9-47: logical slots survive pg_upgrade; TAP pg_upgrade/003 20/20.
 - 2026-12-13 P9-45: shared catalogs in the cluster encoding; no panic on long high-bit names; TAP pg_dump/010 13/13.
 - 2026-12-13 P9-46: pgbench TAP 001 474/474.
 - 2026-12-13 P9-43: pg_upgrade binary upgrade support; TAP pg_upgrade/004 19/19, 002 19/20.
