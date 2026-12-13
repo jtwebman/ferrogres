@@ -20,7 +20,7 @@ const PG_AUTHID: Oid = 1260;
 const PG_AUTH_MEMBERS: Oid = 1261;
 const PG_SHDEPEND: Oid = 1214;
 const PG_DB_ROLE_SETTING: Oid = 2964;
-const SHARED_CLASSES: [Oid; 4] = [1262, 1213, PG_AUTHID, PG_AUTH_MEMBERS];
+const SHARED_CLASSES: [Oid; 5] = [1262, 1213, PG_AUTHID, PG_AUTH_MEMBERS, 6243];
 
 /// What CREATE ROLE stores.
 #[derive(Clone, Debug, Default)]

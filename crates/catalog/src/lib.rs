@@ -50,6 +50,7 @@ mod objlock;
 mod opcmds;
 mod origin;
 pub use origin::PG_REPLICATION_ORIGIN;
+mod parameter_acl;
 mod partition;
 mod policy;
 mod proc_ddl;
@@ -96,6 +97,7 @@ pub use opcmds::{
     FamilyMember, OpclassDef, PG_AM, PG_AMOP, PG_AMPROC, PG_OPCLASS, PG_OPERATOR, PG_OPFAMILY,
 };
 pub use partition::PartitionKeyDef;
+pub use parameter_acl::PG_PARAMETER_ACL;
 pub use policy::{NewPolicy, PG_POLICY};
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use publication::{

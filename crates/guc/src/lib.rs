@@ -235,6 +235,16 @@ const OLD_NAMES: &[(&str, &str)] = &[
     ("ssl_ecdh_curve", "ssl_groups"),
 ];
 
+/// `convert_GUC_name_for_parameter_acl`: the `pg_parameter_acl.parname`
+/// spelling (obsolete names mapped, ASCII lower-cased).
+pub fn name_for_parameter_acl(name: &str) -> String {
+    let name = OLD_NAMES
+        .iter()
+        .find(|(old, _)| old.eq_ignore_ascii_case(name))
+        .map_or(name, |(_, new)| new);
+    name.to_ascii_lowercase()
+}
+
 /// A parameter value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
@@ -636,6 +646,15 @@ impl Guc {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// `check_GUC_name_for_parameter_acl`: a known parameter or a valid
+    /// custom name.
+    pub fn check_name_for_parameter_acl(&mut self, name: &str) -> Result<(), PgError> {
+        if self.lookup(name).is_none() {
+            self.assignable_custom_name(name, false, Severity::Error)?;
+        }
+        Ok(())
     }
 
     /// `find_option`.
