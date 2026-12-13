@@ -34,6 +34,7 @@ mod pageinspect;
 mod passwordcheck;
 mod pg_buffercache;
 mod pg_freespacemap;
+mod pg_logicalinspect;
 mod pg_overexplain;
 mod pg_plan_advice;
 mod pg_prewarm;
@@ -91,6 +92,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     passwordcheck::LIBRARY,
     pg_buffercache::LIBRARY,
     pg_freespacemap::LIBRARY,
+    pg_logicalinspect::LIBRARY,
     pg_overexplain::LIBRARY,
     pg_plan_advice::LIBRARY,
     pg_prewarm::LIBRARY,

@@ -258,6 +258,27 @@ pub struct WalRecord {
     pub blocks: Vec<WalBlock>,
 }
 
+/// A serialized logical decoding snapshot (`SnapBuildOnDisk`).
+#[derive(Clone, Debug, Default)]
+pub struct LogicalSnapshot {
+    pub magic: u32,
+    pub checksum: u32,
+    pub version: u32,
+    /// `SnapBuildState`: 0 start, 1 building, 2 full, 3 consistent.
+    pub state: u32,
+    pub xmin: u32,
+    pub xmax: u32,
+    pub start_decoding_at: u64,
+    pub two_phase_at: u64,
+    pub initial_xmin_horizon: u32,
+    pub building_full_snapshot: bool,
+    pub in_slot_creation: bool,
+    pub last_serialized_snapshot: u64,
+    pub next_phase_at: u32,
+    pub committed: Vec<u32>,
+    pub catchange: Vec<u32>,
+}
+
 /// The server's storage. Methods taking a
 /// [`Relation`] fail for one without storage.
 pub trait Storage {
@@ -396,4 +417,11 @@ pub trait Storage {
     fn wal_rm_name(&self, rmid: u8) -> Option<&'static str>;
     /// `rm_identify(info)`: `None` for an unknown record type.
     fn wal_identify(&self, rmid: u8, info: u8) -> Option<&'static str>;
+
+    // Logical decoding (pg_logicalinspect).
+
+    /// `SnapBuildRestoreSnapshot`: the snapshot file for `lsn` under
+    /// `pg_logical/snapshots`, validated (open, magic, version, checksum
+    /// errors).
+    fn logical_snapshot(&self, lsn: u64) -> Result<LogicalSnapshot>;
 }
