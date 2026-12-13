@@ -4,6 +4,8 @@
 #   ISOLATION_MODULE=<m> runs src/test/modules/<m> instead: its specs/ and its sql/ regress
 #   files (pg_regress), with its extra.conf and our extension files (crates/contrib/share);
 #   pass counts in tests/isolation-<m>-passcount.txt / -passlist.txt.
+#   ISOLATION_MODULE=contrib/<m> runs upstream/contrib/<m>'s specs/ (isolation only, no sql/) with
+#   --load-extension=<m>; its counts are in tests/isolation-<m>-passcount.txt too.
 #   Starts a release ferrogres on a scratch stock-initdb data dir, runs pg_isolation_regress
 #   with a per-spec watchdog, stops it. Results/diffs: build/isolation/<port>/.
 #   --check: fail if the pass count is below tests/isolation-passcount.txt.
@@ -26,7 +28,11 @@ else
   until mkdir "$build/isock-$port" 2>/dev/null; do port=$((port + 1)); done
 fi
 module=${ISOLATION_MODULE:-}
-iso="$root/upstream/src/test/${module:+modules/}${module:-isolation}"
+ldext=
+case "$module" in
+  contrib/*) iso="$root/upstream/$module"; ldext=${module#contrib/}; module=$ldext ;;
+  *) iso="$root/upstream/src/test/${module:+modules/}${module:-isolation}" ;;
+esac
 counts="$root/tests/isolation${module:+-$module}"
 out="$build/isolation/$port"
 rm -rf "$out" && mkdir -p "$out/expected"
@@ -103,6 +109,8 @@ for t in ${ISOLATION_SPECS:-$schedule}; do
   total=$((total+1))
   "$build/pg-install/bin/dropdb" -h "$sock" -p "$port" -U postgres --force --if-exists isolation_regression > /dev/null 2>&1
   "$build/pg-install/bin/createdb" -h "$sock" -p "$port" -U postgres isolation_regression || exit 1
+  # (--use-existing skips pg_regress's --load-extension)
+  [ -n "$ldext" ] && { "$build/pg-install/bin/psql" -qX -h "$sock" -p "$port" -U postgres -d isolation_regression -c "CREATE EXTENSION $ldext" || exit 1; }
   "$build/pg/src/test/isolation/pg_isolation_regress" --host="$sock" --port="$port" --user=postgres \
     --use-existing --bindir="$build/pg-install/bin" \
     --inputdir="$iso" --expecteddir="$out" --outputdir="$out" "$t" 2>&1 | grep -E '^(not )?ok ' >> "$out/run.log"

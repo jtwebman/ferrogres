@@ -554,13 +554,10 @@ pub fn prepare_truncate(
     }
 }
 
-/// The free space recorded for each heap block below `nblocks`
-/// (`pg_freespacemap`'s `pg_freespace`).
-pub fn recorded_all(c: &Cluster, rel: RelFileLocator, nblocks: u32) -> Result<Vec<usize>> {
+/// The free space recorded for heap block `blk` (`pg_freespacemap`'s `pg_freespace`).
+pub fn recorded_block(c: &Cluster, rel: RelFileLocator, blk: u32) -> Result<usize> {
     let mut pool = c.buffers.share(&c.io);
-    (0..nblocks)
-        .map(|b| recorded(&mut pool, c, rel, b))
-        .collect()
+    recorded(&mut pool, c, rel, blk)
 }
 
 #[cfg(test)]

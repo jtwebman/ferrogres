@@ -207,6 +207,57 @@ pub enum XidStatus {
     Aborted,
 }
 
+/// A block image in a WAL record (`bimg_*`).
+#[derive(Clone, Debug)]
+pub struct WalImage {
+    /// `bimg_len`: the stored (maybe compressed) length.
+    pub len: u32,
+    /// `bimg_info` (`BKPIMAGE_*` bits).
+    pub info: u8,
+    /// `BKPIMAGE_APPLY`.
+    pub apply: bool,
+    /// `hole_offset`, `hole_length`.
+    pub hole_offset: u32,
+    pub hole_length: u32,
+    /// The restored page, if [`Storage::wal_records`] was asked for data
+    /// (`RestoreBlockImage`).
+    pub page: Option<Vec<u8>>,
+}
+
+/// A block reference of a WAL record (`DecodedBkpBlock`).
+#[derive(Clone, Debug)]
+pub struct WalBlock {
+    pub id: u8,
+    pub locator: Locator,
+    pub fork: Fork,
+    pub blk: u32,
+    /// The block's data, if [`Storage::wal_records`] was asked for it and
+    /// the block has any.
+    pub data: Option<Vec<u8>>,
+    /// `data_len`.
+    pub data_len: u32,
+    pub image: Option<WalImage>,
+}
+
+/// A decoded WAL record (`XLogReaderState` after `XLogReadRecord`).
+#[derive(Clone, Debug)]
+pub struct WalRecord {
+    /// `ReadRecPtr`, `EndRecPtr` and `xl_prev`.
+    pub start: u64,
+    pub end: u64,
+    pub prev: u64,
+    pub xid: u32,
+    pub rmid: u8,
+    /// `xl_info`.
+    pub info: u8,
+    /// `xl_tot_len` and `main_data_len`.
+    pub total_len: u32,
+    pub main_len: u32,
+    /// The resource manager's description (`rm_desc`; empty: none).
+    pub desc: String,
+    pub blocks: Vec<WalBlock>,
+}
+
 /// The server's storage. Methods taking a
 /// [`Relation`] fail for one without storage.
 pub trait Storage {
@@ -262,6 +313,8 @@ pub trait Storage {
         oldest_xmin: u32,
     ) -> Result<VacStatus>;
 
+    /// `GetRecordedFreeSpace`: the free space map's entry for heap block `blk`.
+    fn recorded_free_space(&self, rel: &Relation, blk: u32) -> Result<u16>;
     /// `visibilitymap_count`: (all-visible, all-frozen) pages.
     fn vm_count(&self, rel: &Relation) -> Result<(u64, u64)>;
     /// `visibilitymap_prepare_truncate(rel, 0)`, WAL-logged
@@ -315,4 +368,32 @@ pub trait Storage {
     /// `heap_entry_is_visible`: the tuple at `tid` (block, offset) of heap
     /// `rel` exists and the statement's snapshot sees it.
     fn heap_tid_visible(&self, rel: &Relation, tid: (u32, u16)) -> Result<bool>;
+
+    // Row locks (pgrowlocks).
+
+    /// Whether the statement's snapshot sees the heap tuple at `off` of
+    /// `page` (block `blk`) and a running transaction updated, deleted or
+    /// locked it (`HeapTupleSatisfiesUpdate` is `TM_BeingModified`).
+    fn heap_tuple_locked(&self, page: &[u8], blk: u32, off: u16) -> Result<bool>;
+    /// `GetMultiXactIdMembers`: each member's xid and status
+    /// (`MultiXactStatus`: 0 key share, 1 share, 2 no key update lock,
+    /// 3 update lock, 4 no key update, 5 update).
+    fn multixact_members(&self, multi: u32) -> Result<Vec<(u32, u8)>>;
+    /// `BackendXidGetPid`: the pid of the backend running `xid` (0: none).
+    fn backend_xid_pid(&self, xid: u32) -> i32;
+
+    // WAL (pg_walinspect).
+
+    /// `GetFlushRecPtr` (`GetXLogReplayRecPtr` in recovery): the WAL's end.
+    fn wal_flush_lsn(&self) -> Result<u64>;
+    /// The records from the first one at or after `start` whose end is at
+    /// most `end` (and below the WAL's end), like `XLogFindNextRecord` and
+    /// `XLogReadRecord` in a loop; with the read errors (`could not read
+    /// WAL at %X/%08X`, `could not find a valid record after %X/%08X`).
+    /// `with_data`: fill in the blocks' data and restored images.
+    fn wal_records(&self, start: u64, end: u64, with_data: bool) -> Result<Vec<WalRecord>>;
+    /// `GetRmgr(rmid).rm_name`: `None` for a custom resource manager.
+    fn wal_rm_name(&self, rmid: u8) -> Option<&'static str>;
+    /// `rm_identify(info)`: `None` for an unknown record type.
+    fn wal_identify(&self, rmid: u8, info: u8) -> Option<&'static str>;
 }

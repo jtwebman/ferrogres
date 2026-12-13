@@ -782,6 +782,20 @@ pub(crate) fn satisfies_update(
     Ok(Err(gone(t.xmax)))
 }
 
+/// Whether `snap` sees `t` and `HeapTupleSatisfiesUpdate` (for the current
+/// command) says a running transaction updated, deleted or locked it
+/// (`TM_BeingModified`): what pgrowlocks looks for.
+pub fn locked_or_modified(t: &HeapTuple, snap: &Snapshot, x: &Transaction) -> Result<bool> {
+    if !satisfies_mvcc(t, snap, x)? {
+        return Ok(false);
+    }
+    let mut hint = 0;
+    Ok(matches!(
+        satisfies_update(t, x.command_id(false), x, &mut hint)?,
+        Err(TmFailure::BeingModified { .. })
+    ))
+}
+
 /// `HeapTupleSatisfiesVacuum` results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VacStatus {

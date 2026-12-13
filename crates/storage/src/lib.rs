@@ -82,6 +82,7 @@ pub mod page;
 pub mod predicate;
 pub mod relmap;
 pub mod rewriteheap;
+pub mod rmgrdesc;
 pub mod sequence;
 pub mod slot;
 pub mod smgr;

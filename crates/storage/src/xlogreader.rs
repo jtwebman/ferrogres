@@ -39,6 +39,44 @@ impl Image {
     pub fn apply(&self) -> bool {
         self.info & BKPIMAGE_APPLY != 0
     }
+
+    /// `RestoreBlockImage`: the page (decompressed, the hole zeroed), or
+    /// `None` if the image can't be decompressed.
+    // matches xlogreader.c RestoreBlockImage
+    pub fn page(&self) -> Option<Vec<u8>> {
+        let (off, len) = (self.hole_off, self.hole_len);
+        let raw = BLCKSZ - len;
+        let unpacked;
+        let bytes = match self.info & BKPIMAGE_COMPRESSED {
+            0 => &self.bytes,
+            0x04 => {
+                unpacked = types::pglz::decompress(&self.bytes, raw, true)?;
+                &unpacked
+            }
+            0x08 => {
+                unpacked = types::lz4::decompress_safe(&self.bytes, raw)?;
+                &unpacked
+            }
+            0x10 => {
+                use std::io::Read;
+                let mut v = Vec::with_capacity(raw);
+                ruzstd::decoding::StreamingDecoder::new(&self.bytes[..])
+                    .ok()
+                    .and_then(|d| d.take(raw as u64 + 1).read_to_end(&mut v).ok())?;
+                unpacked = v;
+                &unpacked
+            }
+            _ => return None,
+        };
+        if bytes.len() != raw {
+            return None;
+        }
+        let mut p = Vec::with_capacity(BLCKSZ);
+        p.extend_from_slice(&bytes[..off]);
+        p.resize(off + len, 0);
+        p.extend_from_slice(&bytes[off..]);
+        Some(p)
+    }
 }
 
 /// A decoded block reference (`DecodedBkpBlock`).
@@ -63,6 +101,9 @@ pub struct Rec {
     /// `xl_info`.
     pub info: u8,
     pub xid: u32,
+    /// `xl_prev` and `xl_tot_len`.
+    pub prev: Lsn,
+    pub total_len: u32,
     pub blocks: Vec<Block>,
     pub main: Vec<u8>,
     /// `XLogRecGetOrigin` (0: none).
@@ -281,6 +322,36 @@ impl<'a> Reader<'a> {
             self.page = Some((addr, buf));
         }
         Ok(Ok(&self.page.as_ref().unwrap().1))
+    }
+
+    /// `XLogFindNextRecord`: the start of the first record at or after `lsn`
+    /// (or why WAL can't be read there).
+    pub fn find_next(&mut self, lsn: Lsn) -> Result<std::result::Result<Lsn, PgError>> {
+        let first = lsn - lsn % XLOG_BLCKSZ;
+        let (info, rem) = match self.page(first)? {
+            Ok(p) => (u16_at(p, 2), u32_at(p, 16) as u64),
+            Err(e) => return Ok(Err(e)),
+        };
+        let hl = if first.is_multiple_of(self.seg_size) {
+            40
+        } else {
+            24
+        };
+        let mut pos = first + hl;
+        if info & XLP_FIRST_IS_CONTRECORD != 0 {
+            pos += rem.next_multiple_of(8);
+        }
+        // (a record spilling off this page: the next page's first record)
+        if pos >= first + XLOG_BLCKSZ {
+            pos = first + XLOG_BLCKSZ;
+        }
+        loop {
+            match self.read(pos, None)? {
+                Ok(r) if r.lsn >= lsn => return Ok(Ok(r.lsn)),
+                Ok(r) => pos = r.end,
+                Err(e) => return Ok(Err(e)),
+            }
+        }
     }
 
     /// `XLogReadRecord` at `pos` (a record start, or a page start: the
@@ -538,6 +609,8 @@ pub(crate) fn decode(rec: &[u8], lsn: Lsn, end: Lsn) -> Option<Rec> {
         rmid: rec[17],
         info: rec[16],
         xid: u32_at(rec, 4),
+        prev: u64_at(rec, 8),
+        total_len: rec.len() as u32,
         blocks,
         main,
         origin,

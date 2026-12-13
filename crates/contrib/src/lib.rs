@@ -32,6 +32,7 @@ mod oauth_validator;
 mod pageinspect;
 mod passwordcheck;
 mod pg_buffercache;
+mod pg_freespacemap;
 mod pg_overexplain;
 mod pg_plan_advice;
 mod pg_prewarm;
@@ -40,8 +41,10 @@ mod pg_stat_statements;
 mod pg_surgery;
 mod pg_trgm;
 mod pg_visibility;
+mod pg_walinspect;
 mod pgcrypto;
 mod pgoutput;
+mod pgrowlocks;
 mod pgstattuple;
 mod postgres_fdw;
 #[cfg(any(test, feature = "testpl"))]
@@ -50,6 +53,7 @@ mod seg;
 mod spi;
 mod sslinfo;
 mod tablefunc;
+mod tcn;
 mod test_decoding;
 #[cfg(any(test, feature = "testpl"))]
 mod test_planner;
@@ -84,6 +88,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     pageinspect::LIBRARY,
     passwordcheck::LIBRARY,
     pg_buffercache::LIBRARY,
+    pg_freespacemap::LIBRARY,
     pg_overexplain::LIBRARY,
     pg_plan_advice::LIBRARY,
     pg_prewarm::LIBRARY,
@@ -92,7 +97,9 @@ pub const LIBRARIES: &[ext::Library] = &[
     pg_surgery::LIBRARY,
     pg_trgm::LIBRARY,
     pg_visibility::LIBRARY,
+    pg_walinspect::LIBRARY,
     pgcrypto::LIBRARY,
+    pgrowlocks::LIBRARY,
     pgstattuple::LIBRARY,
     postgres_fdw::LIBRARY,
     seg::LIBRARY,
@@ -103,6 +110,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     spi::REFINT,
     lo::LIBRARY,
     tablefunc::LIBRARY,
+    tcn::LIBRARY,
     pgoutput::LIBRARY,
     test_decoding::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
