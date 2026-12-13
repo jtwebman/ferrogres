@@ -153,11 +153,12 @@ impl CatalogSnapshot {
         } else {
             self.locator(x.cluster(), def.heap)?.backend
         };
-        let ioid = self.new_relfilenode(x, backend)?;
+        let (ioid, filenode) = self.index_oids(x, backend, !def.partitioned)?;
         let w = Writer { snap: self, x };
         let mut rows = self.rows.clone();
         rows.class.push(w.insert_row(class_vals(&ClassRow {
             oid: ioid,
+            filenode,
             name: &def.name,
             namespace: heap.relnamespace,
             reltype: 0,
@@ -391,7 +392,7 @@ impl CatalogSnapshot {
                 def.tablespace
             },
             db: self.db.oid,
-            rel: ioid,
+            rel: filenode,
             backend,
         };
         x.create_storage(loc)?;

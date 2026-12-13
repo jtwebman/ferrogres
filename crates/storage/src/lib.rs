@@ -104,7 +104,7 @@ pub use dropped::CatalogPin;
 pub use errors::{PgError, Result};
 pub use heap::{Attr, HeapScan, HeapTuple, ParallelBlocks, Tid, TmFailure};
 pub use smgr::{Fork, RelFileLocator, Smgr};
-pub use xact::{CommandId, CommitWait, Snapshot, SubTransactionId, Transaction};
+pub use xact::{BinaryUpgrade, CommandId, CommitWait, Snapshot, SubTransactionId, Transaction};
 
 use errors::{error, sqlstate};
 use std::path::PathBuf;

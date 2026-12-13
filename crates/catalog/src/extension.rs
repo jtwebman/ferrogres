@@ -66,6 +66,22 @@ impl CatalogSnapshot {
         Ok((id, CatalogSnapshot::new(self.db, rows)))
     }
 
+    /// `binary_upgrade_create_empty_extension`'s `extconfig` and
+    /// `extcondition`, as the old cluster had them.
+    pub fn extension_set_config(
+        &self,
+        x: &Transaction,
+        id: Oid,
+        config: Option<Datum>,
+        condition: Option<Datum>,
+    ) -> Result<CatalogSnapshot> {
+        self.extension_update(
+            x,
+            id,
+            vec![("extconfig", config), ("extcondition", condition)],
+        )
+    }
+
     /// Overwrite columns of the `pg_extension` row `id`.
     fn extension_update(&self, x: &Transaction, id: Oid, vals: Vals) -> Result<CatalogSnapshot> {
         let row: PgExtension = self.update_catalog_row(x, PG_EXTENSION, id, &vals)?;

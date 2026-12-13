@@ -191,6 +191,9 @@ impl Session {
             wait,
         };
         sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
+        if shared.binary_upgrade {
+            sess.xact.binary_upgrade = Some(std::rc::Rc::default());
+        }
         sess.xact.ext_state = Some((sess.query.ext_state.clone(), shared.libraries.clone()));
         sess.xact.exported = sess.query.exported_snapshots.clone();
         sess.xact.notify = Some((

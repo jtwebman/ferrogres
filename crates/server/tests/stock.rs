@@ -5398,6 +5398,174 @@ fn catalogs_equal(bin: &Path, stock: &Path, ours: &Path) {
     }
 }
 
+/// P9-43: stock's pg_upgrade (`--copy`) from a cluster of ours to a fresh
+/// one of ours: user relations, TOAST tables, indexes, sequences, types,
+/// enum labels, roles and databases keep their OIDs and relfilenodes, and
+/// the rows (TOASTed values, a dropped column's table, a large object, a
+/// sequence's position) read back the same.
+#[test]
+fn pg_upgrade_binary_upgrade_keeps_oids() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let dir = PathBuf::from(format!("/tmp/fgst-{}-{}u", std::process::id(), next_tag()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // an install whose `postgres` is ours; pg_ctl and initdb are copies
+    // (they find `postgres` next to their resolved path), the rest links
+    let inst = dir.join("inst");
+    std::fs::create_dir_all(inst.join("bin")).unwrap();
+    let stock_root = bin.parent().unwrap();
+    for d in ["share", "lib"] {
+        std::os::unix::fs::symlink(stock_root.join(d), inst.join(d)).unwrap();
+    }
+    for e in std::fs::read_dir(&bin).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name();
+        let to = inst.join("bin").join(&name);
+        match name.to_str().unwrap() {
+            "postgres" => {
+                let w = format!(
+                    "#!/bin/sh\nexec \"{}\" \"$@\"\n",
+                    env!("CARGO_BIN_EXE_ferrogres")
+                );
+                std::fs::write(&to, w).unwrap();
+                let st = Command::new("chmod").arg("+x").arg(&to).status_l().unwrap();
+                assert!(st.success());
+            }
+            "initdb" | "pg_ctl" => drop(std::fs::copy(e.path(), &to).unwrap()),
+            _ => std::os::unix::fs::symlink(e.path(), &to).unwrap(),
+        }
+    }
+    let ib = inst.join("bin");
+    let run = |c: &mut Command| {
+        let o = c.output_l().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "{c:?}: {out}{err}");
+        out
+    };
+    let (old, new) = (dir.join("old"), dir.join("new"));
+    for d in [&old, &new] {
+        run(Command::new(ib.join("initdb"))
+            .arg("-D")
+            .arg(d)
+            .args(["-U", "postgres", "-A", "trust", "-N", "--no-instructions"])
+            .args(["-E", "UTF8", "--locale=C"]));
+    }
+    // a failed assertion stops whichever cluster runs
+    struct Stop(PathBuf, [PathBuf; 2]);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            for d in &self.1 {
+                let _ = Command::new(self.0.join("pg_ctl"))
+                    .arg("-D")
+                    .arg(d)
+                    .args(["-m", "immediate", "stop"])
+                    .output_l();
+            }
+        }
+    }
+    let _stop = Stop(ib.clone(), [old.clone(), new.clone()]);
+    let port = free_port();
+    let opts = format!("-p {port} -k {} -c listen_addresses=", dir.display());
+    let pg_ctl = |data: &Path, what: &str| {
+        run(Command::new(ib.join("pg_ctl"))
+            .arg("-D")
+            .arg(data)
+            .args(["-o", &opts, "-l"])
+            .arg(dir.join(format!("log-{what}")))
+            .args(["-w", what]));
+    };
+    let psql = |db: &str, sql: &[&str]| {
+        let mut c = Command::new(bin.join("psql"));
+        c.args(["-X", "-At", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-p"])
+            .arg(port.to_string())
+            .arg("-h")
+            .arg(&dir)
+            .args(["-d", db]);
+        for s in sql {
+            c.args(["-c", s]);
+        }
+        run(&mut c)
+    };
+    pg_ctl(&old, "start");
+    psql(
+        "postgres",
+        &[
+            "create role upg_role login",
+            "create database upg_db owner upg_role",
+        ],
+    );
+    psql(
+        "upg_db",
+        &[
+            "create type mood as enum ('sad', 'ok')",
+            "alter type mood add value 'happy' before 'ok'",
+            "create type pair as (a int, b text)",
+            "create domain posint as int check (value > 0)",
+            "create table big (id serial primary key, b text, m mood, p pair, n posint)",
+            "insert into big (b, m, p, n) select repeat(md5(g::text), 300 + g), 'happy', row(g, 'x')::pair, g from generate_series(1, 20) g",
+            "create index big_b on big (left(b, 10))",
+            "create table gone (a int, x text, c int)",
+            "insert into gone values (1, 'drop me', 2)",
+            "alter table gone drop column x",
+            "create sequence s",
+            "select nextval('s'), nextval('s')",
+            "create view v as select id, m from big",
+            "select lo_from_bytea(424242, 'large object bytes')",
+        ],
+    );
+    let ids = "select string_agg(format('%s %s %s %s', c.relname, c.oid, c.relfilenode, c.reltype), ', ' order by c.relname) from pg_class c where c.oid >= 16384 or c.relname like 'pg_largeobject%'";
+    let types = "select string_agg(oid || ' ' || typname, ', ' order by oid) from pg_type where oid >= 16384";
+    let enums =
+        "select string_agg(oid || ' ' || enumlabel, ', ' order by enumsortorder) from pg_enum";
+    let data = [
+        ids,
+        types,
+        enums,
+        "select oid from pg_authid where rolname = 'upg_role'",
+        "select oid from pg_database where datname = 'upg_db'",
+        "select count(*), sum(length(b)), string_agg(md5(b), '' order by id), max(m::text), sum((p).a), sum(n) from big",
+        "select * from gone",
+        "select nextval('s')",
+        "select encode(lo_get(424242), 'escape')",
+    ];
+    let before = psql("upg_db", &data);
+    assert!(
+        before.contains("big_b ") && before.contains("pg_toast_"),
+        "{before}"
+    );
+    pg_ctl(&old, "stop");
+    run(Command::new(bin.join("pg_upgrade"))
+        .current_dir(&dir)
+        .args(["--no-sync", "--copy", "-U", "postgres", "-d"])
+        .arg(&old)
+        .arg("-D")
+        .arg(&new)
+        .arg("-b")
+        .arg(&ib)
+        .arg("-B")
+        .arg(&ib)
+        .arg("-s")
+        .arg(&dir)
+        .args(["-p", &port.to_string(), "-P", &port.to_string()]));
+    pg_ctl(&new, "start");
+    let after = psql("upg_db", &data);
+    pg_ctl(&new, "stop");
+    // the nextval above advanced the old sequence before the upgrade
+    let (b, a): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+    assert_eq!(b.len(), a.len(), "{before}\n---\n{after}");
+    for (i, (x, y)) in b.iter().zip(&a).enumerate() {
+        if i == 7 {
+            assert_eq!(y.parse::<i64>().unwrap(), x.parse::<i64>().unwrap() + 1);
+        } else {
+            assert_eq!(x, y, "line {i}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// P9-7b: our own `initdb` binary (next to `ferrogres`) prints stock's text,
 /// writes stock's config files byte for byte (both runs pass -A trust: with
 /// no -A ours defaults host auth to scram-sha-256), makes the same catalogs,

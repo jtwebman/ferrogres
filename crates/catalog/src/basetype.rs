@@ -49,7 +49,7 @@ impl CatalogSnapshot {
     ) -> Result<(Oid, CatalogSnapshot)> {
         let w = Writer { snap: self, x };
         let mut rows = self.rows.clone();
-        let array_oid = self.new_type_oid(x, &[shell])?;
+        let array_oid = self.array_type_oid(x, &[shell])?;
         let spec = TypeSpec {
             oid: shell,
             name: d.name.clone(),

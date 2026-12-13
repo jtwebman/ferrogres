@@ -1191,6 +1191,30 @@ struct Ending {
 /// state machine, which is the server's). Methods take `&self` so a scan
 /// (borrowing the transaction) can run while the same transaction updates
 /// rows, as the executor does. Dropping it unfinished aborts it.
+/// pg_upgrade's "next OID" values (catalog/binary_upgrade.h), set by the
+/// `binary_upgrade_set_next_*` functions and consumed (reset to 0) by the
+/// next CREATE that needs one. Per session, like stock's backend globals.
+#[derive(Default, Debug)]
+pub struct BinaryUpgrade {
+    pub tablespace: Cell<Oid>,
+    pub pg_type: Cell<Oid>,
+    pub array_type: Cell<Oid>,
+    pub mrng_type: Cell<Oid>,
+    pub mrng_array_type: Cell<Oid>,
+    pub heap_class: Cell<Oid>,
+    pub heap_relfilenumber: Cell<Oid>,
+    pub index_class: Cell<Oid>,
+    pub index_relfilenumber: Cell<Oid>,
+    pub toast_class: Cell<Oid>,
+    pub toast_relfilenumber: Cell<Oid>,
+    pub pg_enum: Cell<Oid>,
+    pub authid: Cell<Oid>,
+    /// `binary_upgrade_next_attribute_versions`.
+    pub attribute_versions: RefCell<Option<Vec<u64>>>,
+    /// `binary_upgrade_record_init_privs`.
+    pub record_init_privs: Cell<bool>,
+}
+
 pub struct Transaction {
     cluster: Arc<Cluster>,
     /// The top transaction, then each open subtransaction.
@@ -1237,6 +1261,8 @@ pub struct Transaction {
     no_logical: RefCell<Vec<RelFileLocator>>,
     /// The session's heap insert target blocks.
     targets: RefCell<std::rc::Rc<crate::TargetBlocks>>,
+    /// The session's pg_upgrade "next OID" values, in binary upgrade mode.
+    binary_upgrade: RefCell<Option<std::rc::Rc<BinaryUpgrade>>>,
     /// The TOAST tables of the heaps written, as their callers' catalog
     /// snapshots had them ([`Transaction::set_toast`]).
     toast_infos: RefCell<HashMap<RelFileLocator, std::rc::Rc<crate::toast::ToastInfo>>>,
@@ -1391,6 +1417,7 @@ impl Transaction {
             repl_idents: RefCell::default(),
             no_logical: RefCell::default(),
             targets: RefCell::default(),
+            binary_upgrade: RefCell::default(),
             toast_infos: RefCell::default(),
             start_time: Cell::new(start_time),
             lock_owner: cluster.locks.new_owner(),
@@ -1611,6 +1638,18 @@ impl Transaction {
     /// (else this transaction has its own).
     pub fn set_target_blocks(&self, t: std::rc::Rc<crate::TargetBlocks>) {
         *self.targets.borrow_mut() = t;
+    }
+
+    /// Binary upgrade mode (`IsBinaryUpgrade`): the session's pending
+    /// "next OID" values, kept across its transactions.
+    pub fn set_binary_upgrade(&self, b: std::rc::Rc<BinaryUpgrade>) {
+        *self.binary_upgrade.borrow_mut() = Some(b);
+    }
+
+    /// The session's pending "next OID" values; `None` unless in binary
+    /// upgrade mode (`IsBinaryUpgrade`).
+    pub fn binary_upgrade(&self) -> Option<std::rc::Rc<BinaryUpgrade>> {
+        self.binary_upgrade.borrow().clone()
     }
 
     pub(crate) fn target_blocks(&self) -> std::rc::Rc<crate::TargetBlocks> {
@@ -2298,6 +2337,13 @@ impl Transaction {
         self.pending_deletes
             .borrow_mut()
             .push((Pending::Rel(rel), true, self.nest_level()));
+    }
+
+    /// Remove a relation's files now (`RelationSetNewRelfilenumber` in
+    /// binary upgrade mode, where the new relfilenumber may be the old one;
+    /// a failed pg_upgrade remakes the cluster anyway).
+    pub fn drop_storage_now(&self, rel: RelFileLocator) -> Result<()> {
+        self.cluster.drop_rel_files(rel)
     }
 
     /// `RelationPreserveStorage`: keep a file a drop of this transaction

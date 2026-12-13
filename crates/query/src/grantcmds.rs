@@ -436,10 +436,12 @@ impl Grant<'_, '_> {
         Ok(this)
     }
 
-    /// `recordExtensionInitPriv`: inside an extension script, the new ACL
-    /// is also the object's initial one.
+    /// `recordExtensionInitPriv`: inside an extension script (or while
+    /// pg_upgrade restores one's, `binary_upgrade_record_init_privs`), the
+    /// new ACL is also the object's initial one.
     fn init_priv(&self, classid: Oid, objid: Oid, subid: i16, acl: Option<&Acl>) -> Result<()> {
-        if self.ctx.session.creating_extension.get() == 0 {
+        let upgrade = (self.ctx.xact.binary_upgrade()).is_some_and(|b| b.record_init_privs.get());
+        if self.ctx.session.creating_extension.get() == 0 && !upgrade {
             return Ok(());
         }
         // pg_init_privs keys columns by their table

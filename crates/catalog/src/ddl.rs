@@ -359,6 +359,8 @@ const SYSTEM_COLUMNS: [(&str, i16, Oid, i16, bool, u8); 6] = [
 /// The TOAST table to make for a relation.
 pub(crate) struct NewToast {
     pub oid: Oid,
+    /// The relfilenumbers of the table and its index.
+    pub files: [Oid; 2],
     /// The parent's `relam` (create_toast_table).
     pub am: Oid,
     pub index: Oid,
@@ -518,6 +520,8 @@ pub(crate) fn not_null_vals(
 /// pg_class fields that differ between the relations we create.
 pub(crate) struct ClassRow<'a> {
     pub(crate) oid: Oid,
+    /// `relfilenode` where not the OID (pg_upgrade preserves it).
+    pub(crate) filenode: Oid,
     pub(crate) name: &'a str,
     pub(crate) namespace: Oid,
     pub(crate) reltype: Oid,
@@ -558,6 +562,8 @@ pub(crate) fn class_vals(c: &ClassRow) -> Vals {
             "relfilenode",
             oid(if matches!(c.kind, b'c' | b'v' | b'p' | b'I') {
                 0
+            } else if c.filenode != 0 {
+                c.filenode
             } else {
                 c.oid
             }),
@@ -604,6 +610,58 @@ pub(crate) fn btree_metapage(p: &mut [u8], allequalimage: bool) {
     storage::nbtree::init_metapage(p, 0, 0, allequalimage);
 }
 
+/// pg_upgrade's "next" value `f` (`binary_upgrade_next_*`), taken (reset to
+/// unset, as stock consumes it); `None` outside binary upgrade mode. Unset in
+/// binary upgrade mode: stock's error `msg` (the dump script must say).
+pub(crate) fn upgrade_next(
+    x: &Transaction,
+    f: fn(&storage::BinaryUpgrade) -> &std::cell::Cell<Oid>,
+    msg: &'static str,
+) -> Result<Option<Oid>> {
+    let Some(b) = x.binary_upgrade() else {
+        return Ok(None);
+    };
+    match f(&b).replace(0) {
+        0 => Err(errors::PgError::new(
+            errors::Severity::Error,
+            sqlstate::INVALID_PARAMETER_VALUE,
+            msg,
+            vec![],
+        )),
+        o => Ok(Some(o)),
+    }
+}
+
+/// The attribute version of each of a new relation's `natts` columns
+/// (0: unversioned): `version`, but pg_upgrade's in binary upgrade mode.
+// matches src/backend/catalog/heap.c SetBinaryUpgradeAttributeVersions
+fn attribute_versions(
+    x: &Transaction,
+    relname: &str,
+    natts: usize,
+    version: u64,
+) -> Result<Vec<u64>> {
+    let Some(b) = x.binary_upgrade() else {
+        return Ok(vec![version; natts]);
+    };
+    let Some(v) = b.attribute_versions.borrow_mut().take() else {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "attribute version values not set for \"%s\" when in binary upgrade mode", relname
+        ));
+    };
+    if v.len() != natts {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "expected %d attribute version values for \"%s\" when in binary upgrade mode, got %d",
+            natts as i32,
+            relname,
+            v.len() as i32
+        ));
+    }
+    Ok(v)
+}
+
 impl CatalogSnapshot {
     /// `GetNewOidWithIndex`: a fresh OID not used in `catalog`.
     pub(crate) fn new_oid(&self, x: &Transaction, used: impl Fn(Oid) -> bool) -> Result<Oid> {
@@ -631,6 +689,82 @@ impl CatalogSnapshot {
                 return Ok(o);
             }
         }
+    }
+
+    /// `heap_create_with_catalog`'s OID and relfilenumber (none: `stored`
+    /// false): pg_upgrade's in binary upgrade mode, else a fresh one.
+    pub(crate) fn heap_oids(
+        &self,
+        x: &Transaction,
+        backend: Option<u32>,
+        stored: bool,
+    ) -> Result<(Oid, Oid)> {
+        // matches src/backend/catalog/heap.c heap_create_with_catalog
+        let msg = "pg_class heap OID value not set when in binary upgrade mode";
+        Ok(match upgrade_next(x, |b| &b.heap_class, msg)? {
+            Some(o) if stored => {
+                let msg = "relfilenumber value not set when in binary upgrade mode";
+                (
+                    o,
+                    upgrade_next(x, |b| &b.heap_relfilenumber, msg)?.unwrap_or(o),
+                )
+            }
+            Some(o) => (o, 0),
+            None if !stored => (self.new_oid(x, |o| self.rel(o).is_some())?, 0),
+            None => {
+                let o = self.new_relfilenode(x, backend)?;
+                (o, o)
+            }
+        })
+    }
+
+    /// `index_create`'s OID and relfilenumber (none: `stored` false):
+    /// pg_upgrade's in binary upgrade mode, else a fresh relfilenumber.
+    pub(crate) fn index_oids(
+        &self,
+        x: &Transaction,
+        backend: Option<u32>,
+        stored: bool,
+    ) -> Result<(Oid, Oid)> {
+        // matches src/backend/catalog/index.c index_create (binary upgrade)
+        let msg = "pg_class index OID value not set when in binary upgrade mode";
+        if let Some(o) = upgrade_next(x, |b| &b.index_class, msg)? {
+            if !stored {
+                return Ok((o, 0));
+            }
+            let msg = "index relfilenumber value not set when in binary upgrade mode";
+            let f = upgrade_next(x, |b| &b.index_relfilenumber, msg)?.unwrap_or(o);
+            return Ok((o, f));
+        }
+        let o = self.new_relfilenode(x, backend)?;
+        Ok((o, o))
+    }
+
+    /// toasting.c `create_toast_table`'s OIDs and relfilenumbers of the
+    /// TOAST table and its index, if one is made: when `needed`, but in
+    /// binary upgrade mode iff pg_upgrade gave one.
+    pub(crate) fn toast_oids(
+        &self,
+        x: &Transaction,
+        backend: Option<u32>,
+        needed: bool,
+    ) -> Result<Option<([Oid; 2], [Oid; 2])>> {
+        if let Some(b) = x.binary_upgrade() {
+            let t = b.toast_class.replace(0);
+            if t == 0 {
+                return Ok(None);
+            }
+            let msg = "toast relfilenumber value not set when in binary upgrade mode";
+            let tf = upgrade_next(x, |b| &b.toast_relfilenumber, msg)?.unwrap_or(t);
+            let (i, f) = self.index_oids(x, backend, true)?;
+            return Ok(Some(([t, i], [tf, f])));
+        }
+        if !needed {
+            return Ok(None);
+        }
+        let t = self.new_relfilenode(x, backend)?;
+        let i = self.new_relfilenode(x, backend)?;
+        Ok(Some(([t, i], [t, i])))
     }
 
     pub(crate) fn proc_named(&self, name: &str) -> Oid {
@@ -711,9 +845,10 @@ impl CatalogSnapshot {
         };
         let (toast_oid, toast_index) = (t.oid, t.index);
         let toast_name = format!("pg_toast_{relid}");
-        self.create_rel_storage(x, loc(toast_oid), t.persistence)?;
+        self.create_rel_storage(x, loc(t.files[0]), t.persistence)?;
         rows.class.push(w.insert_row(class_vals(&ClassRow {
             oid: toast_oid,
+            filenode: t.files[0],
             name: &toast_name,
             namespace: t.namespace,
             reltype: 0,
@@ -744,6 +879,7 @@ impl CatalogSnapshot {
             if rel == toast_index {
                 rows.class.push(w.insert_row(class_vals(&ClassRow {
                     oid: toast_index,
+                    filenode: t.files[1],
                     name: &format!("{toast_name}_index"),
                     namespace: t.namespace,
                     reltype: 0,
@@ -821,8 +957,8 @@ impl CatalogSnapshot {
         w.depend((PG_CLASS, toast_index, 0), (PG_CLASS, toast_oid, 1), b'a')?;
         w.depend((PG_CLASS, toast_index, 0), (PG_CLASS, toast_oid, 2), b'a')?;
         w.depend((PG_CLASS, toast_oid, 0), (PG_CLASS, relid, 0), b'i')?;
-        self.create_rel_storage(x, loc(toast_index), t.persistence)?;
-        build_empty_btree(x.cluster(), loc(toast_index), t.persistence, true)
+        self.create_rel_storage(x, loc(t.files[1]), t.persistence)?;
+        build_empty_btree(x.cluster(), loc(t.files[1]), t.persistence, true)
     }
 
     /// CREATE TABLE: write every catalog row stock writes (relation,
@@ -948,14 +1084,9 @@ impl CatalogSnapshot {
             .flatten();
         let composite = kind == b'c';
         let stored = matches!(kind, b'r' | b'm');
-        let relid = if !stored {
-            self.new_oid(x, |o| self.rel(o).is_some())?
-        } else {
-            self.new_relfilenode(x, backend)?
-        };
-        let type_used = |o| self.typ(o).is_some();
-        let array_oid = self.new_oid(x, type_used)?;
-        let type_oid = self.new_oid(x, |o| type_used(o) || o == array_oid)?;
+        let (relid, filenode) = self.heap_oids(x, backend, stored)?;
+        let array_oid = self.array_type_oid(x, &[])?;
+        let type_oid = self.type_oid(x, &[array_oid])?;
         let spc = if def.tablespace == 0 {
             self.db.tablespace
         } else {
@@ -968,12 +1099,13 @@ impl CatalogSnapshot {
             backend,
         };
         if stored {
-            self.create_rel_storage(x, loc(relid), persistence)?;
+            self.create_rel_storage(x, loc(filenode), persistence)?;
         }
         // matches src/backend/catalog/heap.c heap_create_with_catalog: the
         // new relation is AccessExclusiveLock'ed until the end
         x.lock_relation(self.db.oid, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
         let toast = stored && needs_toast_table(&atts, &typmods, encoding);
+        let versions = attribute_versions(x, relname, def.columns.len(), version)?;
 
         // Defaults and constraints get their OIDs before the toast table.
         let mut attrdefs = Vec::new();
@@ -1028,13 +1160,12 @@ impl CatalogSnapshot {
             let con_oid = self.new_oid(x, |o| self.constraint(o).is_some())?;
             notnulls.push((con_oid, attnum, conname, (false, inh)));
         }
-        let (toast_oid, toast_index) = if toast {
-            let t = self.new_relfilenode(x, backend)?;
-            let i = self.new_relfilenode(x, backend)?;
-            (t, i)
+        let toast = if stored {
+            self.toast_oids(x, backend, toast)?
         } else {
-            (0, 0)
+            None
         };
+        let (toast_oid, toast_index) = toast.map_or((0, 0), |t| (t.0[0], t.0[1]));
 
         // pg_type: the row type, then its array type (TypeCreate).
         let common = |owner| -> Vals {
@@ -1119,6 +1250,7 @@ impl CatalogSnapshot {
         rows.class.push(w.insert_row(with_col(
             class_vals(&ClassRow {
                 oid: relid,
+                filenode,
                 name: relname,
                 namespace: def.namespace,
                 reltype: type_oid,
@@ -1148,15 +1280,12 @@ impl CatalogSnapshot {
 
         // pg_attribute: user columns (with the attribute version), then the
         // system columns.
-        let attver = make_array(
-            25,
-            1,
-            &[Datum::from_bytes(
-                format!("pg_attver={version}").into_bytes(),
-            )],
-            -1,
-            b'i',
-        );
+        let attver = |v: u64| {
+            (v != 0).then(|| {
+                let o = Datum::from_bytes(format!("pg_attver={v}").into_bytes());
+                make_array(25, 1, &[o], -1, b'i')
+            })
+        };
         for (i, (col, a)) in def.columns.iter().zip(&atts).enumerate() {
             let typcoll = self.typ(col.typid).map_or(0, |t| t.typcollation);
             let collation = col.collation.unwrap_or(typcoll);
@@ -1179,7 +1308,7 @@ impl CatalogSnapshot {
                     inhcount: col.inhcount,
                     compression: col.compression,
                     collation,
-                    options: Some(attver.clone()),
+                    options: attver(versions[i]),
                 },
             ))?);
         }
@@ -1288,9 +1417,10 @@ impl CatalogSnapshot {
             self.set_has_subclass(x, &mut rows, parent)?;
         }
 
-        if toast {
+        if let Some((_, files)) = toast {
             let t = NewToast {
                 oid: toast_oid,
+                files,
                 am: def.am,
                 index: toast_index,
                 namespace: self.toast_namespace_for(def.namespace),

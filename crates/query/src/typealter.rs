@@ -82,7 +82,15 @@ pub(crate) fn alter_owner(
     let new = crate::tablecmds::role_oid(cat, ctx, &a.newowner)?;
     let names = type_names(&a.object)?;
     let n: Vec<&str> = names.iter().map(String::as_str).collect();
-    let typ = cat.typename_type_id(cx.sp, &n, false)?;
+    // matches src/backend/commands/typecmds.c AlterTypeOwner: LookupTypeName
+    // (a shell type too: pg_dump sets the owner of one)
+    let Some(typ) = cat.lookup_type_name(cx.sp, &n, false, false)? else {
+        return Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "type \"%s\" does not exist",
+            n.join(".")
+        ));
+    };
     check_target(cx, typ, a.object_type, true)?;
     let t = cat.typ(typ).unwrap();
     if t.typtype == b'm' {

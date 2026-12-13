@@ -182,6 +182,11 @@ impl CatalogSnapshot {
 
     /// `GetNewOidWithIndex` on `pg_authid`.
     fn new_role_oid(&self, x: &Transaction) -> Result<Oid> {
+        // matches src/backend/commands/user.c CreateRole (binary upgrade)
+        let msg = "pg_authid OID value not set when in binary upgrade mode";
+        if let Some(o) = crate::ddl::upgrade_next(x, |b| &b.authid, msg)? {
+            return Ok(o);
+        }
         let used: Vec<Oid> = self
             .scan_raw(x, PG_AUTHID, 1)?
             .iter()
