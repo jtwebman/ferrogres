@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P2-81 (WAL records like stock's), P0-13c (src/test/modules failures). tests/tap-passlist.txt is stale (2026-12-11): refresh with a full tap.sh --save before picking TAP tasks.
+- In flight: P2-81c (standby AccessExclusiveLocks), P0-13d (ecpg failures, Bind bug). tests/tap-passlist.txt is stale (2026-12-11): refresh with a full tap.sh --save before picking TAP tasks.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -97,7 +97,7 @@ Answered:
 - done when: see P0-13c.
 
 ### P0-13c ecpg runner; strict mode for the crates/types diff tests; fix modules failures
-- status: doing (p0-13c)
+- status: done (p0-13c: modules 6/8; ecpg runner 58/66 in check.sh --regress; types diff tests strict; check.sh starts stock-server.sh when none on 54320. Left: P0-13d, P0-13e, P0-13f)
 - deps: P0-13
 - owns: scripts/
 - do: (1) ecpg: meson test `ecpg/ecpg` (`upstream/src/interfaces/ecpg/test`) needs the stock ecpg preprocessor + compiled programs linked against libpq, run via pg_regress_ecpg against our server; write scripts/ecpg-regress.sh like contrib-regress.sh, baseline tests/ecpg-passcount.txt, call from check.sh --regress. (2) crates/types/tests/*_diff.rs skip with "stock server not running on port 54320": make them fail under FERRO_STRICT (check.sh must then start scripts/stock-server.sh). (3) modules baseline is 2/8: unsafe_tests (public role reserved msg, ALTER DATABASE SET in plpgsql, rules on system catalogs), test_extensions (CASCADE notice for cyclic, old_table1 type, error CONTEXT/QUERY for extension scripts, pg_temp schema in extension script), test_pg_dump (pg_init_privs content).
@@ -4389,7 +4389,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: TAP pg_upgrade/003 passes.
 
 ### P2-81 WAL records differ from stock's (pg_walinspect / pg_waldump visible)
-- status: doing (p2-81)
+- status: done (p2-81: DML WAL matches stock record for record (stock test wal_records_like_stock, incl. FPI-on-first-touch guard and crash replay); per-session RedoRecPtr copy, COPY as MULTI_INSERT per page, VACUUM inplace stats order, catalog HOT updates, rmgrdesc text; pruning fix for HOT-updated-then-aborted tuples (could panic on user tables); TAP pg_waldump 217/217. Left: P2-81b DDL WAL, P2-81c standby locks)
 - deps: none
 - owns: crates/storage (xlog record choice), crates/query (catalog in-place updates)
 - do: from P8-17a: (1) stock logs Heap INPLACE for in-place catalog updates (heap_inplace_update: pg_class relhasindex/relpages/stats, pg_database datfrozenxid ...) where we log INSERT; (2) stock logs a full-page image on a first catalog-page touch after a checkpoint where we don't (check FPI rules: full_page_writes, page LSN vs RedoRecPtr). (3) rmgrdesc descriptions beyond Heap INSERT / XLOG NEXTOID. RM_COMMIT_TS_ID was 5 (= Tablespace) until 2026-12-13, now 18 like upstream.
@@ -4403,11 +4403,32 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: wal_records_like_stock's workload (crates/server/tests/sql/wal_records.sql) adds CREATE TABLE with a TOAST table, CREATE INDEX, ALTER TABLE ADD COLUMN, DROP TABLE, drops its inval-msg/Standby INVALIDATIONS masks and still matches record for record.
 
 ### P2-81c hot standby AccessExclusiveLocks (XLOG_STANDBY_LOCK)
-- status: todo
+- status: doing (p2-81c)
 - deps: none
 - owns: crates/storage (lmgr, standby, xact, xlogrecovery)
 - do: correctness on hot standbys: stock logs XLOG_STANDBY_LOCK (LogAccessExclusiveLock, which assigns an xid) when a relation's AccessExclusiveLock is first taken at wal_level >= replica (DROP/TRUNCATE/ALTER, VACUUM truncation ...), sets XACT_XINFO_HAS_AE_LOCKS on the commit, and the standby takes the lock on replay (StandbyAcquireAccessExclusiveLock), releasing it at commit/abort/RUNNING_XACTS. We log none and our replay ignores Standby records: a standby query can read a relation while its DROP/TRUNCATE replays.
 - done when: the records appear where stock's do (pg_walinspect), a standby query holding a table makes DROP TABLE replay wait / cancel per max_standby_streaming_delay, and the recovery TAP tests about standby locks pass.
+
+### P0-13d ecpg failures (8 of 66), incl. an extended-protocol Bind bug
+- status: doing (p0-13d)
+- deps: none
+- owns: crates/server (tcop / extended protocol), crates/query
+- do: scripts/ecpg-regress.sh fails test_informix, binary, bytea, desc, execute, fetch, oldexec, prepareas; one shows `bind message supplies 1 parameters, but prepared statement "" requires 0` (a protocol bug real drivers can hit). Group by first error, fix in the server.
+- done when: ecpg count rises (baseline saved); each protocol fix has a stock test.
+
+### P0-13e GRANT SET / ALTER SYSTEM ON PARAMETER take effect (modules unsafe_tests/guc_privs)
+- status: todo
+- deps: none
+- owns: crates/guc, crates/query (pg_parameter_acl checks)
+- do: P9-44 stores pg_parameter_acl rows but the GUC layer never consults them: granted SET / ALTER SYSTEM are ignored (SET, ALTER ROLE SET, set_config). Also pg_describe_object/pg_identify_object/pg_get_object_address for parameter ACLs, DROP ROLE detail lines, synchronized_standby_slots check messages.
+- done when: modules unsafe_tests/guc_privs passes.
+
+### P0-13f modules test_extensions leftovers
+- status: todo
+- deps: none
+- owns: crates/query (extension.c paths)
+- do: cyclic DROP CASCADE NOTICE, composite types as extension members, CREATE OR REPLACE / IF NOT EXISTS ownership errors (cor, cine), @extschema@ name validation, DROP EXTENSION with an event trigger, "SQL function ... statement 1" context, extension-script errors with LINE/QUERY, pg_temp in extension scripts.
+- done when: modules test_extensions passes.
 
 ### P9-16 auth methods beyond P9-2: cert, ident, LDAP, GSSAPI/GSS encryption, OAuth
 - status: todo (p9-16a merged: cert/clientcert were already complete (ssl/001 272/272), stock test ssl_cert_dn_map_and_ident added; ident (RFC 1413, no local-address bind: DEVIATIONS); OAuth: SASL OAUTHBEARER (server/auth/oauth.rs), public ext OAuthValidator, hba issuer/scope/validator/validator.*/delegate_ident_mapping + oauth_validator_libraries check, test validators in contrib, TAP oauth_validator 173/173 + 20/20; oauth lines outside hostssl are a classical-crypto startup item (bearer token in clear, like password; DEVIATIONS — owner may revisit); GSSAPI/SSPI/GSS encryption/PAM/BSD: stock's 'not supported by this build' (DEVIATIONS). Left -> P9-16b LDAP; OAuth validator shutdown timing + validator GUCs read from config files) (owner 2026-12-10: post-quantum only (plan.md); a method whose key exchange or credentials rely only on classical public-key crypto (e.g. Kerberos/GSSAPI encryption) is a deviation unless it runs inside the ML-KEM TLS)
@@ -4440,6 +4461,8 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 P0-13c: modules 6/8, ecpg runner 58/66, strict types diff tests.
+- 2026-12-13 P2-81: DML WAL matches stock; pruning panic fix (HOT-updated then aborted).
 - 2026-12-13 P0-13b: strict stock tests (FERRO_STRICT), src/test/modules runner 2/8.
 - 2026-12-13 P1-400: no unsafe in query (OnceCell list for search path interning).
 - 2026-12-13 P1-378: lc_monetary/lc_numeric/lc_time drive money and to_char/to_number.
