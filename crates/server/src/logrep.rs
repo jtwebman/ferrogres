@@ -46,8 +46,8 @@
 //! ROLLBACK PREPARED, each carrying the origin.
 //!
 //! ponytail: no parallel worker pool (a thread and session per streamed
-//! transaction), text values only (`binary` is not
-//! requested), sync runs inline instead of in tablesync workers, rows are
+//! transaction), binary values are turned into text (receive, then
+//! output) to be applied, sync runs inline instead of in tablesync workers, rows are
 //! found by the
 //! publisher's replica identity columns (not the local index), commits are
 //! synchronous (so the flush position reported is the applied one), the
@@ -215,6 +215,9 @@ struct RemoteRel {
 /// A column of a tuple: `None` unchanged TOAST, `Some(None)` NULL.
 type Val = Option<Option<String>>;
 
+/// A column as received: its bytes, and whether they are binary.
+type Raw = Option<Option<(Vec<u8>, bool)>>;
+
 /// A pgoutput message being read.
 struct Msg<'a>(&'a [u8], usize);
 
@@ -248,17 +251,17 @@ impl Msg<'_> {
         String::from_utf8_lossy(&rest[..n]).into_owned()
     }
     /// `logicalrep_read_tuple`.
-    fn tuple(&mut self) -> Vec<Val> {
+    fn tuple(&mut self) -> Vec<Raw> {
         let n = self.u16();
         (0..n)
             .map(|_| match self.u8() {
                 b'n' => Some(None),
                 b'u' => None,
-                _ => {
+                k => {
                     let len = self.u32() as usize;
                     let v = self.0.get(self.1..self.1 + len).unwrap_or(&[]);
                     self.1 += len;
-                    Some(Some(String::from_utf8_lossy(v).into_owned()))
+                    Some(Some((v.to_vec(), k == b'b')))
                 }
             })
             .collect()
@@ -671,7 +674,10 @@ impl Apply<'_> {
 
     /// `DisableSubscriptionAndExit` after the error was reported.
     fn disable(&mut self) -> R<()> {
-        let _ = self.sql("ROLLBACK");
+        // AbortOutOfAnyTransaction
+        if self.sess.xact.in_block() {
+            let _ = self.sql("ROLLBACK");
+        }
         let subid = self.sub.oid;
         self.with_xact(|cat, x| {
             let n = cat.sub_update(x, subid, |e| e.bool("subenabled", false))?;
@@ -1113,7 +1119,7 @@ impl Apply<'_> {
             .collect();
         let origin_opt = self.sub.suborigin.clone().unwrap_or_else(|| "any".into());
         let cmd = format!(
-            "START_REPLICATION SLOT {} LOGICAL {:X}/{:08X} (proto_version '4', {}{}origin {}, publication_names {})",
+            "START_REPLICATION SLOT {} LOGICAL {:X}/{:08X} (proto_version '4', {}{}origin {}, publication_names {}{})",
             quote_ident(&slot),
             start >> 32,
             start as u32,
@@ -1128,7 +1134,12 @@ impl Apply<'_> {
                 ""
             },
             quote_literal(&origin_opt),
-            quote_literal(&pubs.join(","))
+            quote_literal(&pubs.join(",")),
+            if self.sub.subbinary {
+                ", binary 'true'"
+            } else {
+                ""
+            }
         );
         let r = conn.exec(&cmd);
         if r.status != pgclient::Status::CopyOut {
@@ -1385,8 +1396,14 @@ impl Apply<'_> {
             format!(" ({cols})")
         };
         let remote = qualified(&nsp, &relname);
+        // copy_table: binary when the subscription is
+        let bin = if self.sub.subbinary {
+            " WITH (FORMAT binary)"
+        } else {
+            ""
+        };
         let copy = if t.relkind == b'r' && t.quals.is_empty() && !t.gencols {
-            format!("COPY {remote}{collist} TO STDOUT")
+            format!("COPY {remote}{collist} TO STDOUT{bin}")
         } else {
             let only = if t.relkind == b'r' { "ONLY " } else { "" };
             let mut q = format!("COPY (SELECT {cols} FROM {only}{remote}");
@@ -1395,6 +1412,7 @@ impl Apply<'_> {
                 q.push_str(f);
             }
             q.push_str(") TO STDOUT");
+            q.push_str(bin);
             q
         };
         let r = c2.exec(&copy);
@@ -1435,7 +1453,10 @@ impl Apply<'_> {
         };
         check_rls(&cat, relid, user)?;
         self.sql_io(
-            &format!("COPY {}{collist} FROM STDIN", qualified(&nsp, &relname)),
+            &format!(
+                "COPY {}{collist} FROM STDIN{bin}",
+                qualified(&nsp, &relname)
+            ),
             Some(&mut c2),
         )?;
         while c2.get_result().is_some() {}
@@ -2115,7 +2136,7 @@ impl Apply<'_> {
             b'I' => {
                 let relid = m.u32();
                 m.u8();
-                let new = m.tuple();
+                let new = self.vals(relid, m.tuple())?;
                 self.insert(relid, &new)?;
             }
             b'U' => {
@@ -2123,17 +2144,17 @@ impl Apply<'_> {
                 let mut kind = m.u8();
                 let mut old = None;
                 if matches!(kind, b'K' | b'O') {
-                    old = Some(m.tuple());
+                    old = Some(self.vals(relid, m.tuple())?);
                     kind = m.u8();
                 }
                 let _ = kind;
-                let new = m.tuple();
+                let new = self.vals(relid, m.tuple())?;
                 self.update(relid, old.as_deref(), &new)?;
             }
             b'D' => {
                 let relid = m.u32();
                 m.u8();
-                let old = m.tuple();
+                let old = self.vals(relid, m.tuple())?;
                 self.delete(relid, &old)?;
             }
             b'T' => {
@@ -2155,6 +2176,31 @@ impl Apply<'_> {
         (!self.sub.subrunasowner)
             .then(|| r.local.and_then(|l| cat.rel(l.0)).map(|c| c.relowner))
             .flatten()
+    }
+
+    /// `slot_store_data`: a tuple's values as text, binary ones through
+    /// the local column type's receive function (none while skipping).
+    fn vals(&mut self, relid: u32, t: Vec<Raw>) -> R<Vec<Val>> {
+        let types = (self.rels.get(&relid)).map_or(Vec::new(), |r| r.types.clone());
+        let mut out = Vec::with_capacity(t.len());
+        for (i, v) in t.into_iter().enumerate() {
+            out.push(match v {
+                Some(Some((b, true))) => {
+                    let typ = types.get(i).copied().unwrap_or(0);
+                    if typ == 0 || self.skip != 0 {
+                        Some(None)
+                    } else {
+                        let col = i as i32 + 1;
+                        let f = |ctx: &query::QueryCtx| query::binary_to_text(ctx, typ, &b, col);
+                        Some(Some(self.sess.with_query_ctx(f)?))
+                    }
+                }
+                Some(Some((b, false))) => Some(Some(String::from_utf8_lossy(&b).into_owned())),
+                Some(None) => Some(None),
+                None => None,
+            });
+        }
+        Ok(out)
     }
 
     /// The relation a change is for, if it is applied (`None`: skip).

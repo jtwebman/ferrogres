@@ -1183,6 +1183,22 @@ pub fn bind_param_binary(ctx: &QueryCtx, typ: Oid, data: &[u8], n: i32) -> Resul
     copy::bind_recv(&cx.io, typ, data, n)
 }
 
+/// Logical replication column `col`'s binary value as text: the type's
+/// receive function (worker.c slot_store_data), then its output.
+pub fn binary_to_text(ctx: &QueryCtx, typ: Oid, data: &[u8], col: i32) -> Result<String> {
+    let cx = copy::bare_cx(ctx);
+    let mut buf = data;
+    let d = copy::bin_recv(&cx.io, typ, -1, &mut buf)?;
+    if !buf.is_empty() {
+        return Err(errors::error!(
+            errors::sqlstate::INVALID_BINARY_REPRESENTATION,
+            "incorrect binary data format in logical replication column %d",
+            col
+        ));
+    }
+    typeio::output(&cx.io, typ, &d)
+}
+
 /// A text-format result value in binary format, for types without a
 /// built-in `type_io` (ranges, multiranges, arrays of them): `typinput`,
 /// then `typsend`.

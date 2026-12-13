@@ -3044,11 +3044,6 @@ fn copy_to(
     };
     let csv = o.format == Fmt::Csv;
     let binary = o.format == Fmt::Binary;
-    if binary {
-        for &t in &types {
-            bin_support(cat, t, true)?;
-        }
-    }
     let json = o.format == Fmt::Json;
     crate::aclchk::check(ctx, &prep.perms)?;
     let mut sink = match &stmt.filename {
@@ -3088,6 +3083,13 @@ fn copy_to(
             Sink::File(std::io::BufWriter::new(file))
         }
     };
+    // DoCopyTo: the output functions after the copy began (the client
+    // sees CopyOutResponse first)
+    if binary {
+        for &t in &types {
+            bin_support(cat, t, true)?;
+        }
+    }
     let prog = crate::pgstat::Progress::start(
         &ctx.session.stats_hub,
         ctx.session.backend_pid,
@@ -3295,7 +3297,12 @@ fn range_sub(cat: &catalog::CatalogSnapshot, typ: storage::Oid) -> Option<storag
 // ponytail: built-in scalar types, arrays of them and the OID aliases;
 // composites, ranges and enums have no binary I/O here yet.
 fn bin_support(cat: &catalog::CatalogSnapshot, typ: storage::Oid, out: bool) -> Result<()> {
-    if cat.type_io(typ).is_some() || crate::is_alias_type(typ) {
+    // (a type made without RECEIVE/SEND borrows only a built-in's text I/O)
+    let none = (cat.typ(cat.base_type(typ))).is_some_and(|t| match out {
+        true => t.typsend == 0,
+        false => t.typreceive == 0,
+    });
+    if !none && (cat.type_io(typ).is_some() || crate::is_alias_type(typ)) {
         return Ok(());
     }
     if let Some(e) = array_elem(cat, typ) {
@@ -3376,7 +3383,12 @@ pub(crate) fn bin_send(cx: &IoCx, typ: storage::Oid, d: &types::Datum) -> Result
 }
 
 /// `typreceive` from `buf`, then the domain's constraints.
-fn bin_recv(cx: &IoCx, typ: storage::Oid, typmod: i32, buf: &mut &[u8]) -> Result<types::Datum> {
+pub(crate) fn bin_recv(
+    cx: &IoCx,
+    typ: storage::Oid,
+    typmod: i32,
+    buf: &mut &[u8],
+) -> Result<types::Datum> {
     let d = if let Some(io) = cx.cat.type_io(typ) {
         (io.recv)(buf, typmod)?
     } else if crate::is_alias_type(typ) {

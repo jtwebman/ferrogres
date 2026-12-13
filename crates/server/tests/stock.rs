@@ -14390,7 +14390,16 @@ fn logical_replication_conflict_disable_skip() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let (p, s) = logical_pair(&bin, false, false);
+    let (p, mut s) = logical_pair(&bin, false, false);
+    // the subscriber again, its log kept
+    stop(&bin, &mut s);
+    let _ = std::fs::remove_file(s.socket());
+    s.child = Some(spawn_ours(&s));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !s.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     p.psql(&[
         "-c",
         "create table t (a int, b text)",
@@ -14416,14 +14425,15 @@ fn logical_replication_conflict_disable_skip() {
     p.psql(&["-c", "insert into t values (1, 'remote')"]);
     poll_until(&s, "select subenabled from pg_subscription", "f\n");
     let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap_or_default();
-    let at = log.find("conflict=insert_exists").expect("conflict logged");
+    let at = (log.find("conflict=insert_exists")).unwrap_or_else(|| panic!("{log}"));
     let rest = &log[at..];
     assert!(
         rest.contains("Could not apply remote change: remote row (1, remote).")
             && rest
                 .contains("Key already exists in unique index \"t_pkey\", modified in transaction")
             && rest.contains(": key (a)=(1), local row (1, local).")
-            && rest.contains("subscription \"s\" has been disabled because of an error"),
+            && rest.contains("subscription \"s\" has been disabled because of an error")
+            && !rest.contains("WARNING"),
         "{rest}"
     );
     let ctx = "for replication target relation \"public.t\" in transaction ";
@@ -14439,7 +14449,7 @@ fn logical_replication_conflict_disable_skip() {
         "-c",
         "alter subscription s enable",
     ]);
-    poll_until(&s, "select subskiplsn from pg_subscription", "0/0\n");
+    poll_until(&s, "select subskiplsn = '0/0' from pg_subscription", "t\n");
     p.psql(&["-c", "insert into t values (2, 'remote')"]);
     poll_until(
         &s,
