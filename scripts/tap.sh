@@ -35,12 +35,14 @@ if [ -n "$stock" ]; then inst=$tmpi; name=stock; else
   rm "$inst/bin/postgres"
   # our initdb (finds the `postgres` wrapper below next to itself, the share dir in ../share/postgresql)
   cp "$root/target/release/initdb" "$inst/bin/initdb"
+  # the server next to the wrapper: it finds its share dir (test modules' extensions) from its own path, like stock
+  cp "$root/target/release/ferrogres" "$inst/bin/ferrogres"
   cat > "$inst/bin/postgres" <<W
 #!/bin/sh
 case "\${1:-}" in
--V|--version|-\?|--help|--check|--describe-config|--boot|--single) exec "$root/target/release/ferrogres" "\$@" ;;
+-V|--version|-\?|--help|--check|--describe-config|--boot|--single) exec "$inst/bin/ferrogres" "\$@" ;;
 esac
-exec "$root/target/release/ferrogres" -c ferrogres.allow_classical_crypto=on "\$@"
+exec "$inst/bin/ferrogres" -c ferrogres.allow_classical_crypto=on "\$@"
 W
   chmod +x "$inst/bin/postgres"
 fi
