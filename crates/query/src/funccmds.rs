@@ -2451,6 +2451,13 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
         })())
     }
 
+    fn recorded_free_space(&self, rel: &ext::storage::Relation, blk: u32) -> ext::Result<u16> {
+        ext::host::result((|| {
+            let n = storage::freespace::recorded_block(self.cluster()?, host_locator(rel)?, blk)?;
+            Ok(n as u16)
+        })())
+    }
+
     fn vm_count(&self, rel: &ext::storage::Relation) -> ext::Result<(u64, u64)> {
         ext::host::result((|| {
             let (v, f) = storage::heapam::visibilitymap_count(self.cluster()?, host_locator(rel)?)?;

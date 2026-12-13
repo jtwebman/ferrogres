@@ -262,6 +262,8 @@ pub trait Storage {
         oldest_xmin: u32,
     ) -> Result<VacStatus>;
 
+    /// `GetRecordedFreeSpace`: the free space map's entry for heap block `blk`.
+    fn recorded_free_space(&self, rel: &Relation, blk: u32) -> Result<u16>;
     /// `visibilitymap_count`: (all-visible, all-frozen) pages.
     fn vm_count(&self, rel: &Relation) -> Result<(u64, u64)>;
     /// `visibilitymap_prepare_truncate(rel, 0)`, WAL-logged
