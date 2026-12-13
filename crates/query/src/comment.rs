@@ -171,6 +171,15 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
     let cat = cx.cat;
     match c.objtype {
         O::Largeobject => {
+            // matches src/backend/commands/comment.c CommentObject: in binary
+            // upgrade a missing large object is fine (pg_upgrade copies
+            // pg_largeobject_metadata later; it runs as superuser)
+            if ctx.xact.binary_upgrade().is_some() {
+                let id = crate::locmds::oidparse(&c.object)?;
+                if cat.lo_meta(ctx.xact, &ctx.xact.snapshot(), id)?.is_none() {
+                    return Ok((catalog::PG_LARGEOBJECT, id, 0));
+                }
+            }
             let (id, m) = crate::locmds::lookup(ctx, &c.object)?;
             if !crate::locmds::compat(ctx) && !cat.has_privs_of_role(ctx.role, m.owner) {
                 return Err(crate::aclchk::not_owner_error(
