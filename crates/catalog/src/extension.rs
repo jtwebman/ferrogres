@@ -66,6 +66,28 @@ impl CatalogSnapshot {
         Ok((id, CatalogSnapshot::new(self.db, rows)))
     }
 
+    /// `AlterExtensionOwner_internal` (REASSIGN OWNED): the new owner and
+    /// the dependency on it.
+    pub fn change_extension_owner(
+        &self,
+        x: &Transaction,
+        id: Oid,
+        owner: Oid,
+    ) -> Result<CatalogSnapshot> {
+        let new =
+            self.update::<PgExtension>(x, |e| e.oid == id, |_, e| e.set("extowner", oid(owner)))?;
+        let mut rows = self.rows.clone();
+        crate::tablecmds::swap_in(&mut rows.extension, new, |e| e.oid);
+        self.delete_where(x, crate::ddl::PG_SHDEPEND, 7, |v| {
+            o(v, 0) == self.db.oid
+                && o(v, 1) == PG_EXTENSION
+                && o(v, 2) == id
+                && v[6].as_ref().map(|d| d.as_char()) == Some(b'o')
+        })?;
+        owner_dep(&Writer { snap: self, x }, PG_EXTENSION, id, owner)?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
     /// `binary_upgrade_create_empty_extension`'s `extconfig` and
     /// `extcondition`, as the old cluster had them.
     pub fn extension_set_config(

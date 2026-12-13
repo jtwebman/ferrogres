@@ -1635,6 +1635,18 @@ impl St<'_, '_> {
                 return Err(self.pinned_error(r, false));
             }
             for d in self.local_deps(r)? {
+                // shdepReassignOwned_InitAcl
+                if d.6 == b'i' {
+                    (self.cat()).replace_role_in_init_priv(
+                        self.ctx.xact,
+                        r,
+                        newrole,
+                        d.1,
+                        d.2,
+                        d.3,
+                    )?;
+                    continue;
+                }
                 if d.6 != b'o' {
                     continue;
                 }
@@ -1688,6 +1700,10 @@ impl St<'_, '_> {
                     )?,
                     catalog::PG_TYPE_RELID => {
                         self.cat().set_type_owner(self.ctx.xact, d.2, newrole)?
+                    }
+                    catalog::PG_EXTENSION => {
+                        self.cat()
+                            .change_extension_owner(self.ctx.xact, d.2, newrole)?
                     }
                     catalog::PG_STATISTIC_EXT => self.cat().alter_statext(
                         self.ctx.xact,

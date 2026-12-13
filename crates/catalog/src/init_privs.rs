@@ -166,6 +166,29 @@ impl CatalogSnapshot {
         self.record_ext_init_priv(x, classid, objid, subid, Some(&new))
     }
 
+    /// `ReplaceRoleInInitPriv`: REASSIGN OWNED swaps `old` for `new` in the
+    /// initial ACL of `(classid, objid, subid)`.
+    pub fn replace_role_in_init_priv(
+        &self,
+        x: &Transaction,
+        old: Oid,
+        new: Oid,
+        classid: Oid,
+        objid: Oid,
+        subid: i32,
+    ) -> Result<()> {
+        let found = (self.scan_raw(x, PG_INIT_PRIVS, 5)?.into_iter()).find(|v| {
+            o(v, 0) == objid
+                && o(v, 1) == classid
+                && v[2].as_ref().map(|d| d.as_i32()) == Some(subid)
+        });
+        let Some(acl) = found.and_then(|v| v[4].as_ref().and_then(acl_from_datum)) else {
+            return Ok(());
+        };
+        let new_acl = CatalogSnapshot::aclnewowner(&acl, old, new);
+        self.record_ext_init_priv(x, classid, objid, subid, Some(&new_acl))
+    }
+
     /// `DeleteInitPrivs`: the dropped objects' initial privileges
     /// (`(classoid, objoid)`, every sub-ID).
     pub(crate) fn delete_init_privs(&self, x: &Transaction, doomed: &[(Oid, Oid)]) -> Result<()> {

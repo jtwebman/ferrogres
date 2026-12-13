@@ -4925,7 +4925,19 @@ fn role_setting_in_plpgsql_drop_owned_initprivs() {
         drop owned by regress_p13c_a;\n\
         select count(*) from pg_init_privs where privtype = 'e';\n\
         select count(*) from pg_shdepend where deptype = 'i';\n\
-        drop role regress_p13c_a;\n";
+        drop role regress_p13c_a;\n\
+        drop extension pg_buffercache;\n\
+        create role regress_p13c_s superuser;\n\
+        set role regress_p13c_s;\ncreate extension pg_buffercache;\nreset role;\n\
+        select extowner::regrole from pg_extension where extname = 'pg_buffercache';\n\
+        select count(*) from pg_init_privs i, aclexplode(i.initprivs) a\n\
+          where i.privtype = 'e' and a.grantor::regrole::text = 'regress_p13c_s';\n\
+        reassign owned by regress_p13c_s to current_role;\n\
+        select extowner::regrole from pg_extension where extname = 'pg_buffercache';\n\
+        select count(*) from pg_init_privs i, aclexplode(i.initprivs) a\n\
+          where i.privtype = 'e' and a.grantor::regrole::text = 'regress_p13c_s';\n\
+        select count(*) from pg_shdepend s where s.deptype in ('i', 'o') and s.refobjid = 'regress_p13c_s'::regrole;\n\
+        drop role regress_p13c_s;\n";
     let (a, b) = std::thread::scope(|s| {
         let a = s.spawn(|| psql_sql(&stock, "p013c.sql", sql));
         let b = s.spawn(|| psql_sql(&ours, "p013c.sql", sql));
