@@ -943,7 +943,25 @@ fn pull_up_simple_subquery(cat: &CatalogSnapshot, q: &mut Query, rti: usize) {
     }
     merge_level(q, &mut sub);
     let tlist = std::mem::take(&mut sub.target_list);
-    let rarg = from_node(std::mem::take(&mut sub.jointree.fromlist));
+    let mut quals = Vec::new();
+    if let Some(w) = sub.jointree.quals.take() {
+        conjuncts(w, &mut quals);
+    }
+    // (a volatile variable-free conjunct stays on its FROM list:
+    // distribute_qual_to_rels' qualscope)
+    let (vol, rest): (Vec<Expr>, Vec<Expr>) =
+        (quals.into_iter()).partition(|e| super::pullup::volatile_const(cat, e));
+    let mut quals = rest;
+    let mut items = std::mem::take(&mut sub.jointree.fromlist);
+    let mut rarg = match items.len() {
+        1 if !vol.is_empty() => super::pullup::one_item_from(q, items.pop().unwrap(), rti),
+        _ => from_node(items),
+    };
+    if let JoinNode::Join(r) = &mut rarg
+        && !vol.is_empty()
+    {
+        r.quals = Some(and_of(vol));
+    }
     let Some(j) = q
         .jointree
         .fromlist
@@ -953,10 +971,6 @@ fn pull_up_simple_subquery(cat: &CatalogSnapshot, q: &mut Query, rti: usize) {
         return;
     };
     j.rarg = rarg;
-    let mut quals = Vec::new();
-    if let Some(w) = sub.jointree.quals.take() {
-        conjuncts(w, &mut quals);
-    }
     if let Some(t) = j.quals.take() {
         let mut t = t;
         crate::nodes::read::map_vars(&mut t, 0, &mut |v, d| {

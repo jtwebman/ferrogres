@@ -402,6 +402,10 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     let RteKind::Subquery(sub) = &rte.kind else {
         return;
     };
+    // (a FromExpr's, no subquery)
+    if from_marker(rte) {
+        return;
+    }
     // ponytail: a MERGE into a view with INSTEAD OF triggers reads the
     // view's columns by its entry ([`super::merge`]), so it stays; stock
     // flattens it and reads the old row as ROW(...)
@@ -908,6 +912,19 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                 j.quals = Some(and_of(vol));
             }
             q.jointree.fromlist[at] = n;
+        } else if items.len() == 1
+            && q.jointree.fromlist.len() > 1
+            && wq.iter().any(|e| volatile_const(cat, e))
+        {
+            // (and one item's stays on it: its FromExpr's qualscope)
+            let (vol, rest): (Vec<Expr>, Vec<Expr>) =
+                wq.into_iter().partition(|e| volatile_const(cat, e));
+            wq = rest;
+            let mut n = one_item_from(q, items.pop().unwrap(), s.rti);
+            if let JoinNode::Join(j) = &mut n {
+                j.quals = Some(and_of(vol));
+            }
+            q.jointree.fromlist[at] = n;
         } else {
             q.jointree.fromlist.splice(at..=at, items);
         }
@@ -956,19 +973,22 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                 && !matches!(e, Expr::SubLink(_))
                 && !super::cost::func_volatility(cat, e, b'v')
         };
-        // (and a volatile one where the FROM list's items are joined)
-        let many = items.len() > 1;
+        // (and a volatile one where the FROM list's items are joined, or
+        // on its one item)
+        let vol = |e: &Expr| volatile_const(cat, e);
         let mut n = match items.len() {
             // a lone join's quals are its ON's, not the WHERE's: a
             // FromExpr of its own holds those
-            1 if matches!(items[0], JoinNode::Join(_)) && wq.iter().any(is_const) => {
+            1 if matches!(items[0], JoinNode::Join(_)) && wq.iter().any(is_const)
+                || wq.iter().any(vol) =>
+            {
                 one_item_from(q, items.pop().unwrap(), s.rti)
             }
             _ => from_node(items),
         };
         if let JoinNode::Join(j) = &mut n {
             let (consts, rest): (Vec<Expr>, Vec<Expr>) =
-                (wq.into_iter()).partition(|e| is_const(e) || many && volatile_const(cat, e));
+                (wq.into_iter()).partition(|e| is_const(e) || vol(e));
             wq = rest;
             if !consts.is_empty() {
                 j.quals = Some(and_of(consts));
@@ -1203,10 +1223,14 @@ fn collapse_relabels(e: &mut Expr) {
 // (the subquery's FromExpr replaces its RangeTblRef whole)
 // (the entry takes the pulled-up subquery's slot, which nothing reads any
 // more, so later entries keep stock's range table numbers)
-fn one_item_from(q: &mut Query, item: JoinNode, slot: usize) -> JoinNode {
+// (its alias `*FROM*` tells it from stock's RTE_RESULTs: [`from_marker`])
+pub(super) fn one_item_from(q: &mut Query, item: JoinNode, slot: usize) -> JoinNode {
     q.rtable[slot - 1] = RangeTblEntry::new(
         RteKind::Subquery(Box::new(crate::analyze::empty_query(CmdType::Select))),
-        None,
+        Some(Alias {
+            aliasname: FROM_MARKER.into(),
+            colnames: Vec::new(),
+        }),
         Alias {
             aliasname: "*RESULT*".into(),
             colnames: Vec::new(),
@@ -1215,9 +1239,18 @@ fn one_item_from(q: &mut Query, item: JoinNode, slot: usize) -> JoinNode {
     from_node(vec![item, JoinNode::Rel(slot)])
 }
 
+const FROM_MARKER: &str = "*FROM*";
+
+/// The entry is [`one_item_from`]'s (a FromExpr, not an RTE_RESULT).
+fn from_marker(rte: &RangeTblEntry) -> bool {
+    rte.alias
+        .as_ref()
+        .is_some_and(|a| a.aliasname == FROM_MARKER)
+}
+
 /// A volatile variable-free conjunct: not a pseudoconstant, it stays at
 /// its syntactic level (initsplan.c distribute_qual_to_rels).
-fn volatile_const(cat: &CatalogSnapshot, e: &Expr) -> bool {
+pub(super) fn volatile_const(cat: &CatalogSnapshot, e: &Expr) -> bool {
     level_varnos(e, 0).is_empty()
         && !matches!(e, Expr::SubLink(_))
         && super::cost::func_volatility(cat, e, b'v')
@@ -1521,12 +1554,19 @@ fn nulled(q: &Query, p: &Path) -> bool {
 
 /// The first RESULT entry (in `remove_useless_results_recurse`'s order)
 /// that can go: the join at a path and the side it is on.
-fn removable(cat: &CatalogSnapshot, q: &Query, n: &JoinNode, p: Path) -> Option<(Path, bool)> {
+/// (`keep_from`: [`one_item_from`]'s entries scoping a volatile qual stay)
+fn removable(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    n: &JoinNode,
+    p: Path,
+    keep_from: bool,
+) -> Option<(Path, bool)> {
     let JoinNode::Join(j) = n else { return None };
     for (side, arg) in [(false, &j.larg), (true, &j.rarg)] {
         let mut c = p.clone();
         c.steps.push(side);
-        if let Some(f) = removable(cat, q, arg, c) {
+        if let Some(f) = removable(cat, q, arg, c, keep_from) {
             return Some(f);
         }
     }
@@ -1541,8 +1581,20 @@ fn removable(cat: &CatalogSnapshot, q: &Query, n: &JoinNode, p: Path) -> Option<
         nl || j.jointype == JoinType::Right,
         nl || j.jointype == JoinType::Left,
     );
-    let l = result_rel(cat, q, &j.larg).filter(|&l| rehomable(cat, q, l, &j.rarg, nl_l));
-    let r = result_rel(cat, q, &j.rarg).filter(|&r| rehomable(cat, q, r, &j.larg, nl_r));
+    // (one holding a volatile variable-free qual, whose scope it is)
+    let kept = |r: usize| {
+        keep_from
+            && from_marker(q.rte(r))
+            && (j.quals.iter()).any(|w| {
+                let mut cs = Vec::new();
+                super::conjuncts(w.clone(), &mut cs);
+                cs.iter().any(|e| volatile_const(cat, e))
+            })
+    };
+    let l =
+        (result_rel(cat, q, &j.larg)).filter(|&l| !kept(l) && rehomable(cat, q, l, &j.rarg, nl_l));
+    let r =
+        (result_rel(cat, q, &j.rarg)).filter(|&r| !kept(r) && rehomable(cat, q, r, &j.larg, nl_r));
     let side = match j.jointype {
         JoinType::Inner if !quals_ok() => None,
         JoinType::Inner => match (l, r) {
@@ -1642,6 +1694,17 @@ pub(super) fn remove_useless_result_rtes(cat: &CatalogSnapshot, q: &mut Query) {
     // (under grouping sets, whose RESULT columns are all PlaceHolderVars,
     // `REPLACE_WRAP_ALL`, a lone RESULT stays)
     let gs = !q.grouping_sets.is_empty();
+    // stock runs it only with outer joins or RTE_RESULTs (subquery_planner's
+    // hasOuterJoins / hasResultRTEs): else a FromExpr of one item keeps its
+    // quals' scope (ponytail: a FROM-less subquery that vanished at
+    // pull-up isn't counted)
+    let keep_from = !q.rtable.iter().any(|r| match &r.kind {
+        RteKind::Join { jointype, .. } => matches!(
+            jointype,
+            JoinType::Left | JoinType::Right | JoinType::Full | JoinType::Anti
+        ),
+        _ => r.eref.aliasname == "*RESULT*" && !from_marker(r),
+    });
     hoist_result_quals(cat, q);
     'outer: loop {
         let many = q.jointree.fromlist.len() > 1;
@@ -1650,7 +1713,7 @@ pub(super) fn remove_useless_result_rtes(cat: &CatalogSnapshot, q: &mut Query) {
                 top: i,
                 steps: Vec::new(),
             };
-            if let Some((p, side)) = removable(cat, q, &q.jointree.fromlist[i], p) {
+            if let Some((p, side)) = removable(cat, q, &q.jointree.fromlist[i], p, keep_from) {
                 remove_from_join(q, &p, side);
                 continue 'outer;
             }
