@@ -91,6 +91,8 @@ pub struct WalSnd {
 pub struct WalSnds {
     table: Mutex<Vec<WalSnd>>,
     pub stop: std::sync::atomic::AtomicU8,
+    /// WAL pages walsenders read (`pg_stat_io` walsender/wal/normal reads).
+    pub wal_reads: std::sync::atomic::AtomicU64,
 }
 
 impl WalSnds {

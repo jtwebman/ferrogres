@@ -196,6 +196,8 @@ pub struct IoView {
     pub wal_fsyncs: i64,
     pub wal_records: i64,
     pub wal_bytes: i64,
+    /// WAL reads by walsenders.
+    pub wal_sender_reads: i64,
     /// Temporary-relation I/O: evictions, hits, extends, reads, writes.
     pub local: [i64; 5],
     /// Strategy contexts (bulkread 0, bulkwrite 1, vacuum 4): hits, reads,
@@ -221,6 +223,10 @@ impl IoView {
             wal_fsyncs: wal.fsyncs as i64,
             wal_records: wal.records as i64,
             wal_bytes: wal.bytes as i64,
+            wal_sender_reads: c
+                .walsnds
+                .wal_reads
+                .load(std::sync::atomic::Ordering::Relaxed) as i64,
             local: [
                 io.local.evictions as i64,
                 io.local.hits as i64,
@@ -248,6 +254,7 @@ impl IoView {
             wal_fsyncs: self.wal_fsyncs - b.wal_fsyncs,
             wal_records: self.wal_records - b.wal_records,
             wal_bytes: self.wal_bytes - b.wal_bytes,
+            wal_sender_reads: self.wal_sender_reads - b.wal_sender_reads,
             local: std::array::from_fn(|i| self.local[i] - b.local[i]),
             ctx: std::array::from_fn(|c| std::array::from_fn(|i| self.ctx[c][i] - b.ctx[c][i])),
             fastpath_exceeded: self.fastpath_exceeded - b.fastpath_exceeded,

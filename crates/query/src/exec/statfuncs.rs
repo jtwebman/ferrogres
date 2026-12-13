@@ -590,6 +590,7 @@ fn io_count(bk: &str, obj: usize, ctx: usize, op: usize, v: &IoView) -> i64 {
         ("client backend", 0, 3, 7) => v.evict_writes,
         ("client backend", 2, 3, 7) => v.wal_writes,
         ("client backend", 2, 3, 1) => v.wal_fsyncs,
+        ("walsender", 2, 3, 6) => v.wal_sender_reads,
         ("checkpointer", 0, 3, 7) => v.writes,
         ("checkpointer", 0, 3, 1) => v.fsyncs,
         // localbuf.c's pgstat_count_io_op(IOOBJECT_TEMP_RELATION, ...)

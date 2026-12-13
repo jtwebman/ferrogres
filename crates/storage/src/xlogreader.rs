@@ -104,6 +104,8 @@ pub struct Reader<'a> {
     sysid: u64,
     /// The page last read: its address and bytes.
     page: Option<(u64, Vec<u8>)>,
+    /// Pages read from `pg_wal` so far (`pg_stat_io` WAL reads).
+    pub reads: u64,
 }
 
 impl<'a> Reader<'a> {
@@ -117,6 +119,7 @@ impl<'a> Reader<'a> {
             latest_page: (0, 0),
             sysid: control.system_identifier,
             page: None,
+            reads: 0,
         }
     }
 
@@ -178,6 +181,7 @@ impl<'a> Reader<'a> {
             self.page = None;
             let (seg, tli) = self.seg_name(addr);
             let mut buf = vec![0u8; XLOG_BLCKSZ as usize];
+            self.reads += 1;
             let n =
                 match (self.smgr).read_at(&format!("pg_wal/{seg}"), addr % self.seg_size, &mut buf)
                 {
