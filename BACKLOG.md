@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P2-81 (WAL records like stock's), P1-400 (unsafe &'static SearchPath; check-unsafe-fuzz fails). tests/tap-passlist.txt is stale (2026-12-11): refresh with a full tap.sh --save before picking TAP tasks.
+- In flight: P2-81 (WAL records like stock's), P0-13b (strict stock tests, src/test/modules + ecpg runner). tests/tap-passlist.txt is stale (2026-12-11): refresh with a full tap.sh --save before picking TAP tasks.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -90,7 +90,7 @@ Answered:
 - do: SF1 load and the 22 queries on stock, timings recorded.
 
 ### P0-13 test blind spots: stock tests fail (not skip) under CI=1; NO_INSTALLCHECK contrib, contrib isolation, src/test/modules + ecpg runners
-- status: todo
+- status: doing (p0-13b)
 - deps: none
 - owns: scripts/, crates/server/tests/stock.rs (skip logic)
 - do: (audit 2026-12-13: contrib NO_INSTALLCHECK modules via TEMPCONF in scripts/contrib-regress.sh, contrib isolation (tcn, pgrowlocks, pg_logicalinspect) and ISOLATION_MODULE=injection_points already done) left: stock tests still print "skipping" and pass when stock binaries are missing (stock.rs:387 etc.): make them fail when CI=1 / FERRO_STRICT=1 and have check.sh set it; a regress runner for the rest of src/test/modules (62 modules) and ecpg, with a DEVIATIONS list of C-internals-only modules (test_bitmapset, test_radixtree, ...).
@@ -2504,7 +2504,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: EXPLAIN VERBOSE of such queries (Result over Sort/Limit over Append, also non-partitioned) matches stock in a stock test.
 
 ### P1-400 remove the unsafe `&'static SearchPath` in query (check-unsafe-fuzz fails)
-- status: doing (p1-400)
+- status: done (p1-400: sp_intern is an append-only OnceCell<Box<SpNode>> list; intern_search_path returns &SearchPath tied to the session; no unsafe in query; check-unsafe-fuzz passes)
 - deps: none
 - owns: crates/query/src/lib.rs (Session::intern_search_path, sp_intern), its callers' lifetimes
 - do: P1-375 replaced Box::leak with `unsafe { &*p }` handing out `&'static SearchPath` from a RefCell<Vec<Box<_>>>; crate query now has unsafe without a fuzz target, so scripts/check-unsafe-fuzz.sh (and check.sh) fail. Make it safe: return a reference tied to the session borrow (e.g. an append-only std-only store such as a linked list of OnceCell<Box<Node>> so `&self` can hand out `&SearchPath`), and fix the callers that assumed 'static.
@@ -4412,6 +4412,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 P1-400: no unsafe in query (OnceCell list for search path interning).
 - 2026-12-13 P1-378: lc_monetary/lc_numeric/lc_time drive money and to_char/to_number.
 - 2026-12-13 P1-399: EXPLAIN Result over Sort over partitioned Append shows expressions.
 - 2026-12-13 P9-31f + P1-398: whole rows keep compressed values, trigger OLD/NEW as stored, parent whole rows over Append.
