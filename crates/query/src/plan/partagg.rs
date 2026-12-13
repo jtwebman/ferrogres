@@ -165,22 +165,34 @@ impl super::Planner<'_, '_> {
         let par_ok = self.parallel_groups_ok();
         // a member's candidate groupings (partial ones when not `full`)
         let leaf_cands = |child: &Plan, full: bool| -> Result<Vec<(Plan, Sorted)>> {
+            // (a member computing the whole-row PlaceHolderVar: its
+            // scan's projection)
+            let (child, ptl) = match child {
+                Plan::Result {
+                    tlist,
+                    qual,
+                    child: Some(s),
+                } if qual.is_empty() && scan_rti(s).is_some() => (&**s, Some(tlist)),
+                c => (c, None),
+            };
             let Some(c) = scan_rti(child).and_then(|r| members.iter().find(|m| m.rti == r)) else {
                 return Ok(Vec::new());
             };
             let proj = |child: &Plan| Plan::Project {
-                tlist: (cols.iter())
-                    .map(|&a| {
-                        let att = self.cat.attribute(c.relid, child_attno(c, a));
-                        crate::analyze::var(
-                            c.rti,
-                            child_attno(c, a),
-                            att.map_or(0, |a| a.atttypid),
-                            att.map_or(-1, |a| a.atttypmod),
-                            att.map_or(0, |a| a.attcollation),
-                        )
-                    })
-                    .collect(),
+                tlist: ptl.cloned().unwrap_or_else(|| {
+                    (cols.iter())
+                        .map(|&a| {
+                            let att = self.cat.attribute(c.relid, child_attno(c, a));
+                            crate::analyze::var(
+                                c.rti,
+                                child_attno(c, a),
+                                att.map_or(0, |a| a.atttypid),
+                                att.map_or(-1, |a| a.atttypmod),
+                                att.map_or(0, |a| a.attcollation),
+                            )
+                        })
+                        .collect()
+                }),
                 layout: cols.iter().map(|&a| (rti, a)).collect(),
                 child: Box::new(child.clone()),
             };
@@ -1113,6 +1125,11 @@ fn translate_plan(p: &mut Plan, map: &[(usize, InhChild)]) {
         }
     };
     match p {
+        // (one computing the whole-row PlaceHolderVar stays: its
+        // expressions are the partition's already)
+        Plan::Project { tlist, layout, .. } if tlist.iter().any(|e| !matches!(e, Expr::Var(_))) => {
+            tr_layout(layout)
+        }
         Plan::Project { child, .. } => {
             let child = std::mem::replace(
                 &mut **child,
