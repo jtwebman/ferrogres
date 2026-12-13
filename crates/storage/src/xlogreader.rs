@@ -332,7 +332,11 @@ impl<'a> Reader<'a> {
             Ok(p) => (u16_at(p, 2), u32_at(p, 16) as u64),
             Err(e) => return Ok(Err(e)),
         };
-        let hl = if first.is_multiple_of(self.seg_size) { 40 } else { 24 };
+        let hl = if first.is_multiple_of(self.seg_size) {
+            40
+        } else {
+            24
+        };
         let mut pos = first + hl;
         if info & XLP_FIRST_IS_CONTRECORD != 0 {
             pos += rem.next_multiple_of(8);

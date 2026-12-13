@@ -27327,6 +27327,34 @@ fn horizons_per_database() {
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
+/// P8-17a: tcn, pgrowlocks, pg_freespacemap and pg_walinspect give what
+/// stock's give (notification payloads, row locks and their multixacts,
+/// free space map entries, WAL record names, lengths, block references and
+/// statistics; pids, LSNs and relfilenumbers masked or left out).
+#[test]
+fn contrib_inspect_modules() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let outs = [&stock, &ours].map(|s| {
+        let out = psql_sql(s, "ci.sql", include_str!("sql/contrib_inspect.sql"));
+        // (the notifying backend's pid)
+        (out.lines())
+            .map(|l| l.split(" received from server process").next().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    assert!(
+        outs[0].contains("\"tt\",I,\"c\"='2',\"a\"='1'"),
+        "{}",
+        outs[0]
+    );
+    assert!(outs[0].contains("INSERT"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
 /// `sql/sweep_145.sql` (P1-179: generic ALTER FUNCTION/AGGREGATE checks,
 /// COPY FREEZE after a subtransaction TRUNCATE, whole-row CHECK names,
 /// composite domains in SQL functions, hard CHECK errors in

@@ -369,6 +369,19 @@ pub trait Storage {
     /// `rel` exists and the statement's snapshot sees it.
     fn heap_tid_visible(&self, rel: &Relation, tid: (u32, u16)) -> Result<bool>;
 
+    // Row locks (pgrowlocks).
+
+    /// Whether the statement's snapshot sees the heap tuple at `off` of
+    /// `page` (block `blk`) and a running transaction updated, deleted or
+    /// locked it (`HeapTupleSatisfiesUpdate` is `TM_BeingModified`).
+    fn heap_tuple_locked(&self, page: &[u8], blk: u32, off: u16) -> Result<bool>;
+    /// `GetMultiXactIdMembers`: each member's xid and status
+    /// (`MultiXactStatus`: 0 key share, 1 share, 2 no key update lock,
+    /// 3 update lock, 4 no key update, 5 update).
+    fn multixact_members(&self, multi: u32) -> Result<Vec<(u32, u8)>>;
+    /// `BackendXidGetPid`: the pid of the backend running `xid` (0: none).
+    fn backend_xid_pid(&self, xid: u32) -> i32;
+
     // WAL (pg_walinspect).
 
     /// `GetFlushRecPtr` (`GetXLogReplayRecPtr` in recovery): the WAL's end.

@@ -192,7 +192,11 @@ pub fn identify(rmid: u8, info: u8) -> Option<&'static str> {
 // the rest print nothing, as a record without a description does. Add the
 // other *_desc functions as needed.
 pub fn desc(r: &Rec) -> String {
-    let u16_at = |o: usize| r.main.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u16_at = |o: usize| {
+        r.main
+            .get(o..o + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
     match (r.rmid, r.info & 0x70) {
         // xl_heap_insert { offnum, flags }
         (10, 0x00) => match (u16_at(0), r.main.get(2)) {

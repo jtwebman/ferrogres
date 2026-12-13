@@ -82,6 +82,7 @@ pub mod page;
 pub mod predicate;
 pub mod relmap;
 pub mod rewriteheap;
+pub mod rmgrdesc;
 pub mod sequence;
 pub mod slot;
 pub mod smgr;
@@ -96,7 +97,6 @@ pub mod wait_event;
 pub mod xact;
 pub mod xlog;
 pub mod xlogarchive;
-pub mod rmgrdesc;
 pub mod xlogreader;
 pub mod xlogrecovery;
 

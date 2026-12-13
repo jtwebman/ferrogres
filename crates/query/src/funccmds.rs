@@ -2451,6 +2451,27 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
         })())
     }
 
+    fn heap_tuple_locked(&self, page: &[u8], blk: u32, off: u16) -> ext::Result<bool> {
+        ext::host::result((|| {
+            let env = self.env()?;
+            let x = env.xact;
+            let snap = env.snapshot.cloned().unwrap_or_else(|| x.snapshot());
+            let t = page_tuple(page, blk, off)?;
+            storage::heap::locked_or_modified(&t, &snap, x)
+        })())
+    }
+
+    fn multixact_members(&self, multi: u32) -> ext::Result<Vec<(u32, u8)>> {
+        ext::host::result((|| {
+            let m = self.cluster()?.multi_members(multi)?;
+            Ok(m.into_iter().map(|(x, s)| (x, s as u8)).collect())
+        })())
+    }
+
+    fn backend_xid_pid(&self, xid: u32) -> i32 {
+        ext::host::result(self.cluster()).map_or(0, |c| c.backend_xid_pid(xid))
+    }
+
     fn wal_flush_lsn(&self) -> ext::Result<u64> {
         ext::host::result((|| Ok(self.cluster()?.wal_flush_info()?.0))())
     }

@@ -44,6 +44,7 @@ mod pg_visibility;
 mod pg_walinspect;
 mod pgcrypto;
 mod pgoutput;
+mod pgrowlocks;
 mod pgstattuple;
 mod postgres_fdw;
 #[cfg(any(test, feature = "testpl"))]
@@ -98,6 +99,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     pg_visibility::LIBRARY,
     pg_walinspect::LIBRARY,
     pgcrypto::LIBRARY,
+    pgrowlocks::LIBRARY,
     pgstattuple::LIBRARY,
     postgres_fdw::LIBRARY,
     seg::LIBRARY,

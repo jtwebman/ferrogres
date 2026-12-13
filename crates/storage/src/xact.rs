@@ -474,6 +474,11 @@ impl Cluster {
         })
     }
 
+    /// `BackendXidGetPid`: the pid of the backend running `xid` (0: none).
+    pub fn backend_xid_pid(&self, xid: TransactionId) -> i32 {
+        self.xid_owner(xid).map_or(0, |o| self.locks.pid_of(o))
+    }
+
     /// The xids running transactions hold locks on: `(owner, xid)` for
     /// each top xid and cached subxid.
     pub(crate) fn running_xids(&self) -> Vec<(u64, TransactionId)> {

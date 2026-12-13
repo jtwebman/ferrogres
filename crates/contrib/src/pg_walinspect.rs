@@ -133,7 +133,10 @@ fn block_ref(r: &WalRecord) -> (String, u32) {
         if let Some(i) = &b.image {
             fpi += i.len;
             let w = if i.apply { "" } else { " for WAL verification" };
-            s += &format!(" (FPW{w}); hole: offset: {}, length: {}", i.hole_offset, i.hole_length);
+            s += &format!(
+                " (FPW{w}); hole: offset: {}, length: {}",
+                i.hole_offset, i.hole_length
+            );
             if i.info & 0x1C != 0 {
                 let m = if i.info & 0x04 != 0 {
                     "pglz"
@@ -170,8 +173,12 @@ fn record_row(i: &dyn Storage, r: &WalRecord) -> Vec<Option<Datum>> {
         i32d(r.total_len),
         i32d(r.main_len),
         i32d(fpi),
-        if r.desc.is_empty() { None } else { txt(&r.desc) },
-        refs.and_then(|s| txt(s)),
+        if r.desc.is_empty() {
+            None
+        } else {
+            txt(&r.desc)
+        },
+        refs.and_then(txt),
     ]
 }
 
@@ -262,7 +269,11 @@ fn block_info(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
                 i32d(b.data_len),
                 i32d(b.image.as_ref().map_or(0, |im| im.len)),
                 fpi_info,
-                if r.desc.is_empty() { None } else { txt(&r.desc) },
+                if r.desc.is_empty() {
+                    None
+                } else {
+                    txt(&r.desc)
+                },
                 if show_data {
                     b.data.clone().map(Datum::from_bytes)
                 } else {
@@ -295,7 +306,13 @@ fn stats_row(
     tot_len: u64,
     total_len: u64,
 ) -> Vec<Option<Datum>> {
-    let pct = |v: u64, t: u64| if t != 0 { 100.0 * v as f64 / t as f64 } else { 0.0 };
+    let pct = |v: u64, t: u64| {
+        if t != 0 {
+            100.0 * v as f64 / t as f64
+        } else {
+            0.0
+        }
+    };
     vec![
         txt(name),
         i64d(n as i64),
