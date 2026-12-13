@@ -1104,6 +1104,7 @@ fn start_logical<S: Read + Write>(
     let mut st = Stream {
         slot: Some(slot),
         logical: true,
+        db: sess.catalog.db.oid,
         cascading: false,
         tli: 0,
         seg_size: s.cluster.seg_size(),
@@ -1276,6 +1277,8 @@ struct Stream<'a> {
     slot: Option<&'a str>,
     /// Logical replication (the slot moves by `confirmed_flush`).
     logical: bool,
+    /// The database connected to (`MyDatabaseId`; 0: none).
+    db: u32,
     /// `am_cascading_walsender`: sending from a standby.
     cascading: bool,
     tli: u32,
@@ -1311,6 +1314,7 @@ fn start_replication<S: Read + Write>(
     let mut st = Stream {
         slot,
         logical: false,
+        db: 0,
         cascading,
         tli: flush_tli,
         seg_size,
@@ -1832,9 +1836,48 @@ fn standby_message<S: Read + Write>(
             }
             true
         }
-        // PrimaryStatusRequest: only logical replication's conflict
-        // detection asks; nothing to report without it.
-        Some(b'p') => true,
+        // ProcessStandbyPSRequestMessage: an apply worker retaining dead
+        // tuples asks for the WAL inserted so far and the oldest
+        // transaction of our database in its commit critical section
+        // (prepared ones included: their entries carry the flag too)
+        Some(b'p') => {
+            let Some(time) = be64(d, 1) else {
+                return bad_message(&c.log, d[0]);
+            };
+            let cl = &s.cluster;
+            if cl.in_recovery() {
+                c.log.log(&error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "the primary status is unavailable during recovery"
+                ));
+                return false;
+            }
+            s.cluster
+                .walsnds
+                .update(s.pid, |w| w.reply_time = time as i64);
+            let oldest = cl.oldest_active_xid(Some(st.db), true);
+            let next = cl.next_full_xid();
+            // FullTransactionIdFromAllowableAt
+            let mut full = (next & !0xffff_ffff) | oldest as u64;
+            if oldest > next as u32 {
+                full -= 1 << 32;
+            }
+            // GetXLogInsertEndRecPtr
+            let Ok(lsn) = cl.end_lsn() else {
+                return false;
+            };
+            c.log.log(&report!(
+                Debug2,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "sending primary status"
+            ));
+            let mut m = vec![b's'];
+            for v in [lsn, full, next, types::datetime::current_timestamp() as u64] {
+                m.extend_from_slice(&v.to_be_bytes());
+            }
+            c.send(B::CopyData(m));
+            true
+        }
         Some(&t) => bad_message(&c.log, t),
         None => bad_message(&c.log, 0),
     }

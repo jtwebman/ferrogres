@@ -610,7 +610,8 @@ impl Cluster {
     /// `FinishPreparedTransaction`: COMMIT PREPARED (`commit`) or
     /// ROLLBACK PREPARED of `gid`, by `user` in database `db`; `xid`: the
     /// caller's own xid if any (the record's `xl_xid`), `origin` its
-    /// replication origin state (`replorigin_xact_state`).
+    /// replication origin state (`replorigin_xact_state`); `tx` the
+    /// caller's transaction (its backend's injection points).
     pub fn finish_prepared(
         &self,
         gid: &str,
@@ -618,7 +619,7 @@ impl Cluster {
         (user, superuser): (Oid, bool),
         db: Oid,
         (xid, origin): (TransactionId, (u16, u64, i64)),
-        sync_rep_wait: &dyn Fn(Lsn),
+        (sync_rep_wait, tx): (&dyn Fn(Lsn), Option<&crate::Transaction>),
     ) -> Result<Finished> {
         let mut list = self.twophase.list();
         // matches src/backend/access/transam/twophase.c LockGXact
@@ -670,6 +671,17 @@ impl Cluster {
         // logical decoding
         let logical = self.slots.logical_info_active();
         let gid = logical.then_some(s.gid.as_str());
+        // DELAY_CHKPT_IN_COMMIT before the commit timestamp is taken (the
+        // record's), until it is in WAL and pg_commit_ts
+        if commit {
+            self.set_in_commit(s.xid, true);
+            if let Some(tx) = tx
+                && let Err(e) = crate::injection_point!(tx, "commit-after-delay-checkpoint")
+            {
+                self.set_in_commit(s.xid, false);
+                return Err(e);
+            }
+        }
         let mut rec = crate::xact::end_record(commit, s.xid, &s.subxids, rels, Some((xid, gid)));
         if logical {
             crate::xact::add_dbinfo(&mut rec, db);
@@ -681,25 +693,31 @@ impl Cluster {
             .delay_checkpoint
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let end = self.log(&rec, true)?;
-        if commit {
-            let ts = match origin {
-                (o, _, ts) if o != 0 && ts != 0 => ts,
-                _ => crate::xact::xact_time(&rec),
+        let r = self.log(&rec, true).and_then(|end| {
+            if commit {
+                let ts = match origin {
+                    (o, _, ts) if o != 0 && ts != 0 => ts,
+                    _ => crate::xact::xact_time(&rec),
+                };
+                (self.commit_ts).set_tree(&self.smgr, &xids, ts, origin.0);
+            }
+            if origin.0 != 0 {
+                // replorigin_session_advance
+                self.origins.advance(origin.0, origin.1, end, false);
+            }
+            let status = if commit {
+                crate::clog::XidStatus::Committed
+            } else {
+                crate::clog::XidStatus::Aborted
             };
-            (self.commit_ts).set_tree(&self.smgr, &xids, ts, origin.0);
+            self.clog.set_tree(&self.smgr, &xids, status)?;
+            Ok(end)
+        });
+        if commit {
+            self.set_in_commit(s.xid, false);
         }
-        if origin.0 != 0 {
-            // replorigin_session_advance
-            self.origins.advance(origin.0, origin.1, end, false);
-        }
-        let status = if commit {
-            crate::clog::XidStatus::Committed
-        } else {
-            crate::clog::XidStatus::Aborted
-        };
-        self.clog.set_tree(&self.smgr, &xids, status)?;
         drop(delay);
+        let end = r?;
         // RecordTransactionCommitPrepared's SyncRepWaitForLSN
         sync_rep_wait(end);
         self.proc_array_end(s.xid, &xids);

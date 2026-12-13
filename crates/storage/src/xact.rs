@@ -230,6 +230,9 @@ struct Proc {
     mxact: u32,
     /// `PGPROC.databaseId` (0: unknown, holds back every horizon).
     db: Oid,
+    /// `DELAY_CHKPT_IN_COMMIT`: committing, its commit timestamp taken or
+    /// about to be, the record not yet in WAL.
+    in_commit: bool,
 }
 
 impl TransamState {
@@ -487,6 +490,73 @@ impl Cluster {
     /// `ReadNextFullTransactionId` (for xid8funcs.c, added by P1-134).
     pub fn next_full_xid(&self) -> u64 {
         self.transam.lock().next_xid
+    }
+
+    /// `GetOldestActiveTransactionId(inCommitOnly, allDbs)`: the oldest
+    /// running top xid (of database `db`, `None`: any; with `in_commit`
+    /// only those between their commit timestamp and commit record,
+    /// `DELAY_CHKPT_IN_COMMIT`), else `nextXid`. Entries of no known
+    /// database count everywhere (never too new).
+    pub fn oldest_active_xid(&self, db: Option<Oid>, in_commit: bool) -> TransactionId {
+        let st = self.transam.lock();
+        let mut h = st.next_xid as u32;
+        for p in &st.running {
+            if p.xid >= FIRST_NORMAL_XID
+                && (!in_commit || p.in_commit)
+                && db.is_none_or(|d| p.db == d || p.db == 0)
+                && xid_precedes(p.xid, h)
+            {
+                h = p.xid;
+            }
+        }
+        h
+    }
+
+    /// `DELAY_CHKPT_IN_COMMIT` on (`on`) or off for running top xid `xid`.
+    pub(crate) fn set_in_commit(&self, xid: TransactionId, on: bool) {
+        let mut st = self.transam.lock();
+        if let Some(p) = st.running.iter_mut().find(|p| p.xid == xid) {
+            p.in_commit = on;
+        }
+    }
+
+    /// `CreateConflictDetectionSlot`: the physical slot (no WAL reserved),
+    /// owned by `pid` (the launcher), its xmin at the safe horizon.
+    pub fn create_conflict_slot(&self, max: usize, pid: i32) -> Result<()> {
+        let name = crate::slot::CONFLICT_DETECTION_SLOT;
+        (self.slots).create_unchecked(&self.smgr, (name, false), max, None, pid, None)?;
+        self.reset_conflict_slot_xmin()?;
+        Ok(())
+    }
+
+    /// `reset_conflict_slot_xmin_to_safe_horizon`: the conflict detection
+    /// slot's xmin goes back to `GetOldestSafeDecodingTransactionId(false)`
+    /// (every database's running xids, the slots' xmins, `nextXid`) unless
+    /// already at or before it, and is saved. The new xmin if it changed.
+    // matches src/backend/replication/logical/launcher.c reset_conflict_slot_xmin_to_safe_horizon
+    pub fn reset_conflict_slot_xmin(&self) -> Result<Option<TransactionId>> {
+        let name = crate::slot::CONFLICT_DETECTION_SLOT;
+        let new = {
+            // the transaction state locked while the xmin changes (stock's
+            // ProcArrayLock + XidGenLock): no xid is assigned in between
+            let st = self.transam.lock();
+            let mut h = st.next_xid as u32;
+            let slots = self.slots.list();
+            let running = st.running.iter().map(|p| p.xid);
+            for x in slots.iter().map(|s| s.xmin()).chain(running) {
+                if x >= FIRST_NORMAL_XID && xid_precedes(x, h) {
+                    h = x;
+                }
+            }
+            let old = (slots.iter().find(|s| s.name() == name)).map_or(0, |s| s.xmin());
+            if old != 0 && !xid_precedes(h, old) {
+                return Ok(None);
+            }
+            self.slots.set_xmin(name, h, 0);
+            h
+        };
+        self.slots.save(&self.smgr, name)?;
+        Ok(Some(new))
     }
 
     /// `oldestXid` and its limits (`TransamVariables`).
@@ -780,6 +850,7 @@ impl Cluster {
                     prepared: false,
                     mxact: 0,
                     db: 0,
+                    in_commit: false,
                 });
             }
             if x == xid {
@@ -861,6 +932,7 @@ impl Cluster {
             prepared: true,
             mxact: oldest_member.unwrap_or(0),
             db,
+            in_commit: false,
         });
     }
 
@@ -1663,6 +1735,7 @@ impl Transaction {
                 prepared: false,
                 mxact: c.multixact.counters().next,
                 db: self.db.get(),
+                in_commit: false,
             }),
             Some(p) => {
                 c.subtrans.set_parent(xid, p);
@@ -2445,6 +2518,11 @@ impl Transaction {
             if commit && pending.is_ok() {
                 pending = crate::injection_point!(c, "commit-before-record");
             }
+            // DELAY_CHKPT_IN_COMMIT before the commit timestamp (the
+            // record's) is taken, until it is in WAL and pg_commit_ts
+            if commit {
+                c.set_in_commit(top, true);
+            }
             let wait = self.commit_wait.get();
             let sync = wait.sync
                 || !rels.is_empty()
@@ -2489,6 +2567,9 @@ impl Transaction {
                     }
                     Ok(())
                 });
+            if commit {
+                c.set_in_commit(top, false);
+            }
             drop(delay);
             // xact.c RecordTransactionCommit's SyncRepWaitForLSN: still
             // running for everyone else until the standbys have it

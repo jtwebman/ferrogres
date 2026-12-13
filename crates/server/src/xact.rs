@@ -1165,7 +1165,7 @@ impl Xact {
             (user, superuser),
             s.db,
             (own, origin),
-            &wait,
+            (&wait, self.tx.as_ref()),
         )?;
         if commit && f.catalog_changes {
             s.catalogs.invalidate_all();
