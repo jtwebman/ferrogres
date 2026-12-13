@@ -6453,9 +6453,19 @@ impl<'a> Solver<'_, 'a> {
         // add_paths_with_pathkeys_for_rel (get_useful_pathkeys_for_rel):
         // sorted on the query pathkeys, if all are the join's; with
         // remote estimates on each class joining it to another relation
+        // (a nulled column's scope counts its relations only, not the
+        // pulled-up subqueries' entries: em_relids are relations and outer
+        // joins)
         let inside = |v: &VarKey| {
-            let r = self.member_rels(*v);
-            !r.is_empty() && r.is_subset(jrels)
+            let mut r = self
+                .member_rels(*v)
+                .iter()
+                .filter(|r| self.plans.contains_key(r));
+            let mut any = false;
+            r.all(|r| {
+                any = true;
+                jrels.contains(r)
+            }) && any
         };
         let own = |pk: &Pk| Pk {
             vars: pk.vars.iter().copied().filter(inside).collect(),
@@ -8546,7 +8556,15 @@ impl Planner<'_, '_> {
                     hashable: RefCell::default(),
                     kid_param: RefCell::default(),
                 };
+                // (pathkey_is_redundant: a key equated to a constant)
                 solver.query = (order.iter())
+                    .filter(|pk| {
+                        !const_classes.iter().any(|(ms, fams, c)| {
+                            fams.contains(&pk.opfamily)
+                                && *c == pk.collation
+                                && ms.iter().any(|m| same_member(m, &pk.expr))
+                        })
+                    })
                     .map(|pk| {
                         let k = members.find(&pk.expr)?;
                         Some(Pk {

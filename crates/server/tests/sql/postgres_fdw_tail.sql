@@ -95,3 +95,17 @@ select ftx.x1, ft2.c2, ftx.x8 from fconv ftx(x1, x2, x8), ft2 where ftx.x1 = ft2
 select ftx.x1, ft2.c2, ftx from fconv ftx(x1, x2, x8), ft2 where ftx.x1 = ft2.c1 and ftx.x1 = 1;
 select sum(c2), array_agg(c8) from fconv group by c8;
 analyze fconv;
+-- a foreign full join of pulled-up subqueries sorted on the query's
+-- pathkeys (a key equated to a constant is redundant; the nulled columns
+-- are the join's)
+create table t3 (c1 int primary key, c2 int, c3 text);
+create table t4 (c1 int primary key, c2 int, c3 text);
+insert into t3 select i, i + 1, 'AAA' || i from generate_series(1, 100) i;
+insert into t4 select i, i + 1, 'AAA' || i from generate_series(1, 100, 3) i;
+analyze t3;
+analyze t4;
+create foreign table ft4 (c1 int, c2 int, c3 text) server loopback options (table_name 't3');
+create foreign table ft5 (c1 int, c2 int, c3 text) server loopback options (table_name 't4');
+explain (verbose, costs off)
+select t1.c1, ss.a, ss.b from (select c1 from t3 where c1 = 50) t1 inner join (select t2.c1, t3.c1 from (select c1 from ft4 where c1 between 50 and 60) t2 full join (select c1 from ft5 where c1 between 50 and 60) t3 on (t2.c1 = t3.c1) where t2.c1 is null or t2.c1 is not null) ss(a, b) on (true) order by t1.c1, ss.a, ss.b for update of t1;
+select t1.c1, ss.a, ss.b from (select c1 from t3 where c1 = 50) t1 inner join (select t2.c1, t3.c1 from (select c1 from ft4 where c1 between 50 and 60) t2 full join (select c1 from ft5 where c1 between 50 and 60) t3 on (t2.c1 = t3.c1) where t2.c1 is null or t2.c1 is not null) ss(a, b) on (true) order by t1.c1, ss.a, ss.b for update of t1;
