@@ -5489,6 +5489,12 @@ impl<'a> Estimator<'a> {
                     cost::attavgwidth(self.cat, relid, a, at.atttypid, at.atttypmod)
                 }),
                 -1 => 6,
+                // set_rel_width: a whole row is the columns' widths and
+                // the tuple header (get_relation_data_width)
+                0 => (attrs.iter())
+                    .filter(|a| a.attnum > 0 && !a.attisdropped)
+                    .map(|a| cost::attavgwidth(self.cat, relid, a.attnum, a.atttypid, a.atttypmod))
+                    .fold(24i32, i32::saturating_add),
                 _ => 4,
             })
             .sum()
