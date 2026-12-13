@@ -376,6 +376,40 @@ impl CatalogSnapshot {
         })
     }
 
+    /// `SetAttrMissing` (pg_upgrade): column `attname` of plain table
+    /// `relid` gets the missing value `missing` (a one-element array).
+    // matches src/backend/catalog/heap.c SetAttrMissing
+    pub fn set_attr_missing(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        attname: &str,
+        missing: Datum,
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        x.lock_relation(self.db.oid, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
+        if self.rel(relid).is_none_or(|r| r.relkind != b'r') {
+            return Ok(CatalogSnapshot::new(self.db, rows));
+        }
+        if self.attribute_by_name(relid, attname).is_none() {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for attribute %s of relation %u", attname, relid
+            ));
+        }
+        self.update_atts(
+            x,
+            &mut rows,
+            |a| a.attrelid == relid && a.attname == attname,
+            |_, e| {
+                e.set("atthasmissing", boolean(true));
+                e.set("attmissingval", Some(missing.clone()));
+            },
+        )?;
+        x.command_counter_increment()?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
     pub(crate) fn update_atts(
         &self,
         x: &Transaction,

@@ -119,6 +119,71 @@ pub fn native(prosrc: &str) -> Option<Native> {
             *b.attribute_versions.borrow_mut() = Some(v.collect());
             Ok(None)
         }),
+        "binary_upgrade_set_missing_value" => Scalar(|cx, a| {
+            let (env, _) = check(cx)?;
+            let (Some(relid), Some(attname), Some(value)) = (&a[0], text(&a[1]), text(&a[2]))
+            else {
+                return Ok(None);
+            };
+            let relid = relid.as_oid();
+            let cat = cx.io.cat;
+            let Some(att) = cat.attribute_by_name(relid, &attname) else {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "cache lookup failed for attribute %s of relation %u",
+                    attname.as_str(),
+                    relid
+                ));
+            };
+            // array_in(value, atttypid, atttypmod)
+            let arrtype = cat.typ(att.atttypid).map_or(0, |t| t.typarray);
+            let missing = super::typeio::input(cx.io, arrtype, &value, att.atttypmod)?;
+            let cat = cat.set_attr_missing(env.xact, relid, &attname, missing)?;
+            env.session.set_catalog(std::sync::Arc::new(cat));
+            Ok(None)
+        }),
+        "binary_upgrade_create_empty_extension" => Scalar(|cx, a| {
+            let (env, _) = check(cx)?;
+            let (Some(name), Some(schema), Some(reloc), Some(version)) =
+                (text(&a[0]), text(&a[1]), &a[2], text(&a[3]))
+            else {
+                return Err(null_arg("binary_upgrade_create_empty_extension"));
+            };
+            let cat = cx.io.cat;
+            let nsp = cat.get_namespace_oid(&schema, false)?.unwrap_or(0);
+            let mut required = Vec::new();
+            if let Some(arr) = &a[6] {
+                let e = super::typeio::elem_info(cat, 25)?;
+                for r in types::array::Array::decode(arr.as_bytes(), &e)?
+                    .items
+                    .into_iter()
+                    .flatten()
+                {
+                    let r = String::from_utf8_lossy(r.as_bytes()).into_owned();
+                    let Some(ext) = cat.extension_by_name(&r) else {
+                        return Err(error!(
+                            sqlstate::UNDEFINED_OBJECT,
+                            "extension \"%s\" does not exist",
+                            r.as_str()
+                        ));
+                    };
+                    required.push(ext.oid);
+                }
+            }
+            let row = catalog::PgExtension {
+                oid: 0,
+                extname: name,
+                extowner: env.role,
+                extnamespace: nsp,
+                extrelocatable: reloc.as_bool(),
+                extversion: version,
+            };
+            let (id, cat) = cat.extension_insert(env.xact, &row, &required)?;
+            env.xact.command_counter_increment()?;
+            let cat = cat.extension_set_config(env.xact, id, a[4].clone(), a[5].clone())?;
+            env.session.set_catalog(std::sync::Arc::new(cat));
+            Ok(None)
+        }),
         "binary_upgrade_add_sub_rel_state" => Scalar(|cx, a| {
             let (env, _) = check(cx)?;
             let (Some(subname), Some(relid), Some(state)) = (text(&a[0]), &a[1], &a[2]) else {
