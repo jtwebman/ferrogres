@@ -422,6 +422,7 @@ impl Session {
                         let o = def_oid(d)?;
                         if o < storage::xact::FIRST_NORMAL_OBJECT_ID
                             && !self.guc.bool("allow_system_table_mods")
+                            && !self.shared.binary_upgrade
                         {
                             return Err(error!(
                                 sqlstate::INVALID_PARAMETER_VALUE,

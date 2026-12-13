@@ -176,11 +176,11 @@ impl CatalogSnapshot {
         let backend = (def.persistence == b't')
             .then(|| self.temp_backend(def.namespace))
             .flatten();
-        let relid = self.new_relfilenode(x, backend)?;
+        let (relid, filenode) = self.heap_oids(x, backend, true)?;
         let loc = RelFileLocator {
             spc: self.db.tablespace,
             db: self.db.oid,
-            rel: relid,
+            rel: filenode,
             backend,
         };
         self.create_rel_storage(x, loc, def.persistence)?;
@@ -191,6 +191,7 @@ impl CatalogSnapshot {
         rows.class.push(w.insert_row(with_col(
             class_vals(&ClassRow {
                 oid: relid,
+                filenode,
                 name: relname,
                 namespace: def.namespace,
                 reltype: 0,

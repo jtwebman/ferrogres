@@ -118,6 +118,8 @@ pub struct Xact {
     storage: Option<Storage>,
     /// The backend's heap insert target blocks, across its transactions.
     targets: std::rc::Rc<storage::TargetBlocks>,
+    /// Binary upgrade mode (`-b`): the session's "next OID" values.
+    pub binary_upgrade: Option<std::rc::Rc<storage::BinaryUpgrade>>,
     /// The open storage transaction.
     tx: Option<Transaction>,
     /// The current snapshot (`FirstSnapshotSet` if any).
@@ -255,6 +257,7 @@ impl Xact {
             notices: Vec::new(),
             storage,
             targets: std::rc::Rc::default(),
+            binary_upgrade: None,
             tx: None,
             snapshot: None,
             ddl: None,
@@ -884,6 +887,9 @@ impl Xact {
             tx.set_pid(s.pid);
             tx.set_database(s.db);
             tx.set_target_blocks(self.targets.clone());
+            if let Some(b) = &self.binary_upgrade {
+                tx.set_binary_upgrade(b.clone());
+            }
             // default_toast_compression: pglz or lz4 (the boot value)
             let lz4 = guc
                 .get("default_toast_compression")

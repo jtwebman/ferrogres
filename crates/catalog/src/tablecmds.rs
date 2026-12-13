@@ -1579,7 +1579,30 @@ impl CatalogSnapshot {
     ) -> Result<NewStorage> {
         let rel = self.rel_row(relid)?.clone();
         let old = self.locator(x.cluster(), relid)?;
-        let new_rel = self.new_relfilenode(x, old.backend)?;
+        let upgrade = x.binary_upgrade().is_some();
+        let new_rel = if upgrade {
+            // matches src/backend/utils/cache/relcache.c RelationSetNewRelfilenumber
+            let n = match rel.relkind {
+                b'i' => {
+                    let msg = "index relfilenumber value not set when in binary upgrade mode";
+                    crate::ddl::upgrade_next(x, |b| &b.index_relfilenumber, msg)?
+                }
+                b'r' => {
+                    let msg = "heap relfilenumber value not set when in binary upgrade mode";
+                    crate::ddl::upgrade_next(x, |b| &b.heap_relfilenumber, msg)?
+                }
+                _ => {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "unexpected request for new relfilenumber in binary upgrade mode"
+                    ));
+                }
+            };
+            x.drop_storage_now(old)?;
+            n.unwrap_or(0)
+        } else {
+            self.new_relfilenode(x, old.backend)?
+        };
         let new = RelFileLocator {
             rel: new_rel,
             spc: spc.map_or(old.spc, |s| if s == 0 { self.db.tablespace } else { s }),
@@ -1665,7 +1688,9 @@ impl CatalogSnapshot {
             e.set("relfrozenxid", oid(xmin));
             e.set("relminmxid", oid(mxid));
         })?;
-        x.drop_storage(old);
+        if !upgrade {
+            x.drop_storage(old);
+        }
         Ok(NewStorage { old, new })
     }
 
@@ -1824,6 +1849,7 @@ impl CatalogSnapshot {
         if let Some((t, i)) = toast {
             let nt = NewToast {
                 oid: t,
+                files: [t, i],
                 am: rel.relam,
                 index: i,
                 namespace: cur.toast_namespace_for(rel.relnamespace),
@@ -1925,16 +1951,17 @@ impl CatalogSnapshot {
         if rel.reltoastrelid != 0
             || rel.relisshared
             || relid < storage::xact::FIRST_UNPINNED_OBJECT_ID
-            || !self.needs_toast(relid)
         {
             return Ok(None);
         }
         let backend = self.locator(x.cluster(), relid)?.backend;
-        let t = self.new_relfilenode(x, backend)?;
-        let i = self.new_relfilenode(x, backend)?;
+        let Some(([t, i], files)) = self.toast_oids(x, backend, self.needs_toast(relid))? else {
+            return Ok(None);
+        };
         let mut rows = self.rows.clone();
         let nt = NewToast {
             oid: t,
+            files,
             am: rel.relam,
             index: i,
             namespace: self.toast_namespace_for(rel.relnamespace),

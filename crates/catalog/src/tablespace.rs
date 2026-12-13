@@ -126,7 +126,12 @@ impl CatalogSnapshot {
             .into_iter()
             .map(|r| r.1.oid)
             .collect();
-        let spcoid = self.new_oid(x, |o| used.contains(&o))?;
+        // matches src/backend/commands/tablespace.c CreateTableSpace
+        let msg = "pg_tablespace OID value not set when in binary upgrade mode";
+        let spcoid = match crate::ddl::upgrade_next(x, |b| &b.tablespace, msg)? {
+            Some(o) => o,
+            None => self.new_oid(x, |o| used.contains(&o))?,
+        };
         let options = options()?;
         let w = Writer { snap: self, x };
         w.insert(

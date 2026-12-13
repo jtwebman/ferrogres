@@ -78,8 +78,8 @@ impl CatalogSnapshot {
             .clone();
         let w = Writer { snap: self, x };
         let mut rows = self.rows.clone();
-        let array_oid = self.new_type_oid(x, &[])?;
-        let id = self.new_type_oid(x, &[array_oid])?;
+        let array_oid = self.array_type_oid(x, &[])?;
+        let id = self.type_oid(x, &[array_oid])?;
         let spec = TypeSpec {
             oid: id,
             name: d.name.clone(),

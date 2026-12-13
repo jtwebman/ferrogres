@@ -3958,7 +3958,16 @@ pub(crate) fn truncate(
         if perms {
             crate::aclchk::check_rel(ctx, relid, catalog::ACL_TRUNCATE)?;
         }
-        if is_system_class(cat, relid) && !ctx.guc.guc().bool("allow_system_table_mods") {
+        // pg_upgrade sets pg_largeobject's and pg_largeobject_metadata's
+        // relfilenumbers by truncating them
+        if is_system_class(cat, relid)
+            && !ctx.guc.guc().bool("allow_system_table_mods")
+            && (ctx.xact.binary_upgrade().is_none()
+                || !matches!(
+                    relid,
+                    catalog::PG_LARGEOBJECT | catalog::PG_LARGEOBJECT_METADATA
+                ))
+        {
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,
                 "permission denied: \"%s\" is a system catalog", &rel.relname

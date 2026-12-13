@@ -47,6 +47,7 @@ pub mod tsfuncs;
 mod tuplehash;
 pub(crate) mod tuplestore;
 pub mod typeio;
+pub mod upgradefuncs;
 pub mod walfuncs;
 pub mod window;
 pub mod xidfuncs;

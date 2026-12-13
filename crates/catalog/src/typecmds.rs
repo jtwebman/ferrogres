@@ -136,6 +136,33 @@ impl CatalogSnapshot {
         self.new_oid(x, |o| self.typ(o).is_some() || taken.contains(&o))
     }
 
+    /// `TypeCreate`'s / `TypeShellMake`'s OID: pg_upgrade's in binary
+    /// upgrade mode (pg_type.c), else a fresh one not in `taken`.
+    pub(crate) fn type_oid(&self, x: &Transaction, taken: &[Oid]) -> Result<Oid> {
+        let msg = "pg_type OID value not set when in binary upgrade mode";
+        self.upgrade_type_oid(x, |b| &b.pg_type, msg, taken)
+    }
+
+    /// `AssignTypeArrayOid`.
+    pub(crate) fn array_type_oid(&self, x: &Transaction, taken: &[Oid]) -> Result<Oid> {
+        let msg = "pg_type array OID value not set when in binary upgrade mode";
+        self.upgrade_type_oid(x, |b| &b.array_type, msg, taken)
+    }
+
+    // matches src/backend/commands/typecmds.c AssignTypeArrayOid etc.
+    fn upgrade_type_oid(
+        &self,
+        x: &Transaction,
+        f: fn(&storage::BinaryUpgrade) -> &std::cell::Cell<Oid>,
+        msg: &'static str,
+        taken: &[Oid],
+    ) -> Result<Oid> {
+        match crate::ddl::upgrade_next(x, f, msg)? {
+            Some(o) => Ok(o),
+            None => self.new_type_oid(x, taken),
+        }
+    }
+
     /// The full pg_type column list of `s`.
     fn type_row_vals(&self, s: &TypeSpec, oid_: Oid, defined: bool) -> Vals {
         vec![
@@ -377,7 +404,7 @@ impl CatalogSnapshot {
     ) -> Result<(Oid, CatalogSnapshot)> {
         let w = Writer { snap: self, x };
         let mut rows = self.rows.clone();
-        let id = self.new_type_oid(x, &[])?;
+        let id = self.type_oid(x, &[])?;
         let s = TypeSpec {
             oid: id,
             name: typname.into(),
@@ -411,7 +438,7 @@ impl CatalogSnapshot {
     ) -> Result<(Oid, CatalogSnapshot)> {
         let w = Writer { snap: self, x };
         let mut rows = self.rows.clone();
-        let array_oid = self.new_type_oid(x, &[])?;
+        let array_oid = self.array_type_oid(x, &[])?;
         let spec = TypeSpec {
             oid: 0,
             name: typname.into(),
@@ -433,7 +460,7 @@ impl CatalogSnapshot {
         let mut s = spec;
         s.oid = match self.typ_by_name(typname, ns).filter(|t| !t.typisdefined) {
             Some(shell) => shell.oid,
-            None => self.new_type_oid(x, &[array_oid])?,
+            None => self.type_oid(x, &[array_oid])?,
         };
         let id = self.type_create(&w, &mut rows, &s, false, false)?;
         // EnumValuesCreate: even OIDs, in increasing order
@@ -567,7 +594,29 @@ impl CatalogSnapshot {
                 }
             }
         };
-        let newoid = loop {
+        // matches src/backend/catalog/pg_enum.c AddEnumLabel (binary upgrade)
+        let msg = "pg_enum OID value not set when in binary upgrade mode";
+        let upgrade = crate::ddl::upgrade_next(x, |b| &b.pg_enum, msg)?;
+        if upgrade.is_some() && neighbor.is_some() {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "ALTER TYPE ADD BEFORE/AFTER is incompatible with binary upgrade"
+            ));
+        }
+        let newoid = upgrade.map_or_else(|| self.new_enum_oid(x, &existing, neworder), Ok)?;
+        rows.enums.push(w.insert_row::<PgEnum>(vec![
+            ("oid", oid(newoid)),
+            ("enumtypid", oid(typ)),
+            ("enumsortorder", float4(neworder)),
+            ("enumlabel", name(newval)),
+        ])?);
+        Ok(Some(CatalogSnapshot::new(self.db, rows)))
+    }
+
+    /// `AddEnumLabel`'s new OID: even if it sorts in OID order among the
+    /// even ones, else odd.
+    fn new_enum_oid(&self, x: &Transaction, existing: &[PgEnum], neworder: f32) -> Result<Oid> {
+        Ok(loop {
             let o = self.new_oid(x, |o| self.enum_by_oid(o).is_some())?;
             let sorts_ok = existing.iter().filter(|e| e.oid & 1 == 0).all(|e| {
                 if e.enumsortorder < neworder {
@@ -583,14 +632,7 @@ impl CatalogSnapshot {
             } else if o & 1 == 1 {
                 break o;
             }
-        };
-        rows.enums.push(w.insert_row::<PgEnum>(vec![
-            ("oid", oid(newoid)),
-            ("enumtypid", oid(typ)),
-            ("enumsortorder", float4(neworder)),
-            ("enumlabel", name(newval)),
-        ])?);
-        Ok(Some(CatalogSnapshot::new(self.db, rows)))
+        })
     }
 
     /// `RenameEnumLabel`.
@@ -673,15 +715,17 @@ impl CatalogSnapshot {
             .filter(|t| !t.typisdefined)
             .map(|t| t.oid);
         let mut taken = Vec::new();
-        let range_array = self.new_type_oid(x, &taken)?;
+        let range_array = self.array_type_oid(x, &taken)?;
         taken.push(range_array);
-        let multi = self.new_type_oid(x, &taken)?;
+        let msg = "pg_type multirange OID value not set when in binary upgrade mode";
+        let multi = self.upgrade_type_oid(x, |b| &b.mrng_type, msg, &taken)?;
         taken.push(multi);
-        let multi_array = self.new_type_oid(x, &taken)?;
+        let msg = "pg_type multirange array OID value not set when in binary upgrade mode";
+        let multi_array = self.upgrade_type_oid(x, |b| &b.mrng_array_type, msg, &taken)?;
         taken.push(multi_array);
         let range_oid_new = match shell {
             Some(o) => o,
-            None => self.new_type_oid(x, &taken)?,
+            None => self.type_oid(x, &taken)?,
         };
         let range_spec = TypeSpec {
             oid: range_oid_new,
