@@ -14,6 +14,19 @@ pub const PG_PARAMETER_ACL: Oid = 6243;
 const BOOTSTRAP_SUPERUSERID: Oid = 10;
 
 impl CatalogSnapshot {
+    /// `pg_parameter_aclcheck` (not the superuser shortcut: the caller
+    /// tests `is_superuser`): does `role` hold any of `mode` on the
+    /// parameter `parname` (canonical spelling)? No row or a NULL ACL
+    /// grants nothing.
+    pub fn parameter_aclcheck(&self, role: Oid, parname: &str, mode: crate::AclMode) -> bool {
+        (self.rows.parameter_acl.iter())
+            .find(|r| r.parname == parname)
+            .and_then(|r| self.acl(PG_PARAMETER_ACL, r.oid, 0))
+            .is_some_and(|a| {
+                self.aclmask(a, role, BOOTSTRAP_SUPERUSERID, mode, crate::MaskHow::Any) != 0
+            })
+    }
+
     /// Every `pg_parameter_acl` row: `(oid, parname, paracl)`.
     pub fn parameter_acls(&self, x: &Transaction) -> Result<Vec<(Oid, String, Option<Acl>)>> {
         Ok((self.scan_raw(x, PG_PARAMETER_ACL, 3)?.into_iter())

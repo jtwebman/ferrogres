@@ -23,6 +23,23 @@ pub(crate) fn canonical(name: &str) -> &str {
     Guc::definition(name).map_or(name, |d| d.name)
 }
 
+/// Who edits a settings array: a superuser, or a role that may hold
+/// `GRANT SET ON PARAMETER` (`grants`: the catalog and the current user).
+#[derive(Clone, Copy)]
+pub struct Setter<'a> {
+    pub superuser: bool,
+    pub grants: Option<(&'a CatalogSnapshot, Oid)>,
+}
+
+impl Setter<'_> {
+    /// `pg_parameter_aclcheck(name, GetUserId(), ACL_SET)`.
+    fn granted(&self, name: &str) -> bool {
+        self.grants.is_some_and(|(c, r)| {
+            c.parameter_aclcheck(r, &guc::name_for_parameter_acl(name), catalog::ACL_SET)
+        })
+    }
+}
+
 /// guc.c `validate_option_array_item`: may this user put `name=value`
 /// (`value: None` = remove it) into a settings array? `Ok(false)` only
 /// with `skip_no_perm`.
@@ -30,10 +47,17 @@ fn validate_item(
     guc: &mut Guc,
     name: &str,
     value: Option<&str>,
-    superuser: bool,
+    who: Setter,
     skip_no_perm: bool,
 ) -> Result<bool> {
-    let ctx = if superuser {
+    let superuser = who.superuser;
+    // a known SUSET parameter may also be set by an explicit grant
+    let granted = !superuser
+        && guc
+            .def_of(name)
+            .is_some_and(|d| d.context == Context::Suset)
+        && who.granted(name);
+    let ctx = if superuser || granted {
         Context::Suset
     } else {
         Context::Userset
@@ -60,7 +84,7 @@ fn validate_item(
             if !skip_no_perm && !reset_custom {
                 test(guc)?;
             }
-            if superuser {
+            if superuser || who.granted(name) {
                 Ok(true)
             } else if skip_no_perm {
                 Ok(false)
@@ -72,8 +96,8 @@ fn validate_item(
             }
         }
         Some(d) => {
-            let allowed =
-                d.context == Context::Userset || (d.context == Context::Suset && superuser);
+            let allowed = d.context == Context::Userset
+                || (d.context == Context::Suset && (superuser || granted));
             if !allowed && skip_no_perm {
                 return Ok(false);
             }
@@ -89,9 +113,9 @@ pub fn array_add(
     a: Option<Vec<String>>,
     name: &str,
     value: &str,
-    superuser: bool,
+    who: Setter,
 ) -> Result<Option<Vec<String>>> {
-    validate_item(guc, name, Some(value), superuser, false)?;
+    validate_item(guc, name, Some(value), who, false)?;
     let name = canonical(name);
     let item = format!("{name}={value}");
     let prefix = format!("{name}=");
@@ -108,9 +132,9 @@ pub fn array_delete(
     guc: &mut Guc,
     a: Option<Vec<String>>,
     name: &str,
-    superuser: bool,
+    who: Setter,
 ) -> Result<Option<Vec<String>>> {
-    validate_item(guc, name, None, superuser, false)?;
+    validate_item(guc, name, None, who, false)?;
     let prefix = format!("{}=", canonical(name));
     let rest: Vec<String> = a
         .into_iter()
@@ -124,16 +148,16 @@ pub fn array_delete(
 pub fn array_reset(
     guc: &mut Guc,
     a: Option<Vec<String>>,
-    superuser: bool,
+    who: Setter,
 ) -> Result<Option<Vec<String>>> {
     let Some(a) = a else { return Ok(None) };
-    if superuser {
+    if who.superuser {
         return Ok(None);
     }
     let mut keep = Vec::new();
     for c in a {
         let name = c.split('=').next().unwrap_or("");
-        if !validate_item(guc, name, None, superuser, true)? {
+        if !validate_item(guc, name, None, who, true)? {
             keep.push(c);
         }
     }
@@ -165,12 +189,21 @@ pub struct Who {
     pub superuser: bool,
 }
 
+impl Who {
+    fn setter<'a>(&self, cat: &'a CatalogSnapshot) -> Setter<'a> {
+        Setter {
+            superuser: self.superuser,
+            grants: Some((cat, self.user)),
+        }
+    }
+}
+
 /// `AlterSetting(db, role, setstmt)`.
 fn alter_setting(
     guc: &mut Guc,
     cat: &CatalogSnapshot,
     x: &Transaction,
-    superuser: bool,
+    who: Setter,
     db: Oid,
     role: Oid,
     s: &VariableSetStmt,
@@ -178,9 +211,9 @@ fn alter_setting(
     let value = setting_value(guc, s)?;
     let name = s.name.as_deref().unwrap_or("");
     let edit = |old: Option<Vec<String>>| match (s.kind, &value) {
-        (V::ResetAll, _) => array_reset(guc, old, superuser),
-        (_, Some(v)) => array_add(guc, old, name, v, superuser),
-        (_, None) => array_delete(guc, old, name, superuser),
+        (V::ResetAll, _) => array_reset(guc, old, who),
+        (_, Some(v)) => array_add(guc, old, name, v, who),
+        (_, None) => array_delete(guc, old, name, who),
     };
     cat.alter_setting(x, db, role, edit)
 }
@@ -194,7 +227,7 @@ pub fn alter_database_set(
     s: &AlterDatabaseSetStmt,
 ) -> Result<()> {
     let db = cat.alter_database_target(x, &s.dbname, w.user, w.superuser)?;
-    alter_setting(guc, cat, x, w.superuser, db, 0, &s.setstmt)
+    alter_setting(guc, cat, x, w.setter(cat), db, 0, &s.setstmt)
 }
 
 /// user.c `AlterRoleSet`.
@@ -275,7 +308,7 @@ pub fn alter_role_set(
             args!["SUPERUSER"],
         ));
     }
-    alter_setting(guc, cat, x, superuser, db, role, &s.setstmt)
+    alter_setting(guc, cat, x, w.setter(cat), db, role, &s.setstmt)
 }
 
 /// Runs the statement from procedural code (the server runs a top-level one).

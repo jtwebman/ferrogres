@@ -4870,6 +4870,75 @@ fn pg_dump_privs_ext() {
     assert!(a == b, "{}", first_diff(&a, &b));
 }
 
+/// P0-13e: GRANT SET / ALTER SYSTEM ON PARAMETER take effect: a role granted
+/// a SUSET parameter can SET it (SET, set_config, a function's SET clause,
+/// ALTER ROLE SET) and ALTER SYSTEM it, only that exact parameter, and
+/// REVOKE / DROP OWNED take it away again; the parameter ACL's object
+/// address, DROP ROLE's detail and synchronized_standby_slots' check.
+#[test]
+fn guc_parameter_acl_grants() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let sql = "create role regress_pa nosuperuser;\n\
+        create role regress_pb nosuperuser;\n\
+        grant set on parameter deadlock_timeout to regress_pa;\n\
+        grant alter system on parameter log_min_duration_statement to regress_pa;\n\
+        grant set on parameter lc_messages to public;\n\
+        set session authorization regress_pa;\n\
+        set deadlock_timeout = '2s';\n\
+        show deadlock_timeout;\n\
+        set log_min_duration_statement = 5;\n\
+        select set_config('deadlock_timeout', '3s', false);\n\
+        create function regress_pa_f() returns int language sql set deadlock_timeout = '4s' as 'select 1';\n\
+        select regress_pa_f();\n\
+        set lc_messages = 'C';\n\
+        set log_statement = 'all';\n\
+        set DeadLock_Timeout to default;\n\
+        alter system set log_min_duration_statement = 7;\n\
+        alter system set deadlock_timeout = '9s';\n\
+        alter system reset log_min_duration_statement;\n\
+        alter system reset all;\n\
+        alter role regress_pa set deadlock_timeout = '5s';\n\
+        alter role regress_pa set log_statement = 'all';\n\
+        alter role regress_pb set deadlock_timeout = '5s';\n\
+        select unnest(rolconfig) from pg_roles where rolname in ('regress_pa', 'regress_pb') order by 1;\n\
+        reset session authorization;\n\
+        set session authorization regress_pb;\n\
+        set deadlock_timeout = '2s';\n\
+        set lc_messages = 'C';\n\
+        alter system set log_min_duration_statement = 7;\n\
+        reset session authorization;\n\
+        select pg_describe_object(tableoid, oid, 0), pg_identify_object(tableoid, oid, 0)\n\
+          from pg_parameter_acl where parname = 'deadlock_timeout';\n\
+        select classid::regclass, (select parname from pg_parameter_acl where oid = goa.objid), objsubid\n\
+          from pg_get_object_address('parameter ACL', '{DeadLock_Timeout}', '{}') goa;\n\
+        drop role regress_pa;\n\
+        revoke set on parameter deadlock_timeout from regress_pa;\n\
+        set session authorization regress_pa;\n\
+        set deadlock_timeout = '2s';\n\
+        reset session authorization;\n\
+        drop owned by regress_pa;\n\
+        drop role regress_pa;\n\
+        alter system set synchronized_standby_slots = 'pg_conflict_detection';\n\
+        alter system set synchronized_standby_slots = 'invalid*';\n\
+        alter system set synchronized_standby_slots = 'a,,b';\n\
+        alter system set synchronized_standby_slots = 'ok_slot';\n\
+        alter system reset synchronized_standby_slots;\n";
+    let (a, b) = (
+        psql_sql(&stock, "pa.sql", sql),
+        psql_sql(&ours, "pa.sql", sql),
+    );
+    assert!(a.contains("permission denied to set parameter"), "{a}");
+    assert!(
+        a.contains("privileges for parameter deadlock_timeout"),
+        "{a}"
+    );
+    assert!(a == b, "{}", first_diff(&a, &b));
+}
+
 /// CREATE/DROP/ALTER DATABASE and ALTER ROLE SET: `sql/databases.sql`
 /// (rows, settings applied at connection start, errors) gives the same
 /// psql output.

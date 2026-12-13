@@ -222,6 +222,9 @@ PgTablespace = 1213; { oid: Oid, spcname: String, spcowner: Oid });
 catalog_row!(/// `pg_db_role_setting` (shared): `ALTER DATABASE/ROLE ... SET`.
 PgDbRoleSetting = 2964; { setdatabase: Oid, setrole: Oid, setconfig: Option<Vec<String>> });
 
+catalog_row!(/// `pg_parameter_acl` (shared); the ACL is in `Rows::acls`.
+PgParameterAcl = 6243; { oid: Oid, parname: String });
+
 catalog_row!(/// `pg_authid` (shared). `rolvaliduntil` is microseconds since 2000-01-01.
 PgAuthid = 1260; {
     oid: Oid, rolname: String, rolsuper: bool, rolinherit: bool, rolcreaterole: bool,

@@ -717,19 +717,21 @@ mod tests {
 
     #[test]
     fn setting_arrays() {
+        const SU: query::settingcmds::Setter = query::settingcmds::Setter {
+            superuser: true,
+            grants: None,
+        };
         let mut g = Guc::new();
-        let a = query::settingcmds::array_add(&mut g, None, "lc_messages", "C", true).unwrap();
-        let a = query::settingcmds::array_add(&mut g, a, "TIMEZONE", "UTC", true).unwrap();
-        let a = query::settingcmds::array_add(&mut g, a, "lc_messages", "POSIX", true).unwrap();
+        let a = query::settingcmds::array_add(&mut g, None, "lc_messages", "C", SU).unwrap();
+        let a = query::settingcmds::array_add(&mut g, a, "TIMEZONE", "UTC", SU).unwrap();
+        let a = query::settingcmds::array_add(&mut g, a, "lc_messages", "POSIX", SU).unwrap();
         assert_eq!(a.as_deref().unwrap(), ["lc_messages=POSIX", "TimeZone=UTC"]);
-        assert!(
-            query::settingcmds::array_add(&mut g, a.clone(), "work_mem", "nope", true).is_err()
-        );
-        assert!(query::settingcmds::array_add(&mut g, a.clone(), "nosuch", "1", true).is_err());
-        let a = query::settingcmds::array_delete(&mut g, a, "lc_messages", true).unwrap();
+        assert!(query::settingcmds::array_add(&mut g, a.clone(), "work_mem", "nope", SU).is_err());
+        assert!(query::settingcmds::array_add(&mut g, a.clone(), "nosuch", "1", SU).is_err());
+        let a = query::settingcmds::array_delete(&mut g, a, "lc_messages", SU).unwrap();
         assert_eq!(a.as_deref().unwrap(), ["TimeZone=UTC"]);
         assert_eq!(
-            query::settingcmds::array_delete(&mut g, a, "timezone", true).unwrap(),
+            query::settingcmds::array_delete(&mut g, a, "timezone", SU).unwrap(),
             None
         );
         assert_eq!(parse_long_option("a-b=c=d"), ("a_b".into(), Some("c=d")));

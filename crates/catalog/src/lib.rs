@@ -159,6 +159,7 @@ pub struct Rows {
     pub amop: Vec<PgAmop>,
     pub amproc: Vec<PgAmproc>,
     pub db_role_setting: Vec<PgDbRoleSetting>,
+    pub parameter_acl: Vec<PgParameterAcl>,
     pub language: Vec<PgLanguage>,
     pub inherits: Vec<PgInherits>,
     pub partitioned_table: Vec<PgPartitionedTable>,
@@ -407,7 +408,7 @@ impl Source<'_> {
 /// rereads: pg_authid, pg_auth_members, pg_database, pg_tablespace,
 /// pg_db_role_setting, pg_subscription.
 pub fn is_reread_shared(relid: Oid) -> bool {
-    matches!(relid, 1260 | 1261 | 1262 | 1213 | 2964 | 6100)
+    matches!(relid, 1260 | 1261 | 1262 | 1213 | 2964 | 6100 | 6243)
 }
 
 /// Every visible row of catalog `R` in `src`, found and described by `s`.
@@ -466,6 +467,7 @@ fn fill_from(
         amop: _,
         amproc: _,
         db_role_setting: _,
+        parameter_acl: _,
         language: _,
         inherits: _,
         partitioned_table: _,
@@ -565,6 +567,7 @@ fn fill_from(
         amop,
         amproc,
         db_role_setting,
+        parameter_acl,
         language,
         inherits,
         partitioned_table,
@@ -844,6 +847,7 @@ impl CatalogSnapshot {
             amop,
             amproc,
             db_role_setting,
+            parameter_acl,
             language,
             inherits,
             partitioned_table,
@@ -988,7 +992,7 @@ impl CatalogSnapshot {
         x: Option<&storage::Transaction>,
         changed: Option<(&CatalogSnapshot, &CatalogSnapshot)>,
     ) -> Result<Option<CatalogSnapshot>> {
-        const SHARED_ACLS: &[Oid] = &[PgDatabase::RELID, PG_TABLESPACE_RELID];
+        const SHARED_ACLS: &[Oid] = &[PgDatabase::RELID, PG_TABLESPACE_RELID, PG_PARAMETER_ACL];
         debug_assert!(x.is_none() || changed.is_none());
         let src = match x {
             // its own writes so far too (curcid as in `reread_where`)
@@ -1017,6 +1021,7 @@ impl CatalogSnapshot {
         rows.authid = read_all(c, &src, self)?;
         rows.auth_members = read_all(c, &src, self)?;
         rows.db_role_setting = read_all(c, &src, self)?;
+        rows.parameter_acl = read_all(c, &src, self)?;
         rows.subscription = read_all(c, &src, self)?;
         rows.subscription.retain(|s| s.subdbid == db.oid);
         rows.acls.retain(|k, _| !SHARED_ACLS.contains(&k.0));
@@ -1664,6 +1669,7 @@ impl CatalogSnapshot {
             amop,
             amproc,
             db_role_setting,
+            parameter_acl,
             language,
             inherits,
             partitioned_table,

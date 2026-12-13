@@ -182,6 +182,7 @@ pub(crate) fn pg_get_acl(
         | PG_FDW_RELID
         | PG_FOREIGN_SERVER_RELID
         | PG_DATABASE_RELID
+        | PG_PARAMETER_ACL
         | PG_TABLESPACE_RELID => cat.acl(class, obj, 0).cloned(),
         // no ACL column in this catalog
         _ => None,
@@ -831,8 +832,13 @@ pub(crate) fn pg_get_object_address(
             one("subscription", cat.subscription_by_name(n0).map(|e| e.oid))?,
             0,
         ),
-        // ponytail: no pg_parameter_acl catalog, so no parameter ACL exists
-        "parameter ACL" => Err(missing("parameter ACL", n0)),
+        "parameter ACL" => {
+            let canon = guc::name_for_parameter_acl(n0);
+            let id = (cat.rows.parameter_acl.iter())
+                .find(|p| p.parname == canon)
+                .map(|p| p.oid);
+            addr(catalog::PG_PARAMETER_ACL, one("parameter ACL", id)?, 0)
+        }
         // get_object_address_usermapping
         "user mapping" => {
             let (user, srv) = (n0, args[0].as_str());

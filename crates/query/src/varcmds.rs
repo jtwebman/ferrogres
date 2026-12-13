@@ -167,6 +167,27 @@ pub fn check_ts_config_setting(
     )))
 }
 
+/// The context `set_config_option` runs `name` in for `role`: a SUSET
+/// parameter is open to a non-superuser (`context` = `Userset`) holding
+/// `GRANT SET ON PARAMETER` on exactly that parameter (`pg_parameter_aclcheck`
+/// in guc.c `set_config_with_handle`).
+pub fn grant_context(
+    g: &Guc,
+    cat: &CatalogSnapshot,
+    role: storage::Oid,
+    name: &str,
+    context: Context,
+) -> Context {
+    if context == Context::Userset
+        && g.def_of(name).is_some_and(|d| d.context == Context::Suset)
+        && cat.parameter_aclcheck(role, &guc::name_for_parameter_acl(name), catalog::ACL_SET)
+    {
+        Context::Suset
+    } else {
+        context
+    }
+}
+
 /// `ProcessGUCArray` with `GUC_ACTION_SAVE` for a function's `SET` items
 /// (`name=value`), at the caller's new nest level.
 pub fn set_function_items(
@@ -175,6 +196,7 @@ pub fn set_function_items(
     sp: &SearchPath,
     items: &[String],
     context: Context,
+    role: storage::Oid,
 ) -> Result<()> {
     for it in items {
         let (n, v) = it.split_once('=').unwrap_or((it, ""));
@@ -182,7 +204,7 @@ pub fn set_function_items(
         g.set(
             n,
             canon.as_deref().or(Some(v)),
-            context,
+            grant_context(g, cat, role, n, context),
             Source::Session,
             Action::Save,
         )?;
@@ -321,7 +343,7 @@ pub fn set(ctx: &QueryCtx, s: &VariableSetStmt, snap: bool) -> Result<()> {
         let c = if ctx.superuser {
             Context::Suset
         } else {
-            Context::Userset
+            grant_context(&g, ctx.catalog, ctx.role, name, Context::Userset)
         };
         g.set(name, canon.as_deref().or(v), c, Source::Session, action)
             .map(|_| ())

@@ -1833,8 +1833,11 @@ impl Session {
                 let value = self.setting_value(&a.setstmt)?;
                 let name = (a.setstmt.kind != parser::ast::VariableSetKind::ResetAll)
                     .then(|| a.setstmt.name.as_deref().unwrap_or(""));
+                let role = (self.catalog.authid_by_name(self.current_user())).map_or(0, |a| a.oid);
+                let cat = &self.catalog;
+                let granted = |n: &str| cat.parameter_aclcheck(role, n, catalog::ACL_ALTER_SYSTEM);
                 self.guc
-                    .alter_system(name, value.as_deref(), self.superuser)?;
+                    .alter_system(name, value.as_deref(), self.superuser, &granted)?;
                 Ok(Done::tag("ALTER SYSTEM"))
             }
             s if crate::dbcommands::handles(s) => Ok(Done::tag(self.database_stmt(sql, s)?)),
@@ -2200,7 +2203,8 @@ impl Session {
         let ctx = if self.superuser {
             Context::Suset
         } else {
-            Context::Userset
+            let role = (self.catalog.authid_by_name(self.current_user())).map_or(0, |a| a.oid);
+            query::varcmds::grant_context(&self.guc, &self.catalog, role, name, Context::Userset)
         };
         self.guc
             .set(name, v, ctx, Source::Session, action)
