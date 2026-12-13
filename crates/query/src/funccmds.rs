@@ -2497,6 +2497,13 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
                     lo(start)
                 ));
             }
+            // timestamptz_to_str: ISO, the session's time zone
+            let mut dt = self.io.map(|io| io.dt.clone()).unwrap_or_default();
+            dt.date_style = types::datetime::DateStyle::Iso;
+            let ts = |t: i64| {
+                types::datetime::timestamp::timestamptz_out(t, &dt)
+                    .unwrap_or_else(|_| "(timestamp out of range)".into())
+            };
             let mut r = crate::exec::logicalfuncs::reader(c)?;
             let mut pos = r.find_next(start)?.map_err(|e| {
                 error!(
@@ -2554,7 +2561,7 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
                     info: rec.info,
                     total_len: rec.total_len,
                     main_len: rec.main.len() as u32,
-                    desc: storage::rmgrdesc::desc(&rec),
+                    desc: storage::rmgrdesc::desc(&rec, &ts),
                     blocks,
                 });
             }

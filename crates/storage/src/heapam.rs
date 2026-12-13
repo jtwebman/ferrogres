@@ -1986,9 +1986,10 @@ pub fn update(
     update_wait(x, None, rel, tid, desc, values, false, false)
 }
 
-/// [`update`] as `simple_heap_update` does it (catalog rows): waiting
-/// for a transaction changing or locking the row, under the session's
-/// `lock_timeout`; `relname` names the relation in errors.
+/// [`update_wait`] as `simple_heap_update` does it (catalog rows):
+/// waiting for a transaction changing or locking the row, under the
+/// session's `lock_timeout`; `relname` names the relation in errors.
+#[allow(clippy::too_many_arguments)]
 pub fn update_waiting(
     x: &Transaction,
     rel: RelFileLocator,
@@ -1996,6 +1997,8 @@ pub fn update_waiting(
     tid: Tid,
     desc: &[Attr],
     values: &[Option<Datum>],
+    keys_updated: bool,
+    hot_ok: bool,
 ) -> Result<Result<Tid, TmFailure>> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let w = Wait {
@@ -2003,7 +2006,7 @@ pub fn update_waiting(
         lock_timeout: x.lock_wait.borrow().lock_timeout,
         rel: relname,
     };
-    update_wait(x, Some(&w), rel, tid, desc, values, false, false)
+    update_wait(x, Some(&w), rel, tid, desc, values, keys_updated, hot_ok)
 }
 
 /// [`update`], waiting with `w` for a transaction changing or locking the
