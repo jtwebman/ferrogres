@@ -1140,6 +1140,9 @@ fn create_subscription(
     }
     // ReplicationOriginNameForLogicalRep
     crate::exec::originfuncs::create(&snap, ctx.xact, &format!("pg_{subid}"))?;
+    if let Some(h) = &ctx.session.stats_hub {
+        h.create_sub(subid, true);
+    }
     if o.connect {
         let c = conninfo.unwrap();
         let mut conn = publisher(
@@ -1716,6 +1719,10 @@ fn drop_subscription(
     )?;
     (x.cluster().repworkers).stop(sub.oid, std::time::Duration::from_secs(60));
     crate::exec::originfuncs::drop_by_name(cat, x, &format!("pg_{}", sub.oid), true)?;
+    // ponytail: dropped at once, not at commit (a rolled-back DROP loses them)
+    if let Some(h) = &ctx.session.stats_hub {
+        h.create_sub(sub.oid, false);
+    }
     // with a slot (or tablesync slots) the publisher must be reached
     if let Some(slot) = &sub.subslotname {
         // construct_subserver_conninfo: a lost USAGE is reported as the error

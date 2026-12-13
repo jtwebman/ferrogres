@@ -318,6 +318,8 @@ struct Apply<'a> {
     skip: u64,
     /// A parallel apply worker.
     parallel: bool,
+    /// The error being reported came from a table's synchronization.
+    sync_failed: bool,
 }
 
 /// `ApplyErrorCallbackArg`: the message being applied, its relation, and
@@ -630,6 +632,7 @@ fn apply_worker(
         ectx: ErrCtx::default(),
         skip: 0,
         parallel: feed.is_some(),
+        sync_failed: false,
     };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &feed {
         Some(f) => a.run_parallel(f),
@@ -638,6 +641,12 @@ fn apply_worker(
     .unwrap_or_else(|p| Err(panic_error(&*p)));
     if let Err(e) = &r {
         a.sess.error(&mut a.out, e.clone());
+        // pgstat_report_subscription_error (a parallel worker's error is
+        // its leader's)
+        if !a.parallel && e.severity < errors::Severity::Fatal {
+            let i = if a.sync_failed { 2 } else { 0 };
+            shared.stats.count_sub(subid, i);
+        }
         // DisableSubscriptionAndExit
         if !a.parallel
             && a.sub.subdisableonerr
@@ -1329,7 +1338,8 @@ impl Apply<'_> {
             .map(|(r, _)| *r)
             .collect();
         for relid in todo {
-            self.sync_table(relid)?;
+            self.sync_table(relid)
+                .inspect_err(|_| self.sync_failed = true)?;
         }
         Ok(())
     }
@@ -2464,6 +2474,7 @@ impl Apply<'_> {
             (_, None) => "insert_exists",
             (_, Some(_)) => "update_exists",
         };
+        self.count_conflict(kind);
         Ok(Some(
             PgError::new(
                 errors::Severity::Error,
@@ -2701,6 +2712,7 @@ impl Apply<'_> {
 
     /// `ReportApplyConflict` at LOG.
     fn conflict(&self, r: &RemoteRel, kind: &str, detail: String) {
+        self.count_conflict(kind);
         let (nsp, name) = (r.nsp.as_str(), r.name.as_str());
         let e = PgError::new(
             errors::Severity::Log,
@@ -2710,6 +2722,16 @@ impl Apply<'_> {
         )
         .detail("%s", args![detail]);
         self.sess.log.log(&e);
+    }
+
+    /// `pgstat_report_subscription_conflict`.
+    fn count_conflict(&self, kind: &str) {
+        if let Some(i) = query::pgstat::CONFLICT_TYPES
+            .iter()
+            .position(|k| *k == kind)
+        {
+            self.shared.stats.count_sub(self.sub.oid, 3 + i);
+        }
     }
 
     fn truncate(&mut self, ids: &[u32], restart: bool) -> R<()> {
