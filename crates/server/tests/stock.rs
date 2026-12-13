@@ -12850,11 +12850,15 @@ fn create_in_pg_temp_fresh_session() {
             "create function pg_temp.f() returns int language sql as 'select 1'; create function pg_temp.f() returns int language sql as 'select 2'",
             "drop function pg_temp.f()",
             "select count(*) from pg_namespace where nspname like 'pg_temp%'",
+            // (" @@ " separates statements of one session)
+            "create function pg_temp_mv() returns int language sql as 'select 1' @@ alter function pg_temp_mv() set schema pg_temp @@ select count(*) from pg_namespace where nspname like 'pg_temp%'",
         ] {
             let (mut s, mut r) = srv.connect();
             until_ready(&mut r);
-            F::Query(q.into()).write(&mut s).unwrap();
-            out.extend(until_ready(&mut r).into_iter().map(comparable));
+            for q in q.split(" @@ ") {
+                F::Query(q.into()).write(&mut s).unwrap();
+                out.extend(until_ready(&mut r).into_iter().map(comparable));
+            }
         }
         out
     };
@@ -12863,7 +12867,7 @@ fn create_in_pg_temp_fresh_session() {
         a.iter()
             .filter(|m| matches!(m, B::ErrorResponse(_)))
             .count()
-            <= 4,
+            <= 5,
         "{a:?}"
     );
     assert_eq!(a, run(&ours));

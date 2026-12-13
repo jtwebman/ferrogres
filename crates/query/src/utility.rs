@@ -132,6 +132,35 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
     }
 }
 
+/// Whether `stmt` creates an object in (or moves one to) a schema named
+/// `pg_temp`: the statements whose stock code calls
+/// QualifiedNameGetCreationNamespace / LookupCreationNamespace /
+/// RangeVarGetCreationNamespace with it.
+pub(crate) fn creates_in_pg_temp(stmt: &Stmt) -> bool {
+    // a qualified name's schema: `schema.name` or `db.schema.name`
+    let named = |n: &[String]| n.len() >= 2 && n[n.len() - 2] == "pg_temp";
+    let rv = |r: &ast::RangeVar| r.schemaname.as_deref() == Some("pg_temp");
+    match stmt {
+        Stmt::CreateFunction(c) => named(&c.funcname),
+        Stmt::Define(d) => named(&d.defnames),
+        Stmt::CreateEnum(c) => named(&c.type_name),
+        Stmt::CreateRange(c) => named(&c.type_name),
+        Stmt::CreateDomain(c) => named(&c.domainname),
+        Stmt::CreateOpClass(c) => named(&c.opclassname),
+        Stmt::CreateOpFamily(c) => named(&c.opfamilyname),
+        Stmt::CreateStats(c) => named(&c.defnames),
+        Stmt::CreateConversion(c) => named(&c.conversion_name),
+        Stmt::AlterObjectSchema(a) => a.newschema == "pg_temp",
+        Stmt::CompositeType(c) => rv(&c.typevar),
+        Stmt::Create(c) => rv(&c.relation),
+        Stmt::View(v) => rv(&v.view),
+        Stmt::CreateSeq(c) => rv(&c.sequence),
+        Stmt::CreateTableAs(c) => rv(&c.into.rel),
+        Stmt::CreateForeignTable(c) => rv(&c.base.relation),
+        _ => false,
+    }
+}
+
 /// The query a utility statement analyzes with its portal's `$n` (stock
 /// hands the Parse's parameter hooks to the query of DECLARE, EXPLAIN and
 /// CREATE TABLE AS; CALL resolves its own).
@@ -352,34 +381,27 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
             utility_inner(sql, stmt, ctx)
         }
     };
-    let mut r = run(ctx);
-    // QualifiedNameGetCreationNamespace / LookupCreationNamespace: a CREATE
-    // naming `pg_temp.x` in a session with no temp namespace makes it
-    // (AccessTempTableNamespace). The creation lookups (functions, types,
-    // operators, ...) only see `ctx.search_path`, so make it here and rerun
-    // the statement, whose lookup is its first step.
-    if let Err(e) = &r
-        && e.code == sqlstate::UNDEFINED_SCHEMA
-        && e.message.id == "schema \"%s\" does not exist"
-        && matches!(e.message.args.first(), Some(errors::Arg::Str(s)) if s == "pg_temp")
-        && ctx.search_path.temp.is_none()
-        // (the variant's name, on this error path only)
-        && ["Create", "Define", "Composite"]
-            .iter()
-            .any(|p| format!("{stmt:?}").starts_with(p))
-    {
-        let (nsp, snap) = access_temp_in(ctx.session, ctx.xact, ctx.catalog)?;
-        let mut sp = ctx.search_path.clone();
-        sp.temp = Some(nsp);
-        sp.temp_creation_pending = false;
-        let sp = ctx.session.intern_search_path(sp);
-        let cat = snap.as_ref().unwrap_or(ctx.catalog);
-        r = run(&QueryCtx {
-            catalog: cat,
+    // LookupCreationNamespace / QualifiedNameGetCreationNamespace call
+    // AccessTempTableNamespace for `pg_temp`; our lookups only see
+    // `ctx.search_path`, so a statement creating into pg_temp makes the
+    // session's temp namespace first and runs with it in the path.
+    let made_temp = if ctx.search_path.temp.is_none() && creates_in_pg_temp(stmt) {
+        access_temp_in(ctx.session, ctx.xact, ctx.catalog).map(|(nsp, snap)| {
+            let mut p = ctx.search_path.clone();
+            p.temp = Some(nsp);
+            p.temp_creation_pending = false;
+            (snap, ctx.session.intern_search_path(p))
+        })
+    } else {
+        Ok((None, ctx.search_path))
+    };
+    let r = made_temp.and_then(|(snap, sp)| {
+        run(&QueryCtx {
+            catalog: snap.as_ref().unwrap_or(ctx.catalog),
             search_path: sp,
             ..*ctx
-        });
-    }
+        })
+    });
     if let Some(level) = level {
         ctx.guc.guc().end_nest_level(false, level);
     }
