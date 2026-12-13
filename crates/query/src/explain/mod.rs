@@ -1608,6 +1608,10 @@ pub(crate) fn is_inner(jt: JoinType) -> bool {
     )
 }
 
+/// A foreign join's scan columns and whether its local join plan
+/// returns exactly them ([`Ex::epq_tlists`]).
+type EpqTlist<'a> = (&'a [(usize, i16)], bool);
+
 /// `ExplainState` plus the deparse context.
 pub(crate) struct Ex<'a> {
     e: Estimator<'a>,
@@ -1661,7 +1665,7 @@ pub(crate) struct Ex<'a> {
     /// exactly them (postgres_fdw's change_plan_targetlist); `false`, it
     /// and the Sort over it return their own target and the scan columns
     /// missing from it (add_paths_with_pathkeys_for_rel).
-    epq_tlists: HashMap<*const Plan, (&'a [(usize, i16)], bool)>,
+    epq_tlists: HashMap<*const Plan, EpqTlist<'a>>,
     /// The nodes the planner hooks disabled
     /// ([`ext::hooks::Planning::disabled_nodes`]).
     hooks_disabled: HashSet<*const Plan>,
