@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-44 (pg_dump TAP), P9-43 (pg_upgrade binary upgrade functions).
+- In flight: P9-43 (pg_upgrade binary upgrade functions), P9-45 (non-UTF8 names in shared catalogs; panic).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4331,14 +4331,14 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: synchronous_commit=off shows stock's durability window in a crash test (only the last wal_writer_delay of commits may be lost, never corruption); wal_compression=lz4/zstd/pglz produce FPIs stock can read.
 
 ### P9-44 pg_dump TAP: 002_pg_dump, test_pg_dump, 001_basic
-- status: doing (p9-44; branch done, for the lead to merge: COMMENT ON POLICY; FATAL "cannot connect to invalid database"; GRANT/REVOKE ON PARAMETER (pg_parameter_acl rows via catalog/parameter_acl.rs, has_parameter_privilege reads them; SET/ALTER SYSTEM still superuser-only, guc/lib.rs ponytail); ALTER ... [NO] DEPENDS ON EXTENSION; extension initial privileges in pg_init_privs (catalog/init_privs.rs: GRANTs in scripts, ALTER EXTENSION ADD/DROP, DeleteInitPrivs on drop, shdepend 'i'); access methods made by a script are members; tap.sh copies the server next to the `postgres` wrapper so it finds the install's share dir (test modules' extensions). TAP: 002_pg_dump 0/1 -> 13169/13169, test_pg_dump 0/1 -> 1044/1044, 001_basic 101/101 (was already), other pg_dump files all pass but 010_dump_connstr 10/13 (-> P9-45). Stock test pg_dump_privs_ext.)
+- status: done (p9-44; branch done, for the lead to merge: COMMENT ON POLICY; FATAL "cannot connect to invalid database"; GRANT/REVOKE ON PARAMETER (pg_parameter_acl rows via catalog/parameter_acl.rs, has_parameter_privilege reads them; SET/ALTER SYSTEM still superuser-only, guc/lib.rs ponytail); ALTER ... [NO] DEPENDS ON EXTENSION; extension initial privileges in pg_init_privs (catalog/init_privs.rs: GRANTs in scripts, ALTER EXTENSION ADD/DROP, DeleteInitPrivs on drop, shdepend 'i'); access methods made by a script are members; tap.sh copies the server next to the `postgres` wrapper so it finds the install's share dir (test modules' extensions). TAP: 002_pg_dump 0/1 -> 13169/13169, test_pg_dump 0/1 -> 1044/1044, 001_basic 101/101 (was already), other pg_dump files all pass but 010_dump_connstr 10/13 (-> P9-45). Stock test pg_dump_privs_ext.)
 - deps: none
 - owns: whatever the failures point at (catalog functions pg_get_*def, query); scripts untouched
 - do: stock passes 26507/26511 TAP tests; our tests/tap-passlist.txt (stale, 7907) has 117 pg_dump and 0 test_pg_dump entries vs ~13.5k + ~1k in stock. Stock's pg_dump binary runs against our server, so failures are catalog queries / ruleutils output / COPY / dump-restore round trips. Group failures by first error, fix the biggest groups.
 - done when: pg_dump/002_pg_dump and modules test_pg_dump pass counts rise substantially; tap.sh numbers recorded here.
 
 ### P9-45 non-UTF8 role/database names in shared catalogs (TAP pg_dump/010 3 left)
-- status: todo
+- status: doing (p9-45)
 - deps: none
 - owns: crates/storage/src/dbenc.rs, crates/server/src/session.rs (startup), crates/catalog
 - do: from P9-44: in a LATIN1 database `CREATE ROLE "regress_<chars 150..202>"` panics (assertion "wrong length for column rolname", left 114 right 64): the lexer truncates the identifier at 63 LATIN1 bytes, but shared catalogs keep UTF8 (P1-346b), so the name column overflows. Stock stores the database-encoding bytes. Fix the truncation/storage of names going into shared catalogs (pg_authid, pg_database, pg_tablespace...) from non-UTF8 databases, then decode the startup packet's user/database names (raw client bytes; today from_utf8_lossy) in the encoding of the database they name (a prototype did that: find the pg_database row whose name decodes equal, use its encoding for both).
@@ -4375,6 +4375,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 P9-44: pg_dump TAP 411/416 -> 14624/14627 (002_pg_dump, test_pg_dump full).
 - 2026-12-12 P1-397: whole rows under grouping computed at the scan; postgres_fdw contrib 2/2 (contrib 192/192 expected).
 - 2026-12-12 P9-42: update_deleted conflict detection; subscription TAP 612/612.
 - 2026-12-12 P1-340r: RTEs only for partitions surviving initial pruning; postgres_fdw hunk 10587 gone.
