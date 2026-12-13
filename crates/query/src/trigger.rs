@@ -1226,7 +1226,24 @@ impl RelTriggers {
                 typmod: c.typmod,
             })
             .collect();
+        // ponytail: formed for every row-level call, used or not; make it
+        // lazy if trigger-heavy loads show it
+        let whole = |r: Option<&Row>| -> Result<Option<ext::Datum>> {
+            let Some(r) = r.filter(|_| event & 1 != 0) else {
+                return Ok(None);
+            };
+            use crate::exec::record;
+            let desc = record::named_desc(cat, self.rel.reltype)?;
+            if desc.len() != r.len() {
+                return Ok(None);
+            }
+            let st = record::stamp(cat, self.rel.reltype, &desc)?;
+            let d = record::form_datum(&st, &desc, r, true)?;
+            Ok(Some(ext::host::datum(&d)))
+        };
         let data = ext::TriggerData {
+            old_row: whole(old)?,
+            new_row: whole(new)?,
             name: &t.row.tgname,
             args: &t.args,
             event,
@@ -1823,13 +1840,34 @@ impl AfterQueue {
             q.extend(new);
             return Ok(());
         }
+        // AfterTriggerExecute fetches the new row as stored: values TOAST
+        // compressed show so in NEW's whole row. Only a row big enough to
+        // have been toasted can differ from the one queued.
+        let mut new = e.new.as_ref().map(std::borrow::Cow::Borrowed);
+        if let (Some(n), Some(tid)) = (e.new.as_ref(), e.new_tid)
+            && e.event & ROW != 0
+            && e.rt.rel.relkind != b'p'
+            && (n.iter().flatten())
+                .map(|d| d.as_arc().map_or(8, |b| b.len()))
+                .sum::<usize>()
+                > storage::toast::TOAST_TUPLE_THRESHOLD - 64
+        {
+            let loc = cx.io.cat.locator(cx.cluster, e.rt.rel.oid)?;
+            if let Some(tup) = storage::heapam::read_tuple(cx.cluster, loc, tid)? {
+                let desc = cx.io.cat.tuple_desc(e.rt.rel.oid);
+                let v = tup.deform(cx.cluster, cx.io.cat, &desc)?;
+                if v.len() == n.len() {
+                    new = Some(std::borrow::Cow::Owned(v));
+                }
+            }
+        }
         let call = |cx: &ExecCx| {
             e.rt.call(
                 cx,
                 t,
                 e.event,
                 e.old.as_ref(),
-                e.new.as_ref(),
+                new.as_deref(),
                 e.trans.as_deref(),
             )
         };

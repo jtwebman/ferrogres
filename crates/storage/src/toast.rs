@@ -655,17 +655,20 @@ pub(crate) fn unchanged_externals(
 /// (`Datum::Toasted`) keep that form when written again, whatever the
 /// target column's compression method (toast_tuple_init leaves an inline
 /// compressed datum alone). Returned as `form_tuple_raw`'s `raw`.
+/// `external`: out-of-line values stored compressed too
+/// (detoast_external_attr keeps them compressed).
 // ponytail: recompressed with the stored method (deterministic, same bytes)
 // instead of keeping the stored bytes in the Datum; costs a compress per copy.
 pub(crate) fn kept_compressed(
     desc: &[Attr],
     values: &[Option<Datum>],
+    external: bool,
 ) -> Result<Vec<Option<Vec<u8>>>> {
     let mut raw = vec![None; values.len()];
     for (i, (a, v)) in desc.iter().zip(values).enumerate() {
         if let Some(Datum::Toasted(t)) = v
             && a.len == -1
-            && t.chunk_id.is_none()
+            && (external || t.chunk_id.is_none())
             && let Some(m) = t.method
         {
             let method = if u32::from(m) == TOAST_LZ4_COMPRESSION_ID {

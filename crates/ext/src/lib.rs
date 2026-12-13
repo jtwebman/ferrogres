@@ -811,6 +811,11 @@ pub struct TriggerData<'a> {
     /// The old row (UPDATE, DELETE) and the new one (INSERT, UPDATE).
     pub old: Option<Vec<Option<Datum>>>,
     pub new: Option<Vec<Option<Datum>>>,
+    /// The same rows as composite datums of `rowtype`, as the stored tuple
+    /// is (ExecEvalWholeRowVar): dropped columns keep their values and
+    /// values stored compressed stay compressed (`pg_column_size(OLD)`).
+    pub old_row: Option<Datum>,
+    pub new_row: Option<Datum>,
     /// The `REFERENCING OLD TABLE` / `NEW TABLE` names, with `columns` as
     /// their row type. The host registers them for the call, so the
     /// language's queries (`Cx::prepare`, `query`, `execute_oneshot`, ...)

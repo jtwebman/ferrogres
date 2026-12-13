@@ -113,4 +113,12 @@ select a, count(t1), count(t1::text) from wra t1 where t1 is not null group by a
 select a, count(t1), max(t1::text) from wra t1 group by a order by a limit 3;
 select b, count(t1), max(t1::text) from wra t1 group by b order by b limit 3;
 reset enable_partitionwise_aggregate;
+-- P1-398: without grouping, each member's projection carries the converted
+-- whole row through Sort / Limit
+explain (verbose, costs off) select t1 from wra t1 order by a;
+explain (verbose, costs off) select t1 from wra t1 limit 1;
+explain (verbose, costs off) select t1, b from wra t1 order by b limit 2;
+explain (verbose, costs off) select t1::text from wra t1 order by a, b;
+select t1 from wra t1 order by a, b limit 3;
+select t1 from wra t1 where a = 10 limit 1;
 drop table wra, wrp;

@@ -68,6 +68,12 @@ pub struct RecVal {
     /// record of it: its values are formed with it, so a later ALTER of
     /// the type shows on reading. (Its values are scratch for forming.)
     pub desc: Option<Rc<RefCell<ext::Record>>>,
+    /// A trigger's OLD/NEW as the stored tuple (`TriggerData::old_row`)
+    /// and the values it was made for: [`Exec::form_record`] gives it while
+    /// the values are unchanged (the expanded record's flat `fvalue`).
+    /// ponytail: once a field changes, dropped columns' values are lost
+    /// (stock keeps them in dvalues).
+    pub flat: Option<Rc<(Row, Datum)>>,
 }
 
 /// A datum's run-time value.
@@ -628,6 +634,7 @@ impl<'f> Estate<'f> {
                     cols: Rc::new(cols),
                     values: Some(row),
                     desc: None,
+                    flat: None,
                 })?,
                 None => None,
             };
@@ -692,17 +699,19 @@ impl<'f> Estate<'f> {
             self.enrs.push((n.to_string(), cols.collect()));
         }
         let cols = Rc::new(t.columns.to_vec());
-        let rec = |values: Option<Row>| {
+        let rec = |values: Option<Row>, flat: Option<Datum>| {
+            let values = values.filter(|_| row_level);
             Val::Rec(Some(RecVal {
                 typid: t.rowtype,
                 cols: cols.clone(),
-                values: values.filter(|_| row_level),
+                flat: values.clone().zip(flat).map(Rc::new),
+                values,
                 desc: None,
             }))
         };
         let v = &func.trig_varnos;
-        self.vals[v[0]] = rec(t.new.clone());
-        self.vals[v[1]] = rec(t.old.clone());
+        self.vals[v[0]] = rec(t.new.clone(), t.new_row.clone());
+        self.vals[v[1]] = rec(t.old.clone(), t.old_row.clone());
         let name = |s: &str| Some(Datum::from_name(s));
         let txt = |s: &str| Some(text_datum(s));
         let argv = (!t.args.is_empty()).then(|| {
@@ -836,6 +845,7 @@ impl<'f> Estate<'f> {
             cols: Rc::new(cols),
             values: None,
             desc: None,
+            flat: None,
         })
     }
 
@@ -957,6 +967,11 @@ impl<'f> Estate<'f> {
     /// formed with the record's own descriptor, else the type's now (a
     /// named type) or its columns (`record`).
     fn form_record(&self, r: &RecVal) -> Result<Option<Datum>> {
+        if let (Some(f), Some(v)) = (&r.flat, &r.values)
+            && f.0 == *v
+        {
+            return Ok(Some(f.1.clone()));
+        }
         let values = r.values.as_deref().unwrap_or_default();
         let fill = |rec: &mut ext::Record| {
             // dropped columns stay NULL
@@ -1069,6 +1084,7 @@ impl<'f> Estate<'f> {
             cols: Rc::new(cols.collect()),
             values: None,
             desc: Some(Rc::new(RefCell::new(rec))),
+            flat: None,
         })
     }
 
@@ -1188,6 +1204,7 @@ impl<'f> Estate<'f> {
                             cols: Rc::new(cols.to_vec()),
                             values: row.cloned(),
                             desc: None,
+                            flat: None,
                         })
                     });
                     return Ok(());

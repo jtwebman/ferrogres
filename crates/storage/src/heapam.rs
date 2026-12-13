@@ -58,7 +58,7 @@ pub(crate) fn prepare(
     reuse: &[Option<types::varlena::External>],
 ) -> Result<Vec<u8>> {
     let values = &*disk_values(x, rel, desc, values)?;
-    let kept = crate::toast::kept_compressed(desc, values)?;
+    let kept = crate::toast::kept_compressed(desc, values, false)?;
     let mut t = heap::form_tuple_raw(desc, values, &kept)?;
     // heap_prepare_insert / heap_update: heap_toast_insert_or_update
     if t.len() > crate::toast::TOAST_TUPLE_THRESHOLD || reuse.iter().any(Option::is_some) {
@@ -2028,7 +2028,7 @@ pub fn update_wait(
     let cid = x.command_id(true);
     let c = x.cluster();
     let vals = disk_values(x, rel, desc, values)?;
-    let kept = crate::toast::kept_compressed(desc, &vals)?;
+    let kept = crate::toast::kept_compressed(desc, &vals, false)?;
     let raw = heap::form_tuple_raw(desc, &vals, &kept)?;
     let new_external =
         (values.iter()).any(|v| matches!(v, Some(Datum::Toasted(t)) if t.chunk_id.is_some()));

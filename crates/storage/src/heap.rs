@@ -145,6 +145,28 @@ pub fn form_tuple(desc: &[Attr], values: &[Option<Datum>]) -> Result<Vec<u8>> {
     form_tuple_raw(desc, values, &[])
 }
 
+/// A composite datum's tuple. `whole_row` (ExecEvalWholeRowVar,
+/// toast_build_flattened_tuple): out-of-line values are fetched, values
+/// stored compressed (inline or out of line) stay compressed. Otherwise
+/// (`heap_form_tuple` + HeapTupleHeaderGetDatum): inline compressed values
+/// stay compressed unless one is out of line, when
+/// toast_flatten_tuple_to_datum expands them all.
+pub fn form_datum_tuple(
+    desc: &[Attr],
+    values: &[Option<Datum>],
+    whole_row: bool,
+) -> Result<Vec<u8>> {
+    if !whole_row
+        && values
+            .iter()
+            .any(|v| matches!(v, Some(Datum::Toasted(t)) if t.chunk_id.is_some()))
+    {
+        return form_tuple(desc, values);
+    }
+    let raw = crate::toast::kept_compressed(desc, values, whole_row)?;
+    form_tuple_raw(desc, values, &raw)
+}
+
 /// [`form_tuple`] with some varlenas given as stored (compressed or
 /// external), see [`fill_data`].
 pub(crate) fn form_tuple_raw(

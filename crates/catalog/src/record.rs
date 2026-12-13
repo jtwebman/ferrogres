@@ -18,7 +18,7 @@ use errors::{PgError, Result, error, sqlstate};
 use storage::Oid;
 pub use storage::heap::RecordTypes;
 use storage::heap::{
-    Attr, HEADER_LEN, HEAP_XMAX_COMMITTED, HEAP_XMAX_INVALID, HeapTuple, form_tuple,
+    Attr, HEADER_LEN, HEAP_XMAX_COMMITTED, HEAP_XMAX_INVALID, HeapTuple,
 };
 use types::Datum;
 
@@ -207,7 +207,18 @@ pub fn stamp(cat: &CatalogSnapshot, typid: Oid, desc: &[Attr]) -> Result<Stamp> 
 /// header `st` (`heap_tuple_set_datum`). The values are plain (detoasted),
 /// so the datum needs no `toast_flatten_tuple_to_datum`.
 pub fn form(st: &Stamp, desc: &[Attr], vals: &[Option<Datum>]) -> Result<Datum> {
-    let mut t = form_tuple(desc, vals)?;
+    form_datum(st, desc, vals, false)
+}
+
+/// [`form`], `whole_row` for a table's whole-row value (see
+/// `storage::heap::form_datum_tuple`).
+pub fn form_datum(
+    st: &Stamp,
+    desc: &[Attr],
+    vals: &[Option<Datum>],
+    whole_row: bool,
+) -> Result<Datum> {
+    let mut t = storage::heap::form_datum_tuple(desc, vals, whole_row)?;
     t[8..12].copy_from_slice(&st.typid.to_le_bytes());
     if st.typid == RECORD {
         t[4..8].copy_from_slice(&st.typmod.to_le_bytes());
