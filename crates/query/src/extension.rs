@@ -36,6 +36,7 @@ pub fn handles(stmt: &Stmt) -> bool {
         }
         Stmt::Drop(d) => d.remove_type == ObjectType::Extension,
         Stmt::AlterObjectSchema(a) => a.object_type == ObjectType::Extension,
+        Stmt::AlterObjectDepends(_) => true,
         _ => false,
     }
 }
@@ -465,6 +466,9 @@ struct Run<'a, 'b> {
 }
 
 pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    if let Stmt::AlterObjectDepends(a) = stmt {
+        return depends(sql, a, ctx);
+    }
     let tag = match stmt {
         Stmt::CreateExtension(_) => "CREATE EXTENSION",
         Stmt::Drop(_) => "DROP EXTENSION",
@@ -1232,6 +1236,7 @@ impl Run<'_, '_> {
                 ));
             }
             cat.extension_add_member(x, ext.oid, obj)?;
+            cat.ext_obj_init_priv(x, obj, false)?;
         } else {
             if old != Some(ext.oid) {
                 let cx = self.cx(&cat);
@@ -1243,6 +1248,7 @@ impl Run<'_, '_> {
                 ));
             }
             cat.extension_drop_member(x, ext.oid, obj)?;
+            cat.ext_obj_init_priv(x, obj, true)?;
         }
         // the array type of a base type, the rowtype of a table
         if obj.0 == 1247
@@ -1441,6 +1447,72 @@ impl Run<'_, '_> {
         self.set_cat(snap);
         Ok(())
     }
+}
+
+/// `ExecAlterObjectDependsStmt`: `ALTER thing [NO] DEPENDS ON EXTENSION`.
+fn depends(sql: &str, a: &ast::AlterObjectDependsStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    use ObjectType as O;
+    let tag = match a.object_type {
+        O::Function => "ALTER FUNCTION",
+        O::Procedure => "ALTER PROCEDURE",
+        O::Routine => "ALTER ROUTINE",
+        O::Trigger => "ALTER TRIGGER",
+        O::Matview => "ALTER MATERIALIZED VIEW",
+        _ => "ALTER INDEX",
+    };
+    if ctx.read_only {
+        return Err(error!(
+            sqlstate::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute %s in a read-only transaction", tag
+        ));
+    }
+    // get_object_address_rv: the relation's name parts, then the object's
+    let object = match &a.relation {
+        Some(rv) => {
+            let mut l: Vec<Node> = [&rv.catalogname, &rv.schemaname]
+                .into_iter()
+                .flatten()
+                .chain([&rv.relname])
+                .map(|s| Node::String(s.clone()))
+                .collect();
+            if let Some(Node::List(o)) = &a.object {
+                l.extend(o.iter().cloned());
+            }
+            Node::List(l)
+        }
+        None => a.object.clone().unwrap_or(Node::List(Vec::new())),
+    };
+    let cat = ctx.catalog;
+    let cx = Cx {
+        cat,
+        sp: ctx.search_path,
+        dt: ctx.dt,
+        sql,
+        params: None,
+        warnings: Default::default(),
+        opened: Default::default(),
+    };
+    // resolves the object and checks ownership (check_object_ownership)
+    let cs = ast::CommentStmt {
+        objtype: a.object_type,
+        object,
+        comment: None,
+    };
+    let addr = crate::comment::resolve(&cx, ctx, &cs)?;
+    let ext = cat.extension_by_name(&a.extname).ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "extension \"%s\" does not exist",
+            a.extname.as_str()
+        )
+    })?;
+    cat.set_auto_extension_dep(ctx.xact, addr, ext.oid, a.remove)?;
+    Ok(UtilityResult {
+        tag: tag.into(),
+        catalog: None,
+        notices: Vec::new(),
+        rows: None,
+    })
 }
 
 // --- the SQL-callable functions ---

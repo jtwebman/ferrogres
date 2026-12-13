@@ -173,8 +173,31 @@ impl CatalogSnapshot {
         Ok(())
     }
 
+    /// `ALTER ... [NO] DEPENDS ON EXTENSION` (`ExecAlterObjectDependsStmt`):
+    /// add (once) or remove `obj`'s automatic dependency on `ext`.
+    pub fn set_auto_extension_dep(
+        &self,
+        x: &Transaction,
+        obj: ObjAddr,
+        ext: Oid,
+        remove: bool,
+    ) -> Result<()> {
+        let hit = |v: &[Option<types::Datum>]| {
+            (o(v, 0), o(v, 1)) == (obj.0, obj.1)
+                && o(v, 3) == PG_EXTENSION
+                && o(v, 4) == ext
+                && v[6].as_ref().map(|d| d.as_char()) == Some(b'x')
+        };
+        if remove {
+            self.delete_where(x, PG_DEPEND, 7, hit)?;
+        } else if !self.scan_raw(x, PG_DEPEND, 7)?.iter().any(|v| hit(v)) {
+            Writer { snap: self, x }.depend(obj, (PG_EXTENSION, ext, 0), b'x')?;
+        }
+        Ok(())
+    }
+
     /// The objects that exist before a script runs: all dependents in
-    /// `pg_depend` and all schemas (see [`Self::adopt_extension_members`]).
+    /// `pg_depend`, all schemas, functions and access methods (see [`Self::adopt_extension_members`]).
     pub fn extension_baseline(&self, x: &Transaction) -> Result<HashSet<ObjAddr>> {
         let desc = self.tuple_desc(PG_DEPEND);
         let snap = x.snapshot();
@@ -186,6 +209,8 @@ impl CatalogSnapshot {
             // a function in pg_catalog may depend only on pinned objects
             // (plpgsql's handlers, made by initdb): no pg_depend row
             .chain(self.rows.proc.iter().map(|p| (1255, p.oid, 0)))
+            // an access method whose handler is pinned
+            .chain(self.rows.am.iter().map(|a| (2601, a.oid, 0)))
             .collect();
         for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
             let v = t?.deform(x.cluster(), self, &desc)?;
@@ -260,8 +285,10 @@ impl CatalogSnapshot {
             }
         }
         // schemas record no pg_depend row of their own; nor may functions
+        // and access methods
         let objs = (self.rows.namespace.iter().map(|n| (PG_NAMESPACE, n.oid)))
-            .chain(self.rows.proc.iter().map(|p| (1255, p.oid)));
+            .chain(self.rows.proc.iter().map(|p| (1255, p.oid)))
+            .chain(self.rows.am.iter().map(|a| (PG_AM, a.oid)));
         for (class, id) in objs {
             if !before.contains(&(class, id, 0))
                 && !members.contains(&(class, id))

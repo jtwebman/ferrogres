@@ -436,6 +436,22 @@ impl Grant<'_, '_> {
         Ok(this)
     }
 
+    /// `recordExtensionInitPriv`: inside an extension script, the new ACL
+    /// is also the object's initial one.
+    fn init_priv(&self, classid: Oid, objid: Oid, subid: i16, acl: Option<&Acl>) -> Result<()> {
+        if self.ctx.session.creating_extension.get() == 0 {
+            return Ok(());
+        }
+        // pg_init_privs keys columns by their table
+        let classid = if classid == PG_ATTRIBUTE_RELID {
+            PG_CLASS_RELID
+        } else {
+            classid
+        };
+        let cat = self.cat();
+        cat.record_ext_init_priv(self.ctx.xact, classid, objid, subid.into(), acl)
+    }
+
     fn merge(
         &self,
         old: &[catalog::AclItem],
@@ -496,6 +512,7 @@ impl Grant<'_, '_> {
         let new = self.merge(&old, this, grantor, owner)?;
         cat.write_acl(x, classid, objid, 0, owner, stored.as_ref(), Some(&new))?;
         cat.unlock_acl_row(x, classid, tid)?;
+        self.init_priv(classid, objid, 0, Some(&new))?;
         self.pending.insert((classid, objid, 0), Some(new));
         self.ctx.xact.command_counter_increment()
     }
@@ -534,6 +551,7 @@ impl Grant<'_, '_> {
         )?;
         let new = self.merge(&old, this, grantor, t.spcowner)?;
         cat.write_acl(x, class, spc, 0, t.spcowner, stored.as_ref(), Some(&new))?;
+        self.init_priv(class, spc, 0, Some(&new))?;
         self.pending.insert((class, spc, 0), Some(new));
         x.command_counter_increment()
     }
@@ -571,6 +589,7 @@ impl Grant<'_, '_> {
         )?;
         let new = self.merge(&old, this, grantor, m.owner)?;
         cat.lo_set_acl(x, loid, m.owner, m.acl.as_ref(), Some(&new))?;
+        self.init_priv(2613, loid, 0, Some(&new))?;
         x.command_counter_increment()
     }
 
@@ -608,8 +627,9 @@ impl Grant<'_, '_> {
             None,
         )?;
         let new = self.merge(&old, this, grantor, owner)?;
-        let new = (new != default).then_some(new);
-        cat.set_parameter_acl(x, id, stored.as_ref(), new.as_ref())?;
+        let row = (new != default).then(|| new.clone());
+        cat.set_parameter_acl(x, id, stored.as_ref(), row.as_ref())?;
+        self.init_priv(catalog::PG_PARAMETER_ACL, id, 0, Some(&new))?;
         x.command_counter_increment()
     }
 
@@ -659,6 +679,7 @@ impl Grant<'_, '_> {
                 stored.as_ref(),
                 new_opt.as_ref(),
             )?;
+            self.init_priv(PG_ATTRIBUTE_RELID, relid, attnum, new_opt.as_ref())?;
             self.pending
                 .insert((PG_ATTRIBUTE_RELID, relid, attnum), new_opt);
         }
@@ -777,6 +798,7 @@ impl Grant<'_, '_> {
                 stored.as_ref(),
                 Some(&new),
             )?;
+            self.init_priv(PG_CLASS_RELID, relid, 0, Some(&new))?;
             self.pending.insert((PG_CLASS_RELID, relid, 0), Some(new));
         }
         cat.unlock_acl_row(x, PG_CLASS_RELID, tid)?;

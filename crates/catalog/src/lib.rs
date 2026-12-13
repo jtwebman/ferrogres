@@ -42,6 +42,7 @@ mod evtrig;
 mod extension;
 mod foreign;
 mod index;
+mod init_privs;
 mod indexing;
 mod largeobject;
 mod misccmds;

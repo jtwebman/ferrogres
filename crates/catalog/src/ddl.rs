@@ -1622,6 +1622,7 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_DESCRIPTION, 2, |v| {
             doomed.contains(&(o(v, 1), o(v, 0)))
         })?;
+        self.delete_init_privs(x, &doomed)?;
         self.delete_where(x, PG_SHDEPEND, 3, |v| {
             o(v, 0) == self.db.oid && doomed.contains(&(o(v, 1), o(v, 2)))
         })?;
