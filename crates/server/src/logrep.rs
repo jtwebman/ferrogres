@@ -49,6 +49,11 @@
 //! block; a worker holds its transaction lock till the end, the leader
 //! waits on it at the end.
 //!
+//! With `retain_dead_tuples`, the launcher keeps the `pg_conflict_detection`
+//! slot, whose xmin holds back VACUUM, at the oldest
+//! `oldest_nonremovable_xid` of the apply workers, which advance it in
+//! rounds ([`RdtPhase`]); `max_retention_duration` stops and resumes that.
+//!
 //! With `two_phase` (enabled once every table is READY), a remote PREPARE
 //! is prepared here as `pg_gid_<subid>_<xid>` and finished by COMMIT /
 //! ROLLBACK PREPARED, each carrying the origin.
@@ -100,9 +105,6 @@ pub fn launcher(shared: Arc<Shared>) {
     // the launcher owns the slot (its `MyReplicationSlot`)
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     let slot = storage::slot::CONFLICT_DETECTION_SLOT;
-    // acquire_conflict_slot_if_exists: dropped after a restart if no
-    // longer needed
-    let mut have_slot = shared.cluster().slots.acquire(slot, pid).is_ok();
     // databases with actively retaining subscriptions in the last round
     let mut retained: HashSet<Oid> = HashSet::new();
     loop {
@@ -134,6 +136,9 @@ pub fn launcher(shared: Arc<Shared>) {
         let Ok(scat) = shared.catalogs().shared() else {
             continue;
         };
+        // acquire_conflict_slot_if_exists (each round: the slot found after
+        // a restart is ours too, and dropped if no longer needed)
+        let mut have_slot = c.slots.acquire(slot, pid).is_ok();
         // the slot is left alone in a round that missed a database
         let mut complete = true;
         let mut retain = false;
@@ -241,9 +246,8 @@ pub fn launcher(shared: Arc<Shared>) {
         // (to 0 when every retaining worker stopped retention)
         if have_slot && complete {
             if !retain {
-                match c.slots.drop_slot(&c.smgr, slot, pid) {
-                    Ok(()) => have_slot = false,
-                    Err(e) => shared.logger.log_as(LAUNCHER, &e),
+                if let Err(e) = c.slots.drop_slot(&c.smgr, slot, pid) {
+                    shared.logger.log_as(LAUNCHER, &e);
                 }
             } else if can_update_xmin && slot_xmin(&c) != xmin {
                 // update_conflict_slot_xmin: not saved each time (as
@@ -259,7 +263,12 @@ pub fn launcher(shared: Arc<Shared>) {
 
 const LAUNCHER: &str = "logical replication launcher";
 
-fn launcher_log(shared: &Arc<Shared>, sev: errors::Severity, msg: &'static str, a: Vec<errors::Arg>) {
+fn launcher_log(
+    shared: &Arc<Shared>,
+    sev: errors::Severity,
+    msg: &'static str,
+    a: Vec<errors::Arg>,
+) {
     let e = PgError::new(sev, sqlstate::SUCCESSFUL_COMPLETION, msg, a);
     shared.logger.log_as(LAUNCHER, &e);
 }
@@ -271,7 +280,9 @@ fn launcher_debug(shared: &Arc<Shared>, msg: &'static str, xmin: u32) {
 /// The conflict detection slot's xmin (0: none, or no slot).
 fn slot_xmin(c: &storage::Cluster) -> u32 {
     let l = c.slots.list();
-    let s = l.iter().find(|s| s.name() == storage::slot::CONFLICT_DETECTION_SLOT);
+    let s = l
+        .iter()
+        .find(|s| s.name() == storage::slot::CONFLICT_DETECTION_SLOT);
     s.map_or(0, |s| s.xmin())
 }
 

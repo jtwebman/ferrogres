@@ -14642,7 +14642,9 @@ fn logical_replication_retain_dead_tuples() {
         }
         poll_until(
             &s,
-            &format!("select xmin::text::bigint > {next} from pg_replication_slots where slot_name = 'pg_conflict_detection'"),
+            &format!(
+                "select xmin::text::bigint > {next} from pg_replication_slots where slot_name = 'pg_conflict_detection'"
+            ),
             "t\n",
         );
         poll_until(&s, "select count(*) from t", "20\n");
