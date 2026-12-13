@@ -12748,6 +12748,49 @@ fn bind_param_error_context() {
     assert_eq!(a.len(), b.len());
 }
 
+/// P1-401: CREATE of any kind of object named pg_temp.x in a fresh session
+/// makes the session's temp namespace (one connection per statement).
+#[test]
+fn create_in_pg_temp_fresh_session() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let run = |srv: &Server| {
+        let mut out = Vec::new();
+        for q in [
+            "create function pg_temp.f() returns int language sql as 'select 1'; select pg_temp.f()",
+            "create procedure pg_temp.p() language sql as 'select 1'; call pg_temp.p()",
+            "create operator pg_temp.### (leftarg = int, rightarg = int, function = int4pl); select 1 operator(pg_temp.###) 2",
+            "create aggregate pg_temp.ag(int) (sfunc = int4pl, stype = int4); select pg_temp.ag(1) from generate_series(1, 3)",
+            "create type pg_temp.r as range (subtype = int); select int4range(1, 2)::text",
+            "create type pg_temp.sh; select 'pg_temp.sh'::regtype",
+            "create type pg_temp.c as (a int); select row(1)::pg_temp.c",
+            "create view pg_temp.v as select 1 a; select * from pg_temp.v",
+            "create sequence pg_temp.sq; select nextval('pg_temp.sq')",
+            "create function pg_temp.f() returns int language sql as 'select 1'; create function pg_temp.f() returns int language sql as 'select 2'",
+            "drop function pg_temp.f()",
+            "select count(*) from pg_namespace where nspname like 'pg_temp%'",
+        ] {
+            let (mut s, mut r) = srv.connect();
+            until_ready(&mut r);
+            F::Query(q.into()).write(&mut s).unwrap();
+            out.extend(until_ready(&mut r).into_iter().map(comparable));
+        }
+        out
+    };
+    let a = run(&stock);
+    assert!(
+        a.iter()
+            .filter(|m| matches!(m, B::ErrorResponse(_)))
+            .count()
+            <= 4,
+        "{a:?}"
+    );
+    assert_eq!(a, run(&ours));
+}
+
 /// P1-390: range and multirange types through binary results, binary Bind
 /// parameters and COPY (FORMAT binary) out and in: bytes like stock's.
 #[test]

@@ -279,11 +279,41 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         ctx.xact.note_shared_catalogs();
     }
     let before = ctx.session.catalog.borrow().clone();
-    let r = if crate::evtrig::applies(stmt, ctx) {
-        crate::evtrig::process(sql, stmt, ctx)
-    } else {
-        utility_inner(sql, stmt, ctx)
+    let run = |ctx: &QueryCtx| {
+        if crate::evtrig::applies(stmt, ctx) {
+            crate::evtrig::process(sql, stmt, ctx)
+        } else {
+            utility_inner(sql, stmt, ctx)
+        }
     };
+    let mut r = run(ctx);
+    // QualifiedNameGetCreationNamespace / LookupCreationNamespace: a CREATE
+    // naming `pg_temp.x` in a session with no temp namespace makes it
+    // (AccessTempTableNamespace). The creation lookups (functions, types,
+    // operators, ...) only see `ctx.search_path`, so make it here and rerun
+    // the statement, whose lookup is its first step.
+    if let Err(e) = &r
+        && e.code == sqlstate::UNDEFINED_SCHEMA
+        && e.message.id == "schema \"%s\" does not exist"
+        && matches!(e.message.args.first(), Some(errors::Arg::Str(s)) if s == "pg_temp")
+        && ctx.search_path.temp.is_none()
+        // (the variant's name, on this error path only)
+        && ["Create", "Define", "Composite"]
+            .iter()
+            .any(|p| format!("{stmt:?}").starts_with(p))
+    {
+        let (nsp, snap) = access_temp_in(ctx.session, ctx.xact, ctx.catalog)?;
+        let mut sp = ctx.search_path.clone();
+        sp.temp = Some(nsp);
+        sp.temp_creation_pending = false;
+        let sp = ctx.session.intern_search_path(sp);
+        let cat = snap.as_ref().unwrap_or(ctx.catalog);
+        r = run(&QueryCtx {
+            catalog: cat,
+            search_path: sp,
+            ..*ctx
+        });
+    }
     if let Some(level) = level {
         ctx.guc.guc().end_nest_level(false, level);
     }
