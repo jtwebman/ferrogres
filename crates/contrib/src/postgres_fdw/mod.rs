@@ -968,6 +968,21 @@ fn fdw_connection(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
         .as_ref()
         .map(|s| s.options.as_slice())
         .unwrap_or_default();
+    // UseScramPassthrough: the connection is made in a worker
+    let scram = (um.options.iter().chain(srvopts)).find(|(k, _)| k == "use_scram_passthrough");
+    if let Some((k, v)) = scram
+        && option::def_bool(k, v)?
+    {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "SCRAM pass-through authentication is not supported for subscription connections"
+        )
+        .detail(
+            "The foreign server or user mapping for user \"%s\" has \"use_scram_passthrough\" enabled.",
+            args![cx.role_name(userid).unwrap_or_default()],
+        )
+        .hint("Store a password in the user mapping instead.", vec![]));
+    }
     for (k, v) in srvopts.iter().chain(&um.options) {
         if option::is_libpq_option(k) {
             if !buf.is_empty() {

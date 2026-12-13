@@ -160,6 +160,7 @@ mod statsext;
 mod statsext_import;
 mod statsimport;
 mod subscriptioncmds;
+pub use subscriptioncmds::subscription_conninfo;
 mod tablecmds;
 pub(crate) mod trigger;
 pub mod tsearchcmds;

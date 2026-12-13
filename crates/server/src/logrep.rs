@@ -1023,9 +1023,15 @@ impl Apply<'_> {
         Ok(None)
     }
 
-    fn connect(&self, appname: &str) -> R<pgclient::Conn> {
+    fn connect(&mut self, appname: &str) -> R<pgclient::Conn> {
+        let cat = self.catalog()?;
+        // GetSubscription: a subscription to a foreign server has the
+        // FDW's connection string
+        if self.sub.subserver != 0 {
+            self.conninfo = query::subscription_conninfo(&cat, &self.sub)?;
+        }
         let must_use_password =
-            self.sub.subpasswordrequired && !self.catalog()?.is_superuser(self.sub.subowner);
+            self.sub.subpasswordrequired && !cat.is_superuser(self.sub.subowner);
         match query::walrcv::connect(&self.conninfo, appname, must_use_password)? {
             Ok(c) => Ok(c),
             Err(msg) => Err(PgError::new(

@@ -821,7 +821,7 @@ impl ext::Cx for CatalogCx<'_> {
 }
 
 /// `SubscriptionConninfo`.
-fn subscription_conninfo(cat: &CatalogSnapshot, sub: &PgSubscription) -> Result<String> {
+pub fn subscription_conninfo(cat: &CatalogSnapshot, sub: &PgSubscription) -> Result<String> {
     if sub.subserver != 0 {
         let srv = cat.server_by_oid(sub.subserver).unwrap();
         if !cat.is_superuser(sub.subowner)
