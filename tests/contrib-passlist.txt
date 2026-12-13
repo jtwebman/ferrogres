@@ -4,6 +4,7 @@ amcheck/check_gin
 amcheck/check_heap
 auto_explain/alter_reset
 auto_explain/extension_options
+basic_archive/basic_archive
 bloom/bloom
 btree_gin/bit
 btree_gin/bool
@@ -192,4 +193,5 @@ test_decoding/xact
 tsm_system_rows/tsm_system_rows
 tsm_system_time/tsm_system_time
 unaccent/unaccent
+uuid-ossp/uuid_ossp
 xml2/xml2
