@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P2-81d (standby buffer-pin/tablespace/deadlock conflicts), P9-48 (failover slot sync). 
+- In flight: P9-48 (failover slot sync), P9-49 (WAIT FOR LSN). 
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4418,7 +4418,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - notes (p2-81c): primary logs Standby LOCK at a relation's first AccessExclusiveLock (lmgr acquire; xid forced), XACT_XINFO_HAS_AE_LOCKS on end records (always for 2PC), LogStandbySnapshot/checkpoint LOCK record before RUNNING_XACTS; make_new_heap's transient-table lock (catalog rewrite_table). Standby (standby.rs RecoveryLocks): per-xid lock owners, queued AEL waits that signal holders after max_standby_*_delay (Hooks::lock_conflict), release at commit/abort/RUNNING_XACTS/end of recovery, prepared xacts' AELs from state files. Sessions: Flags::conflict is a reason bit mask; running statement -> ERROR, idle in a transaction block -> FATAL (session.rs idle_conflict), stock's details; DROP DATABASE replay ends the db's sessions (database conflict); pg_stat_database_conflicts counts (pgstat file VERSION 5). Stock tests ferro_standby_lock_conflict, wal_records_like_stock (LOCK section). TAP 053 5/6 -> 6/6 (login trigger flag not cleared on a standby); 031 still dies at section 1 (buffer pin conflict, P2-81d); with sections 1/4/5 cut it passes 8/8.
 
 ### P2-81d hot standby buffer pin, tablespace and startup deadlock conflicts (TAP recovery/031)
-- status: doing (p2-81d)
+- status: done (p2-81d: buffer-pin conflicts (per-session pinned heap pages, cleanup-lock redo waits/cancels, buffer deadlock), tablespace WAL records + replay conflict, log_recovery_conflict_waits, subxact conflicts FATAL, failed xacts drop cursors at once, pg_ctl -w waits for hot standby connections; TAP 031 18/18; stock test ferro_standby_pin_conflicts. Gaps: lock-vs-lock startup deadlock detection; hash cleanup-lock redo does not wait; waiting-while-pinned uses buffer-deadlock SQLSTATE)
 - deps: P2-81c
 - owns: crates/storage (bufmgr cleanup lock in redo, standby), crates/server (walreceiver conflicts), crates/query (cursor pins, temp tablespaces)
 - do: from P2-81c: recovery/031_recovery_conflict dies at section 1. (1) buffer pin: a standby cursor's suspended scan keeps its page pinned; cleanup-lock redo (heap prune/freeze, btree vacuum) waits in LockBufferForCleanup and after max_standby_*_delay sends RECOVERY_CONFLICT_BUFFERPIN to the pin holders (ResolveRecoveryConflictWithBufferPin, HoldingBufferPinThatDelaysRecovery), "User was holding shared buffer pin for too long."; (2) tablespace: tblspc_redo DROP with temp files left (temp_tablespaces spill files) cancels backends (ResolveRecoveryConflictWithTablespace); (3) startup deadlock: a standby backend waiting for a lock the startup thread holds while pinning the buffer replay needs (RECOVERY_CONFLICT_BUFFERPIN_DEADLOCK, "User transaction caused buffer deadlock with recovery."). Flags::conflict, Session::recovery_conflict and pg_stat_database_conflicts already take these reasons.
@@ -4455,7 +4455,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: TAP recovery/040 and pg_basebackup/040 pass.
 
 ### P9-49 WAIT FOR LSN (TAP recovery/049, 51 left)
-- status: todo
+- status: doing (p9-49)
 - deps: none
 - owns: crates/parser, crates/query, crates/storage (xlogwait)
 - do: from the TAP baseline: recovery/049_wait_for_lsn 17/18 then timeout; PG19 WAIT FOR LSN '...' [WITH (TIMEOUT ..., NO_THROW)] (xlogwait.c).
@@ -4520,6 +4520,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 P2-81d: standby buffer-pin and tablespace conflicts; tablespace DDL WAL-logged; TAP 031 18/18.
 - 2026-12-13 P9-52a: base backups verify checksums; SECURITY DEFINER event triggers; TAP 001_stream_rep, 039_end_of_wal pass.
 - 2026-12-13 P9-50: max_slot_wal_keep_size + slot invalidation; walsenders terminable; TAP 019 26/26.
 - 2026-12-13 P2-81c: hot standby AccessExclusiveLocks logged, replayed, conflicts resolved like stock.
