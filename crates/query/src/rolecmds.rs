@@ -1489,6 +1489,10 @@ impl St<'_, '_> {
                             "DROP OWNED of this kind of object is not supported yet"
                         ));
                     }
+                    // SHARED_DEPENDENCY_INITACL
+                    (b'i', c) => {
+                        (self.cat()).remove_role_from_init_priv(self.ctx.xact, r, c, d.2, d.3)?;
+                    }
                     _ => {}
                 }
             }

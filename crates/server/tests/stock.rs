@@ -4892,6 +4892,49 @@ fn databases() {
     assert!(a == b, "databases.sql: {}", first_diff(&a, &b));
 }
 
+/// P0-13c (src/test/modules unsafe_tests, test_pg_dump): OWNER TO PUBLIC
+/// is "role does not exist" and OWNER TO SESSION_USER means the session
+/// user, ALTER DATABASE / ALTER ROLE ... SET work in procedural code, and
+/// DROP OWNED removes the role from initial privileges (pg_init_privs).
+#[test]
+fn role_setting_in_plpgsql_drop_owned_initprivs() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let sql = "create database p013c;\n\\c p013c\n\
+        create role regress_p13c_a;\ncreate role regress_p13c_b;\n\
+        create aggregate p13agg(int2) (sfunc = int2_sum, stype = int8);\n\
+        set session authorization regress_p13c_a;\nset role regress_p13c_b;\n\
+        alter aggregate p13agg(int2) owner to session_user;\n\
+        alter aggregate p13agg(int2) owner to public;\n\
+        alter aggregate p13agg(int2) owner to \"public\";\n\
+        reset role;\nreset session authorization;\n\
+        select a.rolname from pg_proc p join pg_authid a on a.oid = p.proowner where proname = 'p13agg';\n\
+        do $$begin execute format('alter database %I set work_mem = ''8MB''', current_catalog); end$$;\n\
+        do $$begin execute format('alter database %I set bogus = 0', current_catalog); end$$;\n\
+        do $$begin execute 'alter role regress_p13c_a in database p013c set work_mem = ''9MB'''; end$$;\n\
+        select s.setrole::regrole, s.setconfig from pg_db_role_setting s order by 1::text, 2::text;\n\
+        do $$begin execute format('alter database %I reset work_mem', current_catalog); end$$;\n\
+        select count(*) from pg_db_role_setting;\n\
+        create extension pg_buffercache;\n\
+        grant execute on function pg_buffercache_pages() to regress_p13c_a;\n\
+        select count(*) from pg_init_privs where privtype = 'e';\n\
+        select count(*) from pg_shdepend where deptype = 'i';\n\
+        drop owned by regress_p13c_a;\n\
+        select count(*) from pg_init_privs where privtype = 'e';\n\
+        select count(*) from pg_shdepend where deptype = 'i';\n\
+        drop role regress_p13c_a;\n";
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| psql_sql(&stock, "p013c.sql", sql));
+        let b = s.spawn(|| psql_sql(&ours, "p013c.sql", sql));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("regress_p13c_b"), "stock output looks wrong:\n{a}");
+    assert!(a == b, "{}", first_diff(&a, &b));
+}
+
 /// CREATE DATABASE doesn't stall other sessions (P1-140): its fsyncs once
 /// ran under the buffer pool lock, so every page read anywhere waited ~1.5 s
 /// (5 s+ under the regress schedule's load).
