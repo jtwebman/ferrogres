@@ -157,6 +157,7 @@ pgcrypto/rijndael
 pgcrypto/sha1
 pgcrypto/sha2
 pgstattuple/pgstattuple
+postgres_fdw/postgres_fdw
 postgres_fdw/query_cancel
 seg/partition
 seg/security
