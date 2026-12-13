@@ -46,6 +46,10 @@ pub(super) fn expand_inherited_tables(
         None => Vec::new(),
     };
     let mut identity = q.command_type == CmdType::Select;
+    let own = match env {
+        Some(e) if e.enable.partition_pruning => own_quals(q),
+        _ => HashMap::new(),
+    };
     for rti in 1..=q.rtable.len() {
         // (the target's row identity before the later parents' marks)
         if !identity && rti > q.result_relation {
@@ -70,9 +74,31 @@ pub(super) fn expand_inherited_tables(
         let members: Vec<(storage::Oid, bool)> = if relkind == b'p' {
             // expand_partitioned_rtentry: the partitions in bound order,
             // each sub-partitioned one's right after it (depth first)
-            let tree = partition_tree(cat, relid)?;
+            let mut tree = partition_tree(cat, relid)?;
             if !tree.iter().any(|m| !m.1) {
                 continue;
+            }
+            // only the partitions pruning with the table's own quals keeps
+            // (prune_append_rel_partitions), so the range table numbers
+            // match stock's (postgres_fdw's remote aliases); with none
+            // left the planner makes it a dummy rel as before
+            if let Some(qs) = own.get(&rti) {
+                use super::partprune::{Target, prune};
+                let p = prune(
+                    cat,
+                    relid,
+                    rti,
+                    qs,
+                    Target::Planner,
+                    &mut |_| Ok(None),
+                    None,
+                )?;
+                if !p.leaves.is_empty() {
+                    tree.retain(|(c, mid)| match mid {
+                        true => p.mids.contains(c),
+                        false => p.leaves.contains(c),
+                    });
+                }
             }
             tree
         } else {
@@ -242,6 +268,65 @@ pub(super) fn expand_inherited_tables(
         target_identity(cat, q, kids, env);
     }
     Ok((out, mid_out, parts))
+}
+
+/// Each relation's own quals, those stock has in its `baserestrictinfo` when
+/// it expands it (`add_other_rels_to_query`): WHERE and inner-join ON
+/// conjuncts over it alone and not nulled, and ON conjuncts of an outer join
+/// over a table on its nullable side alone. ponytail: not the ones
+/// equivalence classes derive (then more entries than stock; the planner
+/// prunes those members again).
+fn own_quals(q: &Query) -> HashMap<usize, Vec<Expr>> {
+    use parser::ast::JoinType;
+    fn add(e: &Option<Expr>, scope: &BTreeSet<usize>, out: &mut HashMap<usize, Vec<Expr>>) {
+        let mut cs = Vec::new();
+        if let Some(e) = e {
+            super::conjuncts(e.clone(), &mut cs);
+        }
+        for c in cs {
+            let vs = c.vars();
+            let Some(r) = vs.first().map(|v| v.varno) else {
+                continue;
+            };
+            if scope.contains(&r)
+                && !super::has_sublink(&c)
+                && vs.iter().all(|v| {
+                    v.varno == r
+                        && v.varlevelsup == 0
+                        && v.varattno < PHV_ATTNO
+                        && v.varnullingrels.0.is_empty()
+                })
+            {
+                out.entry(r).or_default().push(c);
+            }
+        }
+    }
+    fn walk(n: &JoinNode, out: &mut HashMap<usize, Vec<Expr>>) {
+        let JoinNode::Join(j) = n else {
+            return;
+        };
+        let mut scope = BTreeSet::new();
+        match j.jointype {
+            JoinType::Inner => super::rels_of(n, &mut scope),
+            JoinType::Left | JoinType::Semi | JoinType::Anti => super::rels_of(&j.rarg, &mut scope),
+            JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => {
+                super::rels_of(&j.larg, &mut scope)
+            }
+            _ => {}
+        }
+        add(&j.quals, &scope, out);
+        walk(&j.larg, out);
+        walk(&j.rarg, out);
+    }
+    let mut out = HashMap::new();
+    let mut scope = BTreeSet::new();
+    q.jointree
+        .fromlist
+        .iter()
+        .for_each(|n| super::rels_of(n, &mut scope));
+    add(&q.jointree.quals, &scope, &mut out);
+    q.jointree.fromlist.iter().for_each(|n| walk(n, &mut out));
+    out
 }
 
 /// A parent target's row identity: its `tableoid` and `ctid`

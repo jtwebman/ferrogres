@@ -109,3 +109,33 @@ create foreign table ft5 (c1 int, c2 int, c3 text) server loopback options (tabl
 explain (verbose, costs off)
 select t1.c1, ss.a, ss.b from (select c1 from t3 where c1 = 50) t1 inner join (select t2.c1, t3.c1 from (select c1 from ft4 where c1 between 50 and 60) t2 full join (select c1 from ft5 where c1 between 50 and 60) t3 on (t2.c1 = t3.c1) where t2.c1 is null or t2.c1 is not null) ss(a, b) on (true) order by t1.c1, ss.a, ss.b for update of t1;
 select t1.c1, ss.a, ss.b from (select c1 from t3 where c1 = 50) t1 inner join (select t2.c1, t3.c1 from (select c1 from ft4 where c1 between 50 and 60) t2 full join (select c1 from ft5 where c1 between 50 and 60) t3 on (t2.c1 = t3.c1) where t2.c1 is null or t2.c1 is not null) ss(a, b) on (true) order by t1.c1, ss.a, ss.b for update of t1;
+-- P1-340r: only the partitions pruning keeps get range table entries
+-- (expand_partitioned_rtentry), so the remote aliases match stock's; not
+-- by quals over an outer join's outer side or nulled columns
+set enable_partitionwise_join = on;
+create table fprt1 (a int, b int, c varchar) partition by range (a);
+create table fprt1_p1 (like fprt1);
+create table fprt1_p2 (like fprt1);
+insert into fprt1_p1 select i, i, to_char(i/50, 'FM0000') from generate_series(0, 249, 2) i;
+insert into fprt1_p2 select i, i, to_char(i/50, 'FM0000') from generate_series(250, 499, 2) i;
+create foreign table ftprt1_p1 partition of fprt1 for values from (0) to (250) server loopback options (table_name 'fprt1_p1', use_remote_estimate 'true');
+create foreign table ftprt1_p2 partition of fprt1 for values from (250) to (500) server loopback options (table_name 'fprt1_p2');
+create table fprt2 (a int, b int, c varchar) partition by range (b);
+create table fprt2_p1 (like fprt2);
+create table fprt2_p2 (like fprt2);
+insert into fprt2_p1 select i, i, to_char(i/50, 'FM0000') from generate_series(0, 249, 3) i;
+insert into fprt2_p2 select i, i, to_char(i/50, 'FM0000') from generate_series(250, 499, 3) i;
+create foreign table ftprt2_p1 (b int, c varchar, a int) server loopback options (table_name 'fprt2_p1', use_remote_estimate 'true');
+alter table fprt2 attach partition ftprt2_p1 for values from (0) to (250);
+create foreign table ftprt2_p2 partition of fprt2 for values from (250) to (500) server loopback options (table_name 'fprt2_p2', use_remote_estimate 'true');
+analyze fprt1;
+analyze fprt2;
+explain (verbose, costs off)
+select t1.a, t2.b, t2.c from fprt1 t1 left join (select * from fprt2 where a < 10) t2 on (t1.a = t2.b and t1.b = t2.a) where t1.a < 10 order by 1, 2, 3;
+select t1.a, t2.b, t2.c from fprt1 t1 left join (select * from fprt2 where a < 10) t2 on (t1.a = t2.b and t1.b = t2.a) where t1.a < 10 order by 1, 2, 3;
+explain (verbose, costs off)
+select t1.a, t2.b from fprt1 t1 left join fprt2 t2 on t1.a = t2.b and t2.b > 400 where t1.a > 480;
+select count(*), count(t2.b) from fprt1 t1 left join fprt2 t2 on t1.a = t2.b and t1.a < 10;
+select count(*) from fprt1 t1 left join fprt2 t2 on t1.a = t2.b where t2.b is null and t1.a < 20;
+select count(*), count(t1.a), count(t2.b) from fprt1 t1 full join fprt2 t2 on t1.a = t2.b and t2.b < 10;
+reset enable_partitionwise_join;

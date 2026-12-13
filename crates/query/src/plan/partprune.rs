@@ -103,6 +103,8 @@ struct Gen<'a> {
 pub(crate) struct Pruned {
     /// The leaf partitions, in bound order, depth first.
     pub leaves: Vec<Oid>,
+    /// The sub-partitioned partitions their parent's level keeps.
+    pub mids: Vec<Oid>,
     /// Some step used a stable function or an external Param: pruning
     /// again at executor startup can do better.
     pub mutable: bool,
@@ -127,6 +129,7 @@ pub(crate) fn prune(
 ) -> Result<Pruned> {
     let mut out = Pruned {
         leaves: Vec::new(),
+        mids: Vec::new(),
         mutable: false,
         exec_param: false,
         contradictory: false,
@@ -252,6 +255,7 @@ fn level(
         if desc.is_leaf[p] {
             out.leaves.push(desc.oids[p]);
         } else {
+            out.mids.push(desc.oids[p]);
             level(cat, root, desc.oids[p], rti, quals, target, eval, dt, out)?;
         }
     }
