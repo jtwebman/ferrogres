@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P2-81d (standby buffer-pin/tablespace/deadlock conflicts), P9-50 (max_slot_wal_keep_size, slot invalidation). 
+- In flight: P2-81d (standby buffer-pin/tablespace/deadlock conflicts), P9-52a (TAP 001_stream_rep, pg_basebackup checksums, end_of_wal). 
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4461,7 +4461,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: TAP recovery/049 passes.
 
 ### P9-50 max_slot_wal_keep_size and slot invalidation (TAP recovery/019; disk safety)
-- status: doing (p9-50)
+- status: done (p9-50: KeepLogSeg honours max_slot_wal_keep_size/wal_keep_size, -b skips logical; invalidate_obsolete at online checkpoints/restartpoints (wal_removed, idle_timeout) terminates the holder; wal_status/safe_wal_size; invalidation_reason bit-flag fix; physical walsenders terminable; SQL CHECKPOINT logs; TAP 019 26/26 via override (injection point walsender-loop instead of SIGSTOP; DEVIATIONS); tap.sh now applies t/*.pl overrides. Gaps: no invalidation at shutdown/end-of-recovery checkpoints; rows_removed/wal_level_insufficient causes; standby reload not seen by restartpoints; SQL CHECKPOINT runs in the backend not the checkpointer)
 - deps: none
 - owns: crates/storage (slot, checkpoint WAL removal)
 - do: from the TAP baseline: recovery/019_replslot_limit 7/13 timeout. Without max_slot_wal_keep_size a stuck slot keeps WAL forever (disk fills). Stock: KeepLogSeg limits, InvalidateObsoleteReplicationSlots at checkpoint (wal_status lost/unreserved, invalidation_reason), idle_replication_slot_timeout; logical slots skipped in -b (P9-47 note).
@@ -4475,7 +4475,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: TAP recovery/051 passes.
 
 ### P9-52 TAP bugs from the 2026-12-13 baseline
-- status: todo
+- status: doing (p9-52a: 001_stream_rep, 010_pg_basebackup checksums, 039_end_of_wal first)
 - deps: none
 - owns: varies
 - do: recovery/001_stream_rep dies after test 29 ("connection to server on socket ... failed": 38 left); pg_basebackup/010 checksum mismatch not reported (21); psql/001_basic \errverbose (16); test_misc/001_constraint_validation DEBUG messages about scans skipped (24); recovery/039_end_of_wal xl_prev checks (10); test_misc/013_temp_obj_multisession (9); recovery/013 + 022 crash restart with SIGQUIT/KILL of a backend (threads: maybe DEVIATIONS). Diagnose each, fix or record.
@@ -4519,6 +4519,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 P9-50: max_slot_wal_keep_size + slot invalidation; walsenders terminable; TAP 019 26/26.
 - 2026-12-13 P2-81c: hot standby AccessExclusiveLocks logged, replayed, conflicts resolved like stock.
 - 2026-12-13 P0-13e: GRANT SET / ALTER SYSTEM ON PARAMETER take effect; modules 7/8.
 - 2026-12-13 TAP baseline refreshed: 25277/25485 (stock 26507/26511); gaps filed as P9-48..52, P8-19.
