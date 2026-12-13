@@ -121,7 +121,7 @@ ser! {
     storage::logical::Stats { spill_txns, spill_count, spill_bytes, mem_exceeded_count,
         total_txns, total_bytes, stream_txns, stream_count, stream_bytes }
     IoView { hits, reads, extends, writes, fsyncs, evictions, evict_writes, wal_writes,
-        wal_fsyncs, wal_records, wal_bytes, wal_sender_reads, local, ctx, fastpath_exceeded }
+        wal_fsyncs, wal_records, wal_bytes, wal_sender_reads, wal_receiver_writes, local, ctx, fastpath_exceeded }
     Archiver { archived_count, last_archived_wal, last_archived_time, failed_count,
         last_failed_wal, last_failed_time }
     Fixed { reset, slru_reset, slru_zeroed, ckpt_timed, ckpt_requested, ckpt_performed,

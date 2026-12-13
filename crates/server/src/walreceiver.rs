@@ -903,6 +903,8 @@ fn stream(
     let mut last_recv = Instant::now();
     let mut last_reply = Instant::now() - Duration::from_secs(3600);
     let mut last_feedback = Instant::now() - Duration::from_secs(3600);
+    // primary_has_standby_xmin: initially true so one feedback goes out
+    let mut primary_has_xmin = true;
     let mut ping_sent = false;
     // the apply position last reported
     let reported = std::cell::Cell::new(0);
@@ -986,6 +988,7 @@ fn stream(
                             log(&e);
                             return false;
                         }
+                        (c.walsnds.wal_rcv_writes).fetch_add(1, Ordering::Relaxed);
                         if !unsynced.contains(&path) {
                             unsynced.push(path);
                         }
@@ -1063,8 +1066,9 @@ fn stream(
             }
             last_reply = Instant::now();
         }
-        // XLogWalRcvSendHSFeedback
-        if g.bool("hot_standby_feedback")
+        // XLogWalRcvSendHSFeedback; off: one message clearing the xmins
+        let hs = g.bool("hot_standby_feedback") && !interval.is_zero();
+        if (hs || primary_has_xmin)
             && (!interval.is_zero() && last_feedback.elapsed() >= interval || reply_now)
         {
             let next = c.next_full_xid();
@@ -1083,6 +1087,9 @@ fn stream(
                 xmin = older(s.xmin(), xmin);
                 catalog_xmin = older(s.catalog_xmin(), catalog_xmin);
             }
+            if !hs {
+                (xmin, catalog_xmin) = (0, 0);
+            }
             let epoch_of = |x: u32| (next >> 32) as u32 - u32::from(x > next as u32);
             let (epoch, catalog_epoch) = (epoch_of(xmin), epoch_of(catalog_xmin));
             let catalog_epoch = if catalog_xmin == 0 { 0 } else { catalog_epoch };
@@ -1095,6 +1102,7 @@ fn stream(
                 break Some(conn.error_message().trim_end().to_string());
             }
             last_feedback = Instant::now();
+            primary_has_xmin = xmin != 0 || catalog_xmin != 0;
         }
         // wal_receiver_timeout: ping at half of it, give up at all of it
         let timeout = g.int("wal_receiver_timeout");
