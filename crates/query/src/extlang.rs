@@ -228,14 +228,35 @@ impl ExtLanguage {
         event: &str,
         tag: &str,
     ) -> Result<()> {
+        // fmgr_security_definer: a SECURITY DEFINER function runs as its owner
+        let definer = ctx.catalog.proc(funcid).filter(|p| p.prosecdef);
+        let dctx;
+        let ctx = match definer {
+            Some(p) => {
+                dctx = QueryCtx {
+                    role: p.proowner,
+                    superuser: ctx.catalog.is_superuser(p.proowner),
+                    ..*ctx
+                };
+                &dctx
+            }
+            None => ctx,
+        };
+        let n = &ctx.session.local_userid_change;
+        let bump = definer.is_some() as u32;
+        n.set(n.get() + bump);
         let spi = Spi::from_ctx(ctx);
-        let cat = spi.catalog()?;
-        let view = proc_view(&cat, proc(&cat, funcid)?);
-        let io = spi.io(&cat);
-        let mut ecx = ExtCx::statement(ctx, &io, funcid);
-        ecx.set_rettype(EVENT_TRIGGER);
-        let data = ext::lang::EventTriggerData { event, tag };
-        let r = self.handler.event_trigger(&ecx, &view, &data);
-        finish(&ecx, r)
+        let r = (|| {
+            let cat = spi.catalog()?;
+            let view = proc_view(&cat, proc(&cat, funcid)?);
+            let io = spi.io(&cat);
+            let mut ecx = ExtCx::statement(ctx, &io, funcid);
+            ecx.set_rettype(EVENT_TRIGGER);
+            let data = ext::lang::EventTriggerData { event, tag };
+            let r = self.handler.event_trigger(&ecx, &view, &data);
+            finish(&ecx, r)
+        })();
+        n.set(n.get() - bump);
+        r
     }
 }
