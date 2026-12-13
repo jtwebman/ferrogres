@@ -1270,13 +1270,22 @@ impl Apply<'_> {
         }
     }
 
-    /// `should_apply_changes_for_rel`.
-    fn should_apply(&self, relid: Oid) -> bool {
-        match self.states.get(&relid) {
-            Some((b'r', _)) => true,
-            Some((b's', lsn)) => self.in_xact.is_some_and(|f| *lsn <= f),
-            _ => false,
+    /// `should_apply_changes_for_rel`. A table not READY has its state
+    /// read again (`logicalrep_rel_open`): a REFRESH may have added it
+    /// since [`Self::reread`] (which runs only between transactions).
+    fn should_apply(&self, relid: Oid) -> R<bool> {
+        let mut st = self.states.get(&relid).copied();
+        if !matches!(st, Some((b'r', _))) {
+            let cat = self.catalog()?;
+            st = (cat.rows.subscription_rel.iter())
+                .find(|r| r.srsubid == self.sub.oid && r.srrelid == relid)
+                .map(|r| (r.srsubstate, r.srsublsn.unwrap_or(0) as u64));
         }
+        Ok(match st {
+            Some((b'r', _)) => true,
+            Some((b's', lsn)) => self.in_xact.is_some_and(|f| lsn <= f),
+            _ => false,
+        })
     }
 
     /// `process_syncing_tables_for_apply`: SYNCDONE tables the stream
@@ -2226,7 +2235,7 @@ impl Apply<'_> {
                 r.name.as_str()
             ));
         };
-        if self.skip != 0 || !self.should_apply(local) {
+        if self.skip != 0 || !self.should_apply(local)? {
             return Ok(None);
         }
         let cat = self.catalog()?;
