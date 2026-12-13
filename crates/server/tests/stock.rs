@@ -27873,6 +27873,17 @@ fn agg_partial() {
     difftest_file("agg_partial.sql", include_str!("sql/agg_partial.sql"), 40);
 }
 
+/// `sql/explain_result_sort.sql` (P1-399: Result above Sort/Limit over
+/// Append, partitioned, plain and inherited; EXPLAIN VERBOSE output).
+#[test]
+fn explain_result_sort() {
+    difftest_file(
+        "explain_result_sort.sql",
+        include_str!("sql/explain_result_sort.sql"),
+        6,
+    );
+}
+
 /// `sql/agg_eager.sql` (P1-270: eager aggregation below inner, outer,
 /// semi and anti joins, parallel; results with it on and off).
 #[test]
