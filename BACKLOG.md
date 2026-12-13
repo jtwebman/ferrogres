@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-31f + P1-398 (whole-row leftovers), P8-17b (contrib auth_delay, pg_logicalinspect, basic_archive, uuid-ossp). tests/tap-passlist.txt is stale (2026-12-11): refresh with a full tap.sh --save before picking TAP tasks.
+- In flight: P2-81 (WAL records like stock's), P1-399 (EXPLAIN ?column? over partitioned Sort). tests/tap-passlist.txt is stale (2026-12-11): refresh with a full tap.sh --save before picking TAP tasks.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2490,11 +2490,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: EXPLAIN VERBOSE of count(t1) with enable_partitionwise_aggregate matches stock on local and foreign partitions.
 
 ### P1-398 whole row through Sort/Limit over a partitioned Append
-- status: doing (p9-31f, with P1-398)
+- status: done (with p9-31f: ((t1.*)::parent) above the Append for Sort, Limit, ORDER BY t1, single surviving partition; cases in agg_partial.sql)
 - deps: none
 - owns: crates/query/src/plan (projection pushed into Append members), explain deparse
 - do: from P1-397: without grouping, `SELECT t1 FROM lp t1 ORDER BY a` (or LIMIT 1) shows `Output: t1.*` where stock shows `((t1.*)::lp)`: the projection moved into the Append's members does not carry the converted whole row like stock's adjust_appendrel_attrs.
 - done when: EXPLAIN VERBOSE of those queries matches stock (stock test next to partition whole-row cases).
+
+### P1-399 EXPLAIN: Result above a Sort over a partitioned Append prints "?column?"
+- status: doing (p1-399)
+- deps: none
+- owns: crates/query/src/explain, crates/query/src/plan (setrefs-style tlist naming)
+- do: from P9-31f: `EXPLAIN VERBOSE select a+1, random() from wra order by a` (wra partitioned) shows `"?column?"` in the Result's Output where stock shows the expressions. Not whole-row specific.
+- done when: EXPLAIN VERBOSE of such queries (Result over Sort/Limit over Append, also non-partitioned) matches stock in a stock test.
 
 ### P1-383 PL/SQL btree comparison procs in index build/scan and partition routing
 - status: todo
@@ -3928,7 +3935,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: contrib pg_stat_statements regress (temp-config, via P0-13) passes; EXPLAIN VERBOSE query ids = stock.
 
 ### P8-17 missing contrib modules: pg_walinspect, pgrowlocks, pg_freespacemap, tcn, auth_delay, pg_logicalinspect, basic_archive, uuid-ossp
-- status: doing (p8-17b: auth_delay, pg_logicalinspect, basic_archive, uuid-ossp; p8-17a merged: pg_walinspect, pgrowlocks, pg_freespacemap, tcn on the public ext API (Storage::recorded_free_space, wal_records/wal_identify/wal_rm_name, heap_tuple_locked, multixact_members, backend_xid_pid; storage rmgrdesc.rs); contrib 195/195, isolation contrib/pgrowlocks + contrib/tcn 1/1 (ISOLATION_MODULE=contrib/<m>); stock test contrib_inspect_modules. Gaps: pg_walinspect description only for Heap INSERT and XLOG NEXTOID; pgrowlocks has no -1 for pre-9.3 multis)
+- status: done (p8-17b merged: auth_delay (ext ClientAuthHook), pg_logicalinspect (decoder writes pg_logical/snapshots; CheckPointSnapBuild cleanup at every checkpoint; stock test logical_snapshot_files_removed_at_checkpoint), basic_archive (ext ArchiveModule via archive_library), uuid-ossp (share/extension in crates/contrib; v1 clock in ext shared_state); contrib 197/197. Gaps: snapshot files not read back by a restarted decoder, initial_xmin_horizon/next_phase_at zero; v1 node random (no MAC); archive callback error retries instead of exiting the archiver. p8-17a: pg_walinspect, pgrowlocks, pg_freespacemap, tcn)
 - deps: P0-13
 - owns: crates/contrib, crates/ext
 - do: (2026-12-10 audit) not in crates/contrib, no task (stock installs all but basic_archive). uuid-ossp isn't in our stock build (no uuid lib) but uuid_generate_v4() is very widely used: build stock with --with-uuid=e2fs or compare against its expected file. All on the public ext API.
@@ -4149,7 +4156,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: injection_points module 24/24.
 
 ### P9-31f whole-row datum leftovers: compressed inline values, trigger OLD/NEW, outer refs
-- status: doing (p9-31f, with P1-398)
+- status: done (p9-31f: whole rows keep compressed values (flattened-tuple and ROW() rules), trigger OLD/NEW as stored via ext TriggerData old_row/new_row, outer whole-row refs one param, inheritance members compute the parent whole row; cases in wholerow_dropped.sql. Gaps: pg_column_size of a whole row straight off an Append assumes short varlena headers (37 vs 40); plpgsql loses dropped values once OLD/NEW is assigned; partitioned parents never keep dropped values; triggers build the whole row eagerly)
 - deps: none
 - owns: crates/query/src/exec (whole-row eval, trigger tuple), crates/query/src/plan/mod.rs
 - do: from P9-31e: stock keeps inline-compressed values compressed inside a whole-row datum (only fetches out-of-line ones: toast_flatten_tuple_to_datum); we decompress all, so pg_column_size(t) differs when a value is compressed inline. Trigger OLD/NEW carry only live columns (dropped ones NULL; stock's OLD keeps the stored value). Whole-row refs from a correlated subquery to an outer table, an inheritance parent's whole row and foreign tables still put NULL in dropped columns.
@@ -4360,7 +4367,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: TAP pg_upgrade/003 passes.
 
 ### P2-81 WAL records differ from stock's (pg_walinspect / pg_waldump visible)
-- status: todo
+- status: doing (p2-81)
 - deps: none
 - owns: crates/storage (xlog record choice), crates/query (catalog in-place updates)
 - do: from P8-17a: (1) stock logs Heap INPLACE for in-place catalog updates (heap_inplace_update: pg_class relhasindex/relpages/stats, pg_database datfrozenxid ...) where we log INSERT; (2) stock logs a full-page image on a first catalog-page touch after a checkpoint where we don't (check FPI rules: full_page_writes, page LSN vs RedoRecPtr). (3) rmgrdesc descriptions beyond Heap INSERT / XLOG NEXTOID. RM_COMMIT_TS_ID was 5 (= Tablespace) until 2026-12-13, now 18 like upstream.
@@ -4397,6 +4404,8 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 P9-31f + P1-398: whole rows keep compressed values, trigger OLD/NEW as stored, parent whole rows over Append.
+- 2026-12-13 P8-17b: contrib auth_delay, pg_logicalinspect, basic_archive, uuid-ossp; contrib 197/197; P8-17 done.
 - 2026-12-13 P8-17a: contrib pg_walinspect, pgrowlocks, pg_freespacemap, tcn; contrib 195/195. RM_COMMIT_TS_ID fixed 5 -> 18 (5 is Tablespace).
 - 2026-12-13 P9-47: logical slots survive pg_upgrade; TAP pg_upgrade/003 20/20.
 - 2026-12-13 P9-45: shared catalogs in the cluster encoding; no panic on long high-bit names; TAP pg_dump/010 13/13.
