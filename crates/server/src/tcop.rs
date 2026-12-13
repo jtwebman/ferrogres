@@ -2368,15 +2368,16 @@ impl Session {
                 result = self.with_query_ctx(|ctx| {
                     query::funccmds::call_columns(sql, &c.funccall, ctx, &mut param_types)
                 })?;
-            } else if let Stmt::DeclareCursor(d) = &raw.stmt {
-                param_types = self.with_query_ctx(|ctx| {
-                    query::portalcmds::declare_param_types(sql, d, ctx, &param_types)
-                })?;
             } else if let Stmt::Fetch(f) = &raw.stmt {
                 result = self.with_query_ctx(|ctx| Ok(query::portalcmds::fetch_columns(f, ctx)))?;
             } else if let Stmt::Wait(_) = &raw.stmt {
                 result = Some(query::waitcmd::result_columns());
             } else if let Stmt::Explain(e) = &raw.stmt {
+                if let Some(t) = self.with_query_ctx(|ctx| {
+                    query::utility::param_types(sql, &raw.stmt, ctx, &param_types)
+                })? {
+                    param_types = t;
+                }
                 let libs = &self.shared.libraries;
                 result = Some(query::explain::result_columns(sql, e, &self.guc, libs)?);
             } else if query::handles(&raw.stmt) {
@@ -2396,8 +2397,15 @@ impl Session {
                     .map(<[Column]>::to_vec);
                 plan = Some(p);
             } else if query::utility::handles_utility(&raw.stmt) {
-                // CREATE TABLE AS analyzes its query at Parse.
-                self.with_query_ctx(|ctx| query::utility::parse_analyze(sql, &raw.stmt, ctx))?;
+                // DECLARE and CREATE TABLE AS analyze their query at Parse.
+                if let Some(t) = self.with_query_ctx(|ctx| {
+                    query::utility::param_types(sql, &raw.stmt, ctx, &param_types)
+                })? {
+                    param_types = t;
+                }
+                self.with_query_ctx(|ctx| {
+                    query::utility::parse_analyze(sql, &raw.stmt, ctx, &param_types)
+                })?;
             }
         }
         let mut entry = Prepared::new(sql.into(), stmt, param_types, result, plan);
@@ -2765,7 +2773,7 @@ impl Session {
                     }
                     stmt => {
                         self.active_portal = Some(name.to_vec());
-                        if matches!(stmt, Stmt::Call(_) | Stmt::DeclareCursor(_)) {
+                        if query::utility::takes_params(stmt) {
                             let types = self.portal(name).map(|p| p.stmt.param_types.clone());
                             *self.query.call_params.borrow_mut() =
                                 Some((types.unwrap_or_default(), ext.clone()));

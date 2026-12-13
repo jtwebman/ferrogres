@@ -132,16 +132,82 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
     }
 }
 
+/// The query a utility statement analyzes with its portal's `$n` (stock
+/// hands the Parse's parameter hooks to the query of DECLARE, EXPLAIN and
+/// CREATE TABLE AS; CALL resolves its own).
+pub fn param_query(stmt: &Stmt) -> Option<&Stmt> {
+    match stmt {
+        Stmt::DeclareCursor(d) => Some(&d.query),
+        Stmt::CreateTableAs(c) => Some(&c.query),
+        Stmt::Explain(e) => Some(param_query(&e.query).unwrap_or(&e.query)),
+        _ => None,
+    }
+}
+
+/// Whether Execute of `stmt` hands its portal's parameters to the
+/// statement (through `Session::call_params`).
+pub fn takes_params(stmt: &Stmt) -> bool {
+    param_query(stmt).is_some()
+        || matches!(stmt, Stmt::Call(_))
+        || tablecmds::select_into(stmt).is_some()
+}
+
+/// Parse of such a utility statement: the types of the `$n` of its query
+/// (`None`: nothing to infer).
+pub fn param_types(
+    sql: &str,
+    stmt: &Stmt,
+    ctx: &QueryCtx,
+    given: &[Oid],
+) -> Result<Option<Vec<Oid>>> {
+    // (SELECT INTO: the query without its INTO)
+    let stripped;
+    let q = match param_query(stmt) {
+        Some(q) => q,
+        None if tablecmds::select_into(stmt).is_some() => {
+            stripped = tablecmds::strip_into(stmt);
+            &stripped
+        }
+        None => return Ok(None),
+    };
+    if !crate::handles(q) {
+        return Ok(None);
+    }
+    let raw = parser::ast::RawStmt {
+        stmt: q.clone(),
+        stmt_location: 0,
+        stmt_len: 0,
+    };
+    crate::prepare_for_bind_params(sql, &raw, ctx, given).map(|(_, t)| Some(t))
+}
+
+/// The portal's `$n` hooks and values Execute left in `call_params` for the
+/// statement (none: no parameters).
+pub(crate) fn bound_params(
+    ctx: &QueryCtx,
+) -> (crate::analyze::ParseParams, Vec<Option<types::Datum>>) {
+    let (types, vals) = ctx.session.call_params.take().unwrap_or_default();
+    let pp = crate::analyze::ParseParams {
+        types: std::cell::RefCell::new(types),
+        variable: false,
+    };
+    (pp, vals)
+}
+
 /// Parse analysis of a utility statement (`transformStmt`): CREATE TABLE
 /// AS and SELECT INTO analyze their query, locking what it reads; the
 /// others wait for execution.
-pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<()> {
+pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx, types: &[Oid]) -> Result<()> {
+    let pp = crate::analyze::ParseParams {
+        types: std::cell::RefCell::new(types.to_vec()),
+        variable: false,
+    };
     let cx = Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
         dt: ctx.dt,
         sql,
-        params: None,
+        params: (!types.is_empty()).then_some(&pp as &dyn crate::analyze::ParamHooks),
         warnings: Default::default(),
         opened: Default::default(),
     };
@@ -479,7 +545,16 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
             crate::matview::create(&cx, c, ctx, n)?
         }
         Stmt::RefreshMatView(r) => (tag.to_string(), crate::matview::refresh(&cx, r, ctx, n)?),
-        Stmt::CreateTableAs(_) | Stmt::Select(_) => tablecmds::ctas(&cx, stmt, ctx, n)?,
+        Stmt::CreateTableAs(_) | Stmt::Select(_) => {
+            let (pp, vals) = bound_params(ctx);
+            let pcx = Cx {
+                params: Some(&pp),
+                warnings: Default::default(),
+                opened: Default::default(),
+                ..cx
+            };
+            tablecmds::ctas(&pcx, stmt, ctx, n, vals)?
+        }
         Stmt::AlterTable(a)
             if a.objtype == ObjectType::Index
                 && (a.cmds.iter()).all(|c| c.subtype == ast::AlterTableType::AttachPartition) =>

@@ -4198,6 +4198,7 @@ pub(crate) fn create_table_as(
     if_not_exists: bool,
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
+    bound: Vec<Option<types::Datum>>,
 ) -> Result<(String, Option<CatalogSnapshot>)> {
     // CREATE TABLE AS EXECUTE: the prepared statement's plan, run below
     let mut executed = None;
@@ -4344,7 +4345,7 @@ pub(crate) fn create_table_as(
     let p = Prepared::bare(query, plan, source, span, query_id);
     p.generic.set(generic);
     crate::aclchk::check(ctx, &p.perms)?;
-    let vals = executed.map(|(_, v)| v).unwrap_or_default();
+    let vals = executed.map_or(bound, |(_, v)| v);
     let watch = crate::modules::executor_start(ctx, &p, &vals)?;
     let mut ecx = crate::exec_cx(&p, ctx);
     ecx.ext_params = vals.clone();
@@ -4396,14 +4397,15 @@ pub(crate) fn ctas(
     stmt: &Stmt,
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
+    bound: Vec<Option<types::Datum>>,
 ) -> Result<(String, Option<CatalogSnapshot>)> {
     match stmt {
         Stmt::CreateTableAs(c) => {
-            create_table_as(cx, &c.query, &c.into, c.if_not_exists, ctx, notices)
+            create_table_as(cx, &c.query, &c.into, c.if_not_exists, ctx, notices, bound)
         }
         _ => {
             let into = select_into(stmt).unwrap().clone();
-            create_table_as(cx, &strip_into(stmt), &into, false, ctx, notices)
+            create_table_as(cx, &strip_into(stmt), &into, false, ctx, notices, bound)
         }
     }
 }

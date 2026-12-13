@@ -2518,7 +2518,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: no `unsafe` in crates/query; scripts/check-unsafe-fuzz.sh passes; stock tests touching search_path pass.
 
 ### P1-401 CREATE FUNCTION pg_temp.f() before the session has a temp schema
-- status: todo
+- status: done (utility(): a CREATE failing with schema "pg_temp" does not exist in a session without temp namespace makes it and reruns, so every kind works; P9-46's type-only special case removed; stock test create_in_pg_temp_fresh_session)
 - deps: none
 - owns: crates/query (function creation namespace)
 - do: from P2-81: `create function pg_temp.zz() returns int language sql as 'select 1'` in a fresh session fails with `schema "pg_temp" does not exist`; stock creates the session's temp namespace (QualifiedNameGetCreationNamespace, as P9-46 did for CREATE TYPE/DOMAIN). Check other CREATE paths (operator, aggregate, view, sequence) the same way.
