@@ -1,7 +1,7 @@
 //! TCP socket options std lacks (pqcomm.c pq_setkeepalives*, pq_getkeepalives*,
 //! StreamConnection's SO_KEEPALIVE) and the readability poll that tells a
 //! closed client socket (WaitEventSetCanReportClosed, POLLRDHUP).
-// unsafe-ffi-only: setsockopt/getsockopt/poll on our own socket fd with an i32 or a pollfd on the stack; no client data reaches them.
+// unsafe-ffi-only: setsockopt/getsockopt/poll on our own socket fd with an i32, a timeval or a pollfd on the stack; no client data reaches them.
 
 use std::io;
 
@@ -51,6 +51,42 @@ pub fn enable_keepalive(fd: i32) -> io::Result<()> {
     let one = 1;
     // SAFETY: a live socket and a 4-byte value.
     match unsafe { setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, 4) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// SO_SNDTIMEO (0: none): a send to a stalled client returns after `ms`,
+/// partly done or with `WouldBlock`, so a walsender can check its
+/// shutdown timeout (walsender.c flushes with pq_flush_if_writable).
+pub fn set_send_timeout(fd: i32, ms: u32) -> io::Result<()> {
+    #[repr(C)]
+    struct TimeVal {
+        sec: i64,
+        #[cfg(target_os = "linux")]
+        usec: i64,
+        #[cfg(not(target_os = "linux"))]
+        usec: i32,
+    }
+    #[cfg(target_os = "linux")]
+    const SO_SNDTIMEO: i32 = 21;
+    #[cfg(not(target_os = "linux"))]
+    const SO_SNDTIMEO: i32 = 0x1005;
+    let tv = TimeVal {
+        sec: (ms / 1000) as i64,
+        usec: (ms % 1000 * 1000) as _,
+    };
+    let len = std::mem::size_of::<TimeVal>() as u32;
+    // SAFETY: a live socket and a timeval on the stack.
+    match unsafe {
+        setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_SNDTIMEO,
+            (&tv as *const TimeVal).cast(),
+            len,
+        )
+    } {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
     }

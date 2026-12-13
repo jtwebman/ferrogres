@@ -963,8 +963,14 @@ pub(crate) fn log_msg(shared: &Shared, m: &'static str) {
 
 /// Client sessions still connected (autovacuum workers don't count).
 fn clients(shared: &Shared) -> usize {
+    // CountChildren(B_BACKEND): database walsenders don't count
+    let walsnds: Vec<i32> = (shared.cluster().walsnds.list().iter())
+        .map(|w| w.pid)
+        .collect();
     let s = shared.sessions.lock().unwrap();
-    s.values().filter(|h| !h.autovacuum).count()
+    (s.iter())
+        .filter(|(pid, h)| !h.autovacuum && !walsnds.contains(pid))
+        .count()
 }
 
 /// postmaster.c process_pm_reload_request: reread the config files (the
@@ -1058,7 +1064,7 @@ fn immediate_shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile)
     // Nothing reaches the disk from here on (as after a PANIC).
     shared.cluster().smgr.stop();
     shared.quit.store(true, Ordering::SeqCst);
-    end_sessions(shared);
+    end_sessions(shared, true);
     for f in socket_files {
         let _ = std::fs::remove_file(f);
     }
@@ -1258,7 +1264,7 @@ fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
         .stop
         .store(walsender::STOP_NOW, Ordering::SeqCst);
     old.wal_wakeup().wake();
-    if !end_sessions(shared) {
+    if !end_sessions(shared, true) {
         return false;
     }
     if !shared.guc().bool("restart_after_crash") {
@@ -1331,13 +1337,24 @@ pub fn crash(shared: &Shared, proc: &str, pid: i32) {
 
 /// Flag every session to end with a FATAL and wait for them
 /// (PM_WAIT_BACKENDS). `false` if some didn't end within 5 seconds.
-fn end_sessions(shared: &Shared) -> bool {
+/// `walsenders` false: database walsenders (B_WAL_SENDER) stay; a fast
+/// shutdown stops them after the shutdown checkpoint.
+fn end_sessions(shared: &Shared, walsenders: bool) -> bool {
     let log = |e: &PgError| shared.logger.log_as("postmaster", e);
-
-    for h in shared.sessions.lock().unwrap().values() {
-        h.flags.terminate.store(true, Ordering::SeqCst);
-        h.flags.cancel.store(true, Ordering::SeqCst);
-        (h.wake)();
+    let skip: Vec<i32> = match walsenders {
+        true => vec![],
+        false => (shared.cluster().walsnds.list().iter())
+            .map(|w| w.pid)
+            .collect(),
+    };
+    let left = || {
+        let m = shared.sessions.lock().unwrap();
+        m.keys().any(|pid| !skip.contains(pid))
+    };
+    for (pid, h) in shared.sessions.lock().unwrap().iter() {
+        if !skip.contains(pid) {
+            terminate(h);
+        }
     }
     // Stock SIGKILLs backends still running after 5 s (postmaster.c
     // PM_WAIT_BACKENDS, SIGKILL_CHILDREN_AFTER_SECS). Threads can't be
@@ -1346,7 +1363,7 @@ fn end_sessions(shared: &Shared) -> bool {
     // old, fenced cluster).
     let wait = |secs: u64| {
         let deadline = Instant::now() + Duration::from_secs(secs);
-        while !shared.sessions.lock().unwrap().is_empty() {
+        while left() {
             if Instant::now() >= deadline {
                 return false;
             }
@@ -1355,8 +1372,10 @@ fn end_sessions(shared: &Shared) -> bool {
         true
     };
     if !wait(5) {
-        for h in shared.sessions.lock().unwrap().values() {
-            (h.kill)();
+        for (pid, h) in shared.sessions.lock().unwrap().iter() {
+            if !skip.contains(pid) {
+                (h.kill)();
+            }
         }
         if !wait(1) {
             log(&PgError::new(
@@ -1365,10 +1384,17 @@ fn end_sessions(shared: &Shared) -> bool {
                 "abandoning sessions that did not end",
                 vec![],
             ));
-            shared.sessions.lock().unwrap().clear();
+            (shared.sessions.lock().unwrap()).retain(|pid, _| skip.contains(pid));
         }
     }
     true
+}
+
+/// SIGTERM to a session: it ends with a FATAL.
+fn terminate(h: &Handle) {
+    h.flags.terminate.store(true, Ordering::SeqCst);
+    h.flags.cancel.store(true, Ordering::SeqCst);
+    (h.wake)();
 }
 
 /// `postmaster.pid` (miscinit.c CreateLockFile, AddToDataDirLockFile):
@@ -1557,14 +1583,30 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
     // Set before the sweep: a session registering now either is in the
     // map we sweep or sees the flag (session.rs).
     shared.shutting_down.store(true, Ordering::SeqCst);
-    let ended = end_sessions(shared);
-    // WalSndInitStopping: idle walsenders leave, streaming ones go on
+    let mut ended = end_sessions(shared, false);
+    // WalSndInitStopping: idle walsenders leave (HandleWalSndInitStopping:
+    // a database walsender not streaming ends like on SIGTERM), streaming
+    // ones go on
     let cluster = shared.cluster();
     let walsnd_stop = |level| {
         cluster.walsnds.stop.store(level, Ordering::SeqCst);
         cluster.wal_wakeup().wake();
     };
     walsnd_stop(walsender::STOP_INIT);
+    let streaming = |w: &storage::slot::WalSnd| matches!(w.state, "catchup" | "streaming");
+    let idle: Vec<i32> = (cluster.walsnds.list().iter())
+        .filter(|w| !streaming(w))
+        .map(|w| w.pid)
+        .collect();
+    for (pid, h) in shared.sessions.lock().unwrap().iter() {
+        if idle.contains(pid) {
+            terminate(h);
+        }
+    }
+    // WalSndWaitStopping: no walsender writes WAL after the checkpoint
+    while cluster.walsnds.list().iter().any(streaming) {
+        thread::sleep(Duration::from_millis(10));
+    }
     // A standby: replay stops, then a shutdown restartpoint.
     let rec = &cluster.recovery;
     let standby = cluster.in_recovery();
@@ -1587,12 +1629,14 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
         e.severity = Severity::Log;
         log(&e);
     }
-    // WalSndWaitStopping: they send everything up to the checkpoint record
-    // and leave once the standby has it (or wal_sender_timeout passes).
+    // SIGUSR2 (PM_WAIT_XLOG_ARCHIVAL): they send everything up to the
+    // checkpoint record and leave once the standby has it (or
+    // wal_sender_timeout or wal_sender_shutdown_timeout passes).
     walsnd_stop(walsender::STOP_DONE);
     while !cluster.walsnds.is_empty() {
         thread::sleep(Duration::from_millis(10));
     }
+    ended &= end_sessions(shared, true);
     let mode = pgarch::mode(&shared.guc());
     if mode == storage::xlogarchive::ARCHIVE_MODE_ALWAYS
         || mode != storage::xlogarchive::ARCHIVE_MODE_OFF && !standby
