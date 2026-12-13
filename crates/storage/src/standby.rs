@@ -434,7 +434,7 @@ fn conflict_horizon(r: &Rec) -> Option<(u32, crate::Oid)> {
     (horizon >= crate::clog::FIRST_NORMAL_XID).then_some((horizon, db))
 }
 
-/// The blocks of `r` whose redo takes a cleanup lock
+/// The block of `r` whose redo takes a cleanup lock
 /// (`XLogReadBufferForRedoExtended`'s `get_cleanup_lock`): a heap prune
 /// with `XLHP_CLEANUP_LOCK`, btree VACUUM.
 // ponytail: hash's cleanup-locked records left out (our hash scans pin

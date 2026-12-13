@@ -643,6 +643,8 @@ impl Hooks for Startup {
                 &self.shared,
                 "database system is ready to accept read-only connections",
             );
+            // SendPostmasterSignal(PMSIGNAL_BEGIN_HOT_STANDBY)
+            crate::signals::raise(crate::signals::SIGUSR1);
         }
     }
 }
