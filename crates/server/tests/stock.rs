@@ -14514,6 +14514,48 @@ fn logical_decoding_test_decoding() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P8-17b: CheckPointSnapBuild: snapshot files in pg_logical/snapshots
+/// older than the slots' restart_lsn (and the redo pointer) go at a
+/// checkpoint; with the slot dropped, all of them.
+#[test]
+fn logical_snapshot_files_removed_at_checkpoint() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    stop(&bin, &mut ours);
+    let conf = ours.dir.join("data/postgresql.conf");
+    let mut c = std::fs::read_to_string(&conf).unwrap();
+    c += "wal_level = logical\nmax_replication_slots = 4\n";
+    std::fs::write(&conf, c).unwrap();
+    restart(&bin, &mut ours, false);
+    let q = |sql: &str| ours.psql(&["-At", "-c", sql]);
+    let count = || -> i32 {
+        q("select count(*) from pg_ls_logicalsnapdir()")
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    q("select 'init' from pg_create_logical_replication_slot('s', 'test_decoding')");
+    q("create table sn (a int)");
+    let mut most = 0;
+    for i in 0..6 {
+        q(&format!("insert into sn values ({i})"));
+        q("checkpoint");
+        q("select count(*) from pg_logical_slot_get_changes('s', null, null)");
+        most = most.max(count());
+    }
+    q("checkpoint");
+    q("checkpoint");
+    let left = count();
+    assert!(most >= 1, "no snapshot file was written");
+    assert!(left < 6 && left <= most, "left {left}, most {most}");
+    q("select pg_drop_replication_slot('s')");
+    q("checkpoint");
+    assert_eq!(count(), 0);
+}
+
 /// P9-6b: transactions far past logical_decoding_work_mem (64kB) spill to
 /// pg_replslot/<slot>/xid-*.spill and decode the same as stock's: a big
 /// top-level transaction with subtransactions (one rolled back), TOAST

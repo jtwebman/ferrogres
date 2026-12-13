@@ -26,8 +26,7 @@ fn parse_snapshot_filename(name: &str) -> Result<u64> {
     let bad = || {
         error!(
             sqlstate::INTERNAL_ERROR,
-            "invalid snapshot file name \"%s\"",
-            name
+            "invalid snapshot file name \"%s\"", name
         )
     };
     // sscanf("%X-%X.snap") followed by a round trip that only plain

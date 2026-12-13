@@ -1,9 +1,7 @@
 //! contrib/basic_archive: an archive module (`archive_library`) copying
 //! WAL files into `basic_archive.archive_directory`.
 
-use ext::hooks::{
-    ArchiveModule, GucCheck, GucCheckError, GucContext, GucDef, GucKind, GucUnit,
-};
+use ext::hooks::{ArchiveModule, GucCheck, GucCheckError, GucContext, GucDef, GucKind, GucUnit};
 use ext::util::{errcode_for_file_access, strerror};
 use ext::{Library, Registry, Result, error};
 use std::io::{Read, Write};
@@ -37,10 +35,7 @@ static ARCHIVE_DIRECTORY: GucDef = GucDef {
 // matches contrib/basic_archive/basic_archive.c check_archive_directory
 fn check_archive_directory(_: &GucCheck, s: &str) -> std::result::Result<(), GucCheckError> {
     if !s.is_empty() && s.len() + 64 + 2 >= MAXPGPATH {
-        return Err(GucCheckError::detail(
-            "Archive directory too long.",
-            vec![],
-        ));
+        return Err(GucCheckError::detail("Archive directory too long.", vec![]));
     }
     Ok(())
 }
@@ -50,7 +45,12 @@ static BASIC_ARCHIVE: BasicArchive = BasicArchive;
 
 macro_rules! file_err {
     ($fmt:literal, $path:expr, $e:expr) => {
-        error!(errcode_for_file_access($e), $fmt, $path.to_string(), strerror($e))
+        error!(
+            errcode_for_file_access($e),
+            $fmt,
+            $path.to_string(),
+            strerror($e)
+        )
     };
 }
 

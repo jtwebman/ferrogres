@@ -880,8 +880,7 @@ impl Decoder {
     /// `pg_logical/snapshots/<lsn>.snap` unless that exists (needs
     /// [`Decoder::set_spill`]'s cluster; errors are ignored: the file is
     /// only an aid for inspection and restarts).
-    // ponytail: the snapshot files are never removed (CheckPointSnapBuild); the
-    // catchange list is every (sub)transaction of a catalog-changing top one
+    // ponytail: the catchange list is every (sub)transaction of a catalog-changing top one
     fn serialize_snapshot(&self, lsn: Lsn) {
         let Some(sp) = &self.spill else { return };
         let smgr = &sp.cluster.smgr;
@@ -894,7 +893,12 @@ impl Decoder {
         let mut cat: Vec<TransactionId> = Vec::new();
         for (&x, _) in self.txns.iter().filter(|(_, t)| t.catalog_changes) {
             cat.push(x);
-            cat.extend(self.top_of.iter().filter(|&(_, &top)| top == x).map(|(&s, _)| s));
+            cat.extend(
+                self.top_of
+                    .iter()
+                    .filter(|&(_, &top)| top == x)
+                    .map(|(&s, _)| s),
+            );
         }
         cat.sort_unstable();
         cat.dedup();
@@ -1951,4 +1955,26 @@ pub fn read_snapshot(smgr: &crate::Smgr, lsn: Lsn) -> Result<SnapFile> {
     f.committed = xs[..nc].to_vec();
     f.catchange = xs[nc..].to_vec();
     Ok(f)
+}
+
+/// `CheckPointSnapBuild`: remove the snapshot files (and leftover temporary
+/// ones) older than `cutoff`, the oldest logical `restart_lsn` but not past
+/// the redo pointer; with no `cutoff` (0), all of them. Errors are ignored.
+pub fn check_point_snap_build(smgr: &crate::Smgr, cutoff: Lsn) {
+    const DIR: &str = "pg_logical/snapshots";
+    for (name, regular) in smgr.list_dir(DIR).unwrap_or_default() {
+        if !regular {
+            continue;
+        }
+        let Some((hi, rest)) = name.split_once('-') else {
+            continue;
+        };
+        let lo = rest.split('.').next().unwrap_or("");
+        let (Ok(hi), Ok(lo)) = (u32::from_str_radix(hi, 16), u32::from_str_radix(lo, 16)) else {
+            continue;
+        };
+        if (u64::from(hi) << 32 | u64::from(lo)) < cutoff || cutoff == 0 {
+            let _ = smgr.remove_file(&format!("{DIR}/{name}"));
+        }
+    }
 }

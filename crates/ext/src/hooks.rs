@@ -291,7 +291,10 @@ pub trait ClientAuthHook: Sync {
 pub trait ArchiveModule: Sync {
     /// `check_configured_cb`: `Err(detail)` when archiving isn't set up
     /// (`arch_module_check_errdetail`).
-    fn check_configured(&self, guc: &dyn Fn(&str) -> Option<String>) -> core::result::Result<(), String>;
+    fn check_configured(
+        &self,
+        guc: &dyn Fn(&str) -> Option<String>,
+    ) -> core::result::Result<(), String>;
     /// `archive_file_cb`: archive WAL file `file`, found at `path`; an
     /// error fails the attempt (it is logged and retried).
     fn archive_file(
