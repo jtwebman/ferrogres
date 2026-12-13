@@ -1261,6 +1261,19 @@ impl CatalogSnapshot {
                 x.command_counter_increment()?;
             }
         }
+        // a type that goes too (a domain over a temp table's array type,
+        // dropped with pg_temp at session end) doesn't hold its table back
+        let in_plan = |c: Oid, id: Oid| plan.objects.iter().any(|p| p.0 == (c, id, 0));
+        let oid_at = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        let dropped = cur.delete_where(x, PG_DEPEND, 7, |v| {
+            oid_at(v, 0) == PG_TYPE
+                && types.contains(&oid_at(v, 1))
+                && v[6].as_ref().is_some_and(|d| d.as_char() == b'n')
+                && in_plan(oid_at(v, 3), oid_at(v, 4))
+        })?;
+        if !dropped.is_empty() {
+            x.command_counter_increment()?;
+        }
         let mut pending = rels.clone();
         while !pending.is_empty() {
             let mut left = Vec::new();
