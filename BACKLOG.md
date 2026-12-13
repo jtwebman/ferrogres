@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P2-81d (standby buffer-pin/tablespace/deadlock conflicts), P9-52a (TAP 001_stream_rep, pg_basebackup checksums, end_of_wal). 
+- In flight: P2-81d (standby buffer-pin/tablespace/deadlock conflicts), P9-48 (failover slot sync). 
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4447,7 +4447,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: modules test_extensions passes.
 
 ### P9-48 failover slot sync: pg_sync_replication_slots, slotsync worker (TAP ~67)
-- status: todo
+- status: doing (p9-48)
 - deps: none
 - owns: crates/server (slotsync), crates/storage (slots)
 - do: from the 2026-12-13 TAP baseline: recovery/040_standby_failover_slots_sync dies at "function pg_sync_replication_slots is not implemented" (32 tests left), pg_basebackup/040_pg_createsubscriber the same (35). Stock slotsync.c: sync_replication_slots GUC, slotsync worker on the standby, pg_sync_replication_slots(), synced flag.
@@ -4475,7 +4475,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: TAP recovery/051 passes.
 
 ### P9-52 TAP bugs from the 2026-12-13 baseline
-- status: doing (p9-52a: 001_stream_rep, 010_pg_basebackup checksums, 039_end_of_wal first)
+- status: todo (p9-52a done: 001_stream_rep 67/67 (SECURITY DEFINER event triggers ran as the login user; feedback-off xmin clear; walreceiver pg_stat_io; BASE_BACKUP progress/cancel), 010_pg_basebackup 200/201 (base backups now verify checksums; checksum_failures counted; last test needs P9-17 UPLOAD_MANIFEST), 039_end_of_wal 14/14 (no length cap before stock checks). Left: psql/001 \errverbose, test_misc/001 + 013, recovery/013 + 022; also: checksum failures on normal reads not counted, checksum_last_failure NULL, SECURITY DEFINER evtrig SET items, overwrite-contrecord flag)
 - deps: none
 - owns: varies
 - do: recovery/001_stream_rep dies after test 29 ("connection to server on socket ... failed": 38 left); pg_basebackup/010 checksum mismatch not reported (21); psql/001_basic \errverbose (16); test_misc/001_constraint_validation DEBUG messages about scans skipped (24); recovery/039_end_of_wal xl_prev checks (10); test_misc/013_temp_obj_multisession (9); recovery/013 + 022 crash restart with SIGQUIT/KILL of a backend (threads: maybe DEVIATIONS). Diagnose each, fix or record.
@@ -4519,6 +4519,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 P9-52a: base backups verify checksums; SECURITY DEFINER event triggers; TAP 001_stream_rep, 039_end_of_wal pass.
 - 2026-12-13 P9-50: max_slot_wal_keep_size + slot invalidation; walsenders terminable; TAP 019 26/26.
 - 2026-12-13 P2-81c: hot standby AccessExclusiveLocks logged, replayed, conflicts resolved like stock.
 - 2026-12-13 P0-13e: GRANT SET / ALTER SYSTEM ON PARAMETER take effect; modules 7/8.
