@@ -65,6 +65,9 @@ pub mod json;
 pub mod jsonb;
 pub mod jsonpath;
 mod libm;
+pub mod locale;
+#[cfg(unix)]
+mod locale_sys;
 mod like;
 pub mod lz4;
 pub mod mac;
@@ -806,12 +809,14 @@ fn small_io(typ: Oid) -> Option<TypeIo> {
             |b, _| tid::tidrecv(b),
             tid::tidsend
         ),
-        MONEY => io!(
-            |s, _| cash::cash_in(s).map(Datum::from_i64),
-            |d, _| cash::cash_out(d.as_i64()),
-            |b, _| int8recv(b).map(Datum::from_i64),
-            |d| int8send(d.as_i64())
-        ),
+        MONEY => TypeIo {
+            input: |s, _| cash::cash_in(s, &locale::Locale::default()).map(Datum::from_i64),
+            output: |d, _| cash::cash_out(d.as_i64(), &locale::Locale::default()),
+            recv: |b, _| int8recv(b).map(Datum::from_i64),
+            send: |d| int8send(d.as_i64()),
+            input_cx: Some(|s, _, c| cash::cash_in(s, &c.locale).map(Datum::from_i64)),
+            output_cx: Some(|d, c| cash::cash_out(d.as_i64(), &c.locale)),
+        },
         PG_LSN => io!(
             |s, _| pg_lsn::pg_lsn_in(s).map(Datum::ByVal),
             |d, _| pg_lsn::pg_lsn_out(d.word()),

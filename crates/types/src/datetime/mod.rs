@@ -306,6 +306,8 @@ pub struct DateTimeConfig {
     /// keys ordered by their stored bytes (P1-350e); SQL_ASCII counts text by
     /// bytes (P1-350f).
     pub encoding: &'static str,
+    /// `lc_monetary`, `lc_numeric` and `lc_time` data (money, to_char/to_number).
+    pub locale: Arc<crate::locale::Locale>,
 }
 
 impl Default for DateTimeConfig {
@@ -330,6 +332,7 @@ impl Default for DateTimeConfig {
             xmloption_document: false,
             xmlbinary_hex: false,
             encoding: "UTF8",
+            locale: crate::locale::c_locale(),
         }
     }
 }
@@ -527,6 +530,7 @@ impl DateTimeConfig {
             xmloption_document: false,
             xmlbinary_hex: false,
             encoding: "UTF8",
+            locale: crate::locale::c_locale(),
         }
     }
 }

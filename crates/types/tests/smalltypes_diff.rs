@@ -236,11 +236,11 @@ fn literal(r: &mut Rng, t: &str, prev: Option<&str>) -> String {
                 }
             };
             match r.below(6) {
-                0 => cash::cash_out(v),
+                0 => cash::cash_out(v, &types::locale::Locale::default()),
                 1 => format!("{}", v as f64 / 100.0),
                 2 => format!(
                     "({})",
-                    cash::cash_out(v.saturating_abs()).trim_start_matches('$')
+                    cash::cash_out(v.saturating_abs(), &types::locale::Locale::default()).trim_start_matches('$')
                 ),
                 3 => format!("{}.{}", v / 100, r.below(100_000)),
                 4 => format!("{}{}$", v / 100, r.pick(&["", "-", "+", " ", ")"])),
