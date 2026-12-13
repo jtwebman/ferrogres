@@ -601,6 +601,15 @@ fn drop_rules(
                 &rel.relname,
             ));
         }
+        if crate::tablecmds::is_system_class(cat, relid)
+            && !ctx.guc.guc().bool("allow_system_table_mods")
+        {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: \"%s\" is a system catalog",
+                rel.relname.as_str()
+            ));
+        }
         roots.push((PG_REWRITE, r.oid, 0));
     }
     if roots.is_empty() {
@@ -625,7 +634,9 @@ fn rename_rule(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<CatalogSn
         )
         .detail(crate::tablecmds::relkind_detail(rel.relkind), vec![]));
     }
-    if crate::tablecmds::is_system_class(cat, relid) {
+    if crate::tablecmds::is_system_class(cat, relid)
+        && !ctx.guc.guc().bool("allow_system_table_mods")
+    {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied: \"%s\" is a system catalog",

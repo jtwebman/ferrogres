@@ -2315,21 +2315,7 @@ fn alter_owner(cx: &Cx, ctx: &QueryCtx, a: &ast::AlterOwnerStmt) -> Result<Catal
         .as_ref()
         .ok_or_else(|| not_supported("this ALTER"))?;
     // the new owner is looked up first (ExecAlterOwnerStmt)
-    let new = match a.newowner.roletype {
-        ast::RoleSpecType::CString => {
-            let n = a.newowner.rolename.as_deref().unwrap_or_default();
-            cx.cat.authid_by_name(n).map(|r| r.oid).ok_or_else(|| {
-                error!(sqlstate::UNDEFINED_OBJECT, "role \"%s\" does not exist", n)
-            })?
-        }
-        ast::RoleSpecType::Public => {
-            return Err(error!(
-                sqlstate::RESERVED_NAME,
-                "role name \"%s\" is reserved", "public"
-            ));
-        }
-        _ => ctx.role,
-    };
+    let new = crate::grantcmds::rolespec_oid(ctx, &a.newowner, false)?;
     let t = alter_target(cx, a.object_type, obj, false)?.unwrap();
     if t.owner == new {
         return Ok(cx.cat.clone_snapshot());

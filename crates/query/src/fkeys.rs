@@ -326,7 +326,9 @@ pub(crate) fn add_foreign_key(
             "referenced relation \"%s\" is not a table", &pk.relname
         ));
     }
-    if crate::tablecmds::is_system_class(cat, pkrel) {
+    if crate::tablecmds::is_system_class(cat, pkrel)
+        && !ctx.guc.guc().bool("allow_system_table_mods")
+    {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied: \"%s\" is a system catalog", &pk.relname

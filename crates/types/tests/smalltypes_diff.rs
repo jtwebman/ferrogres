@@ -707,7 +707,7 @@ fn hexfloat(r: &mut Rng) -> String {
 #[test]
 fn random_against_stock() {
     let Some(mut c) = stock() else {
-        eprintln!("skipping: stock server not running on port 54320");
+        difftest::skip("stock server not running on port 54320");
         return;
     };
     query(

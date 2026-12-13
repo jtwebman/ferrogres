@@ -129,6 +129,66 @@ impl CatalogSnapshot {
         }
     }
 
+    /// `RemoveRoleFromInitPriv`: DROP OWNED takes `role` out of the initial
+    /// ACL of `(classid, objid, subid)`.
+    pub fn remove_role_from_init_priv(
+        &self,
+        x: &Transaction,
+        role: Oid,
+        classid: Oid,
+        objid: Oid,
+        subid: i32,
+    ) -> Result<()> {
+        let old = (self.scan_raw(x, PG_INIT_PRIVS, 5)?.into_iter()).find(|v| {
+            o(v, 0) == objid
+                && o(v, 1) == classid
+                && v[2].as_ref().map(|d| d.as_i32()) == Some(subid)
+        });
+        let Some(old_acl) = old.and_then(|v| v[4].as_ref().and_then(acl_from_datum)) else {
+            return Ok(());
+        };
+        // the owner "the hard way"
+        let Some(owner) = self.object_owner(classid, objid) else {
+            return Ok(());
+        };
+        let new = self.merge_acl_with_grant(
+            &old_acl,
+            false,
+            false,
+            crate::Behavior::Restrict,
+            &[role],
+            0xFFFF, // ACLITEM_ALL_PRIV_BITS
+            owner,
+            owner,
+        )?;
+        // record_ext_init_priv replaces the ACL (none left: no row) and
+        // keeps the shared dependencies in step
+        self.record_ext_init_priv(x, classid, objid, subid, Some(&new))
+    }
+
+    /// `ReplaceRoleInInitPriv`: REASSIGN OWNED swaps `old` for `new` in the
+    /// initial ACL of `(classid, objid, subid)`.
+    pub fn replace_role_in_init_priv(
+        &self,
+        x: &Transaction,
+        old: Oid,
+        new: Oid,
+        classid: Oid,
+        objid: Oid,
+        subid: i32,
+    ) -> Result<()> {
+        let found = (self.scan_raw(x, PG_INIT_PRIVS, 5)?.into_iter()).find(|v| {
+            o(v, 0) == objid
+                && o(v, 1) == classid
+                && v[2].as_ref().map(|d| d.as_i32()) == Some(subid)
+        });
+        let Some(acl) = found.and_then(|v| v[4].as_ref().and_then(acl_from_datum)) else {
+            return Ok(());
+        };
+        let new_acl = CatalogSnapshot::aclnewowner(&acl, old, new);
+        self.record_ext_init_priv(x, classid, objid, subid, Some(&new_acl))
+    }
+
     /// `DeleteInitPrivs`: the dropped objects' initial privileges
     /// (`(classoid, objoid)`, every sub-ID).
     pub(crate) fn delete_init_privs(&self, x: &Transaction, doomed: &[(Oid, Oid)]) -> Result<()> {

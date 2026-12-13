@@ -264,7 +264,7 @@ fn b(v: bool) -> String {
 #[test]
 fn regexp_diff() {
     let Some(mut c) = stock() else {
-        eprintln!("stock server not running; skipping");
+        difftest::skip("stock server not running");
         return;
     };
     let n: u64 = std::env::var("REGEXP_DIFF_N")

@@ -368,6 +368,15 @@ pub(crate) fn define_index_with(
             "must be owner of table %s", &rel.relname
         ));
     }
+    // RangeVarCallbackOwnsRelation
+    if crate::tablecmds::is_system_class(cat, relid)
+        && !ctx.guc.guc().bool("allow_system_table_mods")
+    {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied: \"%s\" is a system catalog", &rel.relname
+        ));
+    }
     let nkey = stmt.index_params.len();
     let all: Vec<&ast::IndexElem> = (stmt.index_params.iter())
         .chain(&stmt.index_including_params)

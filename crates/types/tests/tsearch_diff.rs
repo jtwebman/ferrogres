@@ -576,7 +576,7 @@ fn qout(r: Result<Vec<u8>>) -> String {
 #[test]
 fn literals_against_stock() {
     let Some(mut c) = stock() else {
-        eprintln!("skipping: stock server not running on port 54320");
+        difftest::skip("stock server not running on port 54320");
         return;
     };
     let mut ck = Checker::new();
@@ -708,7 +708,7 @@ fn literals_against_stock() {
 #[test]
 fn configs_against_stock() {
     let (Some(mut c), Some(ts)) = (stock(), Ts::new()) else {
-        eprintln!("skipping: stock server or tsearch_data not found");
+        difftest::skip("stock server or tsearch_data not found");
         return;
     };
     let mut ck = Checker::new();
@@ -832,7 +832,7 @@ fn configs_against_stock() {
 #[test]
 fn ops_against_stock() {
     let Some(mut c) = stock() else {
-        eprintln!("skipping: stock server not running on port 54320");
+        difftest::skip("stock server not running on port 54320");
         return;
     };
     let mut ck = Checker::new();
@@ -982,7 +982,7 @@ fn ops_against_stock() {
 #[test]
 fn stemmers_against_stock() {
     let (Some(mut c), Some(ts)) = (stock(), Ts::new()) else {
-        eprintln!("skipping: stock server or tsearch_data not found");
+        difftest::skip("stock server or tsearch_data not found");
         return;
     };
     let mut ck = Checker::new();
@@ -1075,7 +1075,7 @@ fn stemmers_against_stock() {
 #[test]
 fn json_against_stock() {
     let (Some(mut c), Some(ts)) = (stock(), Ts::new()) else {
-        eprintln!("skipping: stock server or tsearch_data not found");
+        difftest::skip("stock server or tsearch_data not found");
         return;
     };
     use types::tsearch::config as tc;

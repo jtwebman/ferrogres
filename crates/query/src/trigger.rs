@@ -171,7 +171,9 @@ fn create_trigger(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateTrigStmt) -> Result<Ca
             .detail(crate::tablecmds::relkind_detail(k), vec![]));
         }
     }
-    if crate::tablecmds::is_system_class(cat, relid) {
+    if crate::tablecmds::is_system_class(cat, relid)
+        && !ctx.guc.guc().bool("allow_system_table_mods")
+    {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied: \"%s\" is a system catalog", rname
@@ -813,7 +815,9 @@ fn rename_trigger(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<Catalo
             &rv.relname,
         ));
     }
-    if crate::tablecmds::is_system_class(cat, relid) {
+    if crate::tablecmds::is_system_class(cat, relid)
+        && !ctx.guc.guc().bool("allow_system_table_mods")
+    {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied: \"%s\" is a system catalog",

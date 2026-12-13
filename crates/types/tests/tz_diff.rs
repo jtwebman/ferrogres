@@ -75,7 +75,7 @@ fn zones(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
 #[test]
 fn tz_against_stock() {
     let (Some(mut c), Some(dir)) = (stock(), TzDb::find_dir()) else {
-        eprintln!("stock server or tzdata not available; skipping");
+        difftest::skip("stock server or tzdata not available");
         return;
     };
     let n: usize = std::env::var("TZ_DIFF_N")

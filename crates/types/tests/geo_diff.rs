@@ -322,7 +322,7 @@ fn ours(src: &str, args: &[String], lits: &[String], ret: &str, cfg: &OutputConf
 #[test]
 fn random_against_stock() {
     let Some(mut c) = stock() else {
-        eprintln!("skipping: stock server not running on port 54320");
+        difftest::skip("stock server not running on port 54320");
         return;
     };
     let n: usize = std::env::var("GEO_DIFF_N")

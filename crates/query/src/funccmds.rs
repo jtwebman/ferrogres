@@ -3155,21 +3155,7 @@ fn name_datum(s: &str) -> Option<types::Datum> {
 }
 
 fn role_oid(ctx: &QueryCtx, r: &ast::RoleSpec) -> Result<Oid> {
-    use ast::RoleSpecType as R;
-    match r.roletype {
-        R::CString => {
-            let n = r.rolename.as_deref().unwrap_or_default();
-            ctx.catalog
-                .authid_by_name(n)
-                .map(|a| a.oid)
-                .ok_or_else(|| error!(sqlstate::UNDEFINED_OBJECT, "role \"%s\" does not exist", n))
-        }
-        R::Public => Err(error!(
-            sqlstate::RESERVED_NAME,
-            "role name \"%s\" is reserved", "public"
-        )),
-        _ => Ok(ctx.role),
-    }
+    crate::grantcmds::rolespec_oid(ctx, r, false)
 }
 
 /// `object_ownercheck` for a function.

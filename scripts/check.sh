@@ -8,6 +8,13 @@ set -eu
 # stock-dependent tests fail instead of skipping when the stock build is missing
 export FERRO_STRICT=1
 cd "$(dirname "$0")/.."
+# crates/types/tests/*_diff.rs compare against a stock server on port 54320 (FERRO_STRICT makes
+# them fail without one): start it if nobody runs one, and stop only a server started here.
+build=$(cd "$(git rev-parse --git-common-dir)/.." && pwd)/build
+if ! "$build/pg-install/bin/pg_isready" -q -h localhost -p 54320; then
+  scripts/stock-server.sh start
+  trap 'scripts/stock-server.sh stop' EXIT
+fi
 cargo fmt --check
 cargo clippy -q --all-targets -- -D warnings
 # Server stock tests start many stock+ferrogres server pairs; unbounded parallelism
@@ -30,6 +37,7 @@ for a in "$@"; do
     scripts/ferro-regress.sh --check
     scripts/contrib-regress.sh --check
     scripts/modules-regress.sh --check
+    scripts/ecpg-regress.sh --check
   fi
   [ "$a" = --isolation ] && scripts/isolation.sh --check
 done

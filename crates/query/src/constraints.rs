@@ -789,7 +789,13 @@ pub(crate) fn check_using_index(
     let ind = cat.index(ixoid).unwrap();
     if cat
         .constraints_of(ind.indrelid)
-        .any(|k| k.conindid == ixoid && matches!(k.contype, b'p' | b'u' | b'x'))
+        // (initdb's catalog constraints have no pg_depend row on their
+        // index, so stock finds none: they have bootstrap-range OIDs)
+        .any(|k| {
+            k.conindid == ixoid
+                && matches!(k.contype, b'p' | b'u' | b'x')
+                && k.oid >= storage::xact::FIRST_NORMAL_OBJECT_ID
+        })
     {
         return Err(at(error!(
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,

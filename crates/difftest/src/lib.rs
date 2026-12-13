@@ -18,6 +18,16 @@ pub mod diff;
 pub mod qgen;
 pub mod split;
 
+/// A stock-dependent test has nothing to compare against: print why and
+/// return (the caller returns), or fail under `FERRO_STRICT=1` / `CI=1`
+/// (scripts/check.sh sets it and starts the stock server).
+pub fn skip(why: &str) {
+    if std::env::var_os("FERRO_STRICT").is_some() || std::env::var_os("CI").is_some() {
+        panic!("{why}, and FERRO_STRICT/CI is set");
+    }
+    eprintln!("skipping: {why}");
+}
+
 use client::{Client, Config, Outcome};
 use diff::Ignore;
 use split::Script;

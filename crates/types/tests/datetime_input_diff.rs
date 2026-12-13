@@ -373,11 +373,11 @@ fn ours(typ: Oid, s: &str, cfg: &DateTimeConfig) -> String {
 #[test]
 fn random_input_against_stock() {
     let Some(mut c) = stock() else {
-        eprintln!("stock server not running; skipped");
+        difftest::skip("stock server not running");
         return;
     };
     let Some(dir) = TzDb::find_dir() else {
-        eprintln!("no tzdata; skipped");
+        difftest::skip("no tzdata");
         return;
     };
     let tzdb = Arc::new(TzDb::new(dir));

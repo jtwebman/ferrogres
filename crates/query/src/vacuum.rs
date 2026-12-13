@@ -1428,7 +1428,7 @@ fn create_tablespace(
             "tablespace location should not be inside the data directory"
         ));
     }
-    if name.starts_with("pg_") {
+    if name.starts_with("pg_") && !ctx.guc.guc().bool("allow_system_table_mods") {
         return Err(error!(
             sqlstate::RESERVED_NAME,
             "unacceptable tablespace name \"%s\"", name

@@ -1416,7 +1416,40 @@ impl CatalogSnapshot {
             .flatten()
             .filter(|&t| t != 0)
             .collect();
-        self.update_types(x, &mut rows, &types, |_, e| e.set("typowner", oid(owner)))?;
+        // AlterTypeOwnerInternal: a composite type's own ACL follows the
+        // owner too, and its pg_type row carries the owner dependency
+        let tid = rel.reltype;
+        let old_tacl = (rel.relkind == b'c')
+            .then(|| self.acl(PG_TYPE, tid, 0).cloned())
+            .flatten();
+        let new_tacl = old_tacl
+            .as_ref()
+            .map(|a| CatalogSnapshot::aclnewowner(a, rel.relowner, owner));
+        self.update_types(x, &mut rows, &types, |t, e| {
+            e.set("typowner", oid(owner));
+            if t.oid == tid
+                && let Some(a) = &new_tacl
+            {
+                e.set("typacl", Some(crate::acl_to_datum(a)));
+            }
+        })?;
+        if let (Some(old), Some(new)) = (&old_tacl, &new_tacl) {
+            let strip = |a: &[crate::AclItem], who: Oid| -> Vec<Oid> {
+                let mut m = CatalogSnapshot::aclmembers(a);
+                m.retain(|&r| r != who);
+                m
+            };
+            self.update_acl_dependencies(
+                x,
+                PG_TYPE,
+                tid,
+                0,
+                0,
+                &strip(old, rel.relowner),
+                &strip(new, owner),
+            )?;
+            rows.acls.insert((PG_TYPE, tid, 0), new.clone());
+        }
         // changeDependencyOnOwner (shdepChangeDep); a composite type has
         // none (its pg_type row carries it), nor do indexes and TOAST tables
         if !matches!(rel.relkind, b'c' | b'i' | b'I' | b't') {

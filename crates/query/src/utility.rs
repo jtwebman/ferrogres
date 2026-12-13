@@ -64,6 +64,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::lockcmds::handles(stmt)
         || crate::cluster::handles(stmt)
         || crate::rolecmds::handles(stmt)
+        || crate::settingcmds::handles(stmt)
         || crate::schemacmds::handles(stmt)
         || crate::comment::handles(stmt)
         || crate::seqcmds::handles(stmt)
@@ -357,6 +358,9 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
     }
     if crate::cluster::handles(stmt) {
         return crate::cluster::run(sql, stmt, ctx);
+    }
+    if crate::settingcmds::handles(stmt) {
+        return crate::settingcmds::run(stmt, ctx);
     }
     if crate::rolecmds::handles(stmt) {
         return crate::rolecmds::run(sql, stmt, ctx);
@@ -2217,6 +2221,14 @@ fn drop_table(
                     "must be owner of table %s", relname
                 )
             });
+        }
+        if crate::tablecmds::is_system_class(cat, relid)
+            && !ctx.guc.guc().bool("allow_system_table_mods")
+        {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: \"%s\" is a system catalog", relname
+            ));
         }
         // RangeVarCallbackForDropRelation: a partition's parent first, also
         // while its detach is pending (a query may still list it;

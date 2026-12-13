@@ -796,21 +796,7 @@ fn rename(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<CatalogSnapsho
 
 fn alter_owner(cx: &Cx, ctx: &QueryCtx, a: &ast::AlterOwnerStmt) -> Result<CatalogSnapshot> {
     let cat = cx.cat;
-    let new = match a.newowner.roletype {
-        ast::RoleSpecType::CString => {
-            let n = a.newowner.rolename.as_deref().unwrap_or_default();
-            cat.authid_by_name(n).map(|r| r.oid).ok_or_else(|| {
-                error!(sqlstate::UNDEFINED_OBJECT, "role \"%s\" does not exist", n)
-            })?
-        }
-        ast::RoleSpecType::Public => {
-            return Err(error!(
-                sqlstate::RESERVED_NAME,
-                "role name \"%s\" is reserved", "public"
-            ));
-        }
-        _ => ctx.role,
-    };
+    let new = crate::grantcmds::rolespec_oid(ctx, &a.newowner, false)?;
     let names = names_of(a.object.as_ref().unwrap());
     let id = lookup(cx, &names, false)?.unwrap();
     let st = cat.statext(id).unwrap();

@@ -98,8 +98,8 @@ fn check_can_set_role(ctx: &QueryCtx, role: Oid) -> Result<()> {
     ))
 }
 
-fn check_reserved(name: &str) -> Result<()> {
-    if name.starts_with("pg_") {
+fn check_reserved(ctx: &QueryCtx, name: &str) -> Result<()> {
+    if name.starts_with("pg_") && !ctx.guc.guc().bool("allow_system_table_mods") {
         return Err(error!(
             sqlstate::RESERVED_NAME,
             "unacceptable schema name \"%s\"", name
@@ -236,7 +236,7 @@ fn create_schema(
     };
     check_database_create(ctx)?;
     check_can_set_role(ctx, owner)?;
-    check_reserved(&name)?;
+    check_reserved(ctx, &name)?;
     if s.if_not_exists && cat.namespace_by_name(&name).is_some() {
         notices.push(report!(
             Notice,
@@ -369,7 +369,7 @@ fn rename_schema(ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<CatalogSnapshot>
         return Err(crate::aclchk::not_owner_error(ObjectType::Schema, old));
     }
     check_database_create(ctx)?;
-    check_reserved(&r.newname)?;
+    check_reserved(ctx, &r.newname)?;
     cat.rename_schema(ctx.xact, nsp, &r.newname)
 }
 
