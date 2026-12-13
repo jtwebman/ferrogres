@@ -49,6 +49,11 @@
 //! block; a worker holds its transaction lock till the end, the leader
 //! waits on it at the end.
 //!
+//! With `retain_dead_tuples`, the launcher keeps the `pg_conflict_detection`
+//! slot, whose xmin holds back VACUUM, at the oldest
+//! `oldest_nonremovable_xid` of the apply workers, which advance it in
+//! rounds ([`RdtPhase`]); `max_retention_duration` stops and resumes that.
+//!
 //! With `two_phase` (enabled once every table is READY), a remote PREPARE
 //! is prepared here as `pg_gid_<subid>_<xid>` and finished by COMMIT /
 //! ROLLBACK PREPARED, each carrying the origin.
@@ -90,9 +95,18 @@ struct Starts {
     last: HashMap<Oid, Instant>,
 }
 
-/// `ApplyLauncherMain`.
+/// `ApplyLauncherMain`. It also keeps the conflict detection slot
+/// ([`storage::slot::CONFLICT_DETECTION_SLOT`]): made while a subscription
+/// has `retain_dead_tuples` (enabled or not), its xmin moved on to the
+/// oldest `oldest_nonremovable_xid` of the retaining apply workers once
+/// all of them are enabled and running, dropped when none retains.
 pub fn launcher(shared: Arc<Shared>) {
     let starts: Arc<Mutex<Starts>> = Default::default();
+    // the launcher owns the slot (its `MyReplicationSlot`)
+    let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
+    let slot = storage::slot::CONFLICT_DETECTION_SLOT;
+    // databases with actively retaining subscriptions in the last round
+    let mut retained: HashSet<Oid> = HashSet::new();
     loop {
         // WaitLatch: a commit of CREATE/ALTER SUBSCRIPTION or a worker's
         // exit wakes it (ApplyLauncherWakeup), else it looks each second
@@ -122,13 +136,78 @@ pub fn launcher(shared: Arc<Shared>) {
         let Ok(scat) = shared.catalogs().shared() else {
             continue;
         };
+        // acquire_conflict_slot_if_exists (each round: the slot found after
+        // a restart is ours too, and dropped if no longer needed)
+        let mut have_slot = c.slots.acquire(slot, pid).is_ok();
+        // the slot is left alone in a round that missed a database
+        let mut complete = true;
+        let mut retain = false;
+        let mut can_update_xmin = true;
+        let mut reset_done = false;
+        let mut xmin = 0u32;
+        let mut current: HashSet<Oid> = HashSet::new();
+        let workers = c.repworkers.list();
         for d in scat.rows.database.iter().filter(|d| d.datallowconn) {
             let Ok(cat) = shared.catalogs().get(d.oid, &d.datname) else {
+                complete = false;
                 continue;
             };
             for s in cat.rows.subscription.iter() {
+                let retaining = s.subretaindeadtuples && s.subretentionactive;
+                if s.subretaindeadtuples {
+                    retain = true;
+                    // CreateConflictDetectionSlot: before the worker
+                    // starts, also for a disabled subscription
+                    if !have_slot {
+                        launcher_log(
+                            &shared,
+                            errors::Severity::Log,
+                            "creating replication conflict detection slot",
+                            vec![],
+                        );
+                        let max = g.int("max_replication_slots").max(0) as usize;
+                        match c.create_conflict_slot(max, pid) {
+                            Ok(()) => have_slot = true,
+                            Err(e) => {
+                                shared.logger.log_as(LAUNCHER, &e);
+                                continue;
+                            }
+                        }
+                    }
+                    if s.subretentionactive {
+                        current.insert(d.oid);
+                        // no xmin advance while one of them is disabled
+                        can_update_xmin &= s.subenabled;
+                        // a database newly retaining: back to the safe
+                        // horizon before its worker starts from the xmin
+                        // (one reset covers them all)
+                        if !reset_done && (slot_xmin(&c) == 0 || !retained.contains(&d.oid)) {
+                            match c.reset_conflict_slot_xmin() {
+                                Ok(Some(x)) => launcher_debug(
+                                    &shared,
+                                    "reset conflict detection slot's xmin to %u",
+                                    x,
+                                ),
+                                Ok(None) => {}
+                                Err(e) => shared.logger.log_as(LAUNCHER, &e),
+                            }
+                            reset_done = true;
+                        }
+                    }
+                }
                 if !s.subenabled || s.subslotname.is_none() {
                     continue;
+                }
+                // collect_min_nonremovable_xid
+                if retaining {
+                    let w = workers.iter().find(|w| {
+                        w.subid == s.oid && w.relid == 0 && w.leader_pid == 0 && !w.seqsync
+                    });
+                    match w.map_or(0, |w| w.oldest_nonremovable_xid) {
+                        0 => can_update_xmin = false,
+                        x if xmin == 0 || storage::xact::xid_precedes(x, xmin) => xmin = x,
+                        _ => {}
+                    }
                 }
                 {
                     let mut st = starts.lock().unwrap();
@@ -163,7 +242,48 @@ pub fn launcher(shared: Arc<Shared>) {
                 );
             }
         }
+        // drop the slot if no subscription retains, else move its xmin on
+        // (to 0 when every retaining worker stopped retention)
+        if have_slot && complete {
+            if !retain {
+                if let Err(e) = c.slots.drop_slot(&c.smgr, slot, pid) {
+                    shared.logger.log_as(LAUNCHER, &e);
+                }
+            } else if can_update_xmin && slot_xmin(&c) != xmin {
+                // update_conflict_slot_xmin: not saved each time (as
+                // PhysicalConfirmReceivedLocation); a restart only keeps
+                // more until the next round
+                c.slots.set_xmin(slot, xmin, 0);
+                launcher_debug(&shared, "updated xmin: %u", xmin);
+            }
+        }
+        retained = current;
     }
+}
+
+const LAUNCHER: &str = "logical replication launcher";
+
+fn launcher_log(
+    shared: &Arc<Shared>,
+    sev: errors::Severity,
+    msg: &'static str,
+    a: Vec<errors::Arg>,
+) {
+    let e = PgError::new(sev, sqlstate::SUCCESSFUL_COMPLETION, msg, a);
+    shared.logger.log_as(LAUNCHER, &e);
+}
+
+fn launcher_debug(shared: &Arc<Shared>, msg: &'static str, xmin: u32) {
+    launcher_log(shared, errors::Severity::Debug1, msg, args![xmin]);
+}
+
+/// The conflict detection slot's xmin (0: none, or no slot).
+fn slot_xmin(c: &storage::Cluster) -> u32 {
+    let l = c.slots.list();
+    let s = l
+        .iter()
+        .find(|s| s.name() == storage::slot::CONFLICT_DETECTION_SLOT);
+    s.map_or(0, |s| s.xmin())
 }
 
 /// The client a worker doesn't have; during a table copy its "client"
@@ -340,6 +460,10 @@ struct Apply<'a> {
     seq_done: Arc<AtomicBool>,
     /// The subscription has sequences in INIT state.
     pending_seqs: bool,
+    /// The apply worker's `oldest_nonremovable_xid` (also in its
+    /// [`RepWorker`] for the launcher), and how it advances.
+    nonremovable: u32,
+    rdt: Rdt,
 }
 
 /// `ApplyErrorCallbackArg`: the message being applied, its relation, and
@@ -630,8 +754,22 @@ fn apply_worker(
         db,
         relid: if let Kind::Table(r) = kind { r } else { 0 },
         seqsync: kind == Kind::Seq,
+        // logicalrep_worker_launch: a retaining apply worker starts from
+        // the conflict detection slot's xmin (the launcher made the slot,
+        // and reset it for a new database, before starting it; it moves
+        // the xmin on only once this worker reports)
+        oldest_nonremovable_xid: if kind == Kind::Apply
+            && feed.is_none()
+            && sub.subretaindeadtuples
+            && sub.subretentionactive
+        {
+            slot_xmin(&c)
+        } else {
+            0
+        },
         ..Default::default()
     };
+    let nonremovable = w.oldest_nonremovable_xid;
     if !c.repworkers.start(w) {
         return Ok(Stop::Exit);
     }
@@ -680,6 +818,8 @@ fn apply_worker(
         seq_start: None,
         seq_done: Arc::default(),
         pending_seqs: false,
+        nonremovable,
+        rdt: Rdt::default(),
     };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match (&feed, kind) {
         (Some(f), _) => a.run_parallel(f),
@@ -1238,6 +1378,19 @@ impl Apply<'_> {
         }
         self.received = start;
         self.applied = start;
+        // retention enabled after the launcher started us: it sets the xid
+        // at the start
+        if self.kind == Kind::Apply
+            && self.sub.subretaindeadtuples
+            && self.sub.subretentionactive
+            && self.nonremovable == 0
+        {
+            self.log(
+                "logical replication worker for subscription \"%s\" will restart because the option %s was enabled during startup",
+                args![name.as_str(), "retain_dead_tuples"],
+            );
+            return Ok(Stop::Restart);
+        }
         let mut last_feedback = Instant::now();
         loop {
             if self.shared.shutting_down.load(Ordering::SeqCst)
@@ -1293,6 +1446,7 @@ impl Apply<'_> {
                 ));
             }
             let mut reply = false;
+            let mut status = false;
             while let Some(d) = conn.try_copy_data() {
                 let mut m = Msg(&d, 1);
                 match d.first() {
@@ -1321,6 +1475,26 @@ impl Apply<'_> {
                             w.last_receipt_time = now;
                             w.latest_end_lsn = end;
                             w.latest_end_time = send;
+                        });
+                    }
+                    // PrimaryStatusUpdate
+                    Some(b's') => {
+                        let r = &mut self.rdt;
+                        r.remote_lsn = m.u64();
+                        r.remote_oldestxid = m.u64();
+                        r.remote_nextxid = m.u64();
+                        r.reply_time = m.u64() as i64;
+                        if r.remote_lsn == 0 {
+                            return Err(errors::error!(
+                                sqlstate::INTERNAL_ERROR,
+                                "cannot get the latest WAL position from the publisher"
+                            ));
+                        }
+                        status = true;
+                        let (now, send) = (query::pgstat::now(), r.reply_time);
+                        c.repworkers.update(self.pid, |w| {
+                            w.last_send_time = send;
+                            w.last_receipt_time = now;
                         });
                     }
                     _ => {}
@@ -1362,6 +1536,9 @@ impl Apply<'_> {
                 }
                 self.last_reported = pos;
                 last_feedback = Instant::now();
+            }
+            if let Some(s) = self.maybe_advance_nonremovable_xid(&mut conn, status, flush)? {
+                return Ok(s);
             }
         }
     }
@@ -2421,12 +2598,12 @@ impl Apply<'_> {
     }
 
     fn debug(&self, msg: &'static str, a: Vec<errors::Arg>) {
-        self.sess.log.log(&PgError::new(
-            errors::Severity::Debug1,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            msg,
-            a,
-        ));
+        self.debug_at(errors::Severity::Debug1, msg, a)
+    }
+
+    fn debug_at(&self, sev: errors::Severity, msg: &'static str, a: Vec<errors::Arg>) {
+        let e = PgError::new(sev, sqlstate::SUCCESSFUL_COMPLETION, msg, a);
+        self.sess.log.log(&e);
     }
 
     /// A parallel apply worker's `apply_dispatch` (the TRANS_PARALLEL_APPLY
@@ -3362,6 +3539,276 @@ impl Apply<'_> {
     }
 }
 
+/// `RetainDeadTuplesPhase` (worker.c): how the apply worker of a
+/// subscription with `retain_dead_tuples` moves its
+/// `oldest_nonremovable_xid` on. Take the oldest transaction running here
+/// as candidate, ask the publisher for its status (WAL inserted so far,
+/// oldest transaction in its commit critical section), ask again until
+/// the transactions committing at the first answer are done, wait until
+/// everything up to that WAL position is applied and flushed here, then
+/// publish the candidate (the launcher moves the slot's xmin). When that
+/// takes longer than `max_retention_duration`, retention stops (the xid
+/// becomes 0) until a round is quick enough again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RdtPhase {
+    #[default]
+    GetCandidateXid,
+    RequestPublisherStatus,
+    WaitForPublisherStatus,
+    WaitForLocalFlush,
+    StopConflictInfoRetention,
+    ResumeConflictInfoRetention,
+}
+
+/// `RetainDeadTuplesData`; xids from the publisher are full (epoch) ones,
+/// times in µs, intervals in ms.
+#[derive(Default)]
+struct Rdt {
+    phase: RdtPhase,
+    remote_lsn: u64,
+    remote_oldestxid: u64,
+    remote_nextxid: u64,
+    reply_time: i64,
+    remote_wait_for: u64,
+    candidate_xid: u32,
+    table_sync_wait_time: i64,
+    candidate_xid_time: i64,
+    xid_advance_interval: i64,
+}
+
+impl Rdt {
+    /// `reset_retention_data_fields`: all but the timing of the next round.
+    fn reset(&mut self) {
+        *self = Rdt {
+            candidate_xid_time: self.candidate_xid_time,
+            xid_advance_interval: self.xid_advance_interval,
+            ..Rdt::default()
+        };
+    }
+}
+
+/// `MIN_XID_ADVANCE_INTERVAL`, `MAX_XID_ADVANCE_INTERVAL` (ms).
+const MIN_XID_ADVANCE_INTERVAL: i64 = 100;
+const MAX_XID_ADVANCE_INTERVAL: i64 = 180_000;
+
+impl Apply<'_> {
+    /// `maybe_advance_nonremovable_xid` (with `process_rdt_phase_transition`)
+    /// in the leader apply worker; `status`: a publisher status message just
+    /// came, `flushed`: how far the remote WAL is applied and flushed here.
+    /// `Some`: the worker restarts (retention resumed).
+    // matches src/backend/replication/logical/worker.c maybe_advance_nonremovable_xid
+    fn maybe_advance_nonremovable_xid(
+        &mut self,
+        conn: &mut pgclient::Conn,
+        mut status: bool,
+        flushed: u64,
+    ) -> R<Option<Stop>> {
+        if self.kind != Kind::Apply || self.parallel || !self.sub.subretaindeadtuples {
+            return Ok(None);
+        }
+        loop {
+            let now = query::pgstat::now();
+            let r = &mut self.rdt;
+            match r.phase {
+                RdtPhase::GetCandidateXid => {
+                    // at most once per xid_advance_interval
+                    if now - r.candidate_xid_time < r.xid_advance_interval * 1000 {
+                        return Ok(None);
+                    }
+                    r.candidate_xid_time = now;
+                    // only dead rows of our database matter
+                    let c = self.shared.cluster();
+                    let oldest = c.oldest_active_xid(Some(self.db), false);
+                    let found = oldest != self.nonremovable;
+                    self.adjust_xid_advance_interval(found);
+                    if !found {
+                        return Ok(None);
+                    }
+                    self.rdt.candidate_xid = oldest;
+                    self.rdt.phase = RdtPhase::RequestPublisherStatus;
+                }
+                RdtPhase::RequestPublisherStatus => {
+                    r.phase = RdtPhase::WaitForPublisherStatus;
+                    let mut m = vec![b'p'];
+                    m.extend(now.to_be_bytes());
+                    self.debug_at(
+                        errors::Severity::Debug2,
+                        "sending publisher status request message",
+                        vec![],
+                    );
+                    if !conn.put_copy_data(&m) {
+                        return Err(conn_lost(conn));
+                    }
+                    return Ok(None);
+                }
+                RdtPhase::WaitForPublisherStatus => {
+                    if !std::mem::take(&mut status) {
+                        return Ok(None);
+                    }
+                    if self.should_stop_conflict_info_retention(now) {
+                        self.rdt.phase = RdtPhase::StopConflictInfoRetention;
+                        continue;
+                    }
+                    let r = &mut self.rdt;
+                    if r.remote_wait_for == 0 {
+                        r.remote_wait_for = r.remote_nextxid;
+                    }
+                    // the transactions committing at the first answer are
+                    // done: what they wrote is before the next answer's LSN
+                    r.phase = if r.remote_wait_for <= r.remote_oldestxid {
+                        RdtPhase::WaitForLocalFlush
+                    } else {
+                        RdtPhase::RequestPublisherStatus
+                    };
+                }
+                RdtPhase::WaitForLocalFlush => {
+                    if r.reply_time <= r.candidate_xid_time {
+                        return Err(errors::error!(
+                            sqlstate::INTERNAL_ERROR,
+                            "oldest_nonremovable_xid transaction ID could be advanced prematurely"
+                        )
+                        .detail(
+                            "The clock on the publisher is behind that of the subscriber.",
+                            vec![],
+                        ));
+                    }
+                    // not while tables sync: their workers apply too
+                    if !self.states.is_empty() && !self.all_ready() {
+                        let r = &mut self.rdt;
+                        r.table_sync_wait_time = (now - r.candidate_xid_time) / 1000;
+                        return Ok(None);
+                    }
+                    if self.should_stop_conflict_info_retention(now) {
+                        self.rdt.phase = RdtPhase::StopConflictInfoRetention;
+                        continue;
+                    }
+                    let r = &mut self.rdt;
+                    if flushed < r.remote_lsn {
+                        return Ok(None);
+                    }
+                    // quick enough: retention stopped before may resume
+                    if !self.sub.subretentionactive {
+                        r.phase = RdtPhase::ResumeConflictInfoRetention;
+                        continue;
+                    }
+                    let (lsn, x) = (r.remote_lsn, r.candidate_xid);
+                    self.set_nonremovable(x);
+                    self.debug_at(
+                        errors::Severity::Debug2,
+                        "confirmed flush up to remote lsn %X/%08X: new oldest_nonremovable_xid %u",
+                        args![(lsn >> 32) as u32, lsn as u32, x],
+                    );
+                    self.rdt.reset();
+                }
+                RdtPhase::StopConflictInfoRetention => {
+                    if self.sub.subretentionactive {
+                        if !self.update_retention_status(false)? {
+                            return Ok(None);
+                        }
+                        self.set_nonremovable(0);
+                        let name = self.sub.subname.clone();
+                        self.sess.log.log(
+                            &PgError::new(
+                                errors::Severity::Log,
+                                sqlstate::SUCCESSFUL_COMPLETION,
+                                "logical replication worker for subscription \"%s\" has stopped retaining the information for detecting conflicts",
+                                args![name.as_str()],
+                            )
+                            .detail(
+                                "Retention is stopped because the apply process has not caught up with the publisher within the configured max_retention_duration.",
+                                vec![],
+                            ),
+                        );
+                    }
+                    self.rdt.reset();
+                    return Ok(None);
+                }
+                RdtPhase::ResumeConflictInfoRetention => {
+                    if !self.update_retention_status(true)? {
+                        return Ok(None);
+                    }
+                    let name = self.sub.subname.clone();
+                    self.sess.log.log(
+                        &PgError::new(
+                            errors::Severity::Log,
+                            sqlstate::SUCCESSFUL_COMPLETION,
+                            "logical replication worker for subscription \"%s\" will resume retaining the information for detecting conflicts",
+                            args![name.as_str()],
+                        )
+                        .detail(
+                            if self.sub.submaxretention != 0 {
+                                "Retention is re-enabled because the apply process has caught up with the publisher within the configured max_retention_duration."
+                            } else {
+                                "Retention is re-enabled because max_retention_duration has been set to unlimited."
+                            },
+                            vec![],
+                        ),
+                    );
+                    // the launcher sets oldest_nonremovable_xid at the start
+                    return Ok(Some(Stop::Restart));
+                }
+            }
+        }
+    }
+
+    /// Publish `oldest_nonremovable_xid` and wake the launcher.
+    fn set_nonremovable(&mut self, x: u32) {
+        self.nonremovable = x;
+        let c = self.shared.cluster();
+        c.repworkers
+            .update(self.pid, |w| w.oldest_nonremovable_xid = x);
+        c.repworkers.wake_launcher();
+    }
+
+    /// `should_stop_conflict_info_retention`: this round took longer than
+    /// `max_retention_duration` (time waiting for table syncs left out).
+    fn should_stop_conflict_info_retention(&self, now: i64) -> bool {
+        let max = self.sub.submaxretention as i64;
+        max != 0
+            && now - self.rdt.candidate_xid_time >= (max + self.rdt.table_sync_wait_time) * 1000
+    }
+
+    /// `update_retention_status`: `subretentionactive` in a transaction of
+    /// its own, not while one is open (it could roll back).
+    fn update_retention_status(&mut self, active: bool) -> R<bool> {
+        if self.in_xact.is_some() || self.sess.xact.in_block() {
+            return Ok(false);
+        }
+        let subid = self.sub.oid;
+        self.with_xact(|cat, x| {
+            let n = cat.sub_update(x, subid, |e| e.bool("subretentionactive", active))?;
+            Ok(((), Some(n)))
+        })?;
+        self.shared.cluster().repworkers.wake_launcher();
+        self.sub.subretentionactive = active;
+        Ok(true)
+    }
+
+    /// `adjust_xid_advance_interval`: doubled while nothing new happens or
+    /// retention is stopped, else the minimum; within max_retention_duration.
+    fn adjust_xid_advance_interval(&mut self, new_xid_found: bool) {
+        let active = self.sub.subretentionactive;
+        let status_interval = self.sess.guc.int("wal_receiver_status_interval") as i64;
+        let r = &mut self.rdt;
+        r.xid_advance_interval = if r.xid_advance_interval != 0 && !new_xid_found {
+            let max = if status_interval != 0 {
+                status_interval * 1000
+            } else {
+                MAX_XID_ADVANCE_INTERVAL
+            };
+            (r.xid_advance_interval * 2).min(max)
+        } else if r.xid_advance_interval != 0 && !active {
+            (r.xid_advance_interval * 2).min(MAX_XID_ADVANCE_INTERVAL)
+        } else {
+            MIN_XID_ADVANCE_INTERVAL
+        };
+        let max = self.sub.submaxretention as i64;
+        if active && max > 0 {
+            r.xid_advance_interval = r.xid_advance_interval.min(max);
+        }
+    }
+}
+
 /// `LogicalRepSequenceInfo`: a sequence to synchronize; `found` once
 /// the publisher returned it.
 struct SeqInfo {
@@ -3654,12 +4101,14 @@ fn search_desc(cat: &CatalogSnapshot, r: &RemoteRel, t: &[Val]) -> String {
     };
     let ident = cat.rel(local).map_or(b'd', |c| c.relreplident);
     let mut idxs = cat.indexes_of(local);
+    // GetRelationIdentityOrPK: a deferrable primary key is no identity
+    let pk = |i: &&catalog::PgIndex| i.indisprimary && i.indimmediate;
     let idx = match ident {
         b'i' => idxs.find(|i| i.indisreplident),
-        b'd' => idxs.find(|i| i.indisprimary),
+        b'd' => idxs.find(pk),
         _ => None,
     }
-    .or_else(|| cat.indexes_of(local).find(|i| i.indisprimary));
+    .or_else(|| cat.indexes_of(local).find(pk));
     match idx {
         Some(i) => {
             let keys = &i.indkey[..(i.indnkeyatts as usize).min(i.indkey.len())];

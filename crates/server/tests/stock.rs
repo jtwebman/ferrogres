@@ -14614,6 +14614,79 @@ fn logical_replication_tablesync_catchup() {
     assert!(!log.contains("duplicate key"), "{log}");
 }
 
+/// P9-41: a subscription with retain_dead_tuples makes our subscriber's
+/// launcher create the pg_conflict_detection slot, whose xmin keeps a
+/// row deleted here from VACUUM and moves on as the apply worker asks the
+/// publisher (stock's walsender and ours) for its status and catches up;
+/// the slot goes with the subscription.
+#[test]
+fn logical_replication_retain_dead_tuples() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    for pub_stock in [true, false] {
+        let (p, s) = logical_pair(&bin, pub_stock, false);
+        for sv in [&p, &s] {
+            sv.psql(&["-c", "create table t (a int primary key, b int)"]);
+        }
+        p.psql(&["-c", "create publication p for table t"]);
+        s.psql(&[
+            "-c",
+            &format!(
+                "create subscription s connection 'host={} port={} user=postgres dbname=postgres' publication p with (retain_dead_tuples = true)",
+                p.dir.display(),
+                p.port
+            ),
+        ]);
+        let xmin = "select coalesce(xmin::text, 'none') from pg_replication_slots where slot_name = 'pg_conflict_detection'";
+        poll_until(
+            &s,
+            "select xmin is not null from pg_replication_slots where slot_name = 'pg_conflict_detection'",
+            "t\n",
+        );
+        poll_until(
+            &s,
+            "select count(*) from pg_subscription_rel where srsubstate <> 'r'",
+            "0\n",
+        );
+        // a row deleted while the subscription is disabled stays
+        s.psql(&["-c", "alter subscription s disable"]);
+        poll_until(
+            &s,
+            "select count(*) from pg_stat_activity where backend_type = 'logical replication apply worker'",
+            "0\n",
+        );
+        s.psql(&["-c", "insert into t values (0, 0)", "-c", "delete from t"]);
+        let v = s.psql(&["-c", "vacuum (verbose) t"]);
+        assert!(v.contains("1 are dead but not yet removable"), "{v}");
+        s.psql(&["-c", "alter subscription s enable"]);
+        // under load the xmin moves past the next xid as it was
+        let next: u64 = (s.psql(&["-At", "-c", "select txid_current() + 1"]).trim())
+            .parse()
+            .unwrap();
+        for i in 1..=20 {
+            p.psql(&["-c", &format!("insert into t values ({i}, {i})")]);
+            s.psql(&["-c", "select txid_current()"]);
+        }
+        poll_until(
+            &s,
+            &format!(
+                "select xmin::text::bigint > {next} from pg_replication_slots where slot_name = 'pg_conflict_detection'"
+            ),
+            "t\n",
+        );
+        poll_until(&s, "select count(*) from t", "20\n");
+        assert_ne!(s.psql(&["-At", "-c", xmin]), "none\n");
+        s.psql(&["-c", "drop subscription s"]);
+        poll_until(
+            &s,
+            "select count(*) from pg_replication_slots where slot_name = 'pg_conflict_detection'",
+            "0\n",
+        );
+    }
+}
+
 /// P9-38: an insert that hits a local row is an insert_exists conflict
 /// whose CONTEXT names the remote transaction's finish LSN; with
 /// disable_on_error the subscription is disabled, and SKIP (lsn = that)

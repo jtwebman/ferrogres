@@ -252,7 +252,7 @@ pub fn validate_name(name: &str) -> Result<()> {
             vec![],
         ));
     }
-    if name == "pg_conflict_detection" {
+    if name == CONFLICT_DETECTION_SLOT {
         return Err(error!(
             sqlstate::RESERVED_NAME,
             "replication slot name \"%s\" is reserved", name
@@ -264,6 +264,11 @@ pub fn validate_name(name: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// `CONFLICT_DETECTION_SLOT`: the physical slot whose xmin keeps what
+/// subscriptions with `retain_dead_tuples` need to detect conflicts
+/// (launcher.c).
+pub const CONFLICT_DETECTION_SLOT: &str = "pg_conflict_detection";
 
 /// The slots (`ReplicationSlotCtl`).
 #[derive(Debug, Default)]
@@ -446,6 +451,20 @@ impl Slots {
         logical: Option<(u32, &str, bool, bool)>,
     ) -> Result<()> {
         validate_name(name)?;
+        self.create_unchecked(smgr, (name, temporary), max, reserve, pid, logical)
+    }
+
+    /// [`Slots::create_with`] without the name check (the conflict
+    /// detection slot's name is reserved).
+    pub(crate) fn create_unchecked(
+        &self,
+        smgr: &Smgr,
+        (name, temporary): (&str, bool),
+        max: usize,
+        reserve: Option<Lsn>,
+        pid: i32,
+        logical: Option<(u32, &str, bool, bool)>,
+    ) -> Result<()> {
         let mut slots = lk(&self.slots);
         if slots.iter().any(|s| s.name() == name) {
             return Err(error!(
@@ -699,6 +718,21 @@ impl Slots {
                 &format!("{dir}/state"),
                 &s.on_disk(),
             )?;
+            s.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// `ReplicationSlotSave` of slot `name` if it changed.
+    pub fn save(&self, smgr: &Smgr, name: &str) -> Result<()> {
+        let mut slots = lk(&self.slots);
+        let Some(s) = slots.iter_mut().find(|s| s.name() == name) else {
+            return Err(not_found(name));
+        };
+        if s.dirty && !s.temporary() {
+            let dir = format!("{DIR}/{}", s.name());
+            let path = (format!("{dir}/state.tmp"), format!("{dir}/state"));
+            smgr.replace_file(&path.0, &path.1, &s.on_disk())?;
             s.dirty = false;
         }
         Ok(())

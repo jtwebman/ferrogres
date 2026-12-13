@@ -320,6 +320,10 @@ pub struct RepWorker {
     /// SYNCWAIT (`w`) and CATCHUP (`c`) live only here.
     pub relstate: u8,
     pub relstate_lsn: Lsn,
+    /// An apply worker of a subscription retaining dead tuples: the
+    /// oldest xid whose deleted rows conflict detection may still need
+    /// (`oldest_nonremovable_xid`; 0: none, retention stopped).
+    pub oldest_nonremovable_xid: u32,
 }
 
 /// The running logical replication workers (`LogicalRepCtx`).

@@ -985,7 +985,22 @@ fn alter_slot(s: &Sender, name: &str, options: &[(String, OptVal)]) -> Result<()
         }
         *slot = Some(opt_bool(n, v)?);
     }
-    let sl = s.cluster.slots.acquire(name, s.pid)?;
+    // ReplicationSlotAcquire(nowait = false): a slot in use (its walsender
+    // still ending after the subscription was disabled) is waited for
+    // ponytail: polled every 10 ms, no condition variable
+    let sl = loop {
+        match s.cluster.slots.acquire(name, s.pid) {
+            Err(e)
+                if e.code == sqlstate::OBJECT_IN_USE
+                    && !s.flags.as_ref().is_some_and(|f| {
+                        f.terminate.load(Ordering::SeqCst) || f.cancel.load(Ordering::SeqCst)
+                    }) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            r => break r?,
+        }
+    };
     let r = (|| {
         if sl.database() == 0 {
             return Err(error!(
@@ -1104,6 +1119,7 @@ fn start_logical<S: Read + Write>(
     let mut st = Stream {
         slot: Some(slot),
         logical: true,
+        db: sess.catalog.db.oid,
         cascading: false,
         tli: 0,
         seg_size: s.cluster.seg_size(),
@@ -1122,6 +1138,7 @@ fn start_logical<S: Read + Write>(
         announce: true,
     };
     let mut acked = confirmed;
+    let mut standby_warned = false;
     let r = stream_loop(c, s, &mut st, &mut |c, s, st, stop| {
         if stop >= STOP_INIT {
             s.cluster.walsnds.update(s.pid, |w| w.state = "stopping");
@@ -1142,6 +1159,19 @@ fn start_logical<S: Read + Write>(
             keepalive(c, st, false);
         }
         let (flushed, ..) = s.cluster.wal_flush_info()?;
+        // NeedToWaitForStandbys: a failover slot's changes wait until the
+        // standbys of synchronized_standby_slots have the WAL
+        if d.next_lsn() < flushed
+            && sl.failover()
+            && !standby_slots_caught_up(c, s, flushed, &mut standby_warned)
+        {
+            // WAIT_FOR_STANDBY_CONFIRMATION: sleep till the next flush,
+            // reply or timeout
+            // ponytail: a standby's progress doesn't wake us (stock's
+            // wal_confirm_rcv_cv); the next WAL flush or 10 s does
+            st.caught_up = true;
+            return Ok(());
+        }
         if d.next_lsn() < flushed {
             // XLogSendLogical, a batch at a time between client replies
             let t0 = std::time::Instant::now();
@@ -1207,6 +1237,78 @@ fn start_logical<S: Read + Write>(
     }
     complete(c, "COPY 0");
     Ok(Flow::Continue)
+}
+
+/// `StandbySlotsHaveCaughtup(lsn, WARNING)`: every physical slot named in
+/// synchronized_standby_slots has `lsn`. Why not is logged when the wait
+/// starts (`warned`), not each round.
+// matches src/backend/replication/slot.c StandbySlotsHaveCaughtup
+// ponytail: no ss_oldest_flush_lsn cache, no ERROR once stopping
+fn standby_slots_caught_up<S: Read + Write>(
+    c: &Conn<S>,
+    s: &Sender,
+    lsn: Lsn,
+    warned: &mut bool,
+) -> bool {
+    let v = s.guc.str("synchronized_standby_slots");
+    if v.is_empty() || s.cluster.in_recovery() {
+        return true;
+    }
+    let slots = s.cluster.slots.list();
+    const WAITING: &str =
+        "Logical replication is waiting on the standby associated with replication slot \"%s\".";
+    // (message, detail, hint) of the first slot not there yet; no message:
+    // its standby is connected, only behind
+    let mut behind = None;
+    for name in v.split(',').map(|n| n.trim().trim_matches('"')) {
+        let sl = slots.iter().find(|x| x.name() == name);
+        let why = match sl {
+            None => Some((
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "replication slot \"%s\" specified in parameter \"%s\" does not exist",
+                WAITING,
+                "Create the replication slot \"%s\" or amend parameter \"%s\".",
+            )),
+            Some(sl) if sl.database() != 0 => Some((
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "cannot specify logical replication slot \"%s\" in parameter \"%s\"",
+                "Logical replication is waiting for correction on replication slot \"%s\".",
+                "Remove the logical replication slot \"%s\" from parameter \"%s\".",
+            )),
+            Some(sl) if sl.invalidated() != 0 => Some((
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "physical replication slot \"%s\" specified in parameter \"%s\" has been invalidated",
+                WAITING,
+                "Drop and recreate the replication slot \"%s\", or amend parameter \"%s\".",
+            )),
+            Some(sl) if sl.restart_lsn() == 0 || sl.restart_lsn() < lsn => {
+                sl.active_pid.is_none().then_some((
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "replication slot \"%s\" specified in parameter \"%s\" does not have active_pid",
+                    WAITING,
+                    "Start the standby associated with the replication slot \"%s\", or amend parameter \"%s\".",
+                ))
+            }
+            Some(_) => continue,
+        };
+        behind = Some((name, why));
+        break;
+    }
+    let Some((name, why)) = behind else {
+        *warned = false;
+        return true;
+    };
+    if let Some((code, m, d, h)) = why
+        && !*warned
+    {
+        let a = || errors::args![name, "synchronized_standby_slots"];
+        let e = PgError::new(Severity::Warning, code, m, a())
+            .detail(d, errors::args![name])
+            .hint(h, a());
+        c.log.log(&e);
+    }
+    *warned = true;
+    false
 }
 
 /// `tliSwitchPoint`: where history file of timeline `cur` says `tli`
@@ -1276,6 +1378,8 @@ struct Stream<'a> {
     slot: Option<&'a str>,
     /// Logical replication (the slot moves by `confirmed_flush`).
     logical: bool,
+    /// The database connected to (`MyDatabaseId`; 0: none).
+    db: u32,
     /// `am_cascading_walsender`: sending from a standby.
     cascading: bool,
     tli: u32,
@@ -1311,6 +1415,7 @@ fn start_replication<S: Read + Write>(
     let mut st = Stream {
         slot,
         logical: false,
+        db: 0,
         cascading,
         tli: flush_tli,
         seg_size,
@@ -1832,9 +1937,48 @@ fn standby_message<S: Read + Write>(
             }
             true
         }
-        // PrimaryStatusRequest: only logical replication's conflict
-        // detection asks; nothing to report without it.
-        Some(b'p') => true,
+        // ProcessStandbyPSRequestMessage: an apply worker retaining dead
+        // tuples asks for the WAL inserted so far and the oldest
+        // transaction of our database in its commit critical section
+        // (prepared ones included: their entries carry the flag too)
+        Some(b'p') => {
+            let Some(time) = be64(d, 1) else {
+                return bad_message(&c.log, d[0]);
+            };
+            let cl = &s.cluster;
+            if cl.in_recovery() {
+                c.log.log(&error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "the primary status is unavailable during recovery"
+                ));
+                return false;
+            }
+            s.cluster
+                .walsnds
+                .update(s.pid, |w| w.reply_time = time as i64);
+            let oldest = cl.oldest_active_xid(Some(st.db), true);
+            let next = cl.next_full_xid();
+            // FullTransactionIdFromAllowableAt
+            let mut full = (next & !0xffff_ffff) | oldest as u64;
+            if oldest > next as u32 {
+                full -= 1 << 32;
+            }
+            // GetXLogInsertEndRecPtr
+            let Ok(lsn) = cl.end_lsn() else {
+                return false;
+            };
+            c.log.log(&report!(
+                Debug2,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "sending primary status"
+            ));
+            let mut m = vec![b's'];
+            for v in [lsn, full, next, types::datetime::current_timestamp() as u64] {
+                m.extend_from_slice(&v.to_be_bytes());
+            }
+            c.send(B::CopyData(m));
+            true
+        }
         Some(&t) => bad_message(&c.log, t),
         None => bad_message(&c.log, 0),
     }
