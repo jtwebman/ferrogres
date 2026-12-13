@@ -1398,6 +1398,9 @@ fn wait_for_message<S: Read + Write>(
         if fired() {
             return Ok(Some(xact_timeout()));
         }
+        if let Some(e) = idle_conflict(sess) {
+            return Ok(Some(e));
+        }
         let ms = match &idle {
             Some((at, _)) => {
                 let left = at.saturating_duration_since(Instant::now());
@@ -1423,6 +1426,30 @@ fn wait_for_message<S: Read + Write>(
             return Ok(None);
         }
     }
+}
+
+/// ProcessRecoveryConflictInterrupts while reading a command
+/// (`DoingCommandRead`): an open transaction holding up replay ends the
+/// session; with none (or a failed one) a lock, snapshot or tablespace
+/// conflict has nothing left to give up.
+fn idle_conflict(sess: &Session) -> Option<PgError> {
+    use storage::standby as sb;
+    let pending = sess.flags.conflict.swap(0, Ordering::SeqCst);
+    if pending == 0 {
+        return None;
+    }
+    sess.flags.cancel.store(false, Ordering::SeqCst);
+    let reason = pending.trailing_zeros();
+    let open = sess.xact.status() == wire::TransactionStatus::InBlock;
+    let releasable = [
+        sb::CONFLICT_LOCK,
+        sb::CONFLICT_TABLESPACE,
+        sb::CONFLICT_SNAPSHOT,
+    ];
+    if !open && releasable.contains(&reason) {
+        return None;
+    }
+    Some(sess.recovery_conflict(reason, true))
 }
 
 /// ProcessInterrupts' TransactionTimeoutPending.
@@ -1787,6 +1814,14 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             // then ends the session with this FATAL, not the cancel ERROR.
             if e.code == sqlstate::QUERY_CANCELED && sess.flags.terminate.load(Ordering::SeqCst) {
                 return c.report(&terminated(&sess.shared));
+            }
+            // a dropped database's conflict ends the session
+            let db_conflict = 1 << storage::standby::CONFLICT_DATABASE;
+            if e.code == sqlstate::QUERY_CANCELED
+                && sess.flags.conflict.load(Ordering::SeqCst) & db_conflict != 0
+            {
+                let f = sess.recovery_conflict(storage::standby::CONFLICT_DATABASE, true);
+                return c.report(&f);
             }
             // ProcessInterrupts' ClientConnectionLost: nobody to tell; the
             // session ends and its locks go with it.

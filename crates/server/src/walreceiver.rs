@@ -293,6 +293,39 @@ impl Startup {
     }
 }
 
+impl Startup {
+    /// `max_standby_streaming_delay` (`max_standby_archive_delay` without
+    /// a walreceiver) in ms; -1: wait forever (`GetStandbyLimitTime`).
+    fn standby_delay(&self) -> i32 {
+        let streaming = self
+            .shared
+            .cluster()
+            .recovery
+            .walrcv
+            .lock()
+            .unwrap()
+            .is_some();
+        self.shared.guc().int(if streaming {
+            "max_standby_streaming_delay"
+        } else {
+            "max_standby_archive_delay"
+        })
+    }
+
+    /// `SignalRecoveryConflict`: the sessions `pids` have a conflict
+    /// `reason` to resolve (cancel the statement, or end an idle
+    /// transaction).
+    fn signal_conflict(&self, pids: &[i32], reason: u32) {
+        for (pid, h) in self.shared.sessions.lock().unwrap().iter() {
+            if pids.contains(pid) {
+                h.flags.conflict.fetch_or(1 << reason, Ordering::SeqCst);
+                h.flags.cancel.store(true, Ordering::SeqCst);
+                self.shared.hub.wake(*pid);
+            }
+        }
+    }
+}
+
 impl Hooks for Startup {
     fn in_place_tablespaces(&self) -> bool {
         self.shared.guc().bool("allow_in_place_tablespaces")
@@ -461,13 +494,7 @@ impl Hooks for Startup {
     /// a walreceiver; -1: forever), then cancel whoever still conflicts.
     fn conflict(&mut self, horizon: u32, db: storage::Oid) {
         let c = self.shared.cluster();
-        let streaming = c.recovery.walrcv.lock().unwrap().is_some();
-        let g = self.shared.guc();
-        let delay = g.int(if streaming {
-            "max_standby_streaming_delay"
-        } else {
-            "max_standby_archive_delay"
-        });
+        let delay = self.standby_delay();
         let deadline = Instant::now() + Duration::from_millis(delay.max(0) as u64);
         loop {
             let pids = c.snapshot_conflicts(horizon, db);
@@ -475,13 +502,7 @@ impl Hooks for Startup {
                 return;
             }
             if delay >= 0 && Instant::now() >= deadline {
-                for (pid, h) in self.shared.sessions.lock().unwrap().iter() {
-                    if pids.contains(pid) {
-                        h.flags.conflict.store(true, Ordering::SeqCst);
-                        h.flags.cancel.store(true, Ordering::SeqCst);
-                        (h.wake)();
-                    }
-                }
+                self.signal_conflict(&pids, standby::CONFLICT_SNAPSHOT);
                 // give them a moment to let go of their snapshots
                 let until = Instant::now() + Duration::from_secs(1);
                 while Instant::now() < until && !c.snapshot_conflicts(horizon, db).is_empty() {
@@ -489,6 +510,31 @@ impl Hooks for Startup {
                 }
                 return;
             }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// `ResolveRecoveryConflictWithLock`: past the delay, the holders are
+    /// told to let go (again at each call, as stock re-signals).
+    fn lock_conflict(&mut self, pids: &[i32], since: Instant) -> bool {
+        let delay = self.standby_delay();
+        if delay >= 0 && since.elapsed() >= Duration::from_millis(delay as u64) {
+            self.signal_conflict(pids, standby::CONFLICT_LOCK);
+        }
+        true
+    }
+
+    fn database_conflict(&mut self, db: storage::Oid) {
+        let c = self.shared.cluster();
+        loop {
+            let pids: Vec<i32> = (self.shared.sessions.lock().unwrap().iter())
+                .filter(|(_, h)| h.db == db)
+                .map(|(p, _)| *p)
+                .collect();
+            if pids.is_empty() || c.recovery.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            self.signal_conflict(&pids, standby::CONFLICT_DATABASE);
             std::thread::sleep(Duration::from_millis(10));
         }
     }

@@ -59,9 +59,10 @@ pub struct Flags {
     pub timeout: AtomicBool,
     /// `transaction_timeout` expired (and set `cancel`): end the session.
     pub xact_timeout: AtomicBool,
-    /// A recovery conflict (and set `cancel`): hot standby replay needs
-    /// rows its snapshot may see removed.
-    pub conflict: AtomicBool,
+    /// Recovery conflicts (and set `cancel`): hot standby replay needs
+    /// rows its snapshot may see removed, a lock it holds ...; a bit per
+    /// `storage::standby::CONFLICT_*` (`pendingRecoveryConflicts`).
+    pub conflict: std::sync::atomic::AtomicU32,
     /// `client_connection_check_interval` found the client gone (and set
     /// `cancel`): end the session.
     pub client_gone: AtomicBool,

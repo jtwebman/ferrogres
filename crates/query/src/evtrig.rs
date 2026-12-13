@@ -457,8 +457,12 @@ pub fn on_login(ctx: &QueryCtx) -> Result<Option<CatalogSnapshot>> {
     if !funcs.is_empty() {
         return invoke(ctx, cat, &funcs, "login", "login");
     }
-    // no login trigger left (not even a disabled one): unset the flag
-    if !exists(cat, "login") && cat.database(cat.db.oid).is_some_and(|d| d.dathasloginevt) {
+    // no login trigger left (not even a disabled one): unset the flag (not
+    // on a hot standby: replay clears it once the primary does)
+    if !exists(cat, "login")
+        && !ctx.xact.cluster().in_recovery()
+        && cat.database(cat.db.oid).is_some_and(|d| d.dathasloginevt)
+    {
         cat.set_database_has_login_evt(ctx.xact, cat.db.oid, false)?;
     }
     Ok(None)

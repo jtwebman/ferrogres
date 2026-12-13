@@ -18178,6 +18178,130 @@ fn ferro_standby_of_stock_primary() {
     poll_until(&standby, "select count(*) from r", "1400\n");
 }
 
+/// P2-81c: a relation's AccessExclusiveLock replays on our hot standby
+/// (Standby LOCK records): DROP TABLE's replay waits for a standby query
+/// reading the table, cancels it once max_standby_streaming_delay passes
+/// (stock's error), then drops; an idle transaction holding a table that
+/// TRUNCATE rewrites ends with stock's FATAL. pg_stat_database_conflicts
+/// counts both. DROP DATABASE's replay ends the database's sessions.
+#[test]
+fn ferro_standby_lock_conflict() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    ours.psql(&[
+        "-c",
+        "create table r as select g as a from generate_series(1, 100) g",
+        "-c",
+        "create table r2 as select g as a from generate_series(1, 10) g",
+    ]);
+    stop(&bin, &mut ours);
+    let mut standby = ferro_standby(&bin, &ours, "max_standby_streaming_delay = 300\n");
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    poll_until(&ours, "select 1", "1\n");
+    poll_until(&standby, "select count(*) from r", "100\n");
+    let psql = |db: &str, args: &[&str]| {
+        Command::new(bin.join("psql"))
+            .args(["-X", "-At", "-h"])
+            .arg(&standby.dir)
+            .args(["-p", &standby.port.to_string(), "-U", "postgres", "-d", db])
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn_l()
+            .unwrap()
+    };
+    // a running statement: canceled
+    let q = psql("postgres", &["-c", "select count(*), pg_sleep(30) from r"]);
+    poll_until(
+        &standby,
+        "select count(*) from pg_stat_activity where query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()",
+        "1\n",
+    );
+    ours.psql(&["-c", "drop table r"]);
+    let out = q.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "ERROR:  canceling statement due to conflict with recovery\nDETAIL:  User was holding a relation lock for too long.\n"
+    );
+    poll_until(&standby, "select to_regclass('r') is null", "t\n");
+    // an idle transaction: the session ends
+    let mut idle = psql("postgres", &[]);
+    use std::io::Write;
+    let mut stdin = idle.stdin.take().unwrap();
+    stdin
+        .write_all(b"begin;\nselect count(*) from r2;\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    poll_until(
+        &standby,
+        "select count(*) from pg_locks where relation = 'r2'::regclass and granted",
+        "1\n",
+    );
+    ours.psql(&["-c", "truncate r2"]);
+    poll_until(&standby, "select count(*) from r2", "0\n");
+    // (psql reads the FATAL at its next command)
+    let _ = stdin.write_all(b"select 1;\n");
+    drop(stdin);
+    let out = idle.wait_with_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).starts_with(
+            "FATAL:  terminating connection due to conflict with recovery\n\
+             DETAIL:  User was holding a relation lock for too long.\n\
+             HINT:  In a moment you should be able to reconnect to the database and repeat your command.\n"
+        ),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        standby.psql(&[
+            "-At",
+            "-c",
+            "select confl_lock, confl_snapshot from pg_stat_database_conflicts where datname = 'postgres'",
+        ]),
+        "2|0\n"
+    );
+    // a dropped database's sessions end before its files go
+    ours.psql(&["-c", "create database gone"]);
+    poll_until(
+        &standby,
+        "select count(*) from pg_database where datname = 'gone'",
+        "1\n",
+    );
+    let mut idle = psql("gone", &[]);
+    let mut stdin = idle.stdin.take().unwrap();
+    stdin.write_all(b"select 1;\n").unwrap();
+    stdin.flush().unwrap();
+    poll_until(
+        &standby,
+        "select count(*) from pg_stat_activity where datname = 'gone'",
+        "1\n",
+    );
+    ours.psql(&["-c", "drop database gone"]);
+    poll_until(
+        &standby,
+        "select count(*) from pg_database where datname = 'gone'",
+        "0\n",
+    );
+    let _ = stdin.write_all(b"select 1;\n");
+    drop(stdin);
+    let out = idle.wait_with_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).starts_with(
+            "FATAL:  terminating connection due to conflict with recovery\n\
+             DETAIL:  User was connected to a database that must be dropped.\n"
+        ),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stop(&bin, &mut standby);
+    stop(&bin, &mut ours);
+}
+
 /// P9-24: `track_commit_timestamp`: off, the functions fail like stock's;
 /// on, commits (subtransactions and prepared ones too) get their time in
 /// `pg_commit_ts`, which survives a crash (replayed from the commit
@@ -27838,6 +27962,9 @@ fn contrib_inspect_modules() {
 /// stock logs, record for record, per pg_walinspect (record types, block
 /// references, full-page images, descriptions). From its DDL on, no block
 /// we first touch after a checkpoint lacks an image where stock's has one.
+/// P2-81c: Standby LOCK records come where stock's do (LOCK TABLE,
+/// TRUNCATE, ALTER TABLE rewrites, VACUUM truncation, DROP TABLE, a
+/// subtransaction's), between the same commits and aborts.
 /// Then ours, killed, replays it and shows stock's rows.
 #[test]
 fn wal_records_like_stock() {
