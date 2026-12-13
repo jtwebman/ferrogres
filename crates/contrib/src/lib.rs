@@ -64,6 +64,7 @@ mod test_planner;
 mod testpl;
 mod tsm_system;
 mod unaccent;
+mod uuid_ossp;
 mod xml2;
 
 /// The libraries on the extension API ([`ext`]); the server links them in
@@ -134,6 +135,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     tsm_system::ROWS,
     tsm_system::TIME,
     unaccent::LIBRARY,
+    uuid_ossp::LIBRARY,
     xml2::LIBRARY,
 ];
 
