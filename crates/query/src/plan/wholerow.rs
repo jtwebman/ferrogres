@@ -84,7 +84,14 @@ pub(crate) fn scan_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
     // (a grouped level's scan computes the grouping input, not the final
     // target list)
     let grouped = q.has_aggs || !q.group_clause.is_empty() || !q.grouping_sets.is_empty();
-    if rels.len() < 2 && !grouped {
+    // (nor does a plain inheritance parent's: its members compute its
+    // whole row, adjust_appendrel_attrs, keeping dropped columns' values;
+    // a partitioned table's members get the projection, inherit.rs)
+    let inh = rels.first().is_some_and(|&r| {
+        super::is_inh_parent(cat, &q.rte(r).kind)
+            && !matches!(q.rte(r).kind, RteKind::Relation { relkind: b'p', .. })
+    });
+    if rels.len() < 2 && !grouped && !inh {
         return;
     }
     // (and of the relations computing their whole-row Var at their scan;

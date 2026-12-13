@@ -742,6 +742,22 @@ pub(crate) fn translation(
         .collect()
 }
 
+/// Member `c` of `parent` has the parent's physical layout, dropped
+/// columns included, so its row needs no conversion.
+// matches src/backend/access/common/attmap.c check_attrmap_match
+fn same_layout(cat: &CatalogSnapshot, parent: storage::Oid, c: &InhChild) -> bool {
+    let (p, k) = (cat.columns(parent), cat.columns(c.relid));
+    p.len() == k.len()
+        && p.iter().zip(k).zip(&c.attmap).all(|((p, k), &m)| {
+            !k.atthasmissing
+                && if p.attisdropped {
+                    k.attisdropped && k.attlen == p.attlen && k.attalign == p.attalign
+                } else {
+                    m == p.attnum
+                }
+        })
+}
+
 /// A parent column's attnum in the child (system columns are the same).
 pub(crate) fn child_attno(c: &InhChild, attno: i16) -> i16 {
     // (a PlaceHolderVar its scan computes: the child's)
@@ -1921,6 +1937,23 @@ impl Planner<'_, '_> {
                     .filter(|a| self.upper_needed.get(&rti).is_some_and(|s| s.contains(a)))
                     .filter(|_| rowid_wholerow(self.cat, self.q.command_type, c.relid));
                 let mut cols0 = child_attnos(c, &read);
+                // (the parent's whole row: a member laid out like the
+                // parent keeps its dropped columns' values in it, no
+                // conversion needed: check_attrmap_match)
+                let table_row = |a: &i16| {
+                    (self.q.placeholders.iter()).any(|p| {
+                        (p.rti, p.attno) == (rti, *a)
+                            && matches!(&p.expr, Expr::Row(r)
+                                if r.table_whole_row().is_some_and(|v| v.varno == rti))
+                    })
+                };
+                if c.exprs.is_empty()
+                    && (self.upper_needed.get(&rti).into_iter().flatten()).any(table_row)
+                    && same_layout(self.cat, self.q.rte_relid(rti), c)
+                {
+                    let cols = self.cat.columns(c.relid);
+                    cols0.extend(cols.iter().filter(|a| a.attisdropped).map(|a| a.attnum));
+                }
                 if rowid.is_some() {
                     for a in self.cat.columns(c.relid).iter().filter(|a| !a.attisdropped) {
                         if !cols0.contains(&a.attnum) {
@@ -1969,7 +2002,7 @@ impl Planner<'_, '_> {
                     || self
                         .upper_needed
                         .get(&rti)
-                        .is_some_and(|s| s.iter().any(whole))
+                        .is_some_and(|s| s.iter().any(|a| whole(a) || table_row(a)))
                     || rowid.is_some()
                 {
                     target.push(0);

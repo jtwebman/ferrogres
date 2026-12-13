@@ -8,8 +8,8 @@
 
 use super::typeio::{self, IoCx};
 pub use catalog::record::{
-    Mismatch, Record, Stamp, attr_of_type, corrupt, deform, form, form_as, named_desc, stamp,
-    type_of,
+    Mismatch, Record, Stamp, attr_of_type, corrupt, deform, form, form_as, form_datum, named_desc,
+    stamp, type_of,
 };
 use catalog::{CatalogSnapshot, pseudo::RECORD};
 use errors::{Result, error, sqlstate};

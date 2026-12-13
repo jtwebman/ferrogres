@@ -50,3 +50,59 @@ set enable_seqscan = off;
 select id, a, pg_column_size(wf) from wf where id in (1, 2) order by id;
 reset enable_seqscan;
 drop table wf;
+-- P9-31f: inline-compressed values stay compressed in a whole row unless
+-- the row has an out-of-line value (toast_flatten_tuple_to_datum)
+create table wc (id int, a text, b text);
+insert into wc values (1, repeat('abc', 1000), 'x'), (2, 'short', 'y');
+create table wc2 (id int, a text, b text);
+alter table wc2 alter column b set storage external;
+insert into wc2 values (1, repeat('abc', 1000), repeat('z', 3000));
+select id, pg_column_size(a), pg_column_size(wc), pg_column_size(row(a, b)) from wc order by id;
+select pg_column_size(wc2), pg_column_size(row(a)) from wc2;
+select length(wc::text), (wc).a = repeat('abc', 1000) from wc order by id;
+select pg_column_size(s) from (select wc from wc order by id) s;
+-- trigger OLD/NEW: OLD keeps dropped columns' stored values, compressed
+-- values stay compressed
+create table wt (id int, a text, d text, b text);
+insert into wt values (1, repeat('abc', 1000), 'dropme', 'x');
+alter table wt drop column d;
+create function wt_trig() returns trigger language plpgsql as $$
+begin
+  if tg_op <> 'INSERT' then
+    raise notice 'old % %', pg_column_size(old), length(old::text);
+  end if;
+  if tg_op <> 'DELETE' then
+    raise notice 'new % %', pg_column_size(new), length(new::text);
+  end if;
+  return coalesce(new, old);
+end $$;
+create trigger wt_b before insert or update or delete on wt for each row execute function wt_trig();
+create trigger wt_a after insert or update or delete on wt for each row execute function wt_trig();
+update wt set b = 'y';
+insert into wt values (2, repeat('def', 1000), 'z');
+delete from wt;
+drop table wt, wc, wc2;
+drop function wt_trig;
+-- dropped columns through outer refs, inheritance parents
+create table wo (id int, d text, a int);
+insert into wo values (1, 'dropped', 1);
+alter table wo drop column d;
+select (select pg_column_size(wo) from (values (1)) v(x) where x = wo.id) from wo;
+select (select pg_column_size(o) from (values (1)) v(x) where x = o.id) from wo o;
+create table wp (id int, d text, a int);
+create table wpc () inherits (wp);
+insert into wp values (1, 'dropped', 1);
+insert into wpc values (2, 'dropped2', 2);
+alter table wp drop column d;
+-- (sorted: the sort stores the rows, short varlena headers in both)
+select pg_column_size(x) from (select wp as x from wp order by id offset 0) s;
+explain (verbose, costs off) select id, pg_column_size(wp) from wp order by id;
+select id, pg_column_size(wpc) from wpc order by id;
+create table wqp (id int, d text, a int);
+create table wqc (x int, id int, d text, a int);
+alter table wqc inherit wqp;
+insert into wqc values (0, 2, 'dropped2', 2);
+alter table wqp drop column d;
+select pg_column_size(x), x from (select wqp as x from wqp order by id offset 0) s;
+drop table wqp cascade;
+drop table wo, wp cascade;

@@ -149,6 +149,8 @@ pub enum ExprState {
     /// `ROW(...)`: the type and its column layout.
     Row {
         typid: Oid,
+        /// a table's whole row (`record::form_datum`)
+        whole_row: bool,
         desc: Vec<storage::heap::Attr>,
         stamp: super::record::Stamp,
         args: Vec<ExprState>,
@@ -1338,6 +1340,9 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 },
                 Impl::Native(Native::Scalar(func)) => ExprState::Native(Box::new(NativeCall {
                     // pg_column_size of anything but a column is its in-memory size
+                    // ponytail: a value from a slot counts as stored (short
+                    // header); stock packs it only once a node stored the tuple
+                    // (Sort, Material, Hash), not through a scan's projection
                     f: match (cat.proc(f.funcid), args.first()) {
                         (Some(p), Some(a))
                             if p.prosrc == "pg_column_size" && !matches!(a, ExprState::Slot(_)) =>
@@ -1779,6 +1784,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             }
             ExprState::Row {
                 typid: r.row_typeid,
+                whole_row: r.table_whole_row().is_some(),
                 stamp: super::record::stamp(cat, r.row_typeid, &desc)?,
                 desc,
                 args,
@@ -2305,10 +2311,14 @@ impl ExprState {
                 Some(d) => super::record::all_fields(io.cat, &d, *is_null)?,
             })),
             ExprState::Row {
-                desc, stamp, args, ..
+                desc,
+                stamp,
+                args,
+                whole_row,
+                ..
             } => {
                 let vals = args.iter().map(ev).collect::<Result<Vec<_>>>()?;
-                Some(super::record::form(stamp, desc, &vals)?)
+                Some(super::record::form_datum(stamp, desc, &vals, *whole_row)?)
             }
             ExprState::Field(a, n, rt) => match ev(a)? {
                 None => None,
