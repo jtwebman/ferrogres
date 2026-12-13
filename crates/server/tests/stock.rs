@@ -16533,6 +16533,28 @@ fn ferro_standby_streams_and_promotes() {
         "select active, xmin is not null from pg_replication_slots",
         "t|t\n",
     );
+    // P9-52a: feedback off clears the slot's xmin (one message with
+    // invalid xmins); the walreceiver's WAL writes show in pg_stat_io
+    standby.psql(&[
+        "-c",
+        "alter system set hot_standby_feedback = off",
+        "-c",
+        "select pg_reload_conf()",
+    ]);
+    ours.psql(&["-c", "insert into t2 values ('feedback off')"]);
+    poll_until(
+        &ours,
+        "select active, xmin is null from pg_replication_slots",
+        "t|t\n",
+    );
+    assert_eq!(
+        standby.psql(&[
+            "-At",
+            "-c",
+            "select sum(writes) > 0 from pg_stat_io where backend_type = 'walreceiver' and object = 'wal'"
+        ]),
+        "t\n"
+    );
     assert_eq!(
         ours.psql(&["-At", "-c", "select pg_promote()"]),
         "ERROR:  recovery is not in progress\nHINT:  Recovery control functions can only be executed during recovery.\n"
@@ -17592,6 +17614,66 @@ fn base_backup_checksum_failure() {
     let (ok, err) = backup("b", &["--no-verify-checksums"]);
     assert!(ok, "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+    stop(&bin, &mut ours);
+}
+
+/// P9-52a (recovery/001): in a `replication=database` session BASE_BACKUP
+/// is refused while pg_backup_start's backup runs; a throttled one shows
+/// in pg_stat_progress_basebackup and pg_cancel_backend ends it (the
+/// session's next pg_backup_stop finds no backup).
+#[test]
+fn base_backup_session_cancel() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    let conn = format!(
+        "host={} port={} dbname=postgres user=postgres replication=database",
+        ours.dir.display(),
+        ours.port
+    );
+    let psql = |cmds: &[&str]| {
+        let mut c = Command::new(bin.join("psql"));
+        c.args(["-X", "-At", "-d", &conn]);
+        for q in cmds {
+            c.args(["-c", q]);
+        }
+        c
+    };
+    let out = psql(&[
+        "SELECT pg_backup_start('backup', true) > '0/0'",
+        "BASE_BACKUP",
+    ])
+    .output_l()
+    .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("ERROR:  a backup is already in progress in this session"),
+        "{err}"
+    );
+    let child = psql(&[
+        "BASE_BACKUP (CHECKPOINT 'fast', MAX_RATE 32)",
+        "SELECT pg_backup_stop()",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .spawn_l()
+    .unwrap();
+    poll_until(
+        &ours,
+        "select pg_cancel_backend(a.pid) from pg_stat_activity a, pg_stat_progress_basebackup b \
+         where a.pid = b.pid and a.query ~ 'BASE_BACKUP' and b.phase = 'streaming database files' \
+         and b.backup_streamed > 0 and b.tablespaces_total = 1 and b.backup_type = 'full'",
+        "t\n",
+    );
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("ERROR:  canceling statement due to user request")
+            && err.contains("ERROR:  backup is not in progress"),
+        "{err}"
+    );
     stop(&bin, &mut ours);
 }
 
