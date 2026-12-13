@@ -27417,7 +27417,11 @@ fn wal_records_like_stock() {
         let (recs, first) = o.split_once("-- imageless first touches").unwrap();
         let rows = first.lines().filter(|l| l.contains('|'));
         // (padding differs with the rows there are)
-        (recs.into(), rows.map(|l| l.split_whitespace().collect::<String>()).collect())
+        (
+            recs.into(),
+            rows.map(|l| l.split_whitespace().collect::<String>())
+                .collect(),
+        )
     };
     let ((want, stock_first), (got, our_first)) = (split(&outs[0]), split(&outs[1]));
     assert!(want.contains("MULTI_INSERT+INIT"), "{want}");
