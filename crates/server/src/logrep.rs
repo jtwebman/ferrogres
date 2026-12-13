@@ -56,8 +56,8 @@
 //! ponytail: no parallel worker pool (a thread and session per streamed
 //! transaction), binary values are turned into text (receive, then
 //! output) to be applied, sync workers poll each other (no latches), rows are
-//! found by the
-//! publisher's replica identity columns (not the local index), commits are
+//! searched by the publisher's replica identity columns (through the local
+//! index stock would pick, [`ReplScans`]), commits are
 //! synchronous (so the flush position reported is the applied one), the
 //! launcher rereads every database's catalogs each second (and when woken),
 //! and only
@@ -305,6 +305,9 @@ struct Apply<'a> {
     stream: Option<u32>,
     /// The change statements prepared so far, by text and parameter types.
     plans: HashMap<(String, Vec<Oid>), query::preparecmds::PreparedStmt>,
+    /// The index each target table's rows are found by (the session's
+    /// planner hook).
+    scans: Rc<ReplScans>,
     /// The leader's parallel apply workers, by remote xid.
     pa: HashMap<u32, Pa>,
     /// In a parallel apply worker: the transaction's remote xid, its
@@ -633,6 +636,8 @@ fn apply_worker(
         return Ok(Stop::Exit);
     }
     let conninfo = sub.subconninfo.clone().unwrap_or_default();
+    let scans = Rc::new(ReplScans::default());
+    *sess.query.server_planning.borrow_mut() = Some(scans.clone());
     let mut a = Apply {
         shared,
         sess,
@@ -657,6 +662,7 @@ fn apply_worker(
         streams: HashMap::new(),
         stream: None,
         plans: HashMap::new(),
+        scans,
         pa: HashMap::new(),
         pa_xid: 0,
         pa_subxacts: Vec::new(),
@@ -1267,6 +1273,10 @@ impl Apply<'_> {
                     );
                     return Ok(Stop::Restart);
                 }
+            }
+            // LogicalRepApplyLoop: pgstat_report_stat(true) outside a transaction
+            if self.in_xact.is_none() {
+                self.report_stats(true);
             }
             let w = (self.sess.wait).start(storage::wait_event::LOGICAL_APPLY_MAIN);
             let ok = conn.wait(Duration::from_millis(100));
@@ -2540,6 +2550,13 @@ impl Apply<'_> {
         self.in_xact = None;
         self.applied = end;
         self.received = self.received.max(end);
+        // apply_handle_commit & co: pgstat_report_stat(false)
+        self.report_stats(false);
+    }
+
+    /// `pgstat_report_stat`: this worker's table and function counts.
+    fn report_stats(&mut self, force: bool) {
+        (self.sess.query.stats.borrow_mut()).report(&self.shared.stats, force);
     }
 
     /// `apply_handle_prepare_internal`: the open transaction prepared as
@@ -2849,6 +2866,7 @@ impl Apply<'_> {
             r.cols.iter().map(|c| c.0.as_str()),
         )?;
         check_rls(&cat, local, self.run_as(r).unwrap_or(self.sub.subowner))?;
+        self.scans.choose(&cat, r, local);
         Ok(Some(r))
     }
 
@@ -3478,6 +3496,88 @@ fn check_rls(cat: &CatalogSnapshot, relid: Oid, user: Oid) -> R<()> {
         name,
         rel.relname.as_str()
     ))
+}
+
+/// How the apply's statements scan each target table (relation.c
+/// FindLogicalRepLocalIndex): `Some(index)` only by that index, `None` only
+/// sequentially, like RelationFindReplTupleByIndex / RelationFindReplTupleSeq.
+/// A planner hook, so the cached change statements are planned that way.
+#[derive(Default)]
+struct ReplScans(std::cell::RefCell<HashMap<Oid, Option<Oid>>>);
+
+impl ReplScans {
+    /// The choice for target `r` (local table `local`), a partitioned
+    /// table's for each partition (never the parent's own).
+    fn choose(&self, cat: &CatalogSnapshot, r: &RemoteRel, local: Oid) {
+        let mut m = self.0.borrow_mut();
+        for rel in cat.find_all_inheritors(local) {
+            if cat.rel(rel).is_some_and(|c| c.relkind != b'p') {
+                m.insert(rel, local_index(cat, r, rel));
+            }
+        }
+    }
+}
+
+impl ext::hooks::Planning for ReplScans {
+    fn base_rel(&self, level: &ext::hooks::QueryLevel, rti: usize) -> ext::hooks::RelStrategy {
+        use ext::hooks::pgs;
+        let mut st = ext::hooks::RelStrategy::default();
+        let Some(rte) = level.rte(rti) else {
+            return st;
+        };
+        let Some(&idx) = self.0.borrow().get(&rte.relid) else {
+            return st;
+        };
+        // TID scans stay for the `ctid = (SELECT ...)` around a search
+        let scan = if idx.is_some() {
+            pgs::INDEXSCAN
+        } else {
+            pgs::SEQSCAN
+        };
+        st.pgs_mask = (pgs::ALL & !pgs::SCAN_ANY) | pgs::TIDSCAN | scan;
+        st.disabled_indexes = (rte.indexes.iter())
+            .filter(|i| Some(i.oid) != idx)
+            .map(|i| i.oid)
+            .collect();
+        st
+    }
+}
+
+/// relation.c `FindLogicalRepLocalIndex` for table `rel` (the target or
+/// one of its partitions): the replica identity index or primary key
+/// (GetRelationIdentityOrPK), else with REPLICA IDENTITY FULL on the
+/// publisher the first usable index (FindUsableIndexForReplicaIdentityFull).
+fn local_index(cat: &CatalogSnapshot, r: &RemoteRel, rel: Oid) -> Option<Oid> {
+    let mut idxs: Vec<_> = cat.indexes_of(rel).collect();
+    idxs.sort_by_key(|i| i.indexrelid);
+    let ident = cat.rel(rel).map_or(b'd', |c| c.relreplident);
+    if let Some(i) = (idxs.iter())
+        .find(|i| ident == b'i' && i.indisreplident)
+        .or_else(|| idxs.iter().find(|i| i.indisprimary && i.indimmediate))
+    {
+        return Some(i.indexrelid);
+    }
+    if r.replident != b'f' {
+        return None;
+    }
+    // IsIndexUsableForReplicaIdentityFull: valid, not partial, btree or
+    // hash (an equality strategy and amgettuple), the leftmost key a
+    // column the publisher sends
+    // ponytail: other AMs with an equality strategy (gist + btree_gist) not considered
+    idxs.iter()
+        .find(|i| {
+            let am = cat.rel_am(i.indexrelid);
+            i.indisvalid
+                && i.indpred.is_none()
+                && (am == 403 || am == storage::hash::HASH_AM_OID)
+                && i.indkey.first().is_some_and(|&k| {
+                    k > 0
+                        && cat
+                            .attribute(rel, k)
+                            .is_some_and(|a| r.cols.iter().any(|c| c.0 == a.attname))
+                })
+        })
+        .map(|i| i.indexrelid)
 }
 
 /// The search condition on the replica identity columns (their values

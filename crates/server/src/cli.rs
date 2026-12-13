@@ -178,7 +178,7 @@ pub fn check(args: &[String]) -> Result<(), PgError> {
 
 /// `-C name`: print the value after reading the configuration files, exit.
 pub fn print_config(args: Vec<String>, var: &str) -> Result<(), PgError> {
-    let (data_dir, mut guc) = crate::parse_args(args.into_iter())?;
+    let (data_dir, mut guc, _) = crate::parse_args(args.into_iter())?;
     guc.select_config_files(&data_dir, "ferrogres")?;
     let def = Guc::definition(var);
     // runtime-computed parameters come from the control file

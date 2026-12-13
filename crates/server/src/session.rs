@@ -939,6 +939,13 @@ fn run<S: Read + Write>(
     }
     let flags = Arc::new(Flags::default());
     let pid = c.pid;
+    if shared.binary_upgrade && !superuser {
+        return c.report(&report!(
+            Fatal,
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be superuser to connect in binary upgrade mode"
+        ));
+    }
     // matches postinit.c InitPostgres: the last connection slots are for
     // superusers and pg_use_reserved_connections members
     let (su_reserved, reserved) = (
@@ -1637,9 +1644,11 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     send_ready = true;
                     let t0 = Instant::now();
                     let logged = crate::stmtlog::statement(sess, &sql);
+                    let u = stats_start(sess);
                     let r = sess.simple_query(out, &mut c.r, &q);
                     if r.is_ok() {
                         crate::stmtlog::duration(sess, t0, logged, Kind::Statement(&sql));
+                        stats_show(sess, u, "QUERY STATISTICS");
                     }
                     r
                 }
@@ -1660,9 +1669,11 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     let (t0, sql) = (Instant::now(), String::from_utf8_lossy(&query).into_owned());
                     set_log_query(&sess.log, &sql);
                     let stmt = String::from_utf8_lossy(&name).into_owned();
+                    let u = stats_start(sess);
                     let r = sess.parse_message(out, name, &query, param_types);
                     if r.is_ok() {
                         crate::stmtlog::duration(sess, t0, false, Kind::Parse(&stmt, &sql));
+                        stats_show(sess, u, "PARSE MESSAGE STATISTICS");
                     }
                     r
                 }
@@ -1679,6 +1690,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                         String::from_utf8_lossy(&statement).into_owned(),
                     );
                     let sql = sess.prepared(&statement).map(|p| p.sql.to_string());
+                    let u = stats_start(sess);
                     let r = sess.bind_message(
                         out,
                         portal,
@@ -1693,6 +1705,9 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                         sess.log.set_portal(&pn, &sn, p);
                         crate::stmtlog::duration(sess, t0, false, Kind::Bind(&sn, &pn, sql));
                     }
+                    if r.is_ok() {
+                        stats_show(sess, u, "BIND MESSAGE STATISTICS");
+                    }
                     r
                 }
                 F::Describe(t, name) => sess.describe_message(out, t, &name),
@@ -1704,9 +1719,11 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     let pn = String::from_utf8_lossy(&portal).into_owned();
                     let sn = sess.log.portal_params(&pn).map_or(String::new(), |p| p.0);
                     let logged = crate::stmtlog::execute(sess, &sn, &pn, &q);
+                    let u = stats_start(sess);
                     let r = sess.execute_message(out, &mut c.r, &portal, max_rows);
                     if r.is_ok() {
                         crate::stmtlog::duration(sess, t0, logged, Kind::Execute(&sn, &pn, &q));
+                        stats_show(sess, u, "EXECUTE MESSAGE STATISTICS");
                     }
                     r
                 }
@@ -1880,6 +1897,21 @@ impl Session {
             }
         }
         self.ka = Some(ka);
+    }
+}
+
+/// `log_statement_stats` read before the message runs (postgres.c
+/// save_log_statement_stats + ResetUsage).
+fn stats_start(sess: &Session) -> Option<crate::rusage::Usage> {
+    sess.guc
+        .bool("log_statement_stats")
+        .then(crate::rusage::Usage::now)
+}
+
+/// `ShowUsage(title)` when [`stats_start`] took a snapshot.
+fn stats_show(sess: &Session, u: Option<crate::rusage::Usage>, title: &str) {
+    if let Some(u) = u {
+        sess.log.log(&u.show(title));
     }
 }
 
