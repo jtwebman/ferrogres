@@ -488,6 +488,17 @@ pub fn drop_dead_cursors(ctx: &QueryCtx) {
     prune(ctx.session, ctx.xact);
 }
 
+/// `AtAbort_Portals` / `AtSubAbort_Portals`: the cursors of a failed
+/// transaction (`x` `None`) or subtransaction (`x` with it rolled back)
+/// let go of their executors now (buffer pins, temporary files), not at
+/// the ROLLBACK that forgets them.
+pub fn drop_failed_cursors(session: &Session, x: Option<&Transaction>) {
+    match x {
+        Some(x) => prune(session, x),
+        None => session.cursors.borrow_mut().retain(|_, c| c.held),
+    }
+}
+
 /// Whether an open cursor's executor holds `relid` open (its portal's
 /// `rd_refcnt` share, for `CheckTableNotInUse`).
 pub(crate) fn holds(ctx: &QueryCtx, relid: Oid) -> bool {

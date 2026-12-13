@@ -32,6 +32,10 @@ use crate::xlogreader::{Block, Reader, Rec};
 use crate::{BLCKSZ, ControlFile, Fork, RelFileLocator, Smgr, page, u32_at, u64_at};
 use errors::{PgError, Result, error, report, sqlstate};
 
+/// `XLOG_TBLSPC_CREATE`, `XLOG_TBLSPC_DROP`.
+pub(crate) const XLOG_TBLSPC_CREATE: u8 = 0x00;
+pub(crate) const XLOG_TBLSPC_DROP: u8 = 0x10;
+
 fn hi(l: Lsn) -> u32 {
     (l >> 32) as u32
 }
@@ -302,6 +306,7 @@ impl<'a> Redo<'a> {
             xlog::RM_CLOG_ID => self.clog_redo(r),
             xlog::RM_COMMIT_TS_ID => self.commit_ts_redo(r)?,
             xlog::RM_DBASE_ID => self.dbase_redo(r)?,
+            xlog::RM_TBLSPC_ID => self.tblspc_redo(r)?,
             xlog::RM_MULTIXACT_ID => {
                 let next_xid = &mut self.next_xid;
                 let warnings = &mut self.warnings;
@@ -646,6 +651,44 @@ impl<'a> Redo<'a> {
     }
 
     /// dbcommands.c `dbase_redo`: file-copy creation and drop.
+    /// tablespace.c `tblspc_redo`: the directories made or removed
+    /// (what a hot standby's temporary files keep is a LOG).
+    fn tblspc_redo(&mut self, r: &Rec) -> Result<bool> {
+        let Some(oid) = r.main.get(..4).map(|_| u32_at(&r.main, 0)) else {
+            return Ok(false);
+        };
+        match r.op() {
+            XLOG_TBLSPC_CREATE => {
+                let path = &r.main[4..];
+                let path = path.split(|&b| b == 0).next().unwrap_or_default();
+                self.smgr
+                    .create_tablespace_dirs_redo(oid, &String::from_utf8_lossy(path))?;
+            }
+            XLOG_TBLSPC_DROP => {
+                let w = &mut self.warnings;
+                if !self
+                    .smgr
+                    .destroy_tablespace_dirs_redo(oid, &mut |e| w.push(e))
+                {
+                    w.push(
+                        PgError::new(
+                            errors::Severity::Log,
+                            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            "directories for tablespace %u could not be removed",
+                            errors::args![oid],
+                        )
+                        .hint(
+                            "You can remove the directories manually if necessary.",
+                            vec![],
+                        ),
+                    );
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     fn dbase_redo(&mut self, r: &Rec) -> Result<bool> {
         let m = &r.main;
         match r.op() {

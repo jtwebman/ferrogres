@@ -66,6 +66,9 @@ pub struct Flags {
     /// `client_connection_check_interval` found the client gone (and set
     /// `cancel`): end the session.
     pub client_gone: AtomicBool,
+    /// The session's buffer accounting, which knows the buffer pins it
+    /// holds (hot standby's buffer pin conflicts).
+    pub io: std::sync::OnceLock<Arc<storage::bufmgr::SessionIo>>,
 }
 
 /// A live session as other threads see it.

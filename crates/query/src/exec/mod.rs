@@ -427,6 +427,9 @@ pub struct ExecState {
     worktables: RefCell<Vec<WorkTable>>,
     /// The relations its nodes hold open (see [`Self::holds`]).
     held: RefCell<Vec<Oid>>,
+    /// Its FunctionScans' results, temporary files and all, kept until
+    /// the portal goes (ExecEndFunctionScan's `tuplestore_end`).
+    fn_cache: RefCell<std::collections::HashMap<usize, Rc<RefCell<tuplestore::Tuplestore>>>>,
 }
 
 impl ExecState {
@@ -458,6 +461,7 @@ impl ExecCx<'_> {
         // A suspended executor's relations count only through its portal
         // (`portalcmds::holds`), so `rels_open` gets them while it runs.
         std::mem::swap(&mut self.held, &mut s.held);
+        std::mem::swap(&mut self.fn_cache, &mut s.fn_cache);
         if let Some(env) = &self.io.env {
             let mut v = env.session.rels_open.borrow_mut();
             for r in s.held.get_mut().iter() {

@@ -159,6 +159,7 @@ pub fn startup(shared: Arc<Shared>) {
         rescanned: false,
         restore_failed: None,
         dt: datetime_config(&shared.guc()),
+        logged_wait: None,
     };
     // checked at server start
     let targets = recovery_targets(&shared.guc()).unwrap_or_default();
@@ -241,6 +242,9 @@ struct Startup {
     dt: types::DateTimeConfig,
     /// Its wait event.
     wait: WaitSlot,
+    /// The start of the conflict wait "recovery still waiting" was
+    /// logged for (`logged_recovery_conflict`).
+    logged_wait: Option<Instant>,
 }
 
 impl Startup {
@@ -310,6 +314,39 @@ impl Startup {
         } else {
             "max_standby_archive_delay"
         })
+    }
+
+    /// `LogRecoveryConflict`'s "still waiting", once per wait (begun at
+    /// `since`) that lasts `deadlock_timeout`, if
+    /// `log_recovery_conflict_waits`; `pids`: who conflicts.
+    // matches src/backend/storage/ipc/standby.c LogRecoveryConflict
+    fn log_wait(&mut self, reason: u32, since: Instant, pids: &[i32]) {
+        let g = self.shared.guc();
+        let after = Duration::from_millis(g.int("deadlock_timeout").max(0) as u64);
+        if self.logged_wait == Some(since)
+            || !g.bool("log_recovery_conflict_waits")
+            || since.elapsed() < after
+        {
+            return;
+        }
+        self.logged_wait = Some(since);
+        let mut e = wait_msg(
+            "recovery still waiting after %ld.%03d ms: %s",
+            reason,
+            since,
+        );
+        if !pids.is_empty() {
+            let list: Vec<String> = pids.iter().map(i32::to_string).collect();
+            e = e.detail(
+                if pids.len() == 1 {
+                    "Conflicting process: %s."
+                } else {
+                    "Conflicting processes: %s."
+                },
+                errors::args![list.join(", ")],
+            );
+        }
+        self.shared.logger.log_as("startup", &e);
     }
 
     /// `SignalRecoveryConflict`: the sessions `pids` have a conflict
@@ -492,36 +529,90 @@ impl Hooks for Startup {
     /// `ResolveRecoveryConflictWithVirtualXIDs`: wait out
     /// `max_standby_streaming_delay` (`max_standby_archive_delay` without
     /// a walreceiver; -1: forever), then cancel whoever still conflicts.
-    fn conflict(&mut self, horizon: u32, db: storage::Oid) {
+    fn conflict(&mut self, horizon: u32, db: storage::Oid, reason: u32) {
         let c = self.shared.cluster();
         let delay = self.standby_delay();
-        let deadline = Instant::now() + Duration::from_millis(delay.max(0) as u64);
+        let since = Instant::now();
+        let deadline = since + Duration::from_millis(delay.max(0) as u64);
         loop {
             let pids = c.snapshot_conflicts(horizon, db);
             if pids.is_empty() || c.recovery.stop.load(Ordering::SeqCst) {
-                return;
+                break;
             }
+            self.log_wait(reason, since, &pids);
             if delay >= 0 && Instant::now() >= deadline {
-                self.signal_conflict(&pids, standby::CONFLICT_SNAPSHOT);
+                self.signal_conflict(&pids, reason);
                 // give them a moment to let go of their snapshots
                 let until = Instant::now() + Duration::from_secs(1);
                 while Instant::now() < until && !c.snapshot_conflicts(horizon, db).is_empty() {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                return;
+                break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        self.conflict_resolved(reason, since);
     }
 
     /// `ResolveRecoveryConflictWithLock`: past the delay, the holders are
     /// told to let go (again at each call, as stock re-signals).
+    // ponytail: no RECOVERY_CONFLICT_STARTUP_DEADLOCK after deadlock_timeout
+    // (our deadlock check doesn't see the startup thread's lock owners as
+    // one process); the delay still frees replay.
     fn lock_conflict(&mut self, pids: &[i32], since: Instant) -> bool {
+        self.log_wait(standby::CONFLICT_LOCK, since, pids);
         let delay = self.standby_delay();
         if delay >= 0 && since.elapsed() >= Duration::from_millis(delay as u64) {
             self.signal_conflict(pids, standby::CONFLICT_LOCK);
         }
         true
+    }
+
+    /// `ResolveRecoveryConflictWithBufferPin`: the sessions holding the
+    /// pin (`HoldingBufferPinThatDelaysRecovery`) are cancelled past the
+    /// delay; before that, past `deadlock_timeout`, those of them waiting
+    /// for a lock (which only replay can release: a deadlock).
+    // matches src/backend/storage/ipc/standby.c ResolveRecoveryConflictWithBufferPin
+    fn pin_conflict(
+        &mut self,
+        rel: storage::RelFileLocator,
+        fork: storage::Fork,
+        blk: u32,
+        since: Instant,
+    ) -> bool {
+        let holders: Vec<(i32, bool)> = (self.shared.sessions.lock().unwrap().iter())
+            .filter_map(|(pid, h)| {
+                let io = h.flags.io.get().filter(|io| io.holds_pin(rel, fork, blk))?;
+                let lock_wait = io.wait.get().is_some_and(|w| w.names().0 == "Lock");
+                Some((*pid, lock_wait))
+            })
+            .collect();
+        if holders.is_empty() {
+            return false;
+        }
+        self.log_wait(standby::CONFLICT_BUFFERPIN, since, &[]);
+        let g = self.shared.guc();
+        let deadlock = Duration::from_millis(g.int("deadlock_timeout").max(0) as u64);
+        let delay = self.standby_delay();
+        if delay >= 0 && since.elapsed() >= Duration::from_millis(delay as u64) {
+            let pids: Vec<i32> = holders.iter().map(|h| h.0).collect();
+            self.signal_conflict(&pids, standby::CONFLICT_BUFFERPIN);
+        } else if since.elapsed() >= deadlock {
+            let pids: Vec<i32> = holders.iter().filter(|h| h.1).map(|h| h.0).collect();
+            self.signal_conflict(&pids, standby::CONFLICT_BUFFERPIN_DEADLOCK);
+        }
+        true
+    }
+
+    fn conflict_resolved(&mut self, reason: u32, since: Instant) {
+        if self.logged_wait.take_if(|s| *s == since).is_some() {
+            let e = wait_msg(
+                "recovery finished waiting after %ld.%03d ms: %s",
+                reason,
+                since,
+            );
+            self.shared.logger.log_as("startup", &e);
+        }
     }
 
     fn database_conflict(&mut self, db: storage::Oid) {
@@ -554,6 +645,25 @@ impl Hooks for Startup {
             );
         }
     }
+}
+
+/// A `LogRecoveryConflict` message (`id`) for a wait for a conflict
+/// `reason` begun at `since`.
+fn wait_msg(id: &'static str, reason: u32, since: Instant) -> PgError {
+    let us = since.elapsed().as_micros() as i64;
+    // matches src/backend/storage/ipc/standby.c get_recovery_conflict_desc
+    let desc = match reason {
+        standby::CONFLICT_BUFFERPIN => "recovery conflict on buffer pin",
+        standby::CONFLICT_LOCK => "recovery conflict on lock",
+        standby::CONFLICT_TABLESPACE => "recovery conflict on tablespace",
+        standby::CONFLICT_SNAPSHOT => "recovery conflict on snapshot",
+        standby::CONFLICT_LOGICALSLOT => "recovery conflict on replication slot",
+        standby::CONFLICT_STARTUP_DEADLOCK => "recovery conflict on deadlock",
+        standby::CONFLICT_BUFFERPIN_DEADLOCK => "recovery conflict on buffer deadlock",
+        standby::CONFLICT_DATABASE => "recovery conflict on database",
+        _ => "unknown reason",
+    };
+    msg(id, errors::args![us / 1000, (us % 1000) as i32, desc])
 }
 
 /// µs since 2000-01-01 (`GetCurrentTimestamp`).

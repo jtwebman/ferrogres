@@ -66,6 +66,7 @@ pub const CONFLICT_SNAPSHOT: u32 = 3;
 pub const CONFLICT_LOGICALSLOT: u32 = 4;
 pub const CONFLICT_BUFFERPIN: u32 = 5;
 pub const CONFLICT_STARTUP_DEADLOCK: u32 = 6;
+pub const CONFLICT_BUFFERPIN_DEADLOCK: u32 = 7;
 
 /// `RecoveryPauseState`.
 pub const NOT_PAUSED: u8 = 0;
@@ -242,10 +243,28 @@ pub trait Hooks {
     /// Replay reached a consistent state at `lsn`.
     fn consistent(&mut self, lsn: Lsn);
     /// A cleanup record is about to remove rows the snapshots of the
-    /// backends `pids` may still see (`ResolveRecoveryConflictWithSnapshot`):
+    /// backends `pids` may still see (`ResolveRecoveryConflictWithSnapshot`;
+    /// `reason` [`CONFLICT_SNAPSHOT`]), or a tablespace with their
+    /// temporary files goes (horizon and `db` 0, [`CONFLICT_TABLESPACE`]):
     /// wait for them up to `max_standby_*_delay`, then cancel them.
     /// [`Cluster::snapshot_conflicts`] tells who still conflicts.
-    fn conflict(&mut self, horizon: u32, db: crate::Oid);
+    fn conflict(&mut self, horizon: u32, db: crate::Oid, reason: u32);
+    /// Redo waits, since `since`, for a cleanup lock on block `blk` of
+    /// `rel`'s `fork` (`LockBufferForCleanup`,
+    /// `ResolveRecoveryConflictWithBufferPin`): past `deadlock_timeout`
+    /// the sessions holding a pin on it while they wait for a lock are
+    /// cancelled, past `max_standby_*_delay` all of them. Called every
+    /// 10 ms while it waits; false: no session holds it.
+    fn pin_conflict(
+        &mut self,
+        rel: crate::RelFileLocator,
+        fork: crate::Fork,
+        blk: u32,
+        since: std::time::Instant,
+    ) -> bool;
+    /// A wait for a conflict `reason` that began at `since` is over
+    /// (`LogRecoveryConflict`'s "finished waiting").
+    fn conflict_resolved(&mut self, _reason: u32, _since: std::time::Instant) {}
     /// Replay waits, since `since`, for a relation lock the backends `pids`
     /// hold (`ResolveRecoveryConflictWithLock`): once `max_standby_*_delay`
     /// passed, cancel them. Called every 10 ms while it waits; false: stop
@@ -415,13 +434,31 @@ fn conflict_horizon(r: &Rec) -> Option<(u32, crate::Oid)> {
     (horizon >= crate::clog::FIRST_NORMAL_XID).then_some((horizon, db))
 }
 
+/// The blocks of `r` whose redo takes a cleanup lock
+/// (`XLogReadBufferForRedoExtended`'s `get_cleanup_lock`): a heap prune
+/// with `XLHP_CLEANUP_LOCK`, btree VACUUM.
+// ponytail: hash's cleanup-locked records left out (our hash scans pin
+// through BlockPin, which sessions don't track).
+fn cleanup_blocks(r: &Rec) -> Option<&crate::xlogreader::Block> {
+    match (r.rmid, r.op()) {
+        (xlog::RM_HEAP2_ID, 0x10..=0x30) if r.main.len() >= 2 => {
+            (u16::from_le_bytes([r.main[0], r.main[1]]) & (1 << 2) != 0).then_some(())?
+        }
+        (xlog::RM_BTREE_ID, 0xC0) => {}
+        _ => return None,
+    }
+    r.block(0)
+}
+
 impl Cluster {
     /// `GetConflictingVirtualXIDs`: the backends (pids) of database `db`
-    /// whose snapshot xmin is at most `horizon`.
+    /// whose snapshot xmin is at most `horizon`; horizon 0: all of them,
+    /// db 0: in any database.
     pub fn snapshot_conflicts(&self, horizon: u32, db: crate::Oid) -> Vec<i32> {
         let st = self.transam.lock();
         (st.xmins.iter())
-            .filter(|e| (e.3 == db || e.3 == 0) && !crate::xact::xid_precedes(horizon, e.1))
+            .filter(|e| db == 0 || e.3 == db || e.3 == 0)
+            .filter(|e| horizon == 0 || !crate::xact::xid_precedes(horizon, e.1))
             .map(|e| self.locks.pid_of(e.0))
             .filter(|&p| p != 0)
             .collect()
@@ -474,6 +511,7 @@ impl RecoveryLocks<'_> {
         (c.locks).acquire_for_recovery(e.0, &own, tag, &mut |pids| {
             !stop.load(Ordering::SeqCst) && hooks.lock_conflict(pids, since)
         });
+        hooks.conflict_resolved(CONFLICT_LOCK, since);
     }
 
     /// `StandbyReleaseLockTree`: the transaction ended.
@@ -782,7 +820,29 @@ pub fn run(
         if let Some((horizon, db)) = conflict_horizon(&r)
             && !c.snapshot_conflicts(horizon, db).is_empty()
         {
-            hooks.conflict(horizon, db);
+            hooks.conflict(horizon, db, CONFLICT_SNAPSHOT);
+        }
+        // LockBufferForCleanup: wait for the sessions' pins to go
+        if let Some(b) = cleanup_blocks(&r) {
+            let since = std::time::Instant::now();
+            let stop = || rec.stop.load(Ordering::SeqCst);
+            while !stop()
+                && c.buffers.pinned(b.rel, b.fork, b.blk)
+                && hooks.pin_conflict(b.rel, b.fork, b.blk, since)
+            {
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(10);
+                c.buffers.wait_unpinned(b.rel, b.fork, b.blk, until);
+            }
+            hooks.conflict_resolved(CONFLICT_BUFFERPIN, since);
+        }
+        // tblspc_redo's XLOG_TBLSPC_DROP: a standby session's temporary
+        // files would keep it (ResolveRecoveryConflictWithTablespace)
+        if r.rmid == xlog::RM_TBLSPC_ID
+            && r.op() == crate::xlogrecovery::XLOG_TBLSPC_DROP
+            && r.main.len() >= 4
+            && smgr.tablespace_has_files(u32_at(&r.main, 0))
+        {
+            hooks.conflict(0, 0, CONFLICT_TABLESPACE);
         }
         // standby_redo's XLOG_STANDBY_LOCK
         if r.rmid == xlog::RM_STANDBY_ID && r.op() == XLOG_STANDBY_LOCK && r.main.len() >= 4 {
