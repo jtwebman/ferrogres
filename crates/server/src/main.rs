@@ -341,6 +341,23 @@ impl Catalogs {
         ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
         shared: bool,
     ) -> Result<(), PgError> {
+        let wake = tx.take_launcher_wakeup();
+        self.commit_published(tx, commit, db, ddl, shared)?;
+        // AtEOXact_ApplyLauncher: the launcher reads the published catalogs
+        if wake {
+            self.cluster.repworkers.wake_launcher();
+        }
+        Ok(())
+    }
+
+    fn commit_published(
+        &self,
+        tx: &storage::Transaction,
+        commit: impl FnOnce() -> storage::Result<()>,
+        db: Oid,
+        ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
+        shared: bool,
+    ) -> Result<(), PgError> {
         let next = match shared {
             true => self.reread_shared(tx, db, &ddl),
             false => HashMap::new(),

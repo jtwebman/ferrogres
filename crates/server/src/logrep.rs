@@ -16,7 +16,7 @@
 //! COPY's snapshot and its consistent point `X`; the table goes to
 //! SYNCDONE (`s`) at `X`, the stream applies its changes from
 //! transactions committed at or after `X`, and it becomes READY (`r`)
-//! once the stream got past `X`.
+//! once the stream got past `X` (the origin moves there with it).
 //!
 //! Big transactions come streamed while in progress (`streaming = on`):
 //! each block's changes are spooled to a temporary file per transaction
@@ -51,7 +51,8 @@
 //! found by the
 //! publisher's replica identity columns (not the local index), commits are
 //! synchronous (so the flush position reported is the applied one), the
-//! launcher polls every database's catalogs each second, and only
+//! launcher rereads every database's catalogs each second (and when woken),
+//! and only
 //! update_missing / delete_missing conflicts are reported as such.
 
 use crate::session::{Registered, Session, encoding_name, panic_error};
@@ -85,11 +86,19 @@ struct Starts {
 pub fn launcher(shared: Arc<Shared>) {
     let starts: Arc<Mutex<Starts>> = Default::default();
     loop {
+        // WaitLatch: a commit of CREATE/ALTER SUBSCRIPTION or a worker's
+        // exit wakes it (ApplyLauncherWakeup), else it looks each second
         for _ in 0..10 {
             if shared.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
-            thread::sleep(Duration::from_millis(100));
+            if shared
+                .cluster()
+                .repworkers
+                .launcher_wait(Duration::from_millis(100))
+            {
+                break;
+            }
         }
         let c = shared.cluster();
         if c.in_recovery() {
@@ -139,6 +148,9 @@ pub fn launcher(shared: Arc<Shared>) {
                         if restart_now {
                             st.last.remove(&subid);
                         }
+                        drop(st);
+                        // logicalrep_worker_onexit: restart it at once
+                        shared.cluster().repworkers.wake_launcher();
                     },
                 );
             }
@@ -778,7 +790,41 @@ impl Apply<'_> {
         }
     }
 
+    /// `InitializeLogRepWorker`: the subscription's lock, so a DROP
+    /// SUBSCRIPTION that holds it ends first (its stop request ends the
+    /// wait), then whether the subscription is still there.
+    fn lock_subscription(&mut self) -> R<bool> {
+        let (c, pid, subid) = (self.shared.cluster(), self.pid, self.sub.oid);
+        let flags = self.sess.flags.clone();
+        let stop = {
+            let c = c.clone();
+            move || flags.terminate.load(Ordering::SeqCst) || c.repworkers.should_stop(pid)
+        };
+        self.sql("BEGIN")?;
+        let x = self.sess.xact.tx()?;
+        x.set_lock_wait(storage::lmgr::LockWait {
+            cancel: Some(Rc::new(stop.clone())),
+            ..Default::default()
+        });
+        let locked = x.lock_object(0, catalog::PG_SUBSCRIPTION, subid, ACCESS_SHARE, false);
+        self.sql(if locked.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+        if let Err(e) = locked {
+            return if stop() { Ok(false) } else { Err(e) };
+        }
+        if self.catalog()?.subscription_by_oid(subid).is_none() {
+            self.log(
+                "logical replication worker for subscription %u will not start because the subscription was removed during startup",
+                args![subid],
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn run(&mut self) -> R<Stop> {
+        if !self.lock_subscription()? {
+            return Ok(Stop::Exit);
+        }
         if let Some(s) = self.reread()? {
             return Ok(s);
         }
@@ -976,14 +1022,29 @@ impl Apply<'_> {
 
     /// `process_syncing_tables_for_apply`: SYNCDONE tables the stream
     /// passed are READY.
+    ///
+    /// The stream skipped such a table's transactions that committed
+    /// before its sync point (the copy has them) without a local commit,
+    /// so the origin may still be behind them: a restart from there (for
+    /// two_phase, a parameter change, an error) would apply them again to
+    /// the READY table. So the change to READY also moves the origin to
+    /// where the stream is, which is what the feedback reports as flushed:
+    /// every remote transaction committed before it was applied or
+    /// skipped (one still streaming commits later, and is sent whole).
     fn mark_ready(&mut self) -> R<()> {
         let pos = self.received.max(self.applied);
         let done: Vec<(Oid, u64)> = (self.states.iter())
             .filter(|(_, (s, lsn))| *s == b's' && *lsn <= pos)
             .map(|(r, (_, l))| (*r, *l))
             .collect();
+        let (subid, origin) = (self.sub.oid, self.origin);
         for (relid, lsn) in done {
-            self.set_state(relid, b'r', Some(lsn))?;
+            self.with_xact(|cat, x| {
+                x.set_origin((origin, pos, 0));
+                let n = cat.sub_rel_set(x, subid, relid, b'r', Some(lsn as i64))?;
+                Ok(((), Some(n)))
+            })?;
+            self.states.insert(relid, (b'r', lsn));
         }
         Ok(())
     }

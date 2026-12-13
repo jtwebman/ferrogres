@@ -1142,6 +1142,8 @@ pub struct Transaction {
     shared_catalogs: Cell<bool>,
     /// A catalog row was written (stock: `transInvalInfo` is set).
     catalog_wrote: Cell<bool>,
+    /// `on_commit_launcher_wakeup` ([`Transaction::launcher_wakeup_at_commit`]).
+    launcher_wakeup: Cell<bool>,
     /// `default_toast_compression`: `p` (pglz) or `l` (lz4, the default as in
     /// a stock build with lz4).
     toast_compression: Cell<u8>,
@@ -1307,6 +1309,7 @@ impl Transaction {
             unlogged_check: Cell::new(None),
             shared_catalogs: Cell::new(false),
             catalog_wrote: Cell::new(false),
+            launcher_wakeup: Cell::new(false),
             done: Cell::new(false),
             toast_compression: Cell::new(b'l'),
             commit_wait: Cell::new(CommitWait::default()),
@@ -2513,6 +2516,7 @@ impl Transaction {
     pub fn restart(&self, commit: bool, start_time: i64) -> Result<()> {
         let r = self.finish(commit);
         self.shared_catalogs.set(false);
+        self.launcher_wakeup.set(false);
         *self.levels.borrow_mut() = vec![Level {
             subid: 1,
             ..Level::default()
@@ -2528,6 +2532,18 @@ impl Transaction {
         // start it over
         self.retry_mark.set(None);
         r
+    }
+
+    /// `ApplyLauncherWakeupAtCommit`: whoever commits this transaction
+    /// wakes the logical replication launcher once the commit is
+    /// published ([`Transaction::take_launcher_wakeup`]).
+    pub fn launcher_wakeup_at_commit(&self) {
+        self.launcher_wakeup.set(true);
+    }
+
+    /// Whether [`Self::launcher_wakeup_at_commit`] was asked (and reset).
+    pub fn take_launcher_wakeup(&self) -> bool {
+        self.launcher_wakeup.replace(false)
     }
 
     /// This transaction changes shared catalogs.

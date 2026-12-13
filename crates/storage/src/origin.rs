@@ -321,6 +321,9 @@ pub struct RepWorker {
 pub struct RepWorkers {
     w: Mutex<Vec<RepWorker>>,
     gone: Condvar,
+    /// The launcher's latch (`ApplyLauncherWakeup`).
+    wake: Mutex<bool>,
+    wake_cv: Condvar,
 }
 
 impl RepWorkers {
@@ -346,6 +349,21 @@ impl RepWorkers {
         self.gone.notify_all();
     }
 
+    /// `ApplyLauncherWakeup`.
+    pub fn wake_launcher(&self) {
+        *self.wake.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.wake_cv.notify_all();
+    }
+
+    /// The launcher's sleep: until woken or `timeout`; whether it was woken.
+    pub fn launcher_wait(&self, timeout: Duration) -> bool {
+        let g = self.wake.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut g, _) = (self.wake_cv)
+            .wait_timeout_while(g, timeout, |w| !*w)
+            .unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut *g)
+    }
+
     pub fn update(&self, pid: i32, f: impl FnOnce(&mut RepWorker)) {
         if let Some(w) = self.lk().iter_mut().find(|w| w.pid == pid) {
             f(w)
@@ -367,18 +385,22 @@ impl RepWorkers {
     /// workers: ask, then wait (at most `wait`) until they are gone.
     pub fn stop(&self, subid: u32, wait: Duration) {
         let mut l = self.lk();
-        for w in l.iter_mut().filter(|w| w.subid == subid) {
-            w.stop = true;
-        }
         let until = std::time::Instant::now() + wait;
-        while l.iter().any(|w| w.subid == subid) {
+        loop {
+            // one started meanwhile (the launcher's) is asked too
+            for w in l.iter_mut().filter(|w| w.subid == subid) {
+                w.stop = true;
+            }
+            if !l.iter().any(|w| w.subid == subid) {
+                break;
+            }
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 break;
             }
             l = self
                 .gone
-                .wait_timeout(l, left)
+                .wait_timeout(l, left.min(Duration::from_millis(100)))
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
