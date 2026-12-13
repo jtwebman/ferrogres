@@ -705,7 +705,10 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                     // (or a function scan: set_function_pathlist's
                     // reltarget computes it too)
                     [r] if plain_table(sub.rte(**r))
-                        || matches!(sub.rte(**r).kind, RteKind::Function { .. }) =>
+                        || matches!(
+                            sub.rte(**r).kind,
+                            RteKind::Function { .. } | RteKind::Relation { relkind: b'f', .. }
+                        ) =>
                     {
                         Some(Some(**r + q.rtable.len()))
                     }
