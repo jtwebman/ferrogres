@@ -11741,6 +11741,60 @@ fn lc_messages_translation() {
     );
 }
 
+/// P1-378: `lc_monetary`, `lc_numeric` and `lc_time` drive money, `to_char`
+/// (L, D, G, S, TMMonth, TMDay, TMMon ...) and `to_number` (D, G, L, S), under
+/// whichever of de_DE, fr_FR and sv_SE this machine has; unknown names are
+/// rejected the way stock does. Identical to stock, and the C locale is
+/// unchanged (the file ends with the C-locale output).
+#[test]
+fn lc_formatting_locales() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let installed = Command::new("locale").arg("-a").output_l().unwrap();
+    let installed = String::from_utf8_lossy(&installed.stdout).into_owned();
+    let (stock, ours) = both(&bin);
+    let bad = [
+        "-c",
+        "set lc_monetary = 'no_such_locale'",
+        "-c",
+        "set lc_numeric = 'no_such_locale'",
+        "-c",
+        "set lc_time = 'no_such_locale'",
+        "-c",
+        "set lc_time = ''",
+    ];
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&bad));
+        let b = s.spawn(|| ours.psql(&bad));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("invalid value for parameter"), "stock:\n{a}");
+    assert!(a == b, "bad locale names: {}", first_diff(&a, &b));
+    let mut ran = 0;
+    for loc in ["C", "de_DE.UTF-8", "fr_FR.UTF-8", "sv_SE.UTF-8"] {
+        if loc != "C" && !installed.lines().any(|l| l == loc) {
+            continue;
+        }
+        ran += 1;
+        let v = format!("loc={loc}");
+        let args = ["-a", "-v", v.as_str(), "-f", "locale_format.sql"];
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| stock.psql(&args));
+            let b = s.spawn(|| ours.psql(&args));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert!(a.contains("TMMonth"), "stock:\n{a}");
+        assert!(
+            a == b,
+            "locale_format.sql under {loc}: {}",
+            first_diff(&a, &b)
+        );
+    }
+    assert!(ran >= 1);
+}
+
 /// P1-218: `sql/collate_conflict.sql` (implicit collation conflicts, ILIKE per
 /// collation): identical to stock.
 #[test]

@@ -15,6 +15,7 @@ use difftest::client::{Client, Config};
 use types::datetime::timestamp::*;
 use types::datetime::*;
 use types::formatting::*;
+use types::locale::Locale;
 use types::*;
 use wire::BackendMessage as B;
 
@@ -336,47 +337,47 @@ fn random_against_stock() {
         let p = pic.as_bytes();
         check(
             format!("to_char({v}::numeric, {pic:?})"),
-            text(numeric_to_char(&num, p)),
+            text(numeric_to_char(&num, p, &Locale::default())),
             query(&mut c, &q(format!("{}::numeric", lit(&v)))),
         );
         if let Ok(f) = float8in(&v) {
             check(
                 format!("to_char({v}::float8, {pic:?})"),
-                text(float8_to_char(f, p)),
+                text(float8_to_char(f, p, &Locale::default())),
                 query(&mut c, &q(format!("{}::float8", lit(&v)))),
             );
         }
         if let Ok(f) = float4in(&v) {
             check(
                 format!("to_char({v}::float4, {pic:?})"),
-                text(float4_to_char(f, p)),
+                text(float4_to_char(f, p, &Locale::default())),
                 query(&mut c, &q(format!("{}::float4", lit(&v)))),
             );
         }
         if let Ok(i) = numeric_int8(&num) {
             check(
                 format!("to_char({i}::int8, {pic:?})"),
-                text(int8_to_char(i, p)),
+                text(int8_to_char(i, p, &Locale::default())),
                 query(&mut c, &q(format!("{i}::int8"))),
             );
             if let Ok(i) = i32::try_from(i) {
                 check(
                     format!("to_char({i}::int4, {pic:?})"),
-                    text(int4_to_char(i, p)),
+                    text(int4_to_char(i, p, &Locale::default())),
                     query(&mut c, &q(format!("{i}::int4"))),
                 );
             }
         }
         // to_number of what to_char printed (or of noise)
         let input = match rng.below(3) {
-            0 => rng.mutate(&text(numeric_to_char(&num, p))),
+            0 => rng.mutate(&text(numeric_to_char(&num, p, &Locale::default()))),
             1 => rng.picture(
                 &[
                     "1", "2", "9", "0", "-", "+", ".", ",", " ", "<", ">", "x", "MC", "XIV", "th",
                 ],
                 12,
             ),
-            _ => text(numeric_to_char(&num, p)),
+            _ => text(numeric_to_char(&num, p, &Locale::default())),
         };
         let pic2 = if rng.below(2) == 0 {
             pic.clone()
@@ -384,7 +385,7 @@ fn random_against_stock() {
             rng.num_picture()
         };
         let ours = opt_text(
-            numeric_to_number(input.as_bytes(), pic2.as_bytes())
+            numeric_to_number(input.as_bytes(), pic2.as_bytes(), &Locale::default())
                 .map(|o| o.map(|b| numeric_out(&b).into_bytes())),
         );
         check(
@@ -418,7 +419,11 @@ fn random_against_stock() {
             let iv = interval_in(i, -1, &cfg).unwrap();
             check(
                 format!("to_char({i}::interval)"),
-                opt_text(interval_to_char(iv, pic.as_bytes())),
+                opt_text(interval_to_char(
+                    iv,
+                    pic.as_bytes(),
+                    &DateTimeConfig::default(),
+                )),
                 query(
                     &mut c,
                     &format!("select to_char({}::interval, {})", lit(i), lit(pic)),
@@ -483,33 +488,33 @@ fn random_against_stock() {
             let f = float8in(v).unwrap();
             check(
                 format!("to_char({v}::float8, {p:?})"),
-                text(float8_to_char(f, p.as_bytes())),
+                text(float8_to_char(f, p.as_bytes(), &Locale::default())),
                 query(&mut c, &q("float8")),
             );
             if let Ok(f) = float4in(v) {
                 check(
                     format!("to_char({v}::float4, {p:?})"),
-                    text(float4_to_char(f, p.as_bytes())),
+                    text(float4_to_char(f, p.as_bytes(), &Locale::default())),
                     query(&mut c, &q("float4")),
                 );
             }
             let num = numeric_in(v, -1).unwrap();
             check(
                 format!("to_char({v}::numeric, {p:?})"),
-                text(numeric_to_char(&num, p.as_bytes())),
+                text(numeric_to_char(&num, p.as_bytes(), &Locale::default())),
                 query(&mut c, &q("numeric")),
             );
             if let Ok(i) = int8in(v) {
                 check(
                     format!("to_char({v}::int8, {p:?})"),
-                    text(int8_to_char(i, p.as_bytes())),
+                    text(int8_to_char(i, p.as_bytes(), &Locale::default())),
                     query(&mut c, &q("int8")),
                 );
             }
             if let Ok(i) = int4in(v) {
                 check(
                     format!("to_char({v}::int4, {p:?})"),
-                    text(int4_to_char(i, p.as_bytes())),
+                    text(int4_to_char(i, p.as_bytes(), &Locale::default())),
                     query(&mut c, &q("int4")),
                 );
             }
@@ -526,7 +531,7 @@ fn random_against_stock() {
             check(
                 format!("to_number({s:?}, {p:?})"),
                 opt_text(
-                    numeric_to_number(s.as_bytes(), p.as_bytes())
+                    numeric_to_number(s.as_bytes(), p.as_bytes(), &Locale::default())
                         .map(|o| o.map(|b| numeric_out(&b).into_bytes())),
                 ),
                 query(&mut c, &format!("select to_number({}, {})", lit(s), lit(p))),
@@ -552,7 +557,7 @@ fn random_against_stock() {
             if let Ok(ts) = timestamp_in(&t, -1, &cfg) {
                 check(
                     format!("to_char({t}::timestamp, {pic:?})"),
-                    opt_text(timestamp_to_char(ts, p)),
+                    opt_text(timestamp_to_char(ts, p, &DateTimeConfig::default())),
                     query(&mut c, &q(format!("{}::timestamp", lit(&t)))),
                 );
             }
@@ -568,7 +573,7 @@ fn random_against_stock() {
             if let Ok(iv) = interval_in(&i, -1, &cfg) {
                 check(
                     format!("to_char({i}::interval, {pic:?})"),
-                    opt_text(interval_to_char(iv, p)),
+                    opt_text(interval_to_char(iv, p, &DateTimeConfig::default())),
                     query(&mut c, &q(format!("{}::interval", lit(&i)))),
                 );
             }

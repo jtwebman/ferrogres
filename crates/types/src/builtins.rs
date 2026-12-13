@@ -731,6 +731,25 @@ static TABLE_CX: LazyLock<HashMap<&'static str, BuiltinCx>> = LazyLock::new(|| {
         add! {
             "to_timestamp" => c2!(to_timestamp), "to_date" => c2!(to_date),
             "timestamptz_to_char" => c2!(timestamptz_to_char),
+            // the lc_numeric / lc_monetary / lc_time symbols
+            "numeric_to_char" => c2!(|v: &[u8], f: &[u8], c: &DateTimeConfig| numeric_to_char(v, f, &c.locale)),
+            "int4_to_char" => c2!(|v: i32, f: &[u8], c: &DateTimeConfig| int4_to_char(v, f, &c.locale)),
+            "int8_to_char" => c2!(|v: i64, f: &[u8], c: &DateTimeConfig| int8_to_char(v, f, &c.locale)),
+            "float4_to_char" => c2!(|v: f32, f: &[u8], c: &DateTimeConfig| float4_to_char(v, f, &c.locale)),
+            "float8_to_char" => c2!(|v: f64, f: &[u8], c: &DateTimeConfig| float8_to_char(v, f, &c.locale)),
+            "numeric_to_number" => c2!(|v: &[u8], f: &[u8], c: &DateTimeConfig| numeric_to_number(v, f, &c.locale)),
+            "timestamp_to_char" => c2!(|v: i64, f: &[u8], c: &DateTimeConfig| timestamp_to_char(v, f, c)),
+            "interval_to_char" => c2!(|v: datetime::Interval, f: &[u8], c: &DateTimeConfig| interval_to_char(v, f, c)),
+        }
+    }
+    // cash.c: the lc_monetary scale (frac_digits)
+    {
+        use cash::*;
+        add! {
+            "int4_cash" => c1!(|i: i32, c: &DateTimeConfig| int8_cash(i as i64, &c.locale)),
+            "int8_cash" => c1!(|i: i64, c: &DateTimeConfig| int8_cash(i, &c.locale)),
+            "numeric_cash" => c1!(|n: &[u8], c: &DateTimeConfig| numeric_cash(n, &c.locale)),
+            "cash_numeric" => c1!(|m: i64, c: &DateTimeConfig| cash_numeric(m, &c.locale)),
         }
     }
 
@@ -791,15 +810,6 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
     #[allow(unused_macros)]
     macro_rules! add {
         ($($name:literal => $f:expr),* $(,)?) => { $( m.insert($name, $f); )* };
-    }
-    {
-        use formatting::*;
-        add! {
-            "numeric_to_char" => f2!(numeric_to_char), "int4_to_char" => f2!(int4_to_char),
-            "int8_to_char" => f2!(int8_to_char), "float4_to_char" => f2!(float4_to_char),
-            "float8_to_char" => f2!(float8_to_char), "numeric_to_number" => f2!(numeric_to_number),
-            "timestamp_to_char" => f2!(timestamp_to_char), "interval_to_char" => f2!(interval_to_char),
-        }
     }
     // The six comparison operators plus the btree support function, from an
     // `Ordering` function. `$lt` etc. are the operator function names.
@@ -1485,10 +1495,9 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
             "int2_mul_cash" => f2!(|i: i16, c| cash_mul_int8(c, i as i64)),
             "cash_div_int2" => f2!(|c, i: i16| cash_div_int8(c, i as i64)),
             "cashlarger" => f2!(|x: i64, y: i64| x.max(y)), "cashsmaller" => f2!(|x: i64, y: i64| x.min(y)),
-            "int4_cash" => f1!(|i: i32| int8_cash(i as i64)), "numeric_cash" => f1!(|n: B| numeric_cash(n)),
             "cash_send" => f1!(int8send),
         }
-        reg!(f1; cash_words cash_numeric int8_cash);
+        reg!(f1; cash_words);
         reg!(f2; cash_pl cash_mi cash_mul_flt8 cash_div_flt8 cash_mul_int8 cash_div_int8 cash_div_cash);
         // uuid
         cmp!(B, B, |x: &[u8], y: &[u8]| x.cmp(y); "uuid_eq" "uuid_ne" "uuid_lt" "uuid_le" "uuid_gt" "uuid_ge" "uuid_cmp");
@@ -1682,16 +1691,16 @@ static TABLE_FULL: LazyLock<HashMap<&'static str, BuiltinFull>> = LazyLock::new(
     // formatting.c: NULL for an empty picture or an infinite value
     m.insert(
         "timestamp_to_char",
-        s2!(|t, f, _: C| formatting::timestamp_to_char(t, f)),
+        s2!(|t, f, c: C| formatting::timestamp_to_char(t, f, c)),
     );
     m.insert("timestamptz_to_char", s2!(formatting::timestamptz_to_char));
     m.insert(
         "interval_to_char",
-        s2!(|i, f, _: C| formatting::interval_to_char(i, f)),
+        s2!(|i, f, c: C| formatting::interval_to_char(i, f, c)),
     );
     m.insert(
         "numeric_to_number",
-        s2!(|v, f, _: C| formatting::numeric_to_number(v, f)),
+        s2!(|v, f, c: C| formatting::numeric_to_number(v, f, &c.locale)),
     );
     // float.c aggregate finals over float8[] states: NULL for too few rows
     macro_rules! moment {

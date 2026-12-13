@@ -22,6 +22,7 @@ use crate::datetime::timestamp::{
     isoweek2j, isoweekdate2date,
 };
 use crate::datetime::*;
+use crate::locale::Locale;
 use crate::{PgError, Result, is_space};
 
 // ---------------------------------------------------------------- parser
@@ -430,7 +431,13 @@ fn zpad(v: i64, w: usize) -> String {
 }
 
 /// `DCH_to_char`.
-fn dch_to_char(nodes: &[Node<Dk>], is_interval: bool, t: &TmToChar) -> Result<Vec<u8>> {
+fn dch_to_char(
+    nodes: &[Node<Dk>],
+    is_interval: bool,
+    t: &TmToChar,
+    cfg: &DateTimeConfig,
+) -> Result<Vec<u8>> {
+    let loc = &*cfg.locale;
     let mut out: Vec<u8> = vec![];
     for n in nodes {
         let (kw, sfx) = match n {
@@ -537,8 +544,17 @@ fn dch_to_char(nodes: &[Node<Dk>], is_interval: bool, t: &TmToChar) -> Result<Ve
                 } else {
                     MONTHS[(t.mon - 1) as usize]
                 };
-                let s = case_like(name, kw.id);
-                if full && sfx & S_TM == 0 {
+                let tm = sfx & S_TM != 0;
+                let s = if tm {
+                    loc_case(
+                        &loc.names[2 + full as usize][(t.mon - 1) as usize],
+                        kw.id,
+                        cfg,
+                    )
+                } else {
+                    case_like(name, kw.id)
+                };
+                if full && !tm {
                     text(&format!("{s:<w$}", w = fmw(9)));
                 } else {
                     text(&s);
@@ -555,8 +571,13 @@ fn dch_to_char(nodes: &[Node<Dk>], is_interval: bool, t: &TmToChar) -> Result<Ve
                 } else {
                     DAYS_SHORT[t.wday as usize]
                 };
-                let s = case_like(name, kw.id);
-                if full && sfx & S_TM == 0 {
+                let tm = sfx & S_TM != 0;
+                let s = if tm {
+                    loc_case(&loc.names[full as usize][t.wday as usize], kw.id, cfg)
+                } else {
+                    case_like(name, kw.id)
+                };
+                if full && !tm {
                     text(&format!("{s:<w$}", w = fmw(9)));
                 } else {
                     text(&s);
@@ -664,6 +685,18 @@ fn case_like(name: &str, id: Dk) -> String {
     }
 }
 
+/// A localized name in the case the keyword asks for (`str_toupper_z`,
+/// `str_initcap_z`, `str_tolower_z`), by the default collation's rules.
+fn loc_case(name: &[u8], id: Dk, cfg: &DateTimeConfig) -> String {
+    use Dk::*;
+    let kind = match id {
+        MONTH | MON | DAY | DY => crate::unicode_case::Kind::Upper,
+        month | mon | day | dy => crate::unicode_case::Kind::Lower,
+        _ => crate::unicode_case::Kind::Title,
+    };
+    String::from_utf8_lossy(&cfg.case_mode.convert(name, kind)).into_owned()
+}
+
 fn ts_range() -> PgError {
     error!(
         sqlstate::DATETIME_VALUE_OUT_OF_RANGE,
@@ -691,11 +724,15 @@ fn ts_tmtc(dt: Timestamp, attz: Option<&Tz>) -> Result<TmToChar> {
 }
 
 /// `timestamp_to_char`: NULL for an empty picture or an infinite value.
-pub fn timestamp_to_char(dt: Timestamp, fmt: &[u8]) -> Result<Option<Vec<u8>>> {
+pub fn timestamp_to_char(
+    dt: Timestamp,
+    fmt: &[u8],
+    cfg: &DateTimeConfig,
+) -> Result<Option<Vec<u8>>> {
     if fmt.is_empty() || timestamp_not_finite(dt) {
         return Ok(None);
     }
-    dch_to_char(&dch_parse(fmt), false, &ts_tmtc(dt, None)?).map(Some)
+    dch_to_char(&dch_parse(fmt), false, &ts_tmtc(dt, None)?, cfg).map(Some)
 }
 
 /// `timestamptz_to_char`, in the session time zone.
@@ -707,11 +744,17 @@ pub fn timestamptz_to_char(
     if fmt.is_empty() || timestamp_not_finite(dt) {
         return Ok(None);
     }
-    dch_to_char(&dch_parse(fmt), false, &ts_tmtc(dt, Some(&cfg.timezone))?).map(Some)
+    dch_to_char(
+        &dch_parse(fmt),
+        false,
+        &ts_tmtc(dt, Some(&cfg.timezone))?,
+        cfg,
+    )
+    .map(Some)
 }
 
 /// `interval_to_char`.
-pub fn interval_to_char(it: Interval, fmt: &[u8]) -> Result<Option<Vec<u8>>> {
+pub fn interval_to_char(it: Interval, fmt: &[u8], cfg: &DateTimeConfig) -> Result<Option<Vec<u8>>> {
     if fmt.is_empty() || it.not_finite() {
         return Ok(None);
     }
@@ -733,7 +776,7 @@ pub fn interval_to_char(it: Interval, fmt: &[u8]) -> Result<Option<Vec<u8>>> {
             .wrapping_add(itm.mday),
         ..Default::default()
     };
-    dch_to_char(&dch_parse(fmt), true, &t).map(Some)
+    dch_to_char(&dch_parse(fmt), true, &t, cfg).map(Some)
 }
 
 // ---------------------------------------------------------------- to_timestamp / to_date
@@ -803,6 +846,36 @@ fn seq_search(name: &[u8], array: &[&str]) -> Option<(usize, usize)> {
         let a = a.as_bytes();
         (name.len() >= a.len() && name[..a.len()].eq_ignore_ascii_case(a)).then_some((i, a.len()))
     })
+}
+
+/// `seq_search_localized`: like [`seq_search`] over names in the locale's
+/// language, comparing case-folded text.
+///
+/// ponytail: the shortest prefix of `name` that folds to the element, not
+/// C's three-step length search; same result unless case mapping changes
+/// the character count in odd ways.
+fn seq_search_localized(name: &[u8], array: &[Vec<u8>]) -> Option<(usize, usize)> {
+    if name.is_empty() {
+        return None;
+    }
+    // quick pass: an exact match
+    if let Some(i) = array.iter().position(|a| name.starts_with(a)) {
+        return Some((i, array[i].len()));
+    }
+    let fold = |b: &[u8]| String::from_utf8_lossy(b).to_uppercase().to_lowercase();
+    let text = String::from_utf8_lossy(name);
+    for (i, a) in array.iter().enumerate() {
+        let want = fold(a);
+        // every prefix of `name` that ends on a character boundary
+        let mut end = 0;
+        for c in text.chars() {
+            end += c.len_utf8();
+            if fold(&name[..end.min(name.len())]) == want {
+                return Some((i, end));
+            }
+        }
+    }
+    None
 }
 
 struct FromChar<'a> {
@@ -921,10 +994,21 @@ impl FromChar<'_> {
         self.parse_int_len(dest, kw.name.len(), n)
     }
 
+    /// `from_char_seq_search` with the localized names (`TM`).
+    fn seq_l(&mut self, array: &[Vec<u8>], kw: &Kw<Dk>) -> Result<i32> {
+        let r = seq_search_localized(&self.inp[self.s..], array);
+        self.seq_done(r, kw)
+    }
+
     /// `from_char_seq_search`.
     fn seq(&mut self, array: &[&str], kw: &Kw<Dk>) -> Result<i32> {
+        let r = seq_search(&self.inp[self.s..], array);
+        self.seq_done(r, kw)
+    }
+
+    fn seq_done(&mut self, r: Option<(usize, usize)>, kw: &Kw<Dk>) -> Result<i32> {
         let rest = &self.inp[self.s..];
-        match seq_search(rest, array) {
+        match r {
             Some((i, len)) => {
                 self.s += len;
                 Ok(i as i32)
@@ -1184,11 +1268,19 @@ fn dch_from_char(
                 set_int(&mut out.bc, v % 2, kw)?;
             }
             MONTH | Month | month => {
-                let v = f.seq(&MONTHS_FULL, kw)?;
+                let v = if sfx & S_TM != 0 {
+                    f.seq_l(&cfg.locale.names[3], kw)?
+                } else {
+                    f.seq(&MONTHS_FULL, kw)?
+                };
                 set_int(&mut out.mm, v + 1, kw)?;
             }
             MON | Mon | mon => {
-                let v = f.seq(&MONTHS, kw)?;
+                let v = if sfx & S_TM != 0 {
+                    f.seq_l(&cfg.locale.names[2], kw)?
+                } else {
+                    f.seq(&MONTHS, kw)?
+                };
                 set_int(&mut out.mm, v + 1, kw)?;
             }
             MM => {
@@ -1196,12 +1288,13 @@ fn dch_from_char(
                 f.skip_th(sfx);
             }
             DAY | Day | day | DY | Dy | dy => {
-                let arr: &[&str] = if matches!(kw.id, DAY | Day | day) {
-                    &DAYS
+                let full = matches!(kw.id, DAY | Day | day);
+                let arr: &[&str] = if full { &DAYS } else { &DAYS_SHORT };
+                let v = if sfx & S_TM != 0 {
+                    f.seq_l(&cfg.locale.names[full as usize], kw)?
                 } else {
-                    &DAYS_SHORT
+                    f.seq(arr, kw)?
                 };
-                let v = f.seq(arr, kw)?;
                 set_int(&mut out.d, v, kw)?;
                 out.d = out.d.wrapping_add(1);
             }
@@ -1704,6 +1797,58 @@ struct NumDesc {
     multi: i32,
     zero_start: i32,
     zero_end: i32,
+    /// `need_locale`: D, S (locale sign), L or G is in the picture.
+    need_locale: bool,
+}
+
+/// `NUM_prepare_locale`: the symbols a picture writes and reads.
+struct NumSyms {
+    neg: Vec<u8>,
+    pos: Vec<u8>,
+    decimal: Vec<u8>,
+    thousands: Vec<u8>,
+    currency: Vec<u8>,
+}
+
+fn num_syms(num: &NumDesc, loc: &Locale) -> NumSyms {
+    let or = |s: &[u8], d: &[u8]| if s.is_empty() { d.to_vec() } else { s.to_vec() };
+    if !num.need_locale {
+        return NumSyms {
+            neg: b"-".to_vec(),
+            pos: b"+".to_vec(),
+            decimal: b".".to_vec(),
+            thousands: b",".to_vec(),
+            currency: b" ".to_vec(),
+        };
+    }
+    // signs and the currency symbol are monetary, the rest numeric
+    let decimal = if num.is(F_LDECIMAL) {
+        or(&loc.num.decimal_point, b".")
+    } else {
+        b".".to_vec()
+    };
+    // thousands separator must not match the decimal point symbol
+    let thousands = or(
+        &loc.num.thousands_sep,
+        if decimal != b"," { b"," } else { b"." },
+    );
+    NumSyms {
+        neg: or(&loc.mon.negative_sign, b"-"),
+        pos: or(&loc.mon.positive_sign, b"+"),
+        decimal,
+        thousands,
+        currency: or(&loc.mon.currency_symbol, b" "),
+    }
+}
+
+/// `NUM_add_locale_symbol`'s clip: at most `NUM_MAX_ITEM_SIZ` (8) bytes,
+/// not splitting a character.
+fn clip8(s: &[u8]) -> &[u8] {
+    let mut n = s.len().min(8);
+    while n < s.len() && n > 0 && s[n] & 0xc0 == 0x80 {
+        n -= 1;
+    }
+    &s[..n]
 }
 
 impl NumDesc {
@@ -1757,6 +1902,7 @@ fn num_prepare(num: &mut NumDesc, id: Nk) -> Result<()> {
         Nk::D | Nk::DEC => {
             if id == Nk::D {
                 num.flag |= F_LDECIMAL;
+                num.need_locale = true;
             }
             if num.is(F_DECIMAL) {
                 return Err(syntax("multiple decimal points"));
@@ -1779,9 +1925,11 @@ fn num_prepare(num: &mut NumDesc, id: Nk) -> Result<()> {
             if !num.is(F_DECIMAL) {
                 num.lsign = LSign::Pre;
                 num.pre_lsign_num = num.pre;
+                num.need_locale = true;
                 num.flag |= F_LSIGN;
             } else if num.lsign == LSign::None {
                 num.lsign = LSign::Post;
+                num.need_locale = true;
                 num.flag |= F_LSIGN;
             }
         }
@@ -1817,6 +1965,7 @@ fn num_prepare(num: &mut NumDesc, id: Nk) -> Result<()> {
             }
             num.flag |= F_BRACKET;
         }
+        Nk::L | Nk::G => num.need_locale = true,
         Nk::RN | Nk::rn => {
             if num.is(F_ROMAN) {
                 return Err(syntax("cannot use \"RN\" twice"));
@@ -2002,11 +2151,21 @@ struct NumOut<'a> {
     number_p: usize,
     last_relevant: Option<usize>,
     out: Vec<u8>,
+    syms: NumSyms,
 }
 
 impl NumOut<'_> {
     fn predec_space(&self) -> bool {
         !self.num.is(F_ZERO) && self.number_p == 0 && self.number[0] == b'0' && self.num.post != 0
+    }
+    /// `NUM_add_locale_symbol` of the locale's sign.
+    fn locale_sign(&mut self) {
+        let s = if self.sign == b'-' {
+            &self.syms.neg
+        } else {
+            &self.syms.pos
+        };
+        self.out.extend_from_slice(clip8(s));
     }
     fn last_relevant_is_dot(&self) -> bool {
         self.last_relevant.is_some_and(|l| self.number[l] == b'.')
@@ -2027,7 +2186,7 @@ impl NumOut<'_> {
         {
             if self.num.is(F_LSIGN) {
                 if self.num.lsign == LSign::Pre {
-                    self.out.push(if self.sign == b'-' { b'-' } else { b'+' });
+                    self.locale_sign();
                     self.sign_wrote = true;
                 }
             } else if self.num.is(F_BRACKET) {
@@ -2061,7 +2220,7 @@ impl NumOut<'_> {
             } else {
                 if cur == b'.' {
                     if !self.last_relevant_is_dot() || fill {
-                        self.out.push(b'.');
+                        self.out.extend_from_slice(clip8(&self.syms.decimal));
                     }
                 } else if self
                     .last_relevant
@@ -2092,7 +2251,7 @@ impl NumOut<'_> {
                 if self.sign_wrote && self.num.is(F_BRACKET) {
                     self.out.push(if self.sign == b'+' { b' ' } else { b'>' });
                 } else if self.num.is(F_LSIGN) && self.num.lsign == LSign::Post {
-                    self.out.push(if self.sign == b'-' { b'-' } else { b'+' });
+                    self.locale_sign();
                 }
             }
         }
@@ -2123,6 +2282,7 @@ fn num_to_char(
     number: &[u8],
     out_pre_spaces: i32,
     sign: u8,
+    loc: &Locale,
 ) -> Result<Vec<u8>> {
     if num.zero_start != 0 {
         num.zero_start -= 1;
@@ -2162,6 +2322,7 @@ fn num_to_char(
     if !sign_wrote && out_pre_spaces == 0 {
         num_count += 1;
     }
+    let syms = num_syms(num, loc);
     let mut np = NumOut {
         num,
         sign,
@@ -2174,6 +2335,7 @@ fn num_to_char(
         number_p: 0,
         last_relevant,
         out: vec![],
+        syms,
     };
     for n in nodes {
         let id = match n {
@@ -2186,14 +2348,24 @@ fn num_to_char(
         let fill = np.num.is(F_FILLMODE);
         match id {
             Nk::N9 | Nk::N0 | Nk::DEC | Nk::D => np.numpart(id),
-            Nk::COMMA | Nk::G => {
+            Nk::COMMA => {
                 if np.num_in {
                     np.out.push(b',');
                 } else if !fill {
                     np.out.push(b' ');
                 }
             }
-            Nk::L => np.out.push(b' '),
+            Nk::G => {
+                let pat = clip8(&np.syms.thousands);
+                if np.num_in {
+                    np.out.extend_from_slice(pat);
+                } else if !fill {
+                    // as many blanks as the symbol has characters
+                    let n = String::from_utf8_lossy(pat).chars().count();
+                    np.out.extend(std::iter::repeat_n(b' ', n));
+                }
+            }
+            Nk::L => np.out.extend_from_slice(clip8(&np.syms.currency)),
             Nk::RN | Nk::rn => {
                 let end = np.number[np.number_p..]
                     .iter()
@@ -2243,7 +2415,13 @@ fn num_to_char(
 
 /// `NUM_processor` for `to_number`: the number string (sign, digits,
 /// point) read from `inp`. Updates `num.pre`/`num.post` to what was read.
-fn num_from_char(nodes: &[Node<Nk>], num: &mut NumDesc, inp: &[u8]) -> Result<String> {
+fn num_from_char(
+    nodes: &[Node<Nk>],
+    num: &mut NumDesc,
+    inp: &[u8],
+    loc: &Locale,
+) -> Result<String> {
+    let syms = num_syms(num, loc);
     if num.zero_start != 0 {
         num.zero_start -= 1;
     }
@@ -2255,6 +2433,8 @@ fn num_from_char(nodes: &[Node<Nk>], num: &mut NumDesc, inp: &[u8]) -> Result<St
     }
     let len = inp.len();
     let at = |i: usize| inp.get(i).copied().unwrap_or(0);
+    let starts =
+        |i: usize, pat: &[u8]| !pat.is_empty() && inp.get(i..).is_some_and(|r| r.starts_with(pat));
     let mut number: Vec<u8> = vec![b' '];
     let (mut read_dec, mut read_post, mut read_pre) = (false, 0, 0);
     let mut p = 0;
@@ -2295,9 +2475,12 @@ fn num_from_char(nodes: &[Node<Nk>], num: &mut NumDesc, inp: &[u8]) -> Result<St
                     {
                         let c = at(p);
                         if num.is(F_LSIGN) && num.lsign == LSign::Pre {
-                            if c == b'-' || c == b'+' {
-                                p += 1;
-                                number[0] = c;
+                            if starts(p, &syms.neg) {
+                                p += syms.neg.len();
+                                number[0] = b'-';
+                            } else if starts(p, &syms.pos) {
+                                p += syms.pos.len();
+                                number[0] = b'+';
                             }
                         } else if c == b'-' || (num.is(F_BRACKET) && c == b'<') {
                             number[0] = b'-';
@@ -2322,7 +2505,8 @@ fn num_from_char(nodes: &[Node<Nk>], num: &mut NumDesc, inp: &[u8]) -> Result<St
                             read_pre += 1;
                         }
                         isread = true;
-                    } else if num.is(F_DECIMAL) && !read_dec && at(p) == b'.' {
+                    } else if num.is(F_DECIMAL) && !read_dec && starts(p, &syms.decimal) {
+                        p += syms.decimal.len() - 1;
                         number.push(b'.');
                         read_dec = true;
                         isread = true;
@@ -2333,10 +2517,12 @@ fn num_from_char(nodes: &[Node<Nk>], num: &mut NumDesc, inp: &[u8]) -> Result<St
                     // a sign after the last digit
                     if number[0] == b' ' && read_pre + read_post > 0 {
                         if num.is(F_LSIGN) && isread && p + 1 < len && !at(p + 1).is_ascii_digit() {
-                            let c = at(p + 1);
-                            if c == b'-' || c == b'+' {
-                                p += 1;
-                                number[0] = c;
+                            if starts(p + 1, &syms.neg) {
+                                p += syms.neg.len();
+                                number[0] = b'-';
+                            } else if starts(p + 1, &syms.pos) {
+                                p += syms.pos.len();
+                                number[0] = b'+';
                             }
                         } else if !isread
                             && !num.is(F_LSIGN)
@@ -2354,12 +2540,17 @@ fn num_from_char(nodes: &[Node<Nk>], num: &mut NumDesc, inp: &[u8]) -> Result<St
                 }
             }
             Nk::G => {
-                if fill || at(p) != b',' {
+                // only an input that matches the separator is skipped
+                if fill || !starts(p, &syms.thousands) {
                     continue;
                 }
+                p += syms.thousands.len() - 1;
             }
             Nk::L => {
-                eat(&mut p, 1);
+                eat(
+                    &mut p,
+                    String::from_utf8_lossy(&syms.currency).chars().count(),
+                );
                 continue;
             }
             Nk::RN | Nk::rn => {
@@ -2410,12 +2601,12 @@ fn num_from_char(nodes: &[Node<Nk>], num: &mut NumDesc, inp: &[u8]) -> Result<St
 // ---------------------------------------------------------------- to_number / numeric to_char
 
 /// `numeric_to_number`: NULL for an empty picture.
-pub fn numeric_to_number(value: &[u8], fmt: &[u8]) -> Result<Option<Vec<u8>>> {
+pub fn numeric_to_number(value: &[u8], fmt: &[u8], loc: &Locale) -> Result<Option<Vec<u8>>> {
     if fmt.is_empty() {
         return Ok(None);
     }
     let (nodes, mut num) = num_parse(fmt)?;
-    let numstr = num_from_char(&nodes, &mut num, value)?;
+    let numstr = num_from_char(&nodes, &mut num, value, loc)?;
     let scale = num.post;
     let precision = num.pre + num.multi + scale;
     let mut result = crate::numeric_in(&numstr, ((precision << 16) | scale) + 4)?;
@@ -2489,6 +2680,7 @@ fn plain_int(num: &NumDesc, orgnum: &str) -> (Vec<u8>, u8, i32) {
 /// NUM_TOCHAR_prepare/finish around a value-specific `numstr` builder.
 fn num_to_char_with(
     fmt: &[u8],
+    loc: &Locale,
     build: impl FnOnce(&mut NumDesc) -> Result<(Vec<u8>, u8, i32)>,
 ) -> Result<Vec<u8>> {
     if fmt.is_empty() || fmt.len() >= (i32::MAX as usize - 4) / 8 {
@@ -2496,7 +2688,7 @@ fn num_to_char_with(
     }
     let (nodes, mut num) = num_parse(fmt)?;
     let (numstr, sign, out_pre_spaces) = build(&mut num)?;
-    num_to_char(&nodes, &mut num, &numstr, out_pre_spaces, sign)
+    num_to_char(&nodes, &mut num, &numstr, out_pre_spaces, sign, loc)
 }
 
 /// " " before a non-negative EEEE string so signs line up.
@@ -2509,8 +2701,8 @@ fn sign_space(s: String) -> Vec<u8> {
 }
 
 /// `numeric_to_char`.
-pub fn numeric_to_char(value: &[u8], fmt: &[u8]) -> Result<Vec<u8>> {
-    num_to_char_with(fmt, |num| {
+pub fn numeric_to_char(value: &[u8], fmt: &[u8], loc: &Locale) -> Result<Vec<u8>> {
+    num_to_char_with(fmt, loc, |num| {
         if num.is(F_ROMAN) {
             let v = crate::numeric_int4(value).unwrap_or(i32::MAX);
             return Ok((int_to_roman(v).into_bytes(), 0, 0));
@@ -2544,8 +2736,8 @@ fn multi_i32(num: &mut NumDesc) -> Result<i32> {
 }
 
 /// `int4_to_char`.
-pub fn int4_to_char(value: i32, fmt: &[u8]) -> Result<Vec<u8>> {
-    num_to_char_with(fmt, |num| {
+pub fn int4_to_char(value: i32, fmt: &[u8], loc: &Locale) -> Result<Vec<u8>> {
+    num_to_char_with(fmt, loc, |num| {
         if num.is(F_ROMAN) {
             return Ok((int_to_roman(value).into_bytes(), 0, 0));
         }
@@ -2561,8 +2753,8 @@ pub fn int4_to_char(value: i32, fmt: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// `int8_to_char`.
-pub fn int8_to_char(value: i64, fmt: &[u8]) -> Result<Vec<u8>> {
-    num_to_char_with(fmt, |num| {
+pub fn int8_to_char(value: i64, fmt: &[u8], loc: &Locale) -> Result<Vec<u8>> {
+    num_to_char_with(fmt, loc, |num| {
         if num.is(F_ROMAN) {
             let v = i32::try_from(value).unwrap_or(i32::MAX);
             return Ok((int_to_roman(v).into_bytes(), 0, 0));
@@ -2637,12 +2829,13 @@ fn pg_e(v: f64, prec: i32, force: bool, space: bool) -> Vec<u8> {
 /// float4/float8 to_char: `dig` = FLT_DIG / DBL_DIG.
 fn float_to_char(
     fmt: &[u8],
+    loc: &Locale,
     value: f64,
     dig: i32,
     roman: impl FnOnce() -> i32,
     scaled: impl FnOnce(i32) -> f64,
 ) -> Result<Vec<u8>> {
-    num_to_char_with(fmt, |num| {
+    num_to_char_with(fmt, loc, |num| {
         if num.is(F_ROMAN) {
             return Ok((int_to_roman(roman()).into_bytes(), 0, 0));
         }
@@ -2669,7 +2862,7 @@ fn float_to_char(
 }
 
 /// `float4_to_char`.
-pub fn float4_to_char(value: f32, fmt: &[u8]) -> Result<Vec<u8>> {
+pub fn float4_to_char(value: f32, fmt: &[u8], loc: &Locale) -> Result<Vec<u8>> {
     let roman = || {
         let v = value.round_ties_even();
         if !v.is_nan() && (-2147483648.0..2147483648.0).contains(&v) {
@@ -2679,11 +2872,11 @@ pub fn float4_to_char(value: f32, fmt: &[u8]) -> Result<Vec<u8>> {
         }
     };
     let scaled = |multi: i32| (value * 10f64.powf(multi as f64) as f32) as f64;
-    float_to_char(fmt, value as f64, 6, roman, scaled)
+    float_to_char(fmt, loc, value as f64, 6, roman, scaled)
 }
 
 /// `float8_to_char`.
-pub fn float8_to_char(value: f64, fmt: &[u8]) -> Result<Vec<u8>> {
+pub fn float8_to_char(value: f64, fmt: &[u8], loc: &Locale) -> Result<Vec<u8>> {
     let roman = || {
         let v = value.round_ties_even();
         if !v.is_nan() && (-2147483648.0..2147483648.0).contains(&v) {
@@ -2693,7 +2886,7 @@ pub fn float8_to_char(value: f64, fmt: &[u8]) -> Result<Vec<u8>> {
         }
     };
     let scaled = |multi: i32| value * 10f64.powf(multi as f64);
-    float_to_char(fmt, value, 15, roman, scaled)
+    float_to_char(fmt, loc, value, 15, roman, scaled)
 }
 
 /// `parse_datetime` (jsonpath `.datetime()`; `strict` = standard mode):
@@ -2783,15 +2976,24 @@ mod tests {
     use super::*;
 
     fn n(v: &str, f: &str) -> String {
-        lossy(&numeric_to_char(&crate::numeric_in(v, -1).unwrap(), f.as_bytes()).unwrap())
+        lossy(
+            &numeric_to_char(
+                &crate::numeric_in(v, -1).unwrap(),
+                f.as_bytes(),
+                &Locale::default(),
+            )
+            .unwrap(),
+        )
     }
 
     /// numeric.sql's `bool_and(to_number(to_char(i, 'RN'), 'RN') = i)`.
     #[test]
     fn roman_round_trip() {
         for i in 1..=3999 {
-            let r = int4_to_char(i, b"RN").unwrap();
-            let back = numeric_to_number(&r, b"RN").unwrap().unwrap();
+            let r = int4_to_char(i, b"RN", &Locale::default()).unwrap();
+            let back = numeric_to_number(&r, b"RN", &Locale::default())
+                .unwrap()
+                .unwrap();
             assert_eq!(crate::numeric_out(&back), i.to_string());
         }
     }
@@ -2806,11 +3008,14 @@ mod tests {
         assert_eq!(n("0", "99.99"), "   .00");
         assert_eq!(n("1234", "FMRN"), "MCCXXXIV");
         assert_eq!(
-            lossy(&int4_to_char(1234, b"9.99EEEE").unwrap()),
+            lossy(&int4_to_char(1234, b"9.99EEEE", &Locale::default()).unwrap()),
             " 1.23e+03"
         );
-        assert_eq!(lossy(&float8_to_char(-0.0, b"9.9").unwrap()), " -.0");
-        let r = numeric_to_number(b"-34,338,492", b"99G999G999")
+        assert_eq!(
+            lossy(&float8_to_char(-0.0, b"9.9", &Locale::default()).unwrap()),
+            " -.0"
+        );
+        let r = numeric_to_number(b"-34,338,492", b"99G999G999", &Locale::default())
             .unwrap()
             .unwrap();
         assert_eq!(crate::numeric_out(&r), "-34338492");
@@ -2824,7 +3029,13 @@ mod tests {
         let cfg = DateTimeConfig::default();
         let ts =
             crate::datetime::timestamp::timestamp_in("1997-02-10 17:32:01.123", -1, &cfg).unwrap();
-        let f = |p: &str| lossy(&timestamp_to_char(ts, p.as_bytes()).unwrap().unwrap());
+        let f = |p: &str| {
+            lossy(
+                &timestamp_to_char(ts, p.as_bytes(), &DateTimeConfig::default())
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
         assert_eq!(
             f("DAY Day day DDD DD D"),
             "MONDAY    Monday    monday    041 10 2"
@@ -2837,7 +3048,7 @@ mod tests {
         let t = to_timestamp(b"2011-12-18 23:38:15", b"YYYY-MM-DD HH24:MI:SS", &cfg).unwrap();
         assert_eq!(
             lossy(
-                &timestamp_to_char(t, b"YYYY-MM-DD HH24:MI:SS")
+                &timestamp_to_char(t, b"YYYY-MM-DD HH24:MI:SS", &DateTimeConfig::default())
                     .unwrap()
                     .unwrap()
             ),

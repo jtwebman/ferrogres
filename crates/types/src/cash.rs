@@ -1,29 +1,80 @@
-//! `money` (by-value i64 cents); matches src/backend/utils/adt/cash.c in the
-//! C locale (`lc_monetary = C`): 2 fraction digits, `.` decimal point, `,`
-//! groups of 3, `$` currency symbol, `-` sign before the symbol.
+//! `money` (by-value i64 cents); matches src/backend/utils/adt/cash.c, with
+//! the `lc_monetary` locale's symbols (C: 2 fraction digits, `.` decimal
+//! point, `,` groups of 3, `$` currency symbol, `-` sign before the symbol).
 
 use crate::int::division_by_zero;
+use crate::locale::Locale;
 use crate::{Result, is_space};
 use errors::{error, sqlstate};
-
-/// PGLC_localeconv() values for the C locale, after cash.c's defaults.
-const FPOINT: i64 = 2;
-const SCALE: i64 = 100;
 
 fn out_of_range() -> errors::PgError {
     error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "money out of range")
 }
 
+/// The locale's symbols after cash.c's defaults.
+struct Syms<'a> {
+    fpoint: i64,
+    dsymbol: u8,
+    ssymbol: &'a [u8],
+    csymbol: &'a [u8],
+}
+
+fn syms(l: &Locale) -> Syms<'_> {
+    let m = &l.mon;
+    // we restrict dsymbol to be a single byte, but not the other symbols
+    let dsymbol = if m.mon_decimal_point.len() == 1 {
+        m.mon_decimal_point[0]
+    } else {
+        b'.'
+    };
+    Syms {
+        fpoint: l.frac_digits() as i64,
+        dsymbol,
+        ssymbol: if m.mon_thousands_sep.is_empty() {
+            if dsymbol != b',' { b"," } else { b"." }
+        } else {
+            &m.mon_thousands_sep
+        },
+        csymbol: if m.currency_symbol.is_empty() {
+            b"$"
+        } else {
+            &m.currency_symbol
+        },
+    }
+}
+
+/// The scale factor, 10^frac_digits.
+fn scale(l: &Locale) -> i64 {
+    10i64.pow(l.frac_digits() as u32)
+}
+
 /// `cash_in`.
-pub fn cash_in(str: &str) -> Result<i64> {
+pub fn cash_in(str: &str, loc: &Locale) -> Result<i64> {
     let range = || {
         error!(
             sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
             "value \"%s\" is out of range for type %s", str, "money"
         )
     };
+    let Syms {
+        fpoint,
+        dsymbol,
+        ssymbol,
+        csymbol,
+    } = syms(loc);
+    let psymbol: &[u8] = if loc.mon.positive_sign.is_empty() {
+        b"+"
+    } else {
+        &loc.mon.positive_sign
+    };
+    let nsymbol: &[u8] = if loc.mon.negative_sign.is_empty() {
+        b"-"
+    } else {
+        &loc.mon.negative_sign
+    };
     let s = str.as_bytes();
     let at = |i: usize| s.get(i).copied().unwrap_or(0);
+    let starts = |i: usize, p: &[u8]| s.get(i..).is_some_and(|r| r.starts_with(p));
     let mut i = 0;
     let skip_space = |i: &mut usize| {
         while is_space(at(*i)) {
@@ -32,25 +83,30 @@ pub fn cash_in(str: &str) -> Result<i64> {
     };
     let (mut value, mut dec, mut sgn, mut seen_dot) = (0i64, 0i64, 1, false);
     skip_space(&mut i);
-    if at(i) == b'$' {
-        i += 1;
+    if starts(i, csymbol) {
+        i += csymbol.len();
     }
     skip_space(&mut i);
-    if at(i) == b'-' || at(i) == b'(' {
+    // a leading minus or paren signifies a negative number
+    if starts(i, nsymbol) {
+        sgn = -1;
+        i += nsymbol.len();
+    } else if at(i) == b'(' {
         sgn = -1;
         i += 1;
-    } else if at(i) == b'+' {
-        i += 1;
+    } else if starts(i, psymbol) {
+        i += psymbol.len();
     }
+    // allow whitespace and currency symbol after the sign, too
     skip_space(&mut i);
-    if at(i) == b'$' {
-        i += 1;
+    if starts(i, csymbol) {
+        i += csymbol.len();
     }
     skip_space(&mut i);
     // the absolute value is built negative (for the most negative number)
     while i < s.len() {
         let c = s[i];
-        if c.is_ascii_digit() && (!seen_dot || dec < FPOINT) {
+        if c.is_ascii_digit() && (!seen_dot || dec < fpoint) {
             value = value
                 .checked_mul(10)
                 .and_then(|v| v.checked_sub((c - b'0') as i64))
@@ -58,9 +114,11 @@ pub fn cash_in(str: &str) -> Result<i64> {
             if seen_dot {
                 dec += 1;
             }
-        } else if c == b'.' && !seen_dot {
+        } else if c == dsymbol && !seen_dot {
             seen_dot = true;
-        } else if c != b',' {
+        } else if starts(i, ssymbol) {
+            i += ssymbol.len() - 1;
+        } else {
             break;
         }
         i += 1;
@@ -69,7 +127,7 @@ pub fn cash_in(str: &str) -> Result<i64> {
     if at(i).is_ascii_digit() && at(i) >= b'5' {
         value = value.checked_sub(1).ok_or_else(range)?;
     }
-    while dec < FPOINT {
+    while dec < fpoint {
         value = value.checked_mul(10).ok_or_else(range)?;
         dec += 1;
     }
@@ -77,17 +135,21 @@ pub fn cash_in(str: &str) -> Result<i64> {
         i += 1;
     }
     while i < s.len() {
-        match s[i] {
-            c if is_space(c) || c == b')' || c == b'+' || c == b'$' => {}
-            b'-' => sgn = -1,
-            _ => {
-                return Err(error!(
-                    sqlstate::INVALID_TEXT_REPRESENTATION,
-                    "invalid input syntax for type %s: \"%s\"", "money", str
-                ));
-            }
+        if is_space(s[i]) || s[i] == b')' {
+            i += 1;
+        } else if starts(i, nsymbol) {
+            sgn = -1;
+            i += nsymbol.len();
+        } else if starts(i, psymbol) {
+            i += psymbol.len();
+        } else if starts(i, csymbol) {
+            i += csymbol.len();
+        } else {
+            return Err(error!(
+                sqlstate::INVALID_TEXT_REPRESENTATION,
+                "invalid input syntax for type %s: \"%s\"", "money", str
+            ));
         }
-        i += 1;
     }
     if sgn > 0 {
         value.checked_neg().ok_or_else(range)
@@ -97,15 +159,47 @@ pub fn cash_in(str: &str) -> Result<i64> {
 }
 
 /// `cash_out`.
-pub fn cash_out(value: i64) -> String {
+pub fn cash_out(value: i64, loc: &Locale) -> String {
+    let Syms {
+        fpoint: points,
+        dsymbol,
+        ssymbol,
+        csymbol,
+    } = syms(loc);
+    let m = &loc.mon;
+    // as with frac_digits, range-check mon_grouping
+    let mon_group = match m.mon_grouping.first().map_or(0, |&g| g as i8 as i64) {
+        g if (1..=6).contains(&g) => g,
+        _ => 3,
+    };
+    let (signsymbol, sign_posn, cs_precedes, sep_by_space): (&[u8], _, _, _) = if value < 0 {
+        (
+            if m.negative_sign.is_empty() {
+                b"-"
+            } else {
+                &m.negative_sign
+            },
+            m.n_sign_posn,
+            m.n_cs_precedes,
+            m.n_sep_by_space,
+        )
+    } else {
+        (
+            &m.positive_sign,
+            m.p_sign_posn,
+            m.p_cs_precedes,
+            m.p_sep_by_space,
+        )
+    };
     let mut u = value.unsigned_abs();
+    // built right to left
     let mut digits: Vec<u8> = vec![];
-    let mut pos = FPOINT;
+    let mut pos = points;
     loop {
-        if pos == 0 {
-            digits.push(b'.');
-        } else if pos < 0 && pos % 3 == 0 {
-            digits.push(b',');
+        if points != 0 && pos == 0 {
+            digits.push(dsymbol);
+        } else if pos < 0 && pos % mon_group == 0 {
+            digits.extend(ssymbol.iter().rev());
         }
         digits.push(b'0' + (u % 10) as u8);
         u /= 10;
@@ -115,11 +209,21 @@ pub fn cash_out(value: i64) -> String {
         }
     }
     digits.reverse();
-    let num = String::from_utf8(digits).unwrap();
-    if value < 0 {
-        format!("-${num}")
-    } else {
-        format!("${num}")
+    let num: &[u8] = &digits;
+    let sp = |n: i32| -> &'static [u8] { if sep_by_space == n { b" " } else { b"" } };
+    let cat = |parts: &[&[u8]]| String::from_utf8_lossy(&parts.concat()).into_owned();
+    match (sign_posn, cs_precedes != 0) {
+        (0, true) => cat(&[b"(", csymbol, sp(1), num, b")"]),
+        (0, false) => cat(&[b"(", num, sp(1), csymbol, b")"]),
+        (2, true) => cat(&[csymbol, sp(1), num, sp(2), signsymbol]),
+        (2, false) => cat(&[num, sp(1), csymbol, sp(2), signsymbol]),
+        (3, true) => cat(&[signsymbol, sp(2), csymbol, sp(1), num]),
+        (3, false) => cat(&[num, sp(1), signsymbol, sp(2), csymbol]),
+        (4, true) => cat(&[csymbol, sp(2), signsymbol, sp(1), num]),
+        (4, false) => cat(&[num, sp(1), csymbol, sp(2), signsymbol]),
+        // 1 and anything else
+        (_, true) => cat(&[signsymbol, sp(2), csymbol, sp(1), num]),
+        (_, false) => cat(&[signsymbol, sp(2), num, sp(1), csymbol]),
     }
 }
 
@@ -273,19 +377,23 @@ pub fn cash_words(value: i64) -> String {
 }
 
 /// `cash_numeric`.
-pub fn cash_numeric(c: i64) -> Result<Vec<u8>> {
-    let scale = crate::numeric_round(&crate::int8_numeric(SCALE), FPOINT as i32)?;
+pub fn cash_numeric(c: i64, loc: &Locale) -> Result<Vec<u8>> {
+    let fpoint = loc.frac_digits();
+    if fpoint == 0 {
+        return Ok(crate::int8_numeric(c));
+    }
+    let scale = crate::numeric_round(&crate::int8_numeric(scale(loc)), fpoint)?;
     let q = crate::numeric_div(&crate::int8_numeric(c), &scale)?;
-    crate::numeric_round(&q, FPOINT as i32)
+    crate::numeric_round(&q, fpoint)
 }
 
 /// `numeric_cash`.
-pub fn numeric_cash(n: &[u8]) -> Result<i64> {
-    crate::numeric_int8(&crate::numeric_mul(n, &crate::int8_numeric(SCALE))?)
+pub fn numeric_cash(n: &[u8], loc: &Locale) -> Result<i64> {
+    crate::numeric_int8(&crate::numeric_mul(n, &crate::int8_numeric(scale(loc)))?)
 }
 
 /// `int4_cash` / `int8_cash`.
-pub fn int8_cash(v: i64) -> Result<i64> {
-    v.checked_mul(SCALE)
+pub fn int8_cash(v: i64, loc: &Locale) -> Result<i64> {
+    v.checked_mul(scale(loc))
         .ok_or_else(|| error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"))
 }

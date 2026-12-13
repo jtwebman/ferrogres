@@ -1207,6 +1207,19 @@ impl Session {
             self.guc.enum_str("IntervalStyle"),
             self.guc.str("TimeZone"),
         );
+        let names = ["lc_monetary", "lc_numeric", "lc_time"].map(|n| self.guc.str(n).to_string());
+        dt.locale = match &self.locale {
+            Some((n, l)) if *n == names => l.clone(),
+            _ => {
+                let l = if names.iter().all(|n| n == "C") {
+                    types::locale::c_locale()
+                } else {
+                    Arc::new(types::locale::Locale::load(&names[0], &names[1], &names[2]))
+                };
+                self.locale = Some((names, l.clone()));
+                l
+            }
+        };
         dt.max_stack_depth_kb = self.guc.int("max_stack_depth");
         dt.custom_gucs = self.guc.custom_values();
         dt.case_mode = self.catalog.case_mode(100);
