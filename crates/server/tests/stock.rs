@@ -26499,13 +26499,14 @@ fn join_search() {
 
 /// `sql/volatile_quals.sql` (P1-394: a volatile Var-free qual is checked
 /// per row as a Filter / Join Filter, not once as a One-Time Filter, in
-/// SELECT, joins, UPDATE ... FROM and DELETE ... USING).
+/// SELECT, joins, UPDATE ... FROM and DELETE ... USING; P1-395: a pulled-up
+/// subquery's or IN / EXISTS sublink's one stays on its table's scan).
 #[test]
 fn volatile_quals() {
     difftest_file(
         "volatile_quals.sql",
         include_str!("sql/volatile_quals.sql"),
-        30,
+        50,
     );
 }
 

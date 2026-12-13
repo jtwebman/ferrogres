@@ -54,5 +54,31 @@ explain (costs off) select * from vq_t t where exists (select 1 from vq_u u wher
 alter sequence vq_s restart;
 select count(*) from (select t.a from vq_t t, vq_u u where t.a = u.a and nextval('vq_s') <= 3) s, vq_u w where w.a = s.a;
 select currval('vq_s');
+
+-- P1-395: a pulled-up subquery's / sublink's volatile qual keeps its
+-- scope (its FromExpr): one table's is that scan's Filter
+explain (costs off) select * from (select * from vq_t where random() > 0) s join vq_u u on s.a = u.a;
+explain (costs off) select * from vq_u u join (select * from vq_t where random() > 0) s on s.a = u.a join vq_u w on w.c = u.c;
+explain (costs off) select * from (select * from vq_t where random() > 0 and a > 1) s, vq_u u where s.a = u.a;
+explain (costs off) select * from (select * from vq_t where random() > 0) s join vq_u u on s.a = u.a where now() is not null;
+explain (costs off) select * from vq_u u where u.a in (select a from vq_t where random() > 0);
+explain (costs off) select * from vq_u u where u.a in (select a from (select * from vq_t where random() > 0) s);
+explain (costs off) select * from vq_u u where exists (select 1 from (select * from vq_t where random() > 0) s where s.a = u.a);
+explain (costs off) select * from vq_u u where not exists (select 1 from (select * from vq_t where random() > 0) s where s.a = u.a);
+-- (a volatile EXISTS WHERE stays a SubPlan)
+explain (costs off) select * from vq_u u where exists (select 1 from vq_t t where t.a = u.a and random() > 0);
+-- with an outer join the FromExpr goes (remove_useless_result_rtes)
+explain (costs off) select * from (select * from vq_t where random() > 0) s left join vq_u u on s.a = u.a;
+explain (costs off) select * from vq_u u left join (select * from vq_t where random() > 0) s on s.a = u.a;
+explain (costs off) select * from (select * from vq_t where random() > 0) s, vq_u u left join vq_u w on u.a = w.a where s.a = u.a;
+alter sequence vq_s restart;
+select count(*) from (select * from vq_t where nextval('vq_s') > 0) s join vq_u u on s.a = u.a;
+select currval('vq_s');
+alter sequence vq_s restart;
+select count(*) from vq_u u where u.a in (select a from vq_t where nextval('vq_s') > 0);
+select currval('vq_s');
+alter sequence vq_s restart;
+select count(*) from vq_u u where exists (select 1 from (select * from vq_t where nextval('vq_s') > 0) s where s.a = u.a);
+select currval('vq_s');
 drop table vq_t, vq_u;
 drop sequence vq_s;

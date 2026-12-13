@@ -1424,7 +1424,10 @@ impl Flat<'_> {
             match self.scope.get(&c) {
                 // a volatile one isn't a pseudoconstant: it runs per row
                 // where its syntactic level's relations are (first) joined
-                Some(s) if volatile && s.len() < rels.len() && s.is_subset(rels) => {
+                // (one table's: its restriction)
+                Some(s)
+                    if volatile && (s.len() < rels.len() || s.len() == 1) && s.is_subset(rels) =>
+                {
                     match s.iter().collect::<Vec<_>>()[..] {
                         [&r] => self.gating.push((r, c)),
                         _ => {
