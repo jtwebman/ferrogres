@@ -12532,6 +12532,84 @@ fn declare_cursor_bind_params() {
     assert_eq!(run(&stock), run(&ours));
 }
 
+/// P1-402: `$n` inside the query of CREATE TABLE AS, EXPLAIN [ANALYZE],
+/// COPY (query), CALL and CREATE MATERIALIZED VIEW through Parse/Bind/Execute:
+/// results, errors and described parameter types like stock's.
+#[test]
+fn utility_bind_params() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let run = |srv: &Server| {
+        let (mut s, mut r) = srv.connect();
+        until_ready(&mut r);
+        F::Query("CREATE PROCEDURE ubp(int) LANGUAGE sql AS 'select 1'".into())
+            .write(&mut s)
+            .unwrap();
+        until_ready(&mut r);
+        let mut out = Vec::new();
+        let cases: &[(&str, &[&[u8]])] = &[
+            ("CREATE TABLE ub1 AS SELECT $1::int AS a", &[b"5"]),
+            ("CREATE TABLE ub2 AS SELECT $1 AS a", &[b"5"]),
+            (
+                "CREATE TABLE ub3 AS SELECT a + $1::int AS b FROM ub1",
+                &[b"2"],
+            ),
+            ("SELECT $1::int AS a, $2::text INTO ub4", &[b"7", b"x"]),
+            ("EXPLAIN (costs off) SELECT $1::int", &[b"1"]),
+            (
+                "EXPLAIN (analyze, costs off, timing off, summary off) SELECT a + $1::int FROM ub1",
+                &[b"1"],
+            ),
+            (
+                "EXPLAIN (costs off) CREATE TABLE ub5 AS SELECT $1::int",
+                &[b"1"],
+            ),
+            ("EXPLAIN (costs off) SELECT 1", &[b"1"]),
+            ("COPY (SELECT $1::int) TO STDOUT", &[b"1"]),
+            ("CALL ubp($1)", &[b"3"]),
+            ("CREATE MATERIALIZED VIEW ubm AS SELECT $1::int", &[b"1"]),
+            ("CREATE TABLE ub6 AS SELECT 1 AS a", &[b"1"]),
+        ];
+        for (q, vals) in cases {
+            let msgs = [
+                F::Parse {
+                    name: vec![],
+                    query: q.as_bytes().to_vec(),
+                    param_types: vec![],
+                },
+                F::Describe(wire::Target::Statement, vec![]),
+                F::Bind {
+                    portal: b"p".to_vec(),
+                    statement: vec![],
+                    param_formats: vec![],
+                    params: vals.iter().map(|v| Some(v.to_vec())).collect(),
+                    result_formats: vec![],
+                },
+                execute(0),
+                F::Sync,
+            ];
+            for m in msgs {
+                m.write(&mut s).unwrap();
+            }
+            out.extend(until_ready(&mut r).into_iter().map(comparable));
+        }
+        F::Query("SELECT * FROM ub1; SELECT * FROM ub3; SELECT * FROM ub4".into())
+            .write(&mut s)
+            .unwrap();
+        out.extend(until_ready(&mut r).into_iter().map(comparable));
+        out
+    };
+    let a = run(&stock);
+    let b = run(&ours);
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(x, y, "message {i}");
+    }
+    assert_eq!(a.len(), b.len());
+}
+
 /// P1-19: binary-format Bind parameters (int2/4/8, float8, numeric, text,
 /// bytea, bool, date, timestamptz, uuid, int4[], a domain, NULL, mixed text
 /// and binary formats) and the error cases: messages like stock's.
@@ -12746,6 +12824,53 @@ fn bind_param_error_context() {
         assert_eq!(x, y, "message {i}");
     }
     assert_eq!(a.len(), b.len());
+}
+
+/// P1-401: CREATE of any kind of object named pg_temp.x in a fresh session
+/// makes the session's temp namespace (one connection per statement).
+#[test]
+fn create_in_pg_temp_fresh_session() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let run = |srv: &Server| {
+        let mut out = Vec::new();
+        for q in [
+            "create function pg_temp.f() returns int language sql as 'select 1'; select pg_temp.f()",
+            "create procedure pg_temp.p() language sql as 'select 1'; call pg_temp.p()",
+            "create operator pg_temp.### (leftarg = int, rightarg = int, function = int4pl); select 1 operator(pg_temp.###) 2",
+            "create aggregate pg_temp.ag(int) (sfunc = int4pl, stype = int4); select pg_temp.ag(1) from generate_series(1, 3)",
+            "create type pg_temp.r as range (subtype = int); select int4range(1, 2)::text",
+            "create type pg_temp.sh; select 'pg_temp.sh'::regtype",
+            "create type pg_temp.c as (a int); select row(1)::pg_temp.c",
+            "create view pg_temp.v as select 1 a; select * from pg_temp.v",
+            "create sequence pg_temp.sq; select nextval('pg_temp.sq')",
+            "create function pg_temp.f() returns int language sql as 'select 1'; create function pg_temp.f() returns int language sql as 'select 2'",
+            "drop function pg_temp.f()",
+            "select count(*) from pg_namespace where nspname like 'pg_temp%'",
+            // (" @@ " separates statements of one session)
+            "create function pg_temp_mv() returns int language sql as 'select 1' @@ alter function pg_temp_mv() set schema pg_temp @@ select count(*) from pg_namespace where nspname like 'pg_temp%'",
+        ] {
+            let (mut s, mut r) = srv.connect();
+            until_ready(&mut r);
+            for q in q.split(" @@ ") {
+                F::Query(q.into()).write(&mut s).unwrap();
+                out.extend(until_ready(&mut r).into_iter().map(comparable));
+            }
+        }
+        out
+    };
+    let a = run(&stock);
+    assert!(
+        a.iter()
+            .filter(|m| matches!(m, B::ErrorResponse(_)))
+            .count()
+            <= 5,
+        "{a:?}"
+    );
+    assert_eq!(a, run(&ours));
 }
 
 /// P1-390: range and multirange types through binary results, binary Bind

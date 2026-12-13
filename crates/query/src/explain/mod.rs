@@ -402,10 +402,16 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         let hooks = crate::EnrHooks(ctx.session);
         // GENERIC_PLAN: `$n` parameters get their types from context
         // (transformExplainStmt's variable-parameter hooks).
-        let pp = opts.generic.then(|| crate::analyze::ParseParams {
-            types: RefCell::new(Vec::new()),
-            variable: true,
-        });
+        // (a protocol portal's: the Parse's types, values for the executor)
+        let (bound_pp, vals) = crate::utility::bound_params(ctx);
+        let pp = if !bound_pp.types.borrow().is_empty() {
+            Some(bound_pp)
+        } else {
+            opts.generic.then(|| crate::analyze::ParseParams {
+                types: RefCell::new(Vec::new()),
+                variable: true,
+            })
+        };
         // (planner hooks: planned for this EXPLAIN)
         ctx.session.planning_explain.set(true);
         let fast = matches!(&*stmt.query, parser::ast::Stmt::DeclareCursor(d)
@@ -429,7 +435,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
                 for_merge: false,
             };
         }
-        (std::rc::Rc::new(p), Vec::new())
+        (std::rc::Rc::new(p), vals)
     };
     let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
     let plan_b1 = blocks();

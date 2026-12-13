@@ -132,16 +132,111 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
     }
 }
 
+/// Whether `stmt` creates an object in (or moves one to) a schema named
+/// `pg_temp`: the statements whose stock code calls
+/// QualifiedNameGetCreationNamespace / LookupCreationNamespace /
+/// RangeVarGetCreationNamespace with it.
+pub(crate) fn creates_in_pg_temp(stmt: &Stmt) -> bool {
+    // a qualified name's schema: `schema.name` or `db.schema.name`
+    let named = |n: &[String]| n.len() >= 2 && n[n.len() - 2] == "pg_temp";
+    let rv = |r: &ast::RangeVar| r.schemaname.as_deref() == Some("pg_temp");
+    match stmt {
+        Stmt::CreateFunction(c) => named(&c.funcname),
+        Stmt::Define(d) => named(&d.defnames),
+        Stmt::CreateEnum(c) => named(&c.type_name),
+        Stmt::CreateRange(c) => named(&c.type_name),
+        Stmt::CreateDomain(c) => named(&c.domainname),
+        Stmt::CreateOpClass(c) => named(&c.opclassname),
+        Stmt::CreateOpFamily(c) => named(&c.opfamilyname),
+        Stmt::CreateStats(c) => named(&c.defnames),
+        Stmt::CreateConversion(c) => named(&c.conversion_name),
+        Stmt::AlterObjectSchema(a) => a.newschema == "pg_temp",
+        Stmt::CompositeType(c) => rv(&c.typevar),
+        Stmt::Create(c) => rv(&c.relation),
+        Stmt::View(v) => rv(&v.view),
+        Stmt::CreateSeq(c) => rv(&c.sequence),
+        Stmt::CreateTableAs(c) => rv(&c.into.rel),
+        Stmt::CreateForeignTable(c) => rv(&c.base.relation),
+        _ => false,
+    }
+}
+
+/// The query a utility statement analyzes with its portal's `$n` (stock
+/// hands the Parse's parameter hooks to the query of DECLARE, EXPLAIN and
+/// CREATE TABLE AS; CALL resolves its own).
+pub fn param_query(stmt: &Stmt) -> Option<&Stmt> {
+    match stmt {
+        Stmt::DeclareCursor(d) => Some(&d.query),
+        Stmt::CreateTableAs(c) => Some(&c.query),
+        Stmt::Explain(e) => Some(param_query(&e.query).unwrap_or(&e.query)),
+        _ => None,
+    }
+}
+
+/// Whether Execute of `stmt` hands its portal's parameters to the
+/// statement (through `Session::call_params`).
+pub fn takes_params(stmt: &Stmt) -> bool {
+    param_query(stmt).is_some()
+        || matches!(stmt, Stmt::Call(_))
+        || tablecmds::select_into(stmt).is_some()
+}
+
+/// Parse of such a utility statement: the types of the `$n` of its query
+/// (`None`: nothing to infer).
+pub fn param_types(
+    sql: &str,
+    stmt: &Stmt,
+    ctx: &QueryCtx,
+    given: &[Oid],
+) -> Result<Option<Vec<Oid>>> {
+    // (SELECT INTO: the query without its INTO)
+    let stripped;
+    let q = match param_query(stmt) {
+        Some(q) => q,
+        None if tablecmds::select_into(stmt).is_some() => {
+            stripped = tablecmds::strip_into(stmt);
+            &stripped
+        }
+        None => return Ok(None),
+    };
+    if !crate::handles(q) {
+        return Ok(None);
+    }
+    let raw = parser::ast::RawStmt {
+        stmt: q.clone(),
+        stmt_location: 0,
+        stmt_len: 0,
+    };
+    crate::prepare_for_bind_params(sql, &raw, ctx, given).map(|(_, t)| Some(t))
+}
+
+/// The portal's `$n` hooks and values Execute left in `call_params` for the
+/// statement (none: no parameters).
+pub(crate) fn bound_params(
+    ctx: &QueryCtx,
+) -> (crate::analyze::ParseParams, Vec<Option<types::Datum>>) {
+    let (types, vals) = ctx.session.call_params.take().unwrap_or_default();
+    let pp = crate::analyze::ParseParams {
+        types: std::cell::RefCell::new(types),
+        variable: false,
+    };
+    (pp, vals)
+}
+
 /// Parse analysis of a utility statement (`transformStmt`): CREATE TABLE
 /// AS and SELECT INTO analyze their query, locking what it reads; the
 /// others wait for execution.
-pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<()> {
+pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx, types: &[Oid]) -> Result<()> {
+    let pp = crate::analyze::ParseParams {
+        types: std::cell::RefCell::new(types.to_vec()),
+        variable: false,
+    };
     let cx = Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
         dt: ctx.dt,
         sql,
-        params: None,
+        params: (!types.is_empty()).then_some(&pp as &dyn crate::analyze::ParamHooks),
         warnings: Default::default(),
         opened: Default::default(),
     };
@@ -279,11 +374,34 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         ctx.xact.note_shared_catalogs();
     }
     let before = ctx.session.catalog.borrow().clone();
-    let r = if crate::evtrig::applies(stmt, ctx) {
-        crate::evtrig::process(sql, stmt, ctx)
-    } else {
-        utility_inner(sql, stmt, ctx)
+    let run = |ctx: &QueryCtx| {
+        if crate::evtrig::applies(stmt, ctx) {
+            crate::evtrig::process(sql, stmt, ctx)
+        } else {
+            utility_inner(sql, stmt, ctx)
+        }
     };
+    // LookupCreationNamespace / QualifiedNameGetCreationNamespace call
+    // AccessTempTableNamespace for `pg_temp`; our lookups only see
+    // `ctx.search_path`, so a statement creating into pg_temp makes the
+    // session's temp namespace first and runs with it in the path.
+    let made_temp = if ctx.search_path.temp.is_none() && creates_in_pg_temp(stmt) {
+        access_temp_in(ctx.session, ctx.xact, ctx.catalog).map(|(nsp, snap)| {
+            let mut p = ctx.search_path.clone();
+            p.temp = Some(nsp);
+            p.temp_creation_pending = false;
+            (snap, ctx.session.intern_search_path(p))
+        })
+    } else {
+        Ok((None, ctx.search_path))
+    };
+    let r = made_temp.and_then(|(snap, sp)| {
+        run(&QueryCtx {
+            catalog: snap.as_ref().unwrap_or(ctx.catalog),
+            search_path: sp,
+            ..*ctx
+        })
+    });
     if let Some(level) = level {
         ctx.guc.guc().end_nest_level(false, level);
     }
@@ -449,7 +567,16 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
             crate::matview::create(&cx, c, ctx, n)?
         }
         Stmt::RefreshMatView(r) => (tag.to_string(), crate::matview::refresh(&cx, r, ctx, n)?),
-        Stmt::CreateTableAs(_) | Stmt::Select(_) => tablecmds::ctas(&cx, stmt, ctx, n)?,
+        Stmt::CreateTableAs(_) | Stmt::Select(_) => {
+            let (pp, vals) = bound_params(ctx);
+            let pcx = Cx {
+                params: Some(&pp),
+                warnings: Default::default(),
+                opened: Default::default(),
+                ..cx
+            };
+            tablecmds::ctas(&pcx, stmt, ctx, n, vals)?
+        }
         Stmt::AlterTable(a)
             if a.objtype == ObjectType::Index
                 && (a.cmds.iter()).all(|c| c.subtype == ast::AlterTableType::AttachPartition) =>

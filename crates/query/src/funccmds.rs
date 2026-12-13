@@ -5432,11 +5432,7 @@ fn call(
 ) -> Result<Option<crate::utility::ResultRows>> {
     let cat = cx.cat;
     // a protocol portal's parameters (CALL p($1) through Parse/Bind)
-    let (types, vals) = ctx.session.call_params.take().unwrap_or_default();
-    let pp = crate::analyze::ParseParams {
-        types: std::cell::RefCell::new(types),
-        variable: false,
-    };
+    let (pp, vals) = crate::utility::bound_params(ctx);
     let pcx = Cx {
         params: Some(&pp),
         warnings: Default::default(),

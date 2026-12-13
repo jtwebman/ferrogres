@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P2-81c (standby AccessExclusiveLocks), P1-401 + P1-402 (pg_temp functions; $n in CTAS/EXPLAIN). tests/tap-passlist.txt is stale (2026-12-11): refresh with a full tap.sh --save before picking TAP tasks.
+- In flight: P2-81c (standby AccessExclusiveLocks). tests/tap-passlist.txt is stale (2026-12-11): refresh with a full tap.sh --save before picking TAP tasks.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2518,14 +2518,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: no `unsafe` in crates/query; scripts/check-unsafe-fuzz.sh passes; stock tests touching search_path pass.
 
 ### P1-401 CREATE FUNCTION pg_temp.f() before the session has a temp schema
-- status: doing (p1-401, with P1-402)
+- status: done (p1-401: utility() pre-check creates_in_pg_temp makes the temp schema before CREATE ... pg_temp.x / ALTER ... SET SCHEMA pg_temp; P9-46 type-only case removed; stock test create_in_pg_temp_fresh_session. Gaps: shell operator via qualified COMMUTATOR, shell return type in CREATE FUNCTION, ALTER EXTENSION SET SCHEMA pg_temp)
 - deps: none
 - owns: crates/query (function creation namespace)
 - do: from P2-81: `create function pg_temp.zz() returns int language sql as 'select 1'` in a fresh session fails with `schema "pg_temp" does not exist`; stock creates the session's temp namespace (QualifiedNameGetCreationNamespace, as P9-46 did for CREATE TYPE/DOMAIN). Check other CREATE paths (operator, aggregate, view, sequence) the same way.
 - done when: those statements in a fresh session match stock in a stock test.
 
 ### P1-402 extended protocol $n in utility statements: CREATE TABLE AS, EXPLAIN
-- status: doing (p1-401)
+- status: done (with p1-401: utility param_query/param_types/bound_params for DECLARE, EXPLAIN [ANALYZE], CTAS, SELECT INTO, COPY (query), CALL; matview bound-param error; stock test utility_bind_params. Gap: EXPLAIN (GENERIC_PLAN) SELECT $1 via Parse unchecked vs stock)
 - deps: none
 - owns: crates/server/src/tcop.rs, crates/query (utility statements with params)
 - do: from P0-13d: through Parse/Bind, `CREATE TABLE t AS SELECT $1` fails "there is no parameter $1" and `EXPLAIN SELECT $1` fails "bind message supplies 1 parameters, but prepared statement "" requires 0"; stock infers and binds params for utility statements that wrap a query (CTAS, EXPLAIN, DECLARE done in P0-13d; check CREATE MATERIALIZED VIEW (stock rejects params), COPY (query), PREPARE, CALL).
@@ -4468,6 +4468,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 P1-401 + P1-402: pg_temp creation for every CREATE kind; $n via Parse/Bind in CTAS/EXPLAIN/COPY/CALL.
 - 2026-12-13 P0-13d: extended-protocol DECLARE CURSOR with $n params; ecpg 66/66.
 - 2026-12-13 P0-13c: modules 6/8, ecpg runner 58/66, strict types diff tests.
 - 2026-12-13 P2-81: DML WAL matches stock; pruning panic fix (HOT-updated then aborted).

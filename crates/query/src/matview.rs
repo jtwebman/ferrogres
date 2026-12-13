@@ -45,6 +45,18 @@ pub(crate) fn transform(cx: &Cx, c: &ast::CreateTableAsStmt) -> Result<Query> {
             vec![Arg::Msg(crate::typecmds::describe(cx, (1259, t, 0)))],
         ));
     }
+    // query_contains_extern_params
+    let mut params = false;
+    walk_query(&q, 0, &mut |e, _| {
+        params |= matches!(e, Expr::Param(p) if p.paramkind == ParamKind::Extern);
+        true
+    });
+    if params {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "materialized views may not be defined using bound parameters"
+        ));
+    }
     if into.rel.relpersistence == b'u' {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
