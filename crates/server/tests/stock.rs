@@ -14687,6 +14687,101 @@ fn logical_replication_retain_dead_tuples() {
     }
 }
 
+/// P9-42: with retain_dead_tuples and track_commit_timestamp, a remote
+/// update of a row deleted here is an update_deleted conflict (log line,
+/// DETAIL naming the deleting transaction, confl_update_deleted), the
+/// same on our subscriber as on stock's (stock publisher).
+#[test]
+fn logical_replication_update_deleted() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let run = |sub_stock: bool| -> String {
+        let (p, mut s) = logical_pair(&bin, true, sub_stock);
+        stop(&bin, &mut s);
+        let conf = s.dir.join("data/postgresql.conf");
+        let c = std::fs::read_to_string(&conf).unwrap() + "track_commit_timestamp = on\n";
+        std::fs::write(&conf, c).unwrap();
+        if sub_stock {
+            restart(&bin, &mut s, true);
+        } else {
+            // with its log kept
+            let _ = std::fs::remove_file(s.socket());
+            s.child = Some(spawn_ours(&s));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !s.socket().exists() {
+                assert!(Instant::now() < deadline, "ferrogres did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        for sv in [&p, &s] {
+            sv.psql(&["-c", "create table t (a int primary key, b int)"]);
+        }
+        p.psql(&[
+            "-c",
+            "create publication p for table t",
+            "-c",
+            "insert into t values (1, 1), (2, 2)",
+        ]);
+        s.psql(&[
+            "-c",
+            &format!(
+                "create subscription s connection 'host={} port={} user=postgres dbname=postgres' publication p with (retain_dead_tuples = true, copy_data = false)",
+                p.dir.display(),
+                p.port
+            ),
+        ]);
+        poll_until(
+            &s,
+            "select count(*) from pg_subscription_rel where srsubstate <> 'r'",
+            "0\n",
+        );
+        s.psql(&["-c", "alter subscription s disable"]);
+        poll_until(
+            &s,
+            "select count(*) from pg_stat_activity where backend_type = 'logical replication apply worker'",
+            "0\n",
+        );
+        // row 1 existed here (deleted since), row 2 never
+        p.psql(&["-c", "update t set b = 3 where a = 1"]);
+        p.psql(&["-c", "update t set b = 4 where a = 2"]);
+        s.psql(&["-c", "insert into t values (1, 1)"]);
+        s.psql(&["-c", "delete from t where a = 1"]);
+        s.psql(&["-c", "alter subscription s enable"]);
+        poll_until(
+            &s,
+            "select confl_update_deleted || ',' || confl_update_missing from pg_stat_subscription_stats where subname = 's'",
+            "1,1\n",
+        );
+        let log = if sub_stock { "log" } else { "ferro.log" };
+        let log = std::fs::read_to_string(s.dir.join(log)).unwrap_or_default();
+        // the conflict lines, without the log line prefix and the
+        // deleting transaction's xid and commit time
+        let mut out = String::new();
+        for kind in ["update_deleted", "update_missing"] {
+            let at = log
+                .find(&format!("conflict={kind}"))
+                .unwrap_or_else(|| panic!("{log}"));
+            for (i, l) in log[at..].lines().take(3).enumerate() {
+                let l = l.split("DETAIL:").last().unwrap_or(l).trim();
+                let l = l.split(" in transaction ").next().unwrap_or(l);
+                if i < 2 || kind == "update_deleted" {
+                    out += &format!("{l}\n");
+                }
+            }
+        }
+        out
+    };
+    let want = run(true);
+    assert!(
+        want.contains("The row to be updated was deleted locally\n"),
+        "{want}"
+    );
+    let got = run(false);
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// P9-38: an insert that hits a local row is an insert_exists conflict
 /// whose CONTEXT names the remote transaction's finish LSN; with
 /// disable_on_error the subscription is disabled, and SKIP (lsn = that)
