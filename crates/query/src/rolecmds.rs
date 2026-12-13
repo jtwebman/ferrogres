@@ -968,7 +968,11 @@ impl St<'_, '_> {
             }
             catalog::PG_PARAMETER_ACL => format!(
                 "parameter {}",
-                cat.rows.parameter_acl.iter().find(|p| p.oid == objid)?.parname
+                cat.rows
+                    .parameter_acl
+                    .iter()
+                    .find(|p| p.oid == objid)?
+                    .parname
             ),
             catalog::PG_USER_MAPPING => {
                 let u = cat.user_mapping_by_oid(objid)?;

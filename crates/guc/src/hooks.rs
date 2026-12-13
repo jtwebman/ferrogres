@@ -575,11 +575,13 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
                         None,
                     ));
                 }
-                if !(n.bytes()).all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
-                {
+                if !(n.bytes()).all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
                     return Err(err(
                         sqlstate::INVALID_NAME,
-                        msg("replication slot name \"%s\" contains invalid character", args![n]),
+                        msg(
+                            "replication slot name \"%s\" contains invalid character",
+                            args![n],
+                        ),
                         Some(msg(
                             "Replication slot names may only contain lower case letters, numbers, and the underscore character.",
                             args![],

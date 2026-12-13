@@ -1835,8 +1835,7 @@ impl Session {
                     .then(|| a.setstmt.name.as_deref().unwrap_or(""));
                 let role = (self.catalog.authid_by_name(self.current_user())).map_or(0, |a| a.oid);
                 let cat = &self.catalog;
-                let granted =
-                    |n: &str| cat.parameter_aclcheck(role, n, catalog::ACL_ALTER_SYSTEM);
+                let granted = |n: &str| cat.parameter_aclcheck(role, n, catalog::ACL_ALTER_SYSTEM);
                 self.guc
                     .alter_system(name, value.as_deref(), self.superuser, &granted)?;
                 Ok(Done::tag("ALTER SYSTEM"))

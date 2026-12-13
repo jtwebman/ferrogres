@@ -4927,9 +4927,15 @@ fn guc_parameter_acl_grants() {
         alter system set synchronized_standby_slots = 'a,,b';\n\
         alter system set synchronized_standby_slots = 'ok_slot';\n\
         alter system reset synchronized_standby_slots;\n";
-    let (a, b) = (psql_sql(&stock, "pa.sql", sql), psql_sql(&ours, "pa.sql", sql));
+    let (a, b) = (
+        psql_sql(&stock, "pa.sql", sql),
+        psql_sql(&ours, "pa.sql", sql),
+    );
     assert!(a.contains("permission denied to set parameter"), "{a}");
-    assert!(a.contains("privileges for parameter deadlock_timeout"), "{a}");
+    assert!(
+        a.contains("privileges for parameter deadlock_timeout"),
+        "{a}"
+    );
     assert!(a == b, "{}", first_diff(&a, &b));
 }
 

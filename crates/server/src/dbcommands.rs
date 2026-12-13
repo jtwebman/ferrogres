@@ -726,9 +726,7 @@ mod tests {
         let a = query::settingcmds::array_add(&mut g, a, "TIMEZONE", "UTC", SU).unwrap();
         let a = query::settingcmds::array_add(&mut g, a, "lc_messages", "POSIX", SU).unwrap();
         assert_eq!(a.as_deref().unwrap(), ["lc_messages=POSIX", "TimeZone=UTC"]);
-        assert!(
-            query::settingcmds::array_add(&mut g, a.clone(), "work_mem", "nope", SU).is_err()
-        );
+        assert!(query::settingcmds::array_add(&mut g, a.clone(), "work_mem", "nope", SU).is_err());
         assert!(query::settingcmds::array_add(&mut g, a.clone(), "nosuch", "1", SU).is_err());
         let a = query::settingcmds::array_delete(&mut g, a, "lc_messages", SU).unwrap();
         assert_eq!(a.as_deref().unwrap(), ["TimeZone=UTC"]);

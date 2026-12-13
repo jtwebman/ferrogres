@@ -53,7 +53,9 @@ fn validate_item(
     let superuser = who.superuser;
     // a known SUSET parameter may also be set by an explicit grant
     let granted = !superuser
-        && guc.def_of(name).is_some_and(|d| d.context == Context::Suset)
+        && guc
+            .def_of(name)
+            .is_some_and(|d| d.context == Context::Suset)
         && who.granted(name);
     let ctx = if superuser || granted {
         Context::Suset
@@ -94,8 +96,8 @@ fn validate_item(
             }
         }
         Some(d) => {
-            let allowed =
-                d.context == Context::Userset || (d.context == Context::Suset && (superuser || granted));
+            let allowed = d.context == Context::Userset
+                || (d.context == Context::Suset && (superuser || granted));
             if !allowed && skip_no_perm {
                 return Ok(false);
             }

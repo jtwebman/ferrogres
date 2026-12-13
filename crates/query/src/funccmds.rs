@@ -4445,7 +4445,9 @@ fn create_function(
             } else {
                 guc::Context::Userset
             };
-            if let Err(e) = crate::varcmds::set_function_items(&mut g, cx.cat, cx.sp, items, sc, ctx.role) {
+            if let Err(e) =
+                crate::varcmds::set_function_items(&mut g, cx.cat, cx.sp, items, sc, ctx.role)
+            {
                 g.end_nest_level(false, level);
                 return Err(e);
             }
