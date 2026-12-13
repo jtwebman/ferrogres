@@ -985,7 +985,22 @@ fn alter_slot(s: &Sender, name: &str, options: &[(String, OptVal)]) -> Result<()
         }
         *slot = Some(opt_bool(n, v)?);
     }
-    let sl = s.cluster.slots.acquire(name, s.pid)?;
+    // ReplicationSlotAcquire(nowait = false): a slot in use (its walsender
+    // still ending after the subscription was disabled) is waited for
+    // ponytail: polled every 10 ms, no condition variable
+    let sl = loop {
+        match s.cluster.slots.acquire(name, s.pid) {
+            Err(e)
+                if e.code == sqlstate::OBJECT_IN_USE
+                    && !s.flags.as_ref().is_some_and(|f| {
+                        f.terminate.load(Ordering::SeqCst) || f.cancel.load(Ordering::SeqCst)
+                    }) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            r => break r?,
+        }
+    };
     let r = (|| {
         if sl.database() == 0 {
             return Err(error!(
@@ -1123,6 +1138,7 @@ fn start_logical<S: Read + Write>(
         announce: true,
     };
     let mut acked = confirmed;
+    let mut standby_warned = false;
     let r = stream_loop(c, s, &mut st, &mut |c, s, st, stop| {
         if stop >= STOP_INIT {
             s.cluster.walsnds.update(s.pid, |w| w.state = "stopping");
@@ -1143,6 +1159,14 @@ fn start_logical<S: Read + Write>(
             keepalive(c, st, false);
         }
         let (flushed, ..) = s.cluster.wal_flush_info()?;
+        // NeedToWaitForStandbys: a failover slot's changes wait until the
+        // standbys of synchronized_standby_slots have the WAL
+        if d.next_lsn() < flushed
+            && sl.failover()
+            && !standby_slots_caught_up(c, s, flushed, &mut standby_warned)
+        {
+            return Ok(());
+        }
         if d.next_lsn() < flushed {
             // XLogSendLogical, a batch at a time between client replies
             let t0 = std::time::Instant::now();
@@ -1208,6 +1232,78 @@ fn start_logical<S: Read + Write>(
     }
     complete(c, "COPY 0");
     Ok(Flow::Continue)
+}
+
+/// `StandbySlotsHaveCaughtup(lsn, WARNING)`: every physical slot named in
+/// synchronized_standby_slots has `lsn`. Why not is logged when the wait
+/// starts (`warned`), not each round.
+// matches src/backend/replication/slot.c StandbySlotsHaveCaughtup
+// ponytail: no ss_oldest_flush_lsn cache, no ERROR once stopping
+fn standby_slots_caught_up<S: Read + Write>(
+    c: &Conn<S>,
+    s: &Sender,
+    lsn: Lsn,
+    warned: &mut bool,
+) -> bool {
+    let v = s.guc.str("synchronized_standby_slots");
+    if v.is_empty() || s.cluster.in_recovery() {
+        return true;
+    }
+    let slots = s.cluster.slots.list();
+    const WAITING: &str =
+        "Logical replication is waiting on the standby associated with replication slot \"%s\".";
+    // (message, detail, hint) of the first slot not there yet; no message:
+    // its standby is connected, only behind
+    let mut behind = None;
+    for name in v.split(',').map(|n| n.trim().trim_matches('"')) {
+        let sl = slots.iter().find(|x| x.name() == name);
+        let why = match sl {
+            None => Some((
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "replication slot \"%s\" specified in parameter \"%s\" does not exist",
+                WAITING,
+                "Create the replication slot \"%s\" or amend parameter \"%s\".",
+            )),
+            Some(sl) if sl.database() != 0 => Some((
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "cannot specify logical replication slot \"%s\" in parameter \"%s\"",
+                "Logical replication is waiting for correction on replication slot \"%s\".",
+                "Remove the logical replication slot \"%s\" from parameter \"%s\".",
+            )),
+            Some(sl) if sl.invalidated() != 0 => Some((
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "physical replication slot \"%s\" specified in parameter \"%s\" has been invalidated",
+                WAITING,
+                "Drop and recreate the replication slot \"%s\", or amend parameter \"%s\".",
+            )),
+            Some(sl) if sl.restart_lsn() == 0 || sl.restart_lsn() < lsn => {
+                sl.active_pid.is_none().then_some((
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "replication slot \"%s\" specified in parameter \"%s\" does not have active_pid",
+                    WAITING,
+                    "Start the standby associated with the replication slot \"%s\", or amend parameter \"%s\".",
+                ))
+            }
+            Some(_) => continue,
+        };
+        behind = Some((name, why));
+        break;
+    }
+    let Some((name, why)) = behind else {
+        *warned = false;
+        return true;
+    };
+    if let Some((code, m, d, h)) = why
+        && !*warned
+    {
+        let a = || errors::args![name, "synchronized_standby_slots"];
+        let e = PgError::new(Severity::Warning, code, m, a())
+            .detail(d, errors::args![name])
+            .hint(h, a());
+        c.log.log(&e);
+    }
+    *warned = true;
+    false
 }
 
 /// `tliSwitchPoint`: where history file of timeline `cur` says `tli`

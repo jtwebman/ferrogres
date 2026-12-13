@@ -4090,12 +4090,14 @@ fn search_desc(cat: &CatalogSnapshot, r: &RemoteRel, t: &[Val]) -> String {
     };
     let ident = cat.rel(local).map_or(b'd', |c| c.relreplident);
     let mut idxs = cat.indexes_of(local);
+    // GetRelationIdentityOrPK: a deferrable primary key is no identity
+    let pk = |i: &&catalog::PgIndex| i.indisprimary && i.indimmediate;
     let idx = match ident {
         b'i' => idxs.find(|i| i.indisreplident),
-        b'd' => idxs.find(|i| i.indisprimary),
+        b'd' => idxs.find(pk),
         _ => None,
     }
-    .or_else(|| cat.indexes_of(local).find(|i| i.indisprimary));
+    .or_else(|| cat.indexes_of(local).find(pk));
     match idx {
         Some(i) => {
             let keys = &i.indkey[..(i.indnkeyatts as usize).min(i.indkey.len())];
