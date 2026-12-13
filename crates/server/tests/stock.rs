@@ -17674,6 +17674,36 @@ fn base_backup_session_cancel() {
             && err.contains("ERROR:  backup is not in progress"),
         "{err}"
     );
+    // 010_pg_basebackup: pg_terminate_backend of the physical walsender
+    // streaming pg_basebackup's WAL ends it
+    let dir = PathBuf::from(format!("/tmp/fgst-{}-{}b", std::process::id(), next_tag()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let child = Command::new(bin.join("pg_basebackup"))
+        .args([
+            "-h",
+            &ours.dir.display().to_string(),
+            "-p",
+            &ours.port.to_string(),
+        ])
+        .args(["-U", "postgres", "-X", "stream", "-r", "32", "-D"])
+        .arg(&dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn_l()
+        .unwrap();
+    poll_until(
+        &ours,
+        "select pg_terminate_backend(pid) from pg_stat_activity          where backend_type = 'walsender' and query ~ 'START_REPLICATION'",
+        "t\n",
+    );
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("background process terminated unexpectedly"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
     stop(&bin, &mut ours);
 }
 
