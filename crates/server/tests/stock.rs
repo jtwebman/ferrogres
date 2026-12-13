@@ -5412,7 +5412,8 @@ fn catalogs_equal(bin: &Path, stock: &Path, ours: &Path) {
 /// one of ours: user relations, TOAST tables, indexes, sequences, types,
 /// enum labels, roles and databases keep their OIDs and relfilenodes, and
 /// the rows (TOASTed values, a dropped column's table, a large object, a
-/// sequence's position) read back the same.
+/// sequence's position) read back the same. P9-47: a caught-up logical
+/// slot comes over with its plugin and two_phase/failover flags.
 #[test]
 fn pg_upgrade_binary_upgrade_keeps_oids() {
     let Some(bin) = bindir() else {
@@ -5462,6 +5463,10 @@ fn pg_upgrade_binary_upgrade_keeps_oids() {
             .arg(d)
             .args(["-U", "postgres", "-A", "trust", "-N", "--no-instructions"])
             .args(["-E", "UTF8", "--locale=C"]));
+        let conf = d.join("postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c.push_str("wal_level = logical\n");
+        std::fs::write(&conf, c).unwrap();
     }
     // a failed assertion stops whichever cluster runs
     struct Stop(PathBuf, [PathBuf; 2]);
@@ -5546,6 +5551,13 @@ fn pg_upgrade_binary_upgrade_keeps_oids() {
         before.contains("big_b ") && before.contains("pg_toast_"),
         "{before}"
     );
+    // nothing decodable after it: pg_upgrade finds it caught up
+    psql(
+        "upg_db",
+        &[
+            "select 1 from pg_create_logical_replication_slot('upg_slot', 'pgoutput', false, true, true)",
+        ],
+    );
     pg_ctl(&old, "stop");
     run(Command::new(bin.join("pg_upgrade"))
         .current_dir(&dir)
@@ -5562,6 +5574,11 @@ fn pg_upgrade_binary_upgrade_keeps_oids() {
         .args(["-p", &port.to_string(), "-P", &port.to_string()]));
     pg_ctl(&new, "start");
     let after = psql("upg_db", &data);
+    let slots = psql(
+        "upg_db",
+        &["select slot_name, plugin, two_phase, failover, database from pg_replication_slots"],
+    );
+    assert_eq!(slots, "upg_slot|pgoutput|t|t|upg_db\n");
     pg_ctl(&new, "stop");
     // the nextval above advanced the old sequence before the upgrade
     let (b, a): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());

@@ -1213,6 +1213,25 @@ fn advance(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     ]))))
 }
 
+/// `binary_upgrade_check_logical_slot_pending_wal(slot_name, scan_cutoff_lsn)`
+/// (pg_upgrade_support.c, logical.c `LogicalReplicationSlotCheckPendingWal`):
+/// the start of the last decodable record after the slot's confirmed_flush,
+/// stopping at the first one from `cutoff` on; `None` if there is none.
+pub(crate) fn pending_wal(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let name = name_arg(&a[0]);
+    let cutoff = a[1].as_ref().map_or(0, |d| d.as_i64() as u64);
+    let env = cx.env()?;
+    let c = env.xact.cluster();
+    let held = Acquired::new(c, &name, env.session.backend_pid)?;
+    let (end, ..) = c.wal_flush_info()?;
+    let mut d = Decoding::new(cx.io, &held.slot, None)?;
+    d.set_start(held.slot.confirmed_flush());
+    d.run(cx.io, end, &mut |d, _| {
+        d.dec.pending != 0 && d.dec.pending >= cutoff
+    })?;
+    Ok((d.dec.pending != 0).then(|| Datum::from_i64(d.dec.pending as i64)))
+}
+
 /// `copy_replication_slot`: slot `a[1]` like `a[0]` (`a[2]`: temporary,
 /// `a[3]`: another plugin), from where it is.
 // ponytail: the new plugin isn't loaded (stock checks it can be).

@@ -802,6 +802,9 @@ pub struct Decoder {
     pub stats: Stats,
     /// `fast_forward`: only the snapshot builder runs (no changes kept).
     pub fast_forward: bool,
+    /// Fast forward: the start of the last record a plugin would have
+    /// been called for (`ctx->processing_required`), 0 if none.
+    pub pending: Lsn,
     /// Only these relation files' changes are kept (REPACK (CONCURRENTLY):
     /// the table and its TOAST table, `change_useless_for_repack`).
     pub only: Option<Vec<Oid>>,
@@ -1262,6 +1265,10 @@ impl Decoder {
                 .unwrap_or_default();
             !filter(top, &gid)
         };
+        // DecodeTXNNeedSkip: in fast forward, note what wasn't skipped
+        if self.fast_forward && decoded && r.lsn >= self.stream_from {
+            self.pending = r.lsn;
+        }
         if !e.commit {
             if two_phase && decoded && r.lsn >= self.stream_from {
                 // ReorderBufferFinishPrepared (rollback)
@@ -1668,6 +1675,11 @@ impl Decoder {
         // the message's position is its record's end (decode.c buf->endptr)
         if transactional {
             self.queue(r.xid, r.end, Change::Message { prefix, content }, 0, ev)?;
+        } else if self.fast_forward {
+            // logicalmsg_decode: processing_required
+            if r.lsn >= self.stream_from {
+                self.pending = r.lsn;
+            }
         } else {
             ev.push(Event::Message {
                 lsn: r.end,

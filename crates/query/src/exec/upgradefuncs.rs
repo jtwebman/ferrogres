@@ -225,6 +225,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
             env.xact.cluster().create_conflict_slot(max, 0)?;
             Ok(None)
         }),
+        "binary_upgrade_check_logical_slot_pending_wal" => Scalar(|cx, a| {
+            check(cx)?;
+            super::logicalfuncs::pending_wal(cx, a)
+        }),
         _ => return None,
     })
 }
