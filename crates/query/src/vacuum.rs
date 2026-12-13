@@ -974,8 +974,8 @@ type RelStats = (Oid, i32, f32, (i32, i32), Option<(u32, u32)>);
 /// heap passes with every index's bulk delete between them
 /// (`lazy_vacuum_all_indexes`), the cleanup pass
 /// (`lazy_cleanup_all_indexes`), truncation of empty tail pages, and the
-/// `pg_class` values to write, the table's first, then its indexes'
-/// (`update_relstats_all_indexes`).
+/// `pg_class` values to write, its indexes' (`update_relstats_all_indexes`)
+/// then the table's.
 fn lazy_vacuum_rel(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
@@ -1247,16 +1247,14 @@ fn lazy_vacuum_rel(
     let (vis, frozen) = storage::heapam::visibilitymap_count(c, loc)?;
     let vis = vis.min(pages);
     let frozen = frozen.min(vis);
-    updates.insert(
-        0,
-        (
-            relid,
-            pages as i32,
-            out.new_live_tuples as f32,
-            (vis as i32, frozen as i32),
-            Some((out.new_frozen_xid, out.new_min_mxid)),
-        ),
-    );
+    // (after the indexes', as heap_vacuum_rel's vac_update_relstats)
+    updates.push((
+        relid,
+        pages as i32,
+        out.new_live_tuples as f32,
+        (vis as i32, frozen as i32),
+        Some((out.new_frozen_xid, out.new_min_mxid)),
+    ));
     if o.verbose {
         // heap_vacuum_rel's `if (verbose)` start message (shown after the
         // pass: aggressiveness is only known by then)

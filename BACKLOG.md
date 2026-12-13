@@ -2517,6 +2517,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: P1-375 replaced Box::leak with `unsafe { &*p }` handing out `&'static SearchPath` from a RefCell<Vec<Box<_>>>; crate query now has unsafe without a fuzz target, so scripts/check-unsafe-fuzz.sh (and check.sh) fail. Make it safe: return a reference tied to the session borrow (e.g. an append-only std-only store such as a linked list of OnceCell<Box<Node>> so `&self` can hand out `&SearchPath`), and fix the callers that assumed 'static.
 - done when: no `unsafe` in crates/query; scripts/check-unsafe-fuzz.sh passes; stock tests touching search_path pass.
 
+### P1-401 CREATE FUNCTION pg_temp.f() before the session has a temp schema
+- status: todo
+- deps: none
+- owns: crates/query (function creation namespace)
+- do: from P2-81: `create function pg_temp.zz() returns int language sql as 'select 1'` in a fresh session fails with `schema "pg_temp" does not exist`; stock creates the session's temp namespace (QualifiedNameGetCreationNamespace, as P9-46 did for CREATE TYPE/DOMAIN). Check other CREATE paths (operator, aggregate, view, sequence) the same way.
+- done when: those statements in a fresh session match stock in a stock test.
+
 ### P1-383 PL/SQL btree comparison procs in index build/scan and partition routing
 - status: todo
 - deps: P1-382
@@ -4387,6 +4394,20 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - owns: crates/storage (xlog record choice), crates/query (catalog in-place updates)
 - do: from P8-17a: (1) stock logs Heap INPLACE for in-place catalog updates (heap_inplace_update: pg_class relhasindex/relpages/stats, pg_database datfrozenxid ...) where we log INSERT; (2) stock logs a full-page image on a first catalog-page touch after a checkpoint where we don't (check FPI rules: full_page_writes, page LSN vs RedoRecPtr). (3) rmgrdesc descriptions beyond Heap INSERT / XLOG NEXTOID. RM_COMMIT_TS_ID was 5 (= Tablespace) until 2026-12-13, now 18 like upstream.
 - done when: pg_walinspect output for a scripted workload (CREATE TABLE, INSERT, VACUUM, checkpoint) matches stock record-for-record (LSNs masked); TAP pg_waldump counts recorded.
+
+### P2-81b DDL WAL like stock's (catalog multi-inserts, TOAST creation order, invalidation messages)
+- status: todo
+- deps: P2-81
+- owns: crates/catalog, crates/storage (inval/xact WAL), crates/query (commit)
+- do: from P2-81's pg_walinspect comparison of CREATE TABLE/ALTER/DROP: (1) CatalogTuplesMultiInsertWithInfo: pg_attribute (InsertPgAttributeTuples: user columns, then the 6 system columns), pg_depend (recordMultipleDependencies), pg_shdepend ... as Heap2 MULTI_INSERT (heapam::insert_multi logs stock's records since P2-81); (2) create_toast_table's order: stock INPLACE-updates relhasindex/stats on the toast table and index, then HOT-updates the table's reltoastrelid (ours writes final rows directly, so pg_class offsets differ); (3) Storage CREATE before the pg_class insert (RelationCreateStorage), DROP's deletion order; (4) invalidation messages in WAL: commit XACT_XINFO_HAS_INVALS, xl_heap_inplace msgs (catcache RELOID/RELNAMENSP + relcache, relcache init file flag; ours nmsgs=0), Standby INVALIDATIONS at an xid-less commit (VACUUM); (5) catalog hint bits: stock's syscache scans set them earlier, so its first catalog change after a checkpoint carries the image where ours logs an FPI_FOR_HINT first (safe, only different).
+- done when: wal_records_like_stock's workload (crates/server/tests/sql/wal_records.sql) adds CREATE TABLE with a TOAST table, CREATE INDEX, ALTER TABLE ADD COLUMN, DROP TABLE, drops its inval-msg/Standby INVALIDATIONS masks and still matches record for record.
+
+### P2-81c hot standby AccessExclusiveLocks (XLOG_STANDBY_LOCK)
+- status: todo
+- deps: none
+- owns: crates/storage (lmgr, standby, xact, xlogrecovery)
+- do: correctness on hot standbys: stock logs XLOG_STANDBY_LOCK (LogAccessExclusiveLock, which assigns an xid) when a relation's AccessExclusiveLock is first taken at wal_level >= replica (DROP/TRUNCATE/ALTER, VACUUM truncation ...), sets XACT_XINFO_HAS_AE_LOCKS on the commit, and the standby takes the lock on replay (StandbyAcquireAccessExclusiveLock), releasing it at commit/abort/RUNNING_XACTS. We log none and our replay ignores Standby records: a standby query can read a relation while its DROP/TRUNCATE replays.
+- done when: the records appear where stock's do (pg_walinspect), a standby query holding a table makes DROP TABLE replay wait / cancel per max_standby_streaming_delay, and the recovery TAP tests about standby locks pass.
 
 ### P9-16 auth methods beyond P9-2: cert, ident, LDAP, GSSAPI/GSS encryption, OAuth
 - status: todo (p9-16a merged: cert/clientcert were already complete (ssl/001 272/272), stock test ssl_cert_dn_map_and_ident added; ident (RFC 1413, no local-address bind: DEVIATIONS); OAuth: SASL OAUTHBEARER (server/auth/oauth.rs), public ext OAuthValidator, hba issuer/scope/validator/validator.*/delegate_ident_mapping + oauth_validator_libraries check, test validators in contrib, TAP oauth_validator 173/173 + 20/20; oauth lines outside hostssl are a classical-crypto startup item (bearer token in clear, like password; DEVIATIONS — owner may revisit); GSSAPI/SSPI/GSS encryption/PAM/BSD: stock's 'not supported by this build' (DEVIATIONS). Left -> P9-16b LDAP; OAuth validator shutdown timing + validator GUCs read from config files) (owner 2026-12-10: post-quantum only (plan.md); a method whose key exchange or credentials rely only on classical public-key crypto (e.g. Kerberos/GSSAPI encryption) is a deviation unless it runs inside the ML-KEM TLS)

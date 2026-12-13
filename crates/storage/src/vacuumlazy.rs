@@ -721,7 +721,7 @@ fn plan(
             continue;
         }
         let t = tuples[off as usize].as_ref().unwrap();
-        if htsv[off as usize] == Some(VacStatus::Dead) && t.infomask2 & HEAP_HOT_UPDATED == 0 {
+        if htsv[off as usize] == Some(VacStatus::Dead) && !hot_updated(c, t)? {
             advance_horizon(c, t, &mut st.latest_xid_removed)?;
             processed[off as usize] = true;
             st.nowunused.push(off);
@@ -732,6 +732,20 @@ fn plan(
         }
     }
     Ok(st)
+}
+
+/// `HeapTupleHeaderIsHotUpdated` for a DEAD or RECENTLY_DEAD tuple: an
+/// aborted HOT update's heap-only tuple (xmin aborted; stock's HTSV has set
+/// XMIN_INVALID by now, our copy may lack the hint) doesn't chain on.
+fn hot_updated(c: &Cluster, t: &HeapTuple) -> Result<bool> {
+    if t.infomask2 & HEAP_HOT_UPDATED == 0 || t.infomask & HEAP_XMAX_INVALID != 0 {
+        return Ok(false);
+    }
+    Ok(match t.infomask & HEAP_XMIN_FROZEN {
+        crate::heap::HEAP_XMIN_INVALID => false,
+        0 => c.xid_did_commit(xmin_of(t))?,
+        _ => true,
+    })
 }
 
 /// `HeapTupleHeaderAdvanceConflictHorizon`.
@@ -848,7 +862,7 @@ fn prune_chain(
                 break;
             }
         }
-        if t.infomask2 & HEAP_HOT_UPDATED == 0 {
+        if !hot_updated(c, t)? {
             complete = false;
             break;
         }

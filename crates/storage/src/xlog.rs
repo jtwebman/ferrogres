@@ -508,6 +508,8 @@ pub(crate) fn insert_counted(
         .load(std::sync::atomic::Ordering::Relaxed);
     let bytes = assemble_counted(rec, pages, w.redo, method, &mut u);
     let lsn = w.insert(smgr, bytes)?;
+    // XLogInsertRecord: `RedoRecPtr = Insert->RedoRecPtr`
+    io.redo.store(w.redo, std::sync::atomic::Ordering::Relaxed);
     u.records = w.last.records;
     u.bytes = w.last.bytes;
     io.add_wal(u);

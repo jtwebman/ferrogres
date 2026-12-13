@@ -2,8 +2,9 @@
 //! (src/backend/catalog/indexing.c `CatalogTupleInsert`,
 //! `CatalogTupleUpdate`, `CatalogIndexInsert`). Every catalog heap insert
 //! and update goes through here, so stock's syscache index scans find our
-//! rows. Our heap updates are never HOT, so each new version gets an entry
-//! in every index. Deletes leave the entries for VACUUM, as stock's do.
+//! rows. An update changing no index column is HOT when the new version
+//! fits on the old one's page (no index entries), as stock's. Deletes
+//! leave the entries for VACUUM, as stock's do.
 
 use crate::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
@@ -38,10 +39,31 @@ impl CatalogSnapshot {
         values: &[Option<Datum>],
     ) -> Result<Result<Tid, TmFailure>> {
         let relname = self.rel(relid).map_or("", |r| r.relname.as_str());
-        let r = heapam::update_waiting(x, loc, relname, tid, desc, values)?;
+        // heap_update's HeapDetermineColumnsInfo: which index columns change
+        // (a row gone already fails in the update)
+        let old = match heapam::read_tuple(x.cluster(), loc, tid)? {
+            Some(t) => Some(t.deform(x.cluster(), self, desc)?),
+            None => None,
+        };
+        let changed = |k: &i16| {
+            old.as_ref()
+                .is_none_or(|o| *k < 1 || o.get(*k as usize - 1) != values.get(*k as usize - 1))
+        };
+        let (mut hot_ok, mut keys) = (true, false);
+        for ind in self.indexes_of(relid) {
+            if ind.indkey.iter().any(changed) {
+                hot_ok = false;
+                // INDEX_ATTR_BITMAP_KEY: unique, immediate, plain columns
+                keys |= ind.indisunique && ind.indimmediate;
+            }
+        }
+        let r = heapam::update_waiting(x, loc, relname, tid, desc, values, keys, hot_ok)?;
         if let Ok(new) = r {
             x.count_catalog_write(relid, 1);
-            self.index_insert(x, relid, loc, desc, values, new)?;
+            // a HOT update's new version needs no index entries
+            if !(hot_ok && new.0 == tid.0) {
+                self.index_insert(x, relid, loc, desc, values, new)?;
+            }
         }
         Ok(r)
     }

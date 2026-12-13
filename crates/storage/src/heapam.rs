@@ -544,11 +544,6 @@ pub enum ReplIdent {
 const XLOG_HEAP2_NEW_CID: u8 = 0x70;
 const XLH_INSERT_CONTAINS_NEW_TUPLE: u8 = 1 << 3;
 const XLH_INSERT_ON_TOAST_RELATION: u8 = 1 << 4;
-/// Ours (stock ignores it): a multi-insert's row that more rows on the same
-/// page follow, as within one `XLOG_HEAP2_MULTI_INSERT` (logical decoding
-/// keeps the rows' TOAST chunks until the page's last row,
-/// `clear_toast_afterwards`).
-pub const XLH_INSERT_MULTI_MORE: u8 = 1 << 6;
 const XLH_UPDATE_CONTAINS_OLD_TUPLE: u8 = 1 << 2;
 const XLH_UPDATE_CONTAINS_OLD_KEY: u8 = 1 << 3;
 const XLH_UPDATE_CONTAINS_NEW_TUPLE: u8 = 1 << 4;
@@ -896,20 +891,26 @@ fn multi_insert_pages(tups: &[Vec<u8>], done: usize, save: usize) -> u32 {
     npages
 }
 
-/// The page-end of heap_multi_insert with `HEAP_INSERT_FROZEN`: a page
-/// that was empty and is filled by this call goes all-visible and
-/// all-frozen (`PageSetAllVisible`, `visibilitymap_set`), and one
-/// `XLOG_HEAP2_MULTI_INSERT` record (`XLH_INSERT_ALL_FROZEN_SET`) covers it.
-fn log_multi_insert_frozen(
+/// The page-end of heap_multi_insert: one `XLOG_HEAP2_MULTI_INSERT`
+/// record for the rows `on_page` put on page `blk` (`first`: the first
+/// one's placement, which cleared the page's all-visible bit if any;
+/// `last`: the call's last page, `XLH_INSERT_LAST_IN_MULTI`). With
+/// `frozen` (`HEAP_INSERT_FROZEN`), a page that was empty goes
+/// all-visible and all-frozen (`PageSetAllVisible`, `visibilitymap_set`,
+/// `XLH_INSERT_ALL_FROZEN_SET`). Whether the map was extended.
+#[allow(clippy::too_many_arguments)]
+fn log_multi_insert(
     pool: &mut Pool,
     x: &Transaction,
     rel: RelFileLocator,
-    blk: u32,
+    (blk, first): (u32, Placed),
     on_page: &[(u16, usize)],
     tups: &[Vec<u8>],
     xid: TransactionId,
+    (frozen, last): (bool, bool),
 ) -> Result<bool> {
     const XLOG_HEAP2_MULTI_INSERT: u8 = 0x50;
+    const XLH_INSERT_LAST_IN_MULTI: u8 = 1 << 1;
     const XLH_INSERT_ALL_FROZEN_SET: u8 = 1 << 5;
     let c = x.cluster();
     let logical = logical(x, rel);
@@ -920,10 +921,13 @@ fn log_multi_insert_frozen(
             log_new_cid(pool, x, rel, &h)?;
         }
     }
-    let starting_empty = on_page[0].0 == 1;
-    let init = starting_empty && pool.nblocks(&c.smgr, rel, Fork::Main)? == blk + 1;
-    let (mut vm, mut vm_extended) = (None, false);
-    if starting_empty {
+    // starting_with_empty_page: the rows are all the page has
+    let p = pool.lock_page(&c.smgr, rel, Fork::Main, blk)?;
+    let starting_empty = on_page[0].0 == 1 && page::max_offset(&p[..]) as usize == on_page.len();
+    let init = starting_empty;
+    let all_frozen = frozen && starting_empty;
+    let (mut vm, mut vm_extended) = (first.vm, false);
+    if all_frozen {
         vm_extended = pool.nblocks(&c.smgr, rel, Fork::Vm)? <= blk / crate::vacuumlazy::VM_PER_PAGE;
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
         let f = page::header(&p[..]).flags;
@@ -936,11 +940,15 @@ fn log_multi_insert_frozen(
         info |= XLOG_HEAP_INIT_PAGE;
         flags |= xlog::REGBUF_WILL_INIT;
     }
-    let mut xlflags = if starting_empty {
+    // XLH_INSERT_ALL_VISIBLE_CLEARED
+    let mut xlflags = if all_frozen {
         XLH_INSERT_ALL_FROZEN_SET
     } else {
-        0
+        first.cleared as u8
     };
+    if last {
+        xlflags |= XLH_INSERT_LAST_IN_MULTI;
+    }
     if logical == Some(false) {
         xlflags |= XLH_INSERT_CONTAINS_NEW_TUPLE;
         flags |= xlog::REGBUF_KEEP_DATA;
@@ -1019,24 +1027,8 @@ pub fn insert_multi(
         )?;
         starting_empty = at.tid.1 == 1;
         let blk = at.tid.0;
-        // heap_multi_insert: one XLOG_HEAP2_MULTI_INSERT per page when frozen
-        let mut on_page: Vec<(u16, usize)> = Vec::new();
-        // the next row goes on this page too (the check below)
-        let more = |pool: &mut Pool, i: usize| -> Result<u8> {
-            if i + 1 >= tups.len() {
-                return Ok(0);
-            }
-            let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
-            let fits =
-                page::heap_free_space(&p[..]) >= tups[i + 1].len().next_multiple_of(8) + save;
-            Ok(if fits { XLH_INSERT_MULTI_MORE } else { 0 })
-        };
-        if frozen {
-            on_page.push((at.tid.1, i));
-        } else {
-            let extra = more(&mut pool, i)?;
-            log_insert(&mut pool, x, rel, at, &tups[i], xid, false, extra)?;
-        }
+        // heap_multi_insert: one XLOG_HEAP2_MULTI_INSERT per page
+        let mut on_page: Vec<(u16, usize)> = vec![(at.tid.1, i)];
         out.push(at.tid);
         i += 1;
         // as many more as the page takes
@@ -1045,21 +1037,23 @@ pub fn insert_multi(
             if page::heap_free_space(&p[..]) < tups[i].len().next_multiple_of(8) + save {
                 break;
             }
-            let at = put(&mut pool, c, rel, blk, &tups[i], xid, !frozen)?
+            let more = put(&mut pool, c, rel, blk, &tups[i], xid, !frozen)?
                 .expect("free space was checked");
-            if frozen {
-                on_page.push((at.tid.1, i));
-            } else {
-                let extra = more(&mut pool, i)?;
-                log_insert(&mut pool, x, rel, at, &tups[i], xid, false, extra)?;
-            }
-            out.push(at.tid);
+            on_page.push((more.tid.1, i));
+            out.push(more.tid);
             i += 1;
         }
-        if frozen {
-            bi.vm_extended |=
-                log_multi_insert_frozen(&mut pool, x, rel, blk, &on_page, &tups, xid)?;
-        }
+        let last = i == tups.len();
+        bi.vm_extended |= log_multi_insert(
+            &mut pool,
+            x,
+            rel,
+            (blk, at),
+            &on_page,
+            &tups,
+            xid,
+            (frozen, last),
+        )?;
         // the page is full: let it (and its map page) go
         pool.log_touched()?;
     }
@@ -1986,9 +1980,10 @@ pub fn update(
     update_wait(x, None, rel, tid, desc, values, false, false)
 }
 
-/// [`update`] as `simple_heap_update` does it (catalog rows): waiting
-/// for a transaction changing or locking the row, under the session's
-/// `lock_timeout`; `relname` names the relation in errors.
+/// [`update_wait`] as `simple_heap_update` does it (catalog rows):
+/// waiting for a transaction changing or locking the row, under the
+/// session's `lock_timeout`; `relname` names the relation in errors.
+#[allow(clippy::too_many_arguments)]
 pub fn update_waiting(
     x: &Transaction,
     rel: RelFileLocator,
@@ -1996,6 +1991,8 @@ pub fn update_waiting(
     tid: Tid,
     desc: &[Attr],
     values: &[Option<Datum>],
+    keys_updated: bool,
+    hot_ok: bool,
 ) -> Result<Result<Tid, TmFailure>> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let w = Wait {
@@ -2003,7 +2000,7 @@ pub fn update_waiting(
         lock_timeout: x.lock_wait.borrow().lock_timeout,
         rel: relname,
     };
-    update_wait(x, Some(&w), rel, tid, desc, values, false, false)
+    update_wait(x, Some(&w), rel, tid, desc, values, keys_updated, hot_ok)
 }
 
 /// [`update`], waiting with `w` for a transaction changing or locking the
@@ -2219,10 +2216,16 @@ fn log_update(
     // logical decoding: the whole new tuple, and the old key
     let (need_tuple_data, old_key) = logical.unwrap_or((false, None));
     // A common prefix and suffix of the data is left out when the new
-    // version stays on the page and that page gets no image.
+    // version stays on the page and that page gets no image, as far as
+    // the backend's `RedoRecPtr` copy says (XLogCheckBufferNeedsBackup:
+    // stale after a checkpoint until its next insert; an image taken
+    // anyway makes the data unused).
     let (mut prefix, mut suffix) = (0, 0);
     if same && !need_tuple_data {
-        let redo = c.buffers.with_wal(true, |w, _| Ok(w.redo))?;
+        let redo = match c.io.redo.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => c.buffers.with_wal(true, |w, _| Ok(w.redo))?,
+            r => r,
+        };
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, new.tid.0)?;
         if xlog::page_lsn(&p[..]) > redo {
             let o = &old.data[old.hoff as usize..];
