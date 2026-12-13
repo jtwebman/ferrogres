@@ -18,6 +18,7 @@ mod logrep;
 mod peer;
 mod pgarch;
 mod repl_gram;
+mod rusage;
 mod session;
 mod signals;
 mod single;

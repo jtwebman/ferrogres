@@ -80,6 +80,16 @@ pub fn connect(
             vec![],
         ));
     }
+    // ALWAYS_SECURE_SEARCH_PATH_SQL on a connection that runs SQL queries
+    let mut conn = conn;
+    let r = conn.exec("SELECT pg_catalog.set_config('search_path', '', false);");
+    if !r.ok() {
+        // the %s argument of the caller's message, built like stock's psprintf(_(...))
+        return Ok(Err(format!(
+            "could not clear search path: {}",
+            r.error_message().trim_end()
+        )));
+    }
     Ok(Ok(conn))
 }
 
