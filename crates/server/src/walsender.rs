@@ -1535,11 +1535,24 @@ fn flush<S: Read + Write>(c: &mut Conn<S>, s: &Sender) -> Result<(), PgError> {
                 if s.cluster.walsnds.stop.load(Ordering::SeqCst) >= STOP_INIT {
                     s.cluster.walsnds.update(s.pid, |w| w.state = "stopping");
                 }
+                // CHECK_FOR_INTERRUPTS: SIGTERM (a slot being invalidated)
+                // ends us even while the client takes nothing
+                if terminate_requested(s) {
+                    c.out.clear();
+                    return Err(terminating());
+                }
                 check_shutdown_timeout(c, s)?;
             }
             Err(e) => return Err(io_err(e)),
         }
     }
+}
+
+/// SIGTERM came: the session's flag, or a physical walsender's own
+/// ([`storage::slot::WalSnd::terminate`]).
+fn terminate_requested(s: &Sender) -> bool {
+    (s.flags.as_ref()).is_some_and(|f| f.terminate.load(Ordering::SeqCst))
+        || (s.flags.is_none() && s.cluster.walsnds.terminate_requested(s.pid))
 }
 
 /// `WalSndCheckShutdownTimeout`: once the shutdown asked us to stop and
@@ -1591,14 +1604,14 @@ fn walsnd_loop<S: Read + Write>(
     let now = types::datetime::current_timestamp;
     st.last_reply = now();
     loop {
+        // holds the walsender where stock's tests SIGSTOP it (a thread
+        // here: TAP recovery/019's override, DEVIATIONS.md)
+        storage::injection_point!(s.cluster, "walsender-loop")?;
         let stop = s.cluster.walsnds.stop.load(Ordering::SeqCst);
         if stop >= STOP_NOW || s.shared.quit.load(Ordering::SeqCst) {
             return Ok(Flow::Exit);
         }
-        if s.flags
-            .as_ref()
-            .is_some_and(|f| f.terminate.load(Ordering::SeqCst))
-        {
+        if terminate_requested(s) {
             return Err(terminating());
         }
         // WalSndHandleConfigReload: wal_sender_timeout may change

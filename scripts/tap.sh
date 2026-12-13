@@ -81,7 +81,9 @@ def run(t):
                 for e in os.listdir(f"{ov}/{sub}"):
                     subprocess.run(["rm", "-rf", f"{d}/srcdir/{sub}/{e}"], check=True)
                     subprocess.run(["cp", "-R", f"{ov}/{sub}/{e}", f"{d}/srcdir/{sub}/{e}"], check=True)
-        srcdir = d + "/srcdir"
+        # the test script and -I paths name the copy (an overridden t/*.pl runs)
+        orig, srcdir = srcdir, d + "/srcdir"
+        c = [srcdir + x[len(orig):] if x == orig or x.startswith(orig + "/") else x for x in c]
     p = subprocess.Popen(c[c.index("--") + 1:], cwd=srcdir, env=env, stdout=open(d + "/tap", "w"),
                          stderr=open(d + "/stderr", "w"), start_new_session=True)
     try: rc = p.wait(tmo)

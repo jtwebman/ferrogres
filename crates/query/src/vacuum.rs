@@ -138,11 +138,77 @@ fn checkpoint(cx: &Cx, options: &[DefElem], ctx: &QueryCtx) -> Result<()> {
             args!["pg_checkpoint"],
         ));
     }
-    let written = ctx.xact.cluster().checkpoint()?;
+    let cluster = ctx.xact.cluster();
+    // LogCheckpointStart / LogCheckpointEnd (stock's checkpointer runs it)
+    // ponytail: a standby's restartpoint isn't logged
+    let log = ctx.guc.guc().bool("log_checkpoints") && !cluster.in_recovery();
+    const FLAGS: &str = " fast force wait";
+    if log {
+        let start = report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "checkpoint starting:%s",
+            FLAGS
+        );
+        ctx.session.notices.borrow_mut().push(start);
+    }
+    let t0 = std::time::Instant::now();
+    let written = cluster.checkpoint()?;
     if let Some(h) = &ctx.session.stats_hub {
         h.count_checkpoint(written);
     }
+    if log {
+        let nbuf = ctx.guc.guc().int("shared_buffers");
+        let end = checkpoint_complete(cluster, nbuf, FLAGS, written, t0);
+        ctx.session.notices.borrow_mut().push(end);
+    }
     Ok(())
+}
+
+/// xlog.c `LogCheckpointEnd`'s message for a checkpoint of `flags` that
+/// started at `t0` and wrote `bufs` of `nbuf` shared buffers.
+// ponytail: only the buffer count and the total time are known; the SLRU,
+// WAL file, sync and distance figures read as 0.
+pub fn checkpoint_complete(
+    cluster: &storage::Cluster,
+    nbuf: i32,
+    flags: &str,
+    bufs: u64,
+    t0: std::time::Instant,
+) -> PgError {
+    let total = t0.elapsed().as_millis() as i64;
+    let nbuf = i64::from(nbuf).max(1);
+    let (lsn, redo) = storage::control::ControlFile::read(&cluster.smgr)
+        .map_or((0, 0), |c| (c.checkpoint, c.redo));
+    report!(
+        Log,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        "checkpoint complete:%s: wrote %d buffers (%.1f%%), wrote %d SLRU buffers; %d WAL file(s) added, %d removed, %d recycled; write=%ld.%03d s, sync=%ld.%03d s, total=%ld.%03d s; sync files=%d, longest=%ld.%03d s, average=%ld.%03d s; distance=%d kB, estimate=%d kB; lsn=%X/%08X, redo lsn=%X/%08X",
+        flags,
+        bufs,
+        bufs as f64 * 100.0 / nbuf as f64,
+        0,
+        0,
+        0,
+        0,
+        total / 1000,
+        total % 1000,
+        0,
+        0,
+        total / 1000,
+        total % 1000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        lsn >> 32,
+        lsn & 0xffff_ffff,
+        redo >> 32,
+        redo & 0xffff_ffff
+    )
 }
 
 /// `defGetBoolean`.

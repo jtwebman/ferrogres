@@ -82,6 +82,9 @@ pub struct WalSnd {
     /// ourselves (`am_cascading_walsender`: never synchronous).
     pub application_name: String,
     pub cascading: bool,
+    /// SIGTERM for a walsender that isn't a session (physical
+    /// replication): asked to end, e.g. to release a slot being invalidated.
+    pub terminate: bool,
 }
 
 /// The walsenders (`WalSndCtl->walsnds`), and the shutdown's requests to
@@ -122,6 +125,10 @@ impl WalSnds {
     }
     pub fn list(&self) -> Vec<WalSnd> {
         lk(&self.table).clone()
+    }
+    /// Walsender `pid` was asked to end ([`WalSnd::terminate`]).
+    pub fn terminate_requested(&self, pid: i32) -> bool {
+        lk(&self.table).iter().any(|w| w.pid == pid && w.terminate)
     }
     pub fn is_empty(&self) -> bool {
         lk(&self.table).is_empty()

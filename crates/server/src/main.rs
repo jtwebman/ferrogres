@@ -1407,11 +1407,15 @@ fn slot_hooks(shared: &Arc<Shared>) {
     shared.cluster().slots.set_hooks(storage::slot::SlotHooks {
         log: Box::new(move |e| elog::Log::new(logger.clone(), "checkpointer").log(&e)),
         terminate: Box::new(move |pid| {
-            if let Some(sh) = weak.upgrade()
-                && let Some(h) = sh.sessions.lock().unwrap().get(&pid)
-            {
+            let Some(sh) = weak.upgrade() else { return };
+            if let Some(h) = sh.sessions.lock().unwrap().get(&pid) {
                 terminate(h);
+                return;
             }
+            // a physical walsender (not a session)
+            let cluster = sh.cluster();
+            cluster.walsnds.update(pid, |w| w.terminate = true);
+            cluster.wal_wakeup().wake();
         }),
         binary_upgrade: shared.binary_upgrade,
     });
@@ -1797,8 +1801,6 @@ fn walwriter(shared: &Shared) {
 }
 
 /// xlog.c `LogCheckpointEnd`.
-// ponytail: only the buffer count and the total time are known; the SLRU,
-// WAL file, sync and distance figures read as 0.
 fn log_checkpoint_end(
     shared: &Shared,
     log: &dyn Fn(&PgError),
@@ -1806,39 +1808,13 @@ fn log_checkpoint_end(
     bufs: u64,
     t0: Instant,
 ) {
-    let g = shared.guc();
-    let total = t0.elapsed().as_millis() as i64;
-    let nbuf = i64::from(g.int("shared_buffers")).max(1);
-    let (lsn, redo) = storage::control::ControlFile::read(&shared.cluster().smgr)
-        .map_or((0, 0), |c| (c.checkpoint, c.redo));
-    log(&report!(
-        Log,
-        sqlstate::SUCCESSFUL_COMPLETION,
-        "checkpoint complete:%s: wrote %d buffers (%.1f%%), wrote %d SLRU buffers; %d WAL file(s) added, %d removed, %d recycled; write=%ld.%03d s, sync=%ld.%03d s, total=%ld.%03d s; sync files=%d, longest=%ld.%03d s, average=%ld.%03d s; distance=%d kB, estimate=%d kB; lsn=%X/%08X, redo lsn=%X/%08X",
+    let nbuf = shared.guc().int("shared_buffers");
+    log(&query::checkpoint_complete(
+        &shared.cluster(),
+        nbuf,
         flags,
         bufs,
-        bufs as f64 * 100.0 / nbuf as f64,
-        0,
-        0,
-        0,
-        0,
-        total / 1000,
-        total % 1000,
-        0,
-        0,
-        total / 1000,
-        total % 1000,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        lsn >> 32,
-        lsn & 0xffff_ffff,
-        redo >> 32,
-        redo & 0xffff_ffff
+        t0,
     ));
 }
 

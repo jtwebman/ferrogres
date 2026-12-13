@@ -16245,6 +16245,145 @@ fn stream_to_stock_standby() {
     );
 }
 
+/// P9-50: max_slot_wal_keep_size, the same on stock and ours. A physical
+/// slot whose client (pg_receivewal, SIGSTOPped) stops confirming goes
+/// reserved -> extended (past max_wal_size) -> unreserved (past
+/// max_slot_wal_keep_size) -> lost: the checkpoint terminates the
+/// walsender holding it, invalidates it (wal_removed) and removes the WAL.
+#[test]
+fn slot_wal_keep_size_invalidation() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let run = |stock: bool| -> String {
+        let mut s = Server::start(&bin, stock, next_tag());
+        stop(&bin, &mut s);
+        let conf = s.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += "max_wal_size = 32MB\nmin_wal_size = 32MB\n";
+        std::fs::write(&conf, c).unwrap();
+        let log = match stock {
+            true => {
+                restart(&bin, &mut s, true);
+                s.dir.join("log")
+            }
+            false => {
+                s.child = Some(spawn_ours(&s));
+                while !s.socket().exists() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                s.dir.join("ferro.log")
+            }
+        };
+        let q = |sql: &str| s.psql(&["-At", "-c", sql]);
+        q("select pg_create_physical_replication_slot('s1', true)");
+        q("create table t (a int)");
+        let recv_dir = s.dir.join("recv");
+        std::fs::create_dir_all(&recv_dir).unwrap();
+        let mut recv = Command::new(bin.join("pg_receivewal"))
+            .arg("-D")
+            .arg(&recv_dir)
+            .args(["--slot", "s1", "-n", "-d"])
+            .arg(format!(
+                "host={} port={} user=postgres",
+                s.dir.display(),
+                s.port
+            ))
+            .stderr(std::process::Stdio::null())
+            .spawn_l()
+            .unwrap();
+        poll_until(
+            &s,
+            "select count(*) from pg_stat_replication where state = 'streaming'",
+            "1\n",
+        );
+        let sig = |sig: &str| {
+            let st = Command::new("kill")
+                .args([sig, &recv.id().to_string()])
+                .status_l()
+                .unwrap();
+            assert!(st.success());
+        };
+        sig("-STOP");
+        let status = "select active, wal_status, safe_wal_size is null from pg_replication_slots";
+        let mut out = q(status);
+        // past max_wal_size (2 segments + 1): kept by the slot alone
+        for _ in 0..10 {
+            if q(status) == "t|extended|t\n" {
+                break;
+            }
+            q("insert into t values (1)");
+            q("select pg_switch_wal()");
+        }
+        out += &q(status);
+        // (takes the WAL-volume checkpoint requests made so far; ours: the
+        // second waits for one the checkpointer took meanwhile)
+        q("checkpoint");
+        q("checkpoint");
+        q("alter system set max_slot_wal_keep_size = '16MB'");
+        q("select pg_reload_conf()");
+        poll_until(
+            &s,
+            "select wal_status from pg_replication_slots",
+            "unreserved\n",
+        );
+        out += &q("select active, wal_status, safe_wal_size <= 0 from pg_replication_slots");
+        let seg = q("select pg_walfile_name(restart_lsn) from pg_replication_slots");
+        let pid = q("select active_pid from pg_replication_slots");
+        // The checkpoint ends the walsender and waits for it; stock's FATAL
+        // to the stopped client only goes once the client runs again.
+        let term = format!(
+            "terminating process {} to release replication slot \"s1\"",
+            pid.trim()
+        );
+        std::thread::scope(|sc| {
+            let ck = sc.spawn(|| q("checkpoint"));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !std::fs::read_to_string(&log).unwrap().contains(&term) {
+                assert!(Instant::now() < deadline, "no \"{term}\"");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            sig("-CONT");
+            ck.join().unwrap();
+        });
+        out += &q(
+            "select active, wal_status, restart_lsn is null, safe_wal_size is null, \
+             invalidation_reason from pg_replication_slots",
+        );
+        // the segments the slot needed are gone
+        out += &q(&format!(
+            "select count(*) from pg_ls_dir('pg_wal') f \
+             where f ~ '^[0-9A-F]{{24}}$' and f <= '{}'",
+            seg.trim()
+        ));
+        let l = std::fs::read_to_string(&log).unwrap();
+        for m in [
+            term,
+            "invalidating obsolete replication slot \"s1\"".into(),
+            "DETAIL:  The slot's restart_lsn ".into(),
+            "HINT:  You might need to increase \"max_slot_wal_keep_size\".".into(),
+        ] {
+            out += &format!("{}\n", l.contains(&m));
+        }
+        // replication can't go on
+        out += &q("select pg_replication_slot_advance('s1', pg_current_wal_lsn())");
+        let _ = recv.kill();
+        let _ = recv.wait();
+        stop(&bin, &mut s);
+        out
+    };
+    let ours = run(false);
+    assert_eq!(
+        ours,
+        "t|reserved|t\nt|extended|t\nt|unreserved|t\nf|lost|t|t|wal_removed\n0\n\
+         true\ntrue\ntrue\ntrue\n\
+         ERROR:  can no longer access replication slot \"s1\"\n\
+         DETAIL:  This replication slot has been invalidated due to \"wal_removed\".\n"
+    );
+    assert_eq!(ours, run(true));
+}
+
 /// P9-4b: a copy of a cleanly stopped primary's folder, with
 /// standby.signal and primary_conninfo (and `slot`), started as our
 /// standby; returns once the hot standby takes connections.
