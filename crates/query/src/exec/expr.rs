@@ -2318,9 +2318,7 @@ impl ExprState {
                 ..
             } => {
                 let vals = args.iter().map(ev).collect::<Result<Vec<_>>>()?;
-                Some(super::record::form_datum(
-                    stamp, desc, &vals, *whole_row,
-                )?)
+                Some(super::record::form_datum(stamp, desc, &vals, *whole_row)?)
             }
             ExprState::Field(a, n, rt) => match ev(a)? {
                 None => None,

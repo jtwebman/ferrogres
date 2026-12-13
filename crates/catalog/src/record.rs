@@ -17,9 +17,7 @@ use crate::pseudo::RECORD;
 use errors::{PgError, Result, error, sqlstate};
 use storage::Oid;
 pub use storage::heap::RecordTypes;
-use storage::heap::{
-    Attr, HEADER_LEN, HEAP_XMAX_COMMITTED, HEAP_XMAX_INVALID, HeapTuple,
-};
+use storage::heap::{Attr, HEADER_LEN, HEAP_XMAX_COMMITTED, HEAP_XMAX_INVALID, HeapTuple};
 use types::Datum;
 
 /// `HEAP_IS_DATUM`.
