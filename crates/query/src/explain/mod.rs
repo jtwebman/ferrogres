@@ -3844,6 +3844,14 @@ impl<'a> Ex<'a> {
                         | Plan::WindowAgg { child, .. } => source(child),
                         Plan::SetOp { left, .. } => source(left),
                         Plan::Result { .. } => Some(p),
+                        // a partitioned table's Append with the target
+                        // pushed into its members (apply_scanjoin_target_to_paths)
+                        Plan::Append {
+                            apprelid,
+                            relid,
+                            exprs,
+                            ..
+                        } if *apprelid > 0 && *relid != 0 && !exprs.is_empty() => Some(p),
                         _ => None,
                     }
                 }
@@ -4308,6 +4316,7 @@ impl<'a> Ex<'a> {
                 async_capable: false,
                 attrs: Vec::new(),
                 user: 0,
+                names: Vec::new(),
             };
             self.ext_fdw_explain(r, relid, &scan, true, &|_| (0, String::new()));
         }

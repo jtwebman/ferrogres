@@ -836,6 +836,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             clauses: &kd.clauses,
             hashop: self.hashop.clone(),
             mclause: self.mclause.clone(),
+            cmerge: self.cmerge.clone(),
             members: &kd.members,
             ec: self.ec,
             joinclauses: self.joinclauses.clone(),

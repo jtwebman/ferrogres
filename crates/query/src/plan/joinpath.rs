@@ -2307,6 +2307,9 @@ struct Solver<'s, 'a> {
     hashop: Vec<bool>,
     /// Per clause: a merge-joinable one.
     mclause: Vec<Option<MClause>>,
+    /// Merge-joinable join clauses with a variable-free side: the other
+    /// side and the family ([`const_merge_side`]).
+    cmerge: Vec<(VarKey, Oid)>,
     members: &'s Members,
     ec: &'s EcInfo,
     /// The join clauses (of inner joins and outer joins' ON).
@@ -2688,6 +2691,11 @@ impl<'a> Solver<'_, 'a> {
                                 && !(l.is_disjoint(rels) && r.is_disjoint(rels))
                                 && !(l.is_subset(rels) && r.is_subset(rels))
                         })
+                    })
+                    // ponytail: a relation alone (we can't tell when the
+                    // clause's join is formed: stock's PlaceHolderVar side)
+                    || rels.len() == 1 && self.cmerge.iter().any(|&(k, f)| {
+                        f == pk.opfamily && pk.vars.contains(&k) && self.member_rels(k) == rels
                     })
             })
             .count();
@@ -5119,6 +5127,24 @@ impl<'a> Solver<'_, 'a> {
             Item::Semi(sj) => (self.solve(&sj.right)?, self.top_partial.take()),
             Item::Sub(sp) => (self.solve(sp)?, self.top_partial.take()),
         };
+        // a foreign table's sorted paths went through add_path
+        // (postgres_fdw.c add_paths_with_pathkeys_for_rel): one with a
+        // useful order at no extra cost replaces the unsorted one
+        let paths = match it {
+            Item::Rel(r)
+                if matches!(
+                    self.plans[r].first(),
+                    Some((Plan::SeqScan { fdw: Some(_), .. }, ..))
+                ) =>
+            {
+                let mut list = Vec::new();
+                for p in paths {
+                    self.add_path(&mut list, p);
+                }
+                list
+            }
+            _ => paths,
+        };
         let (partial, paths): (Vec<Path>, Vec<Path>) =
             paths.into_iter().partition(|p| self.workers(&p.shape) > 0);
         for p in partial {
@@ -6427,9 +6453,19 @@ impl<'a> Solver<'_, 'a> {
         // add_paths_with_pathkeys_for_rel (get_useful_pathkeys_for_rel):
         // sorted on the query pathkeys, if all are the join's; with
         // remote estimates on each class joining it to another relation
+        // (a nulled column's scope counts its relations only, not the
+        // pulled-up subqueries' entries: em_relids are relations and outer
+        // joins)
         let inside = |v: &VarKey| {
-            let r = self.member_rels(*v);
-            !r.is_empty() && r.is_subset(jrels)
+            let mut r = self
+                .member_rels(*v)
+                .iter()
+                .filter(|r| self.plans.contains_key(r));
+            let mut any = false;
+            r.all(|r| {
+                any = true;
+                jrels.contains(r)
+            }) && any
         };
         let own = |pk: &Pk| Pk {
             vars: pk.vars.iter().copied().filter(inside).collect(),
@@ -8146,12 +8182,22 @@ impl Planner<'_, '_> {
         // matches pathkeys.c right_merge_direction: a query pathkey's
         // direction for its class, else ascending
         let qp = if order.is_empty() { &upper_qp } else { &order };
-        for &c in &joinclauses {
-            let Some(m) = mclause[c] else { continue };
-            for k in [m.l, m.r] {
+        let cmerge: Vec<(VarKey, Oid)> = (joinclauses.iter())
+            .filter(|&&c| mclause[c].is_none())
+            .filter_map(|&c| {
+                let (e, typ, family) = const_merge_side(cat, &clauses[c])?;
+                Some((members.add(e, typ), family))
+            })
+            .collect();
+        let merges = (joinclauses.iter())
+            .filter_map(|&c| mclause[c])
+            .map(|m| (vec![m.l, m.r], m.family))
+            .chain(cmerge.iter().map(|&(k, f)| (vec![k], f)));
+        for (ks, family) in merges {
+            for k in ks {
                 let reverse = (qp.iter())
                     .find(|q| {
-                        q.opfamily == m.family
+                        q.opfamily == family
                             && members.find(&q.expr).is_some_and(|qm| {
                                 info.closure(&members, &[qm], None, q.opfamily, q.collation)
                                     .contains(&k)
@@ -8163,7 +8209,7 @@ impl Planner<'_, '_> {
                     && mb.relids.len() == 1
                     && let Some(w) = self.join_wants.get_mut(&r)
                 {
-                    w.merge.push((mb.expr.clone(), m.family, reverse));
+                    w.merge.push((mb.expr.clone(), family, reverse));
                 }
             }
         }
@@ -8452,6 +8498,7 @@ impl Planner<'_, '_> {
                     clauses: &clauses,
                     hashop: hashop.clone(),
                     mclause: mclause.clone(),
+                    cmerge: cmerge.clone(),
                     members: &members,
                     ec: &info,
                     joinclauses: joinclauses.clone(),
@@ -8509,7 +8556,15 @@ impl Planner<'_, '_> {
                     hashable: RefCell::default(),
                     kid_param: RefCell::default(),
                 };
+                // (pathkey_is_redundant: a key equated to a constant)
                 solver.query = (order.iter())
+                    .filter(|pk| {
+                        !const_classes.iter().any(|(ms, fams, c)| {
+                            fams.contains(&pk.opfamily)
+                                && *c == pk.collation
+                                && ms.iter().any(|m| same_member(m, &pk.expr))
+                        })
+                    })
                     .map(|pk| {
                         let k = members.find(&pk.expr)?;
                         Some(Pk {
@@ -8921,11 +8976,7 @@ fn merge_clause(
     c: &Expr,
     members: &mut Members,
 ) -> Option<MClause> {
-    let Expr::Op(o) = c else { return None };
-    if o.kind != OpKind::Op || o.args.len() != 2 || func_volatility(cat, c, b'v') {
-        return None;
-    }
-    let op = cat.oper(o.opno).filter(|op| op.oprcanmerge)?;
+    let (o, (oprleft, oprright), family) = merge_op(cat, c)?;
     let side = |e: &Expr| {
         let vs = e.vars();
         (!vs.is_empty() && vs.iter().all(|v| v.varlevelsup == 0)).then(|| varnos(e))
@@ -8934,7 +8985,45 @@ fn merge_clause(
     if !l.is_disjoint(&r) {
         return None;
     }
-    let coll = o.inputcollid;
+    Some(MClause {
+        l: members.add(&o.args[0], oprleft),
+        r: members.add(&o.args[1], oprright),
+        family,
+        coll: o.inputcollid,
+    })
+}
+
+/// A merge-joinable join clause whose other side is variable-free (a
+/// constant from a pulled-up subquery, stock's PlaceHolderVar): the side
+/// with Vars and the family. `check_mergejoinable` sets its
+/// `mergeopfamilies` all the same, so it makes that side's order useful
+/// (postgres_fdw.c get_useful_ecs_for_relation, pathkeys_useful_for_merging);
+/// no merge join uses it here.
+fn const_merge_side<'e>(
+    cat: &catalog::CatalogSnapshot,
+    c: &'e Expr,
+) -> Option<(&'e Expr, Oid, Oid)> {
+    let (o, (oprleft, oprright), family) = merge_op(cat, c)?;
+    let (l, r) = (&o.args[0], &o.args[1]);
+    match (l.vars().is_empty(), r.vars().is_empty()) {
+        (true, false) => Some((r, oprright, family)),
+        (false, true) => Some((l, oprleft, family)),
+        _ => None,
+    }
+}
+
+/// `check_mergejoinable`: `c` is a non-volatile binary operator clause
+/// whose operator can merge, with a btree equality family whose
+/// comparison we can run.
+fn merge_op<'e>(
+    cat: &catalog::CatalogSnapshot,
+    c: &'e Expr,
+) -> Option<(&'e crate::nodes::OpExpr, (Oid, Oid), Oid)> {
+    let Expr::Op(o) = c else { return None };
+    if o.kind != OpKind::Op || o.args.len() != 2 || func_volatility(cat, c, b'v') {
+        return None;
+    }
+    let op = cat.oper(o.opno).filter(|op| op.oprcanmerge)?;
     let family = cat
         .amops_of(o.opno)
         .filter(|a| a.amopmethod == BTREE_AM_OID && a.amopstrategy == BT_EQUAL)
@@ -8949,12 +9038,7 @@ fn merge_clause(
     if !runs(op.oprleft, op.oprright) {
         return None;
     }
-    Some(MClause {
-        l: members.add(&o.args[0], op.oprleft),
-        r: members.add(&o.args[1], op.oprright),
-        family,
-        coll,
-    })
+    Some((o, (op.oprleft, op.oprright), family))
 }
 
 /// An `a op b` clause a hash join can use (`check_hashjoinable`): `op`
@@ -9943,30 +10027,33 @@ impl Builder<'_> {
                 async_capable: false,
                 attrs: Vec::new(),
                 user: fr.user,
+                names: Vec::new(),
             }),
             cost: (est.startup, est.total, est.rows),
             outer: fr.epq.as_ref().map(|s| {
                 let mut p = self.build(&s.0);
                 // (postgresGetForeignPlan: the scan's local quals leave
-                // the local join's quals, an inner join's join quals)
-                if let Plan::NestLoop {
-                    jointype,
-                    joinqual: jq,
-                    qual: q,
-                    ..
-                }
-                | Plan::HashJoin {
-                    jointype,
-                    joinqual: jq,
-                    qual: q,
-                    ..
-                }
-                | Plan::MergeJoin {
-                    jointype,
-                    joinqual: jq,
-                    qual: q,
-                    ..
-                } = &mut p
+                // the local join's quals, an inner join's join quals; not
+                // under a sorted path's Sort, the plan's top there)
+                if fr.epq_sort.is_none()
+                    && let Plan::NestLoop {
+                        jointype,
+                        joinqual: jq,
+                        qual: q,
+                        ..
+                    }
+                    | Plan::HashJoin {
+                        jointype,
+                        joinqual: jq,
+                        qual: q,
+                        ..
+                    }
+                    | Plan::MergeJoin {
+                        jointype,
+                        joinqual: jq,
+                        qual: q,
+                        ..
+                    } = &mut p
                 {
                     q.retain(|e| !qual.contains(e));
                     if *jointype == JoinType::Inner {

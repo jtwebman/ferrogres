@@ -351,6 +351,60 @@ pub(crate) fn mark_async_append(cat: &CatalogSnapshot, p: &mut Plan) {
     }
 }
 
+/// The range table names of the columns of each foreign scan of a query
+/// level's plan `p` ([`ForeignScan::names`]: what the wrapper's error
+/// context reads, postgres_fdw.c conversion_error_callback's
+/// `exec_rt_fetch`).
+pub(crate) fn name_columns(rtable: &[crate::nodes::RangeTblEntry], p: &mut Plan) {
+    use ext::fdw::ColumnName;
+    let name = |rti: usize, attno: i16| {
+        let rte = rtable.get(rti.checked_sub(1)?)?;
+        let column = match attno {
+            0 => None,
+            a if a > 0 => Some(rte.eref.colnames.get(a as usize - 1)?.clone()),
+            _ => return None,
+        };
+        Some(ColumnName {
+            relation: rte.eref.aliasname.clone(),
+            column,
+        })
+    };
+    match p {
+        Plan::SeqScan {
+            scanrelid,
+            fdw: Some(f),
+            ..
+        } => {
+            if let Some(rte) = rtable.get(scanrelid.wrapping_sub(1)) {
+                let n = rte.eref.colnames.len() as i16;
+                f.names = (1..=n).map(|a| name(*scanrelid, a)).collect();
+                f.names.push(Some(ColumnName {
+                    relation: rte.eref.aliasname.clone(),
+                    column: Some("ctid".into()),
+                }));
+            }
+        }
+        Plan::ForeignRel {
+            layout, tlist, fdw, ..
+        } => {
+            fdw.names = (layout.iter().enumerate())
+                .map(|(i, &(rti, attno))| match rti {
+                    // an upper relation's: its tlist entry, if a Var
+                    crate::nodes::FDW_VARNO => match tlist.get(i) {
+                        Some(Expr::Var(v)) if v.varlevelsup == 0 => name(v.varno, v.varattno),
+                        _ => None,
+                    },
+                    _ => name(rti, attno),
+                })
+                .collect();
+        }
+        _ => {}
+    }
+    for c in same_level_children_mut(p) {
+        name_columns(rtable, c);
+    }
+}
+
 /// [`crate::explain::same_level_children`], mutably.
 fn same_level_children_mut(p: &mut Plan) -> Vec<&mut Plan> {
     match p {
@@ -448,6 +502,7 @@ pub(crate) fn scan_node(
             async_capable: false,
             attrs: cols.to_vec(),
             user,
+            names: Vec::new(),
         })),
     ))
 }

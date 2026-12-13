@@ -298,7 +298,7 @@ impl Modify {
             if res.rows.is_empty() {
                 return Ok(None);
             }
-            let (row, ctid) = make_row(cx, &self.table, &self.retrieved, &res, 0)?;
+            let (row, ctid) = make_row(cx, &self.table, &self.retrieved, &res, 0, &[])?;
             self.ctid = ctid;
             return Ok(Some(row));
         }
@@ -535,7 +535,7 @@ pub(super) fn exec_direct(
     }
     let rows = (0..res.rows.len())
         .map(|r| {
-            let mut row = make_row(cx, t, &retrieved, &res, r)?.0;
+            let mut row = make_row(cx, t, &retrieved, &res, r, &[])?.0;
             for (k, &(typ, typmod)) in others.iter().enumerate() {
                 row.push(match res.value(r, retrieved.len() + k) {
                     Some(s) => Some(cx.type_input(typ, s, typmod)?),

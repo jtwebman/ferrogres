@@ -1699,6 +1699,9 @@ pub struct ForeignScan {
     /// `checkAsUser`: the user it reads the table as (a view's owner; 0:
     /// the current user).
     pub user: Oid,
+    /// Its columns' range table names ([`ext::fdw::ScanDesc::columns`];
+    /// set when its query level is planned: `crate::fdw::name_columns`).
+    pub names: Vec<Option<ext::fdw::ColumnName>>,
 }
 
 /// A node of the join tree (`RangeTblRef` or `JoinExpr`).

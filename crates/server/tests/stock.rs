@@ -1155,6 +1155,35 @@ fn postgres_fdw_inh() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }
 
+/// `sql/postgres_fdw_tail.sql` (P1-340q: postgres_fdw.sql's last
+/// differences: a Limit over a pushed-target Append's constant, CLOSE
+/// reporting a broken remote connection, ...) through `difftest`: zero
+/// differences.
+#[test]
+fn postgres_fdw_tail() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/postgres_fdw_tail.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "postgres_fdw_tail.sql",
+        &opts,
+        &mut out,
+    )
+    .unwrap();
+    assert!(sum.statements >= 30, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// `sql/postgres_fdw_async.sql` (P1-340e: postgres_fdw over loopback
 /// servers with `async_capable`: Async Foreign Scans under a plain Append,
 /// the sync subplan's rows first under LIMIT, EXPLAIN ANALYZE of pending

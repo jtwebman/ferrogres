@@ -2049,6 +2049,39 @@ fn project(tlist: &[ExprState], row: &[Option<Datum>], cx: &ExecCx) -> Result<Ro
 }
 
 impl<'a> Node {
+    /// `ExecEndNode` for the nodes with an end callback (a foreign scan's
+    /// `EndForeignScan`, which may fail: postgres_fdw closes its remote
+    /// cursor), as a portal is dropped before running off its end.
+    /// ponytail: walks the common pass-through nodes only (not hash/merge
+    /// join, window, gather inputs: their foreign scans close on drop,
+    /// errors unreported); add arms when one needs it.
+    pub fn end(&mut self, cx: &ExecCx<'a>) -> Result<()> {
+        match self {
+            Node::ForeignScan(n) if !n.ended => {
+                n.ended = true;
+                n.state.end(cx)
+            }
+            Node::Instr(i) => i.inner.end(cx),
+            Node::Result { child: Some(c), .. }
+            | Node::Subquery { child: c, .. }
+            | Node::Sort { child: c, .. }
+            | Node::Limit { child: c, .. }
+            | Node::LockRows { child: c, .. }
+            | Node::Unique { child: c, .. }
+            | Node::Finish(c) => c.end(cx),
+            Node::IncSort(s) => s.child.end(cx),
+            Node::Agg(a) => a.child.end(cx),
+            Node::NestLoop(n) => n.outer.end(cx),
+            Node::SetOp(s) => {
+                s.left.end(cx)?;
+                s.right.end(cx)
+            }
+            Node::Append { children, .. } => children.iter_mut().try_for_each(|c| c.end(cx)),
+            Node::MergeAppend(m) => m.children.iter_mut().try_for_each(|c| c.end(cx)),
+            _ => Ok(()),
+        }
+    }
+
     /// `EXEC_FLAG_REWIND`/`EXEC_FLAG_MARK` from a join's inner side: a
     /// Sort there sorts for random access (`TUPLESORT_RANDOMACCESS`).
     fn set_random_access(&mut self) {
