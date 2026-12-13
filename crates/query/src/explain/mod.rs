@@ -3423,10 +3423,14 @@ impl<'a> Ex<'a> {
                 child: None,
                 ..
             } => return self.physical_cols(lvl, *scanrelid, tf.colnames.len()),
+            // (its subquery's resjunk columns too: build_physical_tlist)
             Plan::SubqueryScan {
-                scanrelid, ncols, ..
-            }
-            | Plan::CteScan {
+                scanrelid,
+                ncols: n,
+                child,
+                ..
+            } => return self.physical_cols(lvl, *scanrelid, ncols(child).max(*n)),
+            Plan::CteScan {
                 scanrelid, ncols, ..
             }
             | Plan::WorkTableScan {
