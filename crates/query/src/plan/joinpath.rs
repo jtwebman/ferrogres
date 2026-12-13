@@ -2239,6 +2239,8 @@ struct FdwRel {
     /// A sorted join's: the keys its local join path is sorted on first
     /// (postgres_fdw's add_paths_with_pathkeys_for_rel `sorted_epq_path`).
     epq_sort: Option<Rc<Vec<Pk>>>,
+    /// postgres_fdw's `use_remote_estimate`: a join's, either side's.
+    remote_est: bool,
 }
 
 /// What one `add_paths_to_joinrel` call joins.
@@ -6200,6 +6202,7 @@ impl<'a> Solver<'_, 'a> {
             sorted: false,
             epq: None,
             epq_sort: None,
+            remote_est: crate::fdw::param_paths(cat, *relid),
         })
     }
 
@@ -6379,6 +6382,7 @@ impl<'a> Solver<'_, 'a> {
                     private,
                     est: Some(est),
                     sorted: !keys.is_empty(),
+                    remote_est: o.remote_est || i.remote_est,
                     epq_sort: epq
                         .as_ref()
                         .filter(|_| !keys.is_empty())
@@ -6414,7 +6418,7 @@ impl<'a> Solver<'_, 'a> {
         if !self.query.is_empty() && self.query.iter().all(|pk| pk.vars.iter().any(inside)) {
             lists.push(self.query.iter().map(own).collect());
         }
-        if crate::fdw::param_paths(cat, o.relid) || crate::fdw::param_paths(cat, i.relid) {
+        if o.remote_est || i.remote_est {
             for (k, keys) in self.ec.keys.iter().enumerate() {
                 let ec = &self.ec.ecs[k];
                 let outside = keys.iter().any(|v| {
@@ -9348,10 +9352,25 @@ fn epq_shape(s: &Rc<Shape>) -> Rc<Shape> {
                 } => {
                     let o = sorted(local(outer), &outer_sort);
                     let i = sorted(local(inner), &inner_sort);
+                    // (a sorted foreign join's local path sorts: the
+                    // merge join's Sort of that side)
+                    // ponytail: a sorted foreign join input of a hash join
+                    // or nested loop keeps no Sort
+                    let pending = |s: &Rc<Shape>| match &**s {
+                        Shape::Foreign(fr, ..) if fr.epq.is_some() => {
+                            fr.epq_sort.as_ref().map(|k| (**k).clone())
+                        }
+                        _ => None,
+                    };
+                    let (os, op) = match pending(outer) {
+                        Some(k) => (Some(k), 0),
+                        None if o => (None, 0),
+                        None => (outer_sort, outer_presorted),
+                    };
                     Method::Merge {
-                        outer_sort: if o { None } else { outer_sort },
-                        outer_presorted: if o { 0 } else { outer_presorted },
-                        inner_sort: if i { None } else { inner_sort },
+                        outer_sort: os,
+                        outer_presorted: op,
+                        inner_sort: pending(inner).or(if i { None } else { inner_sort }),
                         mat,
                         strategies,
                     }
