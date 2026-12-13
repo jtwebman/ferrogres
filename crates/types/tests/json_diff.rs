@@ -547,7 +547,7 @@ fn arg(r: &mut Rng, t: T, docs: &[String]) -> String {
 #[test]
 fn random_against_stock() {
     let Some(mut c) = stock() else {
-        eprintln!("skipping: stock server (database ferro_json) not running on port 54320");
+        difftest::skip("stock server (database ferro_json) not running on port 54320");
         return;
     };
     let n: usize = std::env::var("JSON_DIFF_N")
@@ -685,7 +685,7 @@ fn random_against_stock() {
 #[test]
 fn jsonpath_io_against_stock() {
     let Some(mut c) = stock() else {
-        eprintln!("skipping: stock server not running");
+        difftest::skip("stock server not running");
         return;
     };
     let mut lits: Vec<String> = vec![];
@@ -900,7 +900,7 @@ fn pred(r: &mut Rng, depth: u32) -> String {
 #[test]
 fn jsonpath_exec_against_stock() {
     let Some(mut c) = stock() else {
-        eprintln!("skipping: stock server not running");
+        difftest::skip("stock server not running");
         return;
     };
     let n: usize = std::env::var("JSON_DIFF_N")
@@ -1011,7 +1011,7 @@ fn srfs_and_constructors_against_stock() {
     use types::json::{self, BuiltinHooks};
     use types::jsonb::funcs as jf;
     let Some(mut c) = stock() else {
-        eprintln!("skipping: stock server not running");
+        difftest::skip("stock server not running");
         return;
     };
     query(

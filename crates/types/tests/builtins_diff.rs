@@ -614,7 +614,7 @@ fn format_against_stock() {
 #[test]
 fn random_against_stock() {
     let Some(mut c) = stock() else {
-        eprintln!("stock server not running on port 54320; skipping");
+        difftest::skip("stock server not running on port 54320");
         return;
     };
     let n: usize = std::env::var("BUILTINS_DIFF_N")

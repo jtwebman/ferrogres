@@ -260,7 +260,7 @@ fn setup(r: &mut Rng, c: &mut Client, cfg: &mut DateTimeConfig, db: &Arc<TzDb>) 
 #[test]
 fn date_against_stock() {
     let (Some(mut c), Some(dir)) = (stock(), TzDb::find_dir()) else {
-        eprintln!("stock server or tzdata not available; skipping");
+        difftest::skip("stock server or tzdata not available");
         return;
     };
     let n: usize = std::env::var("DATE_DIFF_N")
