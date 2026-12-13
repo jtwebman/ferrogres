@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-42 (update_deleted), P1-397 (partitionwise agg whole-row).
+- In flight: P1-397 (partitionwise agg whole-row), P9-44 (pg_dump TAP).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4322,6 +4322,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - owns: crates/storage (xlog, walwriter), crates/guc
 - do: (2026-12-10 audit) accepted but never read: every commit flushes, FPIs never compressed. Correct but slower / bigger WAL than stock with the same settings. Async commit needs a WAL writer and the clog LSN-group rule for hint bits.
 - done when: synchronous_commit=off shows stock's durability window in a crash test (only the last wal_writer_delay of commits may be lost, never corruption); wal_compression=lz4/zstd/pglz produce FPIs stock can read.
+
+### P9-44 pg_dump TAP: 002_pg_dump, test_pg_dump, 001_basic
+- status: doing (p9-44)
+- deps: none
+- owns: whatever the failures point at (catalog functions pg_get_*def, query); scripts untouched
+- do: stock passes 26507/26511 TAP tests; our tests/tap-passlist.txt (stale, 7907) has 117 pg_dump and 0 test_pg_dump entries vs ~13.5k + ~1k in stock. Stock's pg_dump binary runs against our server, so failures are catalog queries / ruleutils output / COPY / dump-restore round trips. Group failures by first error, fix the biggest groups.
+- done when: pg_dump/002_pg_dump and modules test_pg_dump pass counts rise substantially; tap.sh numbers recorded here.
 
 ### P9-16 auth methods beyond P9-2: cert, ident, LDAP, GSSAPI/GSS encryption, OAuth
 - status: todo (p9-16a merged: cert/clientcert were already complete (ssl/001 272/272), stock test ssl_cert_dn_map_and_ident added; ident (RFC 1413, no local-address bind: DEVIATIONS); OAuth: SASL OAUTHBEARER (server/auth/oauth.rs), public ext OAuthValidator, hba issuer/scope/validator/validator.*/delegate_ident_mapping + oauth_validator_libraries check, test validators in contrib, TAP oauth_validator 173/173 + 20/20; oauth lines outside hostssl are a classical-crypto startup item (bearer token in clear, like password; DEVIATIONS — owner may revisit); GSSAPI/SSPI/GSS encryption/PAM/BSD: stock's 'not supported by this build' (DEVIATIONS). Left -> P9-16b LDAP; OAuth validator shutdown timing + validator GUCs read from config files) (owner 2026-12-10: post-quantum only (plan.md); a method whose key exchange or credentials rely only on classical public-key crypto (e.g. Kerberos/GSSAPI encryption) is a deviation unless it runs inside the ML-KEM TLS)
