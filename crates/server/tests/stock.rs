@@ -15089,6 +15089,59 @@ fn ferro_standby_streams_and_promotes() {
     }
 }
 
+/// P9-40a: a fast shutdown of the primary lets its walsender send the
+/// shutdown checkpoint record before it exits (xlog.c ShutdownXLOG, then
+/// walsender.c WalSndDone): the standby replays past it, so a switchover
+/// needs no rewind. An idle `replication=database` connection doesn't
+/// hold the shutdown up.
+#[test]
+fn ferro_standby_gets_shutdown_checkpoint() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    ours.psql(&["-c", "create table r (a int)"]);
+    stop(&bin, &mut ours);
+    let mut standby = ferro_standby(&bin, &ours, "");
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    poll_until(&ours, "select 1", "1\n");
+    ours.psql(&["-c", "insert into r select generate_series(1, 1000)"]);
+    poll_until(&standby, "select count(*) from r", "1000\n");
+    // an idle database walsender (HandleWalSndInitStopping ends it)
+    let mut idle = Command::new(bin.join("psql"))
+        .arg(format!(
+            "host={} port={} user=postgres dbname=postgres replication=database",
+            ours.dir.display(),
+            ours.port
+        ))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn_l()
+        .unwrap();
+    poll_until(&ours, "select count(*) from pg_stat_replication", "2\n");
+    stop(&bin, &mut ours);
+    drop(idle.stdin.take());
+    let _ = idle.wait();
+    let ckpt = controldata(&bin, &ours.dir.join("data"), "Latest checkpoint location:");
+    assert_eq!(
+        controldata(&bin, &ours.dir.join("data"), "Database cluster state:"),
+        "down"
+    );
+    poll_until(
+        &standby,
+        &format!(
+            "select pg_last_wal_receive_lsn() > '{ckpt}', pg_last_wal_replay_lsn() > '{ckpt}'"
+        ),
+        "t|t\n",
+    );
+    let log = std::fs::read_to_string(ours.dir.join("ferro.log")).unwrap();
+    assert!(!log.contains("shutdown timeout"), "{log}");
+    stop(&bin, &mut standby);
+}
+
 /// The highest `pd_lsn` of any relation page in `data` (base/, global/,
 /// pg_tblspc/: files named by a relfilenode).
 fn max_page_lsn(data: &Path) -> u64 {

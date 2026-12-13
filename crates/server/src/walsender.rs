@@ -32,6 +32,7 @@ use crate::repl_gram::{self, Command, OptVal};
 use crate::session::Conn;
 use errors::{PgError, Severity, error, report, sqlstate};
 use guc::Guc;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::os::fd::AsRawFd;
@@ -138,6 +139,13 @@ pub(crate) struct Sender {
     export: Option<(storage::Transaction, String)>,
     /// Its wait event (a database walsender's is its session's).
     wait: WaitSlot,
+    /// `shutdown_request_timestamp` (0: none yet), whether the final
+    /// `COPY 0` was queued (`shutdown_stream_done_queued`), and whether
+    /// `wal_sender_shutdown_timeout` ended streaming (the connection
+    /// then ends without another message).
+    shutdown_at: Cell<i64>,
+    done_queued: Cell<bool>,
+    forced: Cell<bool>,
 }
 
 impl Sender {
@@ -229,6 +237,9 @@ pub(crate) fn run<S: Read + Write>(
         dbname: None,
         export: None,
         wait: WaitSlot::default(),
+        shutdown_at: Cell::new(0),
+        done_queued: Cell::new(false),
+        forced: Cell::new(false),
     };
     if shared.shutting_down.load(Ordering::SeqCst)
         || s.cluster.walsnds.stop.load(Ordering::SeqCst) > 0
@@ -311,6 +322,9 @@ pub(crate) fn db_sender(
         dbname: Some(dbname.to_string()),
         export: None,
         wait: sess.wait.clone(),
+        shutdown_at: Cell::new(0),
+        done_queued: Cell::new(false),
+        forced: Cell::new(false),
     }))
 }
 
@@ -686,6 +700,9 @@ fn exec_command<S: Read + Write>(
             let r = start_logical(c, s, sess, &slot, start, &options);
             s.cluster.slots.release(&slot, s.pid);
             s.cluster.walsnds.update(s.pid, |w| w.state = "startup");
+            if s.forced.get() {
+                return Ok(Flow::Exit);
+            }
             match r? {
                 Flow::Exit => return Ok(Flow::Exit),
                 Flow::Continue => {}
@@ -715,6 +732,9 @@ fn exec_command<S: Read + Write>(
                 s.cluster.slots.release(n, s.pid);
             }
             s.cluster.walsnds.update(s.pid, |w| w.state = "startup");
+            if s.forced.get() {
+                return Ok(Flow::Exit);
+            }
             match r? {
                 Flow::Exit => return Ok(Flow::Exit),
                 Flow::Continue => {}
@@ -1130,7 +1150,7 @@ fn start_logical<S: Read + Write>(
                     m.extend_from_slice(&data);
                     c.send(B::CopyData(m));
                     if c.out.len() >= 64 * 1024 {
-                        c.flush().map_err(io_err)?;
+                        flush(c, s)?;
                     }
                 }
                 Ok(())
@@ -1372,8 +1392,85 @@ fn io_err(e: io::Error) -> PgError {
 type SendFn<'f, S> =
     dyn FnMut(&mut Conn<S>, &mut Sender, &mut Stream, u8) -> Result<(), PgError> + 'f;
 
-/// `WalSndLoop`.
+/// `WalSndLoop`. Sends to a stalled client return now and then (the
+/// socket's send timeout), so the loop's timeouts are still checked.
 fn stream_loop<S: Read + Write>(
+    c: &mut Conn<S>,
+    s: &mut Sender,
+    st: &mut Stream,
+    send: &mut SendFn<S>,
+) -> Result<Flow, PgError> {
+    let _ = crate::sockopt::set_send_timeout(c.fd, 100);
+    let r = walsnd_loop(c, s, st, send);
+    if !s.forced.get() {
+        let _ = crate::sockopt::set_send_timeout(c.fd, 0);
+    }
+    r
+}
+
+/// `pq_flush` in walsender.c's loops (WalSndWriteData, WalSndDone): while
+/// the client doesn't take more, check the shutdown timeout.
+fn flush<S: Read + Write>(c: &mut Conn<S>, s: &Sender) -> Result<(), PgError> {
+    loop {
+        match c.flush() {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if s.cluster.walsnds.stop.load(Ordering::SeqCst) >= STOP_INIT {
+                    s.cluster.walsnds.update(s.pid, |w| w.state = "stopping");
+                }
+                check_shutdown_timeout(c, s)?;
+            }
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+}
+
+/// `WalSndCheckShutdownTimeout`: once the shutdown asked us to stop and
+/// `wal_sender_shutdown_timeout` passed, `WalSndDoneImmediate`.
+fn check_shutdown_timeout<S: Read + Write>(c: &mut Conn<S>, s: &Sender) -> Result<(), PgError> {
+    if s.cluster.walsnds.stop.load(Ordering::SeqCst) == 0 {
+        return Ok(());
+    }
+    let timeout = s.guc.int("wal_sender_shutdown_timeout") as i64;
+    let now = types::datetime::current_timestamp();
+    if timeout != 0 {
+        // recorded even when disabled: the setting may change meanwhile
+        if s.shutdown_at.get() == 0 {
+            s.shutdown_at.set(now);
+            return Ok(());
+        }
+        if timeout < 0 || now - s.shutdown_at.get() < timeout * 1000 {
+            return Ok(());
+        }
+    }
+    // WalSndDoneImmediate: tell the client if its buffer takes it (the
+    // send timeout bounds the try), then nothing more goes to it
+    if !s.done_queued.get() {
+        c.send(B::CommandComplete(b"COPY 0".to_vec()));
+        s.done_queued.set(true);
+        let _ = c.flush();
+    }
+    c.out.clear();
+    s.forced.set(true);
+    let e = report!(
+        Warning,
+        sqlstate::WARNING,
+        "terminating walsender process due to replication shutdown timeout"
+    )
+    .detail(
+        "Walsender process might have been terminated before all WAL data was replicated to the receiver.",
+        errors::args![],
+    );
+    c.log.log(&e);
+    Err(e)
+}
+
+fn walsnd_loop<S: Read + Write>(
     c: &mut Conn<S>,
     s: &mut Sender,
     st: &mut Stream,
@@ -1409,7 +1506,7 @@ fn stream_loop<S: Read + Write>(
             return Ok(Flow::Continue);
         }
         send(c, s, st, stop)?;
-        c.flush().map_err(io_err)?;
+        flush(c, s)?;
         if st.caught_up {
             s.cluster.walsnds.update(s.pid, |w| {
                 if w.state == "catchup" {
@@ -1422,12 +1519,13 @@ fn stream_loop<S: Read + Write>(
                 let replicated = if st.flush != 0 { st.flush } else { st.write };
                 if st.caught_up && st.sent == replicated {
                     c.send(B::CommandComplete(b"COPY 0".to_vec()));
-                    let _ = c.flush();
+                    s.done_queued.set(true);
+                    flush(c, s)?;
                     return Ok(Flow::Exit);
                 }
                 if !st.waiting_for_ping {
                     keepalive(c, st, true);
-                    c.flush().map_err(io_err)?;
+                    flush(c, s)?;
                 }
             }
         }
@@ -1441,6 +1539,7 @@ fn stream_loop<S: Read + Write>(
             ));
             return Ok(Flow::Exit);
         }
+        check_shutdown_timeout(c, s)?;
         // WalSndKeepaliveIfNecessary
         if timeout > 0
             && st.last_reply > 0
@@ -1448,7 +1547,7 @@ fn stream_loop<S: Read + Write>(
             && st.last_processing >= st.last_reply + timeout / 2
         {
             keepalive(c, st, true);
-            c.flush().map_err(io_err)?;
+            flush(c, s)?;
         }
         if st.caught_up && !st.done_sending {
             // WalSndComputeSleeptime
@@ -1461,6 +1560,11 @@ fn stream_loop<S: Read + Write>(
                         timeout / 2
                     };
                 sleep = ((at - now()) / 1000).clamp(0, 10_000);
+            }
+            let shutdown_timeout = s.guc.int("wal_sender_shutdown_timeout") as i64;
+            if s.shutdown_at.get() != 0 && shutdown_timeout > 0 {
+                let at = s.shutdown_at.get() + shutdown_timeout * 1000;
+                sleep = sleep.min(((at - now()) / 1000).max(0));
             }
             wait(c, s, sleep as i32, wait_event::WAL_SENDER_MAIN).map_err(io_err)?;
         }

@@ -231,10 +231,24 @@ impl<S: Read + Write> Conn<S> {
     pub(crate) fn send(&mut self, m: B) {
         m.encode(&mut self.out);
     }
+    /// Sends `out`. On an error (a walsender's send timeout) what was
+    /// not sent stays in `out`, so the flush can be retried.
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         let w = self.r.get_mut();
-        w.write_all(&self.out)?;
-        self.out.clear();
+        let mut done = 0;
+        let r = loop {
+            if done == self.out.len() {
+                break Ok(());
+            }
+            match w.write(&self.out[done..]) {
+                Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => done += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        self.out.drain(..done);
+        r?;
         w.flush()
     }
     /// Sends an error or notice right away, like elog.c does.
