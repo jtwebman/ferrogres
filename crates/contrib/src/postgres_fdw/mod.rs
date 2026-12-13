@@ -526,6 +526,7 @@ impl fdw::Fdw for PostgresFdw {
         });
         Ok(Box::new(Scan {
             types,
+            names: scan.columns.to_vec(),
             marks: parse_marks(at(4)),
             conn,
             table: t.clone(),
@@ -606,7 +607,7 @@ impl fdw::Fdw for PostgresFdw {
         let mut rng = ((t.relid as u64) << 32) | (std::process::id() as u64) | 1;
         for r in 0..res.rows.len() {
             cx.check_for_interrupts()?;
-            let row = make_row(cx, t, &retrieved, &res, r)?.0;
+            let row = make_row(cx, t, &retrieved, &res, r, &[])?.0;
             let total = r as u64 + 1;
             if rows.len() < targrows {
                 rows.push(row);
@@ -762,6 +763,8 @@ struct Scan {
     /// A join's (or upper relation's) output columns' types and typmods:
     /// its rows are those columns, not the table's.
     types: Option<Vec<(Oid, i32)>>,
+    /// [`fdw::ScanDesc::columns`]: its columns' names for error context.
+    names: Vec<Option<fdw::ColumnName>>,
     open: bool,
     eof: bool,
     rows: VecDeque<(Vec<Option<Datum>>, Option<Datum>)>,
@@ -809,10 +812,14 @@ impl Scan {
         for r in 0..n {
             let row = match &self.types {
                 Some(types) => (types.iter().enumerate())
-                    .map(|(j, &(t, m))| res.value(r, j).map(|s| cx.type_input(t, s, m)).transpose())
+                    .map(|(j, &(t, m))| {
+                        (res.value(r, j).map(|s| cx.type_input(t, s, m)))
+                            .transpose()
+                            .map_err(|e| conversion_context(e, &self.names, j, None))
+                    })
                     .collect::<Result<Vec<_>>>()
                     .map(|row| (row, None))?,
-                None => make_row(cx, &self.table, &self.retrieved, &res, r)?,
+                None => make_row(cx, &self.table, &self.retrieved, &res, r, &self.names)?,
             };
             self.rows.push_back(row);
         }
@@ -831,13 +838,15 @@ impl Scan {
 }
 
 /// `make_tuple_from_result_row`: row `r` of `res` as the table's columns
-/// (attnum - 1; NULL where not retrieved), and its ctid.
+/// (attnum - 1; NULL where not retrieved), and its ctid. `names`: a
+/// scan's [`fdw::ScanDesc::columns`] (empty: the table's own names).
 fn make_row(
     cx: &dyn Cx,
     t: &ForeignTable,
     retrieved: &[i16],
     res: &pgclient::PgResult,
     r: usize,
+    names: &[Option<fdw::ColumnName>],
 ) -> Result<(Vec<Option<Datum>>, Option<Datum>)> {
     let mut row: Vec<Option<Datum>> = vec![None; t.columns.len()];
     let mut ctid = None;
@@ -847,13 +856,15 @@ fn make_row(
         };
         let col = (a > 0).then(|| &t.columns[a as usize - 1]);
         let (typ, typmod) = col.map_or((TID, -1), |c| (c.typid, c.typmod));
-        // conversion_error_callback
         let v = cx.type_input(typ, s, typmod).map_err(|e| {
             let attname = col.map_or("ctid", |c| c.name.as_str());
-            e.context(
-                "column \"%s\" of foreign table \"%s\"",
-                args![attname, t.name.as_str()],
-            )
+            // (ctid: the last of the scan's names)
+            let k = if a > 0 {
+                a as usize - 1
+            } else {
+                names.len().wrapping_sub(1)
+            };
+            conversion_context(e, names, k, Some((attname, t.name.as_str())))
         })?;
         match col {
             None => ctid = Some(v),
@@ -861,6 +872,37 @@ fn make_row(
         }
     }
     Ok((row, ctid))
+}
+
+/// `conversion_error_callback`: the context of a failed conversion of
+/// column `j` of a scan's rows, by the query's names (`names`, from the
+/// range table), else by the table's own (`table`: column and table).
+fn conversion_context(
+    e: ext::Error,
+    names: &[Option<fdw::ColumnName>],
+    j: usize,
+    table: Option<(&str, &str)>,
+) -> ext::Error {
+    let named = match names.get(j) {
+        _ if names.is_empty() => table,
+        Some(Some(n)) => match &n.column {
+            None => {
+                return e.context(
+                    "whole-row reference to foreign table \"%s\"",
+                    args![n.relation.as_str()],
+                );
+            }
+            Some(c) => Some((c.as_str(), n.relation.as_str())),
+        },
+        _ => None,
+    };
+    match named {
+        Some((col, rel)) => e.context("column \"%s\" of foreign table \"%s\"", args![col, rel]),
+        None => e.context(
+            "processing expression at position %d in select list",
+            args![j as i32 + 1],
+        ),
+    }
 }
 
 impl fdw::ForeignScan for Scan {

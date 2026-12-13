@@ -803,6 +803,21 @@ pub struct ScanDesc<'a> {
     pub params: &'a [(Oid, Option<Datum>)],
     /// The user it reads as (`checkAsUser`; 0: the current user).
     pub user: Oid,
+    /// What each column of its rows is, as the query names it (stock's
+    /// wrappers read the range table: `conversion_error_callback`): a
+    /// scan of a table has one per table column, then one for `ctid`; a
+    /// join or upper relation one per [`RelPlan::tlist`] entry (`None`:
+    /// an expression). Empty where unknown (EXPLAIN, direct modify).
+    pub columns: &'a [Option<ColumnName>],
+}
+
+/// A column as the query names it: its range table entry's alias
+/// (`eref->aliasname`) and its own (`eref->colnames`; `None`: the whole
+/// row).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnName {
+    pub relation: String,
+    pub column: Option<String>,
 }
 
 /// `ForeignScanState`'s wrapper part (`fdw_state`).

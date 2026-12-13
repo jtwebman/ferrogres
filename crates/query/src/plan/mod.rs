@@ -882,6 +882,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     if g.env.is_none_or(|e| e.enable.async_append) {
         crate::fdw::mark_async_append(g.cat, &mut plan);
     }
+    crate::fdw::name_columns(&rtable, &mut plan);
     Ok((plan, level))
 }
 
@@ -5108,6 +5109,7 @@ fn direct_scan(
                 async_capable: false,
                 attrs: Vec::new(),
                 user: f.user,
+                names: Vec::new(),
             }),
             cost: *cost,
             outer: None,
@@ -5138,6 +5140,7 @@ fn direct_scan(
             async_capable: false,
             attrs: Vec::new(),
             user: f.user,
+            names: Vec::new(),
         })),
     }))
 }

@@ -4316,6 +4316,7 @@ impl<'a> Ex<'a> {
                 async_capable: false,
                 attrs: Vec::new(),
                 user: 0,
+                names: Vec::new(),
             };
             self.ext_fdw_explain(r, relid, &scan, true, &|_| (0, String::new()));
         }

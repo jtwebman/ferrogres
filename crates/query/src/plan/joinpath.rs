@@ -10009,6 +10009,7 @@ impl Builder<'_> {
                 async_capable: false,
                 attrs: Vec::new(),
                 user: fr.user,
+                names: Vec::new(),
             }),
             cost: (est.startup, est.total, est.rows),
             outer: fr.epq.as_ref().map(|s| {

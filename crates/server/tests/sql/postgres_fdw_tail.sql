@@ -84,3 +84,14 @@ alter server loopback options (add fdw_startup_cost '10000.0');
 explain (verbose, costs off)
 select * from local_tbl left join (select ft1.* from ft1 inner join ft2 on (ft1.c1 = ft2.c1 and ft1.c1 < 100 and (ft1.c1 - postgres_fdw_abs(ft2.c2)) = 0)) ss on (local_tbl.c3 = ss.c3) order by local_tbl.c1 for update of local_tbl;
 alter server loopback options (drop fdw_startup_cost);
+-- a conversion error's context names the column and table as the query
+-- does (conversion_error_callback reads the range table)
+create table conv (c1 int, c2 int, c8 text);
+insert into conv values (1, 2, 'foo');
+create foreign table fconv (c1 int, c2 int, c8 int) server loopback options (table_name 'conv');
+select * from fconv ftx(x1, x2, x8) where x1 = 1;
+select * from fconv where c1 = 1;
+select ftx.x1, ft2.c2, ftx.x8 from fconv ftx(x1, x2, x8), ft2 where ftx.x1 = ft2.c1 and ftx.x1 = 1;
+select ftx.x1, ft2.c2, ftx from fconv ftx(x1, x2, x8), ft2 where ftx.x1 = ft2.c1 and ftx.x1 = 1;
+select sum(c2), array_agg(c8) from fconv group by c8;
+analyze fconv;

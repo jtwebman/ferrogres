@@ -738,6 +738,7 @@ impl Routine {
             async_capable: false,
             attrs: rel.cols.to_vec(),
             user: rel.user,
+            names: Vec::new(),
         };
         Some((scan, local, est))
     }
@@ -976,6 +977,7 @@ impl Routine {
                 async_capable: false,
                 attrs: Vec::new(),
                 user: g.scan.user,
+                names: Vec::new(),
             },
             tlist: unview_all(&plan.tlist, &roots).ok()?,
             local: unview_all(&plan.local_quals, &roots).ok()?,
@@ -1084,6 +1086,7 @@ impl Routine {
             private: &scan.private,
             params: &params,
             user: scan.user,
+            columns: &scan.names,
         };
         let state = host_result(self.0.begin_scan(&ExtCx::exec(cx), &desc))?;
         Ok(Box::new(ExtScan(state)))
@@ -1105,6 +1108,7 @@ impl Routine {
             private: &scan.private,
             params: &[],
             user: scan.user,
+            columns: &[],
         };
         host_result(self.0.explain_scan(cx, &desc, es))
     }
@@ -1277,6 +1281,7 @@ impl Routine {
             // ponytail: direct modify runs as the current user, not a
             // view owner (stock: the target's checkAsUser)
             user: 0,
+            columns: &[],
         };
         let (n, rows) = host_result(self.0.begin_direct_modify(&ExtCx::exec(cx), &desc))?;
         Ok((n, rows.into_iter().map(row).collect()))
