@@ -374,7 +374,9 @@ fn wait<S: Read + Write>(c: &Conn<S>, s: &Sender, ms: i32, ev: WaitEvent) -> io:
     }
     let _w = (ms != 0).then(|| s.wait.start(ev));
     let (msg, woken) = crate::signals::wait_readable(c.fd, s.wake_rx.as_raw_fd(), ms)?;
-    if woken {
+    // (a poll for replies leaves the latch set: the loop's sleep sees it,
+    // after rereading the shutdown request it may stand for)
+    if woken && ms != 0 {
         let mut b = [0; 64];
         while matches!((&s.wake_rx).read(&mut b), Ok(n) if n > 0) {}
     }
@@ -1124,9 +1126,13 @@ fn start_logical<S: Read + Write>(
         if stop >= STOP_INIT {
             s.cluster.walsnds.update(s.pid, |w| w.state = "stopping");
         }
-        // LogicalConfirmReceivedLocation
+        // LogicalConfirmReceivedLocation. Not saved once a shutdown
+        // began: the shutdown checkpoint writes the slot before its
+        // record, so confirmed_flush on disk stays the checkpoint's
+        // location (CheckPointReplicationSlots is_shutdown) even though
+        // the client then confirms the record too
         if st.flush > acked {
-            d.confirm(&s.cluster, st.flush, true)?;
+            d.confirm(&s.cluster, st.flush, stop == 0)?;
             acked = st.flush;
         }
         // WalSndWaitForWal: before reading more, a ping with where we
@@ -1188,7 +1194,8 @@ fn start_logical<S: Read + Write>(
     });
     // the client's last reply may have come with its CopyDone
     if st.flush > acked {
-        d.confirm(&s.cluster, st.flush, true)?;
+        let stop = s.cluster.walsnds.stop.load(Ordering::SeqCst);
+        d.confirm(&s.cluster, st.flush, stop == 0)?;
     }
     in_xact(sess, |io| {
         d.finish(io);
