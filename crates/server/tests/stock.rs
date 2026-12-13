@@ -27685,6 +27685,9 @@ fn contrib_inspect_modules() {
 /// stock logs, record for record, per pg_walinspect (record types, block
 /// references, full-page images, descriptions). From its DDL on, no block
 /// we first touch after a checkpoint lacks an image where stock's has one.
+/// P2-81c: Standby LOCK records come where stock's do (LOCK TABLE,
+/// TRUNCATE, ALTER TABLE rewrites, VACUUM truncation, DROP TABLE, a
+/// subtransaction's), between the same commits and aborts.
 /// Then ours, killed, replays it and shows stock's rows.
 #[test]
 fn wal_records_like_stock() {

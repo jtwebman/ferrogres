@@ -1876,6 +1876,10 @@ impl CatalogSnapshot {
         let old = self.locator(x.cluster(), relid)?;
         let backend = old.backend;
         let transient = self.new_relfilenode(x, backend)?;
+        // make_new_heap's table_open(OIDNewHeap, AccessExclusiveLock): a
+        // Standby LOCK record for the transient table, as stock's
+        let db = if rel.relisshared { 0 } else { self.db.oid };
+        x.try_lock_relation(db, transient, storage::lmgr::ACCESS_EXCLUSIVE)?;
         let type_used = |o| self.typ(o).is_some();
         let a = self.new_oid(x, type_used)?;
         self.new_oid(x, |o| type_used(o) || o == a)?;

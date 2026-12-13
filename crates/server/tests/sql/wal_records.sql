@@ -71,6 +71,43 @@ select resource_manager, record_type, blkrefs(block_ref) as blocks, fpi_length >
  where not (resource_manager = 'Standby' and (record_type = 'INVALIDATIONS'
             or (record_type = 'RUNNING_XACTS' and prev is distinct from 'CHECKPOINT_REDO')))
  order by start_lsn;
+-- Standby LOCK records (P2-81c): where a relation's AccessExclusiveLock is
+-- first taken, and the transactions' end records (DDL's other records
+-- differ: P2-81b)
+create table d1 (a int) with (autovacuum_enabled = off);
+create table d2 (a int) with (autovacuum_enabled = off);
+create table d3 (a int) with (autovacuum_enabled = off);
+create table d4 (a int) with (autovacuum_enabled = off);
+insert into d4 select generate_series(1, 1000);
+select pg_current_wal_lsn() as l3 \gset
+begin;
+lock table d1 in access exclusive mode;
+lock table d1 in access exclusive mode;
+lock table d2 in share mode;
+commit;
+truncate d2;
+alter table d3 alter column a type bigint;
+delete from d4 where a > 10;
+vacuum d4;
+begin;
+savepoint s;
+lock table d4;
+rollback to s;
+lock table d4;
+commit;
+begin;
+drop table d2;
+rollback;
+drop table d1;
+select pg_current_wal_lsn() as l4 \gset
+select resource_manager, record_type,
+       case when record_type = 'LOCK' then
+         (select string_agg(coalesce((select relname from pg_class where oid = m[1]::oid), '?'), ' ')
+            from regexp_matches(description, 'rel (\d+)', 'g') m) end as locks
+  from pg_get_wal_records_info(:'l3', :'l4')
+ where resource_manager in ('Standby', 'Transaction')
+   and record_type not in ('RUNNING_XACTS', 'INVALIDATIONS')
+ order by start_lsn;
 -- first touches: blocks first referenced after a checkpoint's redo point
 -- without a full-page image, by record type (stock: only records that
 -- initialize the page)
