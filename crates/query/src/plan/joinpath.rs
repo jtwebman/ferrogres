@@ -2241,6 +2241,9 @@ struct FdwRel {
     epq_sort: Option<Rc<Vec<Pk>>>,
     /// postgres_fdw's `use_remote_estimate`: a join's, either side's.
     remote_est: bool,
+    /// In a local join path (`epq_shape`): built as its own local join
+    /// path (a sorted join's sorts), not as the Foreign Scan.
+    as_local: bool,
 }
 
 /// What one `add_paths_to_joinrel` call joins.
@@ -6203,6 +6206,7 @@ impl<'a> Solver<'_, 'a> {
             epq: None,
             epq_sort: None,
             remote_est: crate::fdw::param_paths(cat, *relid),
+            as_local: false,
         })
     }
 
@@ -6383,6 +6387,7 @@ impl<'a> Solver<'_, 'a> {
                     est: Some(est),
                     sorted: !keys.is_empty(),
                     remote_est: o.remote_est || i.remote_est,
+                    as_local: false,
                     epq_sort: epq
                         .as_ref()
                         .filter(|_| !keys.is_empty())
@@ -7671,7 +7676,28 @@ impl Planner<'_, '_> {
         }
         // (everything but the FROM items' quals, which are the clauses)
         upper.extend(q.with_check_options.iter().flat_map(|w| &w.qual));
-        upper.extend(q.returning_list.iter().map(|t| &t.expr));
+        // (RETURNING reads the result relation's columns from the row
+        // the command writes, not from the plan: preprocess_targetlist)
+        let target_ret = matches!(q.command_type, CmdType::Update | CmdType::Delete)
+            && matches!(
+                q.rte(q.result_relation).kind,
+                RteKind::Relation {
+                    relkind: b'r' | b'p' | b'f',
+                    ..
+                }
+            );
+        for t in &q.returning_list {
+            match target_ret {
+                true => {
+                    for v in t.expr.vars() {
+                        if v.varlevelsup == 0 && v.varno != q.result_relation {
+                            add(&Expr::Var(v.clone()), &top);
+                        }
+                    }
+                }
+                false => upper.push(&t.expr),
+            }
+        }
         for a in &q.merge_action_list {
             upper.extend(a.target_list.iter().map(|t| &t.expr));
             upper.extend(&a.qual);
@@ -9318,7 +9344,19 @@ fn needed_above(
 /// Local join path `s` with its foreign join inputs replaced by their
 /// local join paths (`GetExistingLocalJoinPath`).
 fn epq_shape(s: &Rc<Shape>) -> Rc<Shape> {
+    // (a sorted one's sorts: built as such, `as_local`)
     let local = |s: &Rc<Shape>| match &**s {
+        Shape::Foreign(fr, relids, est) if fr.epq_sort.is_some() => {
+            let pks = fr.epq_sort.clone()?;
+            let fr = FdwRel {
+                as_local: true,
+                ..(**fr).clone()
+            };
+            Some((
+                Rc::new(Shape::Foreign(Rc::new(fr), relids.clone(), *est)),
+                pks,
+            ))
+        }
         Shape::Foreign(fr, ..) => fr.epq.clone(),
         _ => None,
     };
@@ -9352,25 +9390,10 @@ fn epq_shape(s: &Rc<Shape>) -> Rc<Shape> {
                 } => {
                     let o = sorted(local(outer), &outer_sort);
                     let i = sorted(local(inner), &inner_sort);
-                    // (a sorted foreign join's local path sorts: the
-                    // merge join's Sort of that side)
-                    // ponytail: a sorted foreign join input of a hash join
-                    // or nested loop keeps no Sort
-                    let pending = |s: &Rc<Shape>| match &**s {
-                        Shape::Foreign(fr, ..) if fr.epq.is_some() => {
-                            fr.epq_sort.as_ref().map(|k| (**k).clone())
-                        }
-                        _ => None,
-                    };
-                    let (os, op) = match pending(outer) {
-                        Some(k) => (Some(k), 0),
-                        None if o => (None, 0),
-                        None => (outer_sort, outer_presorted),
-                    };
                     Method::Merge {
-                        outer_sort: os,
-                        outer_presorted: op,
-                        inner_sort: pending(inner).or(if i { None } else { inner_sort }),
+                        outer_sort: if o { None } else { outer_sort },
+                        outer_presorted: if o { 0 } else { outer_presorted },
+                        inner_sort: if i { None } else { inner_sort },
                         mat,
                         strategies,
                     }
@@ -9883,7 +9906,7 @@ impl Builder<'_> {
             relids: relids.iter().copied().collect(),
             layout: layout.clone(),
             tlist: Vec::new(),
-            qual,
+            qual: qual.clone(),
             fdw: Box::new(ForeignScan {
                 private,
                 exprs,
@@ -9899,7 +9922,33 @@ impl Builder<'_> {
             }),
             cost: (est.startup, est.total, est.rows),
             outer: fr.epq.as_ref().map(|s| {
-                let p = self.build(&s.0);
+                let mut p = self.build(&s.0);
+                // (postgresGetForeignPlan: the scan's local quals leave
+                // the local join's quals, an inner join's join quals)
+                if let Plan::NestLoop {
+                    jointype,
+                    joinqual: jq,
+                    qual: q,
+                    ..
+                }
+                | Plan::HashJoin {
+                    jointype,
+                    joinqual: jq,
+                    qual: q,
+                    ..
+                }
+                | Plan::MergeJoin {
+                    jointype,
+                    joinqual: jq,
+                    qual: q,
+                    ..
+                } = &mut p
+                {
+                    q.retain(|e| !qual.contains(e));
+                    if *jointype == JoinType::Inner {
+                        jq.retain(|e| !qual.contains(e));
+                    }
+                }
                 let Some(keys) = &fr.epq_sort else {
                     return Box::new(p);
                 };
@@ -10239,6 +10288,13 @@ impl Builder<'_> {
             // (computing the PlaceHolderVars evaluated at its top: the
             // wrapper refuses joins with any evaluated lower,
             // foreign_join_ok)
+            // (a sorted foreign join in a local join path: its own)
+            Shape::Foreign(fr, relids, est) if fr.as_local => {
+                match self.foreign_join(fr, relids, est) {
+                    Plan::ForeignRel { outer: Some(p), .. } => *p,
+                    p => p,
+                }
+            }
             Shape::Foreign(fr, relids, est) => {
                 let (o, i): (BTreeSet<usize>, BTreeSet<usize>) =
                     relids.iter().partition(|&&r| Some(&r) == relids.first());
