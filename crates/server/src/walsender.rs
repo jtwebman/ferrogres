@@ -1165,6 +1165,11 @@ fn start_logical<S: Read + Write>(
             && sl.failover()
             && !standby_slots_caught_up(c, s, flushed, &mut standby_warned)
         {
+            // WAIT_FOR_STANDBY_CONFIRMATION: sleep till the next flush,
+            // reply or timeout
+            // ponytail: a standby's progress doesn't wake us (stock's
+            // wal_confirm_rcv_cv); the next WAL flush or 10 s does
+            st.caught_up = true;
             return Ok(());
         }
         if d.next_lsn() < flushed {
