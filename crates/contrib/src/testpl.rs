@@ -872,7 +872,7 @@ impl Run<'_> {
             .map_or(vec![], |f| f.inputs().map(|a| a.name.clone()).collect());
         let types = self.params().into_iter().map(|p| p.0);
         let args = Args(names.into_iter().zip(types).collect());
-        self.cx.prepare_with(sql, mode, std::rc::Rc::new(args))
+        self.cx.prepare_with(sql, mode, std::rc::Rc::new(args), 0)
     }
 
     /// `resolve SQL`, `resolve_expr EXPR`: run it with the arguments as

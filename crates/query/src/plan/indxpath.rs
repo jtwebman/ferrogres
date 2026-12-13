@@ -166,6 +166,10 @@ pub struct Env<'a> {
     /// The session, for foreign tables' remote estimates
     /// (postgres_fdw's `use_remote_estimate`).
     pub fdw: Option<std::rc::Rc<crate::fdw::PlanCx<'a>>>,
+    /// The statement's `tuple_fraction` (standard_planner): 0 plans for
+    /// all rows; a cursor's (`CURSOR_OPT_FAST_PLAN`) is set with
+    /// [`Env::fast_plan`].
+    pub tuple_fraction: f64,
 }
 
 /// The scan strategies planner hooks leave a table (`pgs_mask`'s scan
@@ -254,7 +258,19 @@ impl<'a> Env<'a> {
             inh_pins: Default::default(),
             planner_hooks: Default::default(),
             fdw: None,
+            tuple_fraction: 0.0,
         }
+    }
+
+    /// Plan for `cursor_tuple_fraction` of the rows (standard_planner's
+    /// `CURSOR_OPT_FAST_PLAN`): 1 means all of them, 0 a tiny fraction.
+    // matches src/backend/optimizer/plan/planner.c standard_planner
+    pub fn fast_plan(&mut self, g: &guc::Guc) {
+        self.tuple_fraction = match g.real("cursor_tuple_fraction") {
+            f if f >= 1.0 => 0.0,
+            f if f <= 0.0 => 1e-10,
+            f => f,
+        };
     }
 }
 
@@ -3832,7 +3848,7 @@ impl<'a> Rel<'a, '_> {
         }
         let cheapest_i = cheapest(paths);
         let limit_tuples = match want.limit {
-            Some((off, Some(Some(n)))) if !matches!(off, Some(None)) => {
+            Some((off, Some(Some(n)))) if n >= 1.0 && !matches!(off, Some(None)) => {
                 Some(n + off.flatten().unwrap_or(0.0))
             }
             _ => None,

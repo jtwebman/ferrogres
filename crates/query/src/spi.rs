@@ -353,6 +353,9 @@ pub struct Spi<'a> {
     pub partial: Cell<bool>,
     /// The search_path setting `sp` was computed from (set_config() can change it).
     sp_setting: RefCell<String>,
+    /// Plan for `cursor_tuple_fraction` of the rows (a cursor's query,
+    /// `CURSOR_OPT_FAST_PLAN`).
+    pub fast_plan: Cell<bool>,
 }
 
 impl<'a> Spi<'a> {
@@ -374,6 +377,7 @@ impl<'a> Spi<'a> {
             snapshot_set: Cell::new(true),
             partial: Cell::new(false),
             sp_setting: RefCell::new(cx.io.env?.guc.guc().str("search_path").to_string()),
+            fast_plan: Cell::new(false),
         })
     }
 
@@ -399,6 +403,7 @@ impl<'a> Spi<'a> {
             snapshot_set: Cell::new(true),
             partial: Cell::new(false),
             sp_setting: RefCell::new(env.guc.guc().str("search_path").to_string()),
+            fast_plan: Cell::new(false),
         })
     }
 
@@ -429,6 +434,7 @@ impl<'a> Spi<'a> {
             snapshot_set: Cell::new(true),
             partial: Cell::new(false),
             sp_setting: RefCell::new(ctx.guc.guc().str("search_path").to_string()),
+            fast_plan: Cell::new(false),
         }
     }
 
@@ -796,6 +802,9 @@ impl<'a> Spi<'a> {
         let mut env =
             crate::plan::indxpath::Env::from_guc(self.xact.cluster(), &self.env.guc.guc());
         (env.role, env.superuser) = (self.env.role, self.env.superuser);
+        if self.fast_plan.get() {
+            env.fast_plan(&self.env.guc.guc());
+        }
         env.temp_nsp = self.session().temp_namespace(self.xact);
         env.spc_costs = cat.tablespace_page_costs(self.xact)?;
         let pcx = std::rc::Rc::new(crate::fdw::PlanCx::new(cat, self.env));

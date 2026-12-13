@@ -5430,7 +5430,7 @@ impl<'a> Solver<'_, 'a> {
         }
         // a LIMIT bounds the sort (`limit_tuples`)
         let limit_tuples = match self.limit {
-            Some((off, Some(Some(n)))) if !matches!(off, Some(None)) => {
+            Some((off, Some(Some(n)))) if n >= 1.0 && !matches!(off, Some(None)) => {
                 Some(n + off.flatten().unwrap_or(0.0))
             }
             _ => None,

@@ -1015,7 +1015,8 @@ impl Params {
     }
 
     /// `adjust_limit_rows_costs`: `offset`/`count` are the constant values
-    /// (`Some(None)`: not a constant, estimated as 10%).
+    /// (`Some(None)`: not a constant, estimated as 10%; below 1: a
+    /// fraction of the rows, a cursor's `tuple_fraction`).
     pub fn limit(
         &self,
         mut e: Est,
@@ -1034,7 +1035,11 @@ impl Params {
             e.rows = (e.rows - off).max(1.0);
         }
         if let Some(c) = count {
-            let mut cnt = c.unwrap_or_else(|| clamp_row_est(input_rows * 0.10));
+            let mut cnt = match c {
+                None => clamp_row_est(input_rows * 0.10),
+                Some(f) if f < 1.0 => input_rows * f,
+                Some(n) => n,
+            };
             if cnt > e.rows {
                 cnt = e.rows;
             }

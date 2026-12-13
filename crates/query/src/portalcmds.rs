@@ -613,7 +613,12 @@ pub(crate) fn declare_with(
         stmt_location: 0,
         stmt_len: 0,
     };
-    let p = crate::prepare_full(sql, &raw, ctx, false, None, None, hooks)?;
+    ctx.session
+        .planning_cursor
+        .set(opts & parser::ast::CURSOR_OPT_FAST_PLAN != 0);
+    let p = crate::prepare_full(sql, &raw, ctx, false, None, None, hooks);
+    ctx.session.planning_cursor.set(false);
+    let p = p?;
     // ExecutorStart_hook .. ExecutorEnd_hook
     // ponytail: both at DECLARE (stock ends at the portal's drop), so
     // hooks see no rows or time of its FETCHes

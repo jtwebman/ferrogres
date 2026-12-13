@@ -1147,18 +1147,31 @@ pub trait Cx {
     fn prepare(&self, _sql: &str, _types: &[Oid]) -> Result<lang::Plan> {
         Err(needs_session())
     }
+    /// `SPI_prepare_cursor`: [`Cx::prepare`] with `cursor_options`
+    /// (stock's `CURSOR_OPT_*` bits; `CURSOR_OPT_FAST_PLAN`, 0x0100, plans
+    /// for `cursor_tuple_fraction` of the rows).
+    fn prepare_cursor(
+        &self,
+        _sql: &str,
+        _types: &[Oid],
+        _cursor_options: i32,
+    ) -> Result<lang::Plan> {
+        Err(needs_session())
+    }
     /// `SPI_prepare_extended` with a parser setup hook: a kept plan of
     /// `sql` parsed in `mode`, its names and `$n` resolved by `resolver`
     /// first ([`lang::Resolver`]; kept to plan again after catalog
     /// changes). Errors get the mode's context line (`SQL statement`,
     /// `PL/pgSQL expression`, `PL/pgSQL assignment`), as do its runs.
     /// [`Cx::execute_plan`] takes its parameters by [`lang::ParamRef::id`],
-    /// at least [`lang::Plan::types`] of them.
+    /// at least [`lang::Plan::types`] of them. `cursor_options` as
+    /// [`Cx::prepare_cursor`]'s (`SPIPrepareOptions.cursorOptions`).
     fn prepare_with(
         &self,
         _sql: &str,
         _mode: lang::ParseMode,
         _resolver: std::rc::Rc<dyn lang::Resolver>,
+        _cursor_options: i32,
     ) -> Result<lang::Plan> {
         Err(needs_session())
     }

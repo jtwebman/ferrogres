@@ -921,6 +921,8 @@ pub const CURSOR_OPT_NO_SCROLL: i32 = 0x0004;
 pub const CURSOR_OPT_INSENSITIVE: i32 = 0x0008;
 pub const CURSOR_OPT_ASENSITIVE: i32 = 0x0010;
 pub const CURSOR_OPT_HOLD: i32 = 0x0020;
+/// Plan for `cursor_tuple_fraction` of the rows (always added by DECLARE).
+pub const CURSOR_OPT_FAST_PLAN: i32 = 0x0100;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeclareCursorStmt {

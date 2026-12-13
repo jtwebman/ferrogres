@@ -142,6 +142,9 @@ struct HostPlan {
     types: Vec<Oid>,
     /// `prepare_with`'s resolver and parse mode.
     resolver: Option<(std::rc::Rc<dyn ext::lang::Resolver>, parser::RawParseMode)>,
+    /// Planned for `cursor_tuple_fraction` of the rows
+    /// (`CURSOR_OPT_FAST_PLAN`).
+    fast: bool,
     /// (an `Rc`: a run keeps its plan while a nested call plans again)
     plan: std::cell::RefCell<std::rc::Rc<crate::spi::SpiPlan>>,
     /// The catalogs the plan was last found good with (first its own).
@@ -157,6 +160,19 @@ struct HostPlan {
 impl HostPlan {
     /// Plan it (again): a plan and the parameter types by id.
     fn prepare(
+        spi: &crate::spi::Spi,
+        sql: &str,
+        types: &[Oid],
+        resolver: Option<&(std::rc::Rc<dyn ext::lang::Resolver>, parser::RawParseMode)>,
+        fast: bool,
+    ) -> Result<(crate::spi::SpiPlan, Vec<Oid>)> {
+        spi.fast_plan.set(fast);
+        let r = Self::prepare_inner(spi, sql, types, resolver);
+        spi.fast_plan.set(false);
+        r
+    }
+
+    fn prepare_inner(
         spi: &crate::spi::Spi,
         sql: &str,
         types: &[Oid],
@@ -191,6 +207,7 @@ impl HostPlan {
         sql: &str,
         types: &[Oid],
         resolver: Option<(std::rc::Rc<dyn ext::lang::Resolver>, parser::RawParseMode)>,
+        fast: bool,
         plan: crate::spi::SpiPlan,
         ids: Vec<Oid>,
     ) -> ext::lang::Plan {
@@ -198,6 +215,7 @@ impl HostPlan {
             sql: sql.into(),
             types: types.to_vec(),
             resolver,
+            fast,
             valid_for: std::cell::RefCell::new(plan.catalog.clone()),
             plan: std::cell::RefCell::new(std::rc::Rc::new(plan)),
             ids: std::cell::RefCell::new(ids.clone()),
@@ -565,7 +583,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
                 }
             }
             None => {
-                let (p, ids) = HostPlan::prepare(spi, &h.sql, &h.types, h.resolver.as_ref())?;
+                let (p, ids) = HostPlan::prepare(spi, &h.sql, &h.types, h.resolver.as_ref(), h.fast)?;
                 *h.valid_for.borrow_mut() = p.catalog.clone();
                 *h.plan.borrow_mut() = std::rc::Rc::new(p);
                 *h.ids.borrow_mut() = ids;
@@ -1382,9 +1400,19 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn prepare(&self, sql: &str, types: &[Oid]) -> ext::Result<ext::lang::Plan> {
+        self.prepare_cursor(sql, types, 0)
+    }
+
+    fn prepare_cursor(
+        &self,
+        sql: &str,
+        types: &[Oid],
+        cursor_options: i32,
+    ) -> ext::Result<ext::lang::Plan> {
+        let fast = cursor_options & parser::ast::CURSOR_OPT_FAST_PLAN != 0;
         self.ctx((|| {
-            let (plan, ids) = HostPlan::prepare(self.spi(true)?, sql, types, None)?;
-            Ok(HostPlan::ext_plan(sql, types, None, plan, ids))
+            let (plan, ids) = HostPlan::prepare(self.spi(true)?, sql, types, None, fast)?;
+            Ok(HostPlan::ext_plan(sql, types, None, fast, plan, ids))
         })())
     }
 
@@ -1393,7 +1421,9 @@ impl ext::Cx for ExtCx<'_, '_> {
         sql: &str,
         mode: ext::lang::ParseMode,
         resolver: std::rc::Rc<dyn ext::lang::Resolver>,
+        cursor_options: i32,
     ) -> ext::Result<ext::lang::Plan> {
+        let fast = cursor_options & parser::ast::CURSOR_OPT_FAST_PLAN != 0;
         use ext::lang::ParseMode as M;
         use parser::RawParseMode as R;
         let mode = match mode {
@@ -1405,8 +1435,9 @@ impl ext::Cx for ExtCx<'_, '_> {
         };
         self.ctx((|| {
             let resolver = Some((resolver, mode));
-            let (plan, ids) = HostPlan::prepare(self.spi(true)?, sql, &[], resolver.as_ref())?;
-            Ok(HostPlan::ext_plan(sql, &[], resolver, plan, ids))
+            let (plan, ids) =
+                HostPlan::prepare(self.spi(true)?, sql, &[], resolver.as_ref(), fast)?;
+            Ok(HostPlan::ext_plan(sql, &[], resolver, fast, plan, ids))
         })())
     }
 
