@@ -4931,7 +4931,10 @@ fn role_setting_in_plpgsql_drop_owned_initprivs() {
         let b = s.spawn(|| psql_sql(&ours, "p013c.sql", sql));
         (a.join().unwrap(), b.join().unwrap())
     });
-    assert!(a.contains("regress_p13c_b"), "stock output looks wrong:\n{a}");
+    assert!(
+        a.contains("regress_p13c_b"),
+        "stock output looks wrong:\n{a}"
+    );
     assert!(a == b, "{}", first_diff(&a, &b));
 }
 
