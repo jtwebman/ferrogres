@@ -142,6 +142,14 @@ pub(super) fn result_col(mut ctx: &Plan, attno: i16, lvl: usize) -> Option<Col<'
                 ..
             } if !children.is_empty() => &children[0],
             Plan::Result { .. } => break,
+            // a partitioned table's Append with the target pushed into its
+            // members: the target is its `exprs` (out_col)
+            Plan::Append {
+                apprelid: 1..,
+                relid,
+                exprs,
+                ..
+            } if *relid != 0 && !exprs.is_empty() => break,
             _ => return None,
         };
     }
