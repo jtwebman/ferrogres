@@ -11,14 +11,22 @@
 use crate::repl_gram::OptVal;
 use crate::session::Conn;
 use errors::{PgError, error, sqlstate};
+use query::pgstat::{Progress, ProgressCommand, StatsHub};
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
-use storage::backup::{self as bk, FileKind, FileStat};
 use storage::BLCKSZ;
+use storage::backup::{self as bk, FileKind, FileStat};
 use storage::xlog::{self, Lsn};
 use wire::{BackendMessage as B, FieldDescription};
 
 const SINK_BUFFER_LENGTH: usize = 32768;
+// progress.h PROGRESS_BASEBACKUP_*
+const PROG_PHASE: usize = 0;
+const PROG_TOTAL: usize = 1;
+const PROG_STREAMED: usize = 2;
+const PROG_TBLSPC_TOTAL: usize = 3;
+const PROG_TBLSPC_STREAMED: usize = 4;
+const PROG_TYPE: usize = 5;
 const TAR_BLOCK: usize = 512;
 const PROGRESS_BYTES: u64 = 65536;
 const TEXTOID: u32 = 25;
@@ -654,6 +662,10 @@ struct Sink<'a, S: Read + Write> {
     sizeonly: bool,
     /// TARGET 'server': the folder, and the archive being written there.
     server: Option<(std::path::PathBuf, Option<std::fs::File>)>,
+    /// pg_stat_progress_basebackup.
+    prog: Progress,
+    /// A cancel request came (pg_cancel_backend).
+    canceled: &'a dyn Fn() -> bool,
 }
 
 impl<S: Read + Write> Sink<'_, S> {
@@ -673,6 +685,8 @@ impl<S: Read + Write> Sink<'_, S> {
         if self.buf.is_empty() {
             return Ok(());
         }
+        self.check_cancel()?;
+        self.prog.set(PROG_STREAMED, self.done as i64);
         if let Some((_, Some(f))) = &mut self.server {
             f.write_all(&self.buf).map_err(io_err)?;
         } else if self.send {
@@ -693,9 +707,21 @@ impl<S: Read + Write> Sink<'_, S> {
         // basebackup_throttle.c: sleep off what was sent too fast
         if let Some((rate, since)) = self.rate {
             let due = Duration::from_secs_f64(self.done as f64 / rate as f64);
-            if let Some(wait) = due.checked_sub(since.elapsed()) {
-                std::thread::sleep(wait);
+            // (in slices: a cancel ends the wait)
+            while let Some(wait) = due.checked_sub(since.elapsed()) {
+                std::thread::sleep(wait.min(Duration::from_millis(50)));
+                self.check_cancel()?;
             }
+        }
+        Ok(())
+    }
+
+    fn check_cancel(&self) -> Result<(), PgError> {
+        if (self.canceled)() {
+            return Err(error!(
+                sqlstate::QUERY_CANCELED,
+                "canceling statement due to user request"
+            ));
         }
         Ok(())
     }
@@ -756,6 +782,7 @@ impl<S: Read + Write> Sink<'_, S> {
         self.checked = self.done;
         self.reported = Instant::now();
         self.progress();
+        self.prog.add(PROG_TBLSPC_STREAMED, 1);
         self.server_close()?;
         self.c.flush().map_err(io_err)
     }
@@ -816,7 +843,7 @@ struct Walk<'a> {
     /// Verify relation pages written before this LSN (the backup start),
     /// if checksums are on and not VERIFY_CHECKSUMS false.
     verify: Option<u64>,
-    stats: &'a query::pgstat::StatsHub,
+    stats: &'a StatsHub,
     /// `total_checksum_failures`.
     failures: u64,
 }
@@ -954,7 +981,9 @@ impl<S: Read + Write> Sink<'_, S> {
                 FileKind::File => {
                     // a relation file: (database, first block of the segment)
                     let rel = (relation_dir && relation_file(&name).is_some()).then(|| {
-                        let seg = name.split_once('.').map_or(0, |(_, s)| s.parse().unwrap_or(0));
+                        let seg = name
+                            .split_once('.')
+                            .map_or(0, |(_, s)| s.parse().unwrap_or(0));
                         (last.parse().unwrap_or(0), seg * storage::RELSEG_SIZE)
                     });
                     if self.sizeonly || self.send_file(w, &pathbuf, tarname, &st, spcoid, rel)? {
@@ -1153,12 +1182,14 @@ fn now() -> i64 {
 }
 
 /// `SendBaseBackup` / `perform_base_backup`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn base_backup<S: Read + Write>(
     c: &mut Conn<S>,
     cluster: &storage::Cluster,
     guc: &guc::Guc,
     pid: i32,
-    stats: &query::pgstat::StatsHub,
+    stats: &std::sync::Arc<StatsHub>,
+    canceled: &dyn Fn() -> bool,
     options: &[(String, OptVal)],
     may_write_files: &dyn Fn() -> Result<bool, PgError>,
 ) -> Result<(), PgError> {
@@ -1183,6 +1214,11 @@ pub(crate) fn base_backup<S: Read + Write>(
             cluster.control.system_identifier
         );
     }
+    // basebackup_progress.c
+    let prog = Progress::start(&Some(stats.clone()), pid, ProgressCommand::Basebackup, 0);
+    prog.set(PROG_PHASE, 1); // waiting for checkpoint to finish
+    prog.set(PROG_TOTAL, -1);
+    prog.set(PROG_TYPE, 1); // full
     let (mut state, tablespaces, map) = cluster.backup_start(&opt.label)?;
     let seg = cluster.seg_size();
     let time = |t| query::exec::backupfuncs::log_time(guc, t);
@@ -1196,6 +1232,8 @@ pub(crate) fn base_backup<S: Read + Write>(
         rate: (opt.maxrate > 0).then(|| (opt.maxrate as u64 * 1024, Instant::now())),
         sizeonly: false,
         server,
+        prog,
+        canceled,
     };
     let mut w = Walk {
         smgr,
@@ -1210,6 +1248,7 @@ pub(crate) fn base_backup<S: Read + Write>(
     // the tablespaces, then the main one (path None) last
     let mut sizes: Vec<Option<u64>> = vec![None; tablespaces.len() + 1];
     if opt.progress {
+        sink.prog.set(PROG_PHASE, 2); // estimating backup size
         sink.sizeonly = true;
         for (i, t) in tablespaces.iter().enumerate() {
             sizes[i] = Some(sink.send_tablespace(&mut w, &t.path, t.oid)?);
@@ -1217,6 +1256,12 @@ pub(crate) fn base_backup<S: Read + Write>(
         sizes[tablespaces.len()] = Some(sink.send_dir(&mut w, ".", 1, true, 0)?);
         sink.sizeonly = false;
     }
+    sink.prog.set(PROG_PHASE, 3); // streaming database files
+    if opt.progress {
+        sink.prog
+            .set(PROG_TOTAL, sizes.iter().flatten().sum::<u64>() as i64);
+    }
+    sink.prog.set(PROG_TBLSPC_TOTAL, sizes.len() as i64);
     // bbsink_copystream_begin_backup
     send_recptr(sink.c, state.start, state.start_tli);
     sink.c.send(row_desc(&[
@@ -1264,6 +1309,7 @@ pub(crate) fn base_backup<S: Read + Write>(
     }
     // do_pg_backup_stop
     cluster.backup_stop(&mut state, &time)?;
+    sink.prog.set(PROG_PHASE, 4); // waiting for wal archiving to finish
     if !opt.nowait {
         let mut notices = Vec::new();
         cluster.backup_wait_archived(&state, &mut |n| notices.push(n), &|| Ok(()))?;
@@ -1273,6 +1319,7 @@ pub(crate) fn base_backup<S: Read + Write>(
     }
     let (end, end_tli) = (state.stop, state.stop_tli);
     if opt.includewal {
+        sink.prog.set(PROG_PHASE, 5); // transferring wal files
         send_wal(&mut sink, &mut w, &state, seg)?;
         sink.end_archive()?;
     }
