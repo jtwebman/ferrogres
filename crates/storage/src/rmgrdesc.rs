@@ -364,7 +364,7 @@ fn describe(r: &Rec, ts: &dyn Fn(i64) -> String) -> Option<String> {
             0x20 => invalidations(&d, 16, d.i32(12)?, d.u32(0)?, d.u32(4)?, d.u8(8)? != 0),
             _ => String::new(),
         },
-        9 => heap2_desc(r, &d, op)?,
+        9 => heap2_desc(r, &d, op & 0x70)?,
         10 => heap_desc(&d, op & 0x70)?,
         11 => btree_desc(r, &d, op)?,
         _ => String::new(),

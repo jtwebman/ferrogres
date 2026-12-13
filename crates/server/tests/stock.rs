@@ -27397,6 +27397,50 @@ fn contrib_inspect_modules() {
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
+/// P2-81: `sql/wal_records.sql`'s DML workload (HOT and key updates,
+/// row locks, aborts, a subtransaction, COPY's multi-insert, VACUUM's
+/// pruning and in-place pg_class updates, two checkpoints) logs what
+/// stock logs, record for record, per pg_walinspect (record types, block
+/// references, full-page images, descriptions). From its DDL on, no block
+/// we first touch after a checkpoint lacks an image where stock's has one.
+/// Then ours, killed, replays it and shows stock's rows.
+#[test]
+fn wal_records_like_stock() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, mut ours) = both(&bin);
+    let sql = include_str!("sql/wal_records.sql");
+    let outs = [&stock, &ours].map(|s| psql_sql(s, "w.sql", sql));
+    let split = |o: &str| -> (String, Vec<String>) {
+        let (recs, first) = o.split_once("-- imageless first touches").unwrap();
+        let rows = first.lines().filter(|l| l.contains('|'));
+        // (padding differs with the rows there are)
+        (recs.into(), rows.map(|l| l.split_whitespace().collect::<String>()).collect())
+    };
+    let ((want, stock_first), (got, our_first)) = (split(&outs[0]), split(&outs[1]));
+    assert!(want.contains("MULTI_INSERT+INIT"), "{want}");
+    assert!(want.contains("INPLACE"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    for l in &our_first {
+        assert!(stock_first.contains(l), "{l} (stock's: {stock_first:?})");
+    }
+    // crash recovery replays it
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    restart(&bin, &mut ours, false);
+    let check = "select * from t order by a;\n\
+                 select count(*), sum(a), sum(b) from m;\n\
+                 select relname, relpages, reltuples, relallvisible, relhasindex from pg_class \
+                  where relname in ('t', 't_pkey', 't_c', 'm') order by 1;\n";
+    let want = psql_sql(&stock, "c.sql", check);
+    let got = psql_sql(&ours, "c.sql", check);
+    assert!(want.contains("(4 rows)"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// `sql/sweep_145.sql` (P1-179: generic ALTER FUNCTION/AGGREGATE checks,
 /// COPY FREEZE after a subtransaction TRUNCATE, whole-row CHECK names,
 /// composite domains in SQL functions, hard CHECK errors in

@@ -367,6 +367,9 @@ pub struct SessionIo {
     pub wal_compression: std::sync::atomic::AtomicU8,
     /// The session's wait event (`my_wait_event_info`).
     pub wait: crate::wait_event::WaitSlot,
+    /// The backend's own copy of `RedoRecPtr`, as of its last WAL insert
+    /// (0: none yet, the current one counts).
+    pub(crate) redo: std::sync::atomic::AtomicU64,
 }
 
 impl SessionIo {

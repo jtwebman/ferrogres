@@ -1619,12 +1619,8 @@ impl Decoder {
                         xmin,
                     });
                 } else {
-                    // XLH_INSERT_ON_TOAST_RELATION, XLH_INSERT_MULTI_MORE
-                    let toast = match m[2] {
-                        f if f & (1 << 4) != 0 => 1,
-                        f if f & crate::heapam::XLH_INSERT_MULTI_MORE != 0 => 2,
-                        _ => 0,
-                    };
+                    // XLH_INSERT_ON_TOAST_RELATION
+                    let toast = if m[2] & (1 << 4) != 0 { 1 } else { 0 };
                     self.queue(r.xid, r.lsn, q, toast, ev)?;
                 }
             }
@@ -1722,7 +1718,13 @@ impl Decoder {
                         return Ok(());
                     };
                     at += 7 + len;
-                    let toast = if i + 1 < n { 2 } else { 0 };
+                    // clear_toast_afterwards: the call's last row
+                    // (XLH_INSERT_LAST_IN_MULTI)
+                    let toast = if i + 1 == n && m[0] & (1 << 1) != 0 {
+                        0
+                    } else {
+                        2
+                    };
                     self.queue(r.xid, r.lsn, Change::Insert { rel, new: t }, toast, ev)?;
                 }
             }
