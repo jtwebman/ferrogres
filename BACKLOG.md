@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P2-81 (WAL records like stock's), P0-13b (strict stock tests, src/test/modules + ecpg runner). tests/tap-passlist.txt is stale (2026-12-11): refresh with a full tap.sh --save before picking TAP tasks.
+- In flight: P2-81 (WAL records like stock's), P0-13c (src/test/modules failures). tests/tap-passlist.txt is stale (2026-12-11): refresh with a full tap.sh --save before picking TAP tasks.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -90,14 +90,14 @@ Answered:
 - do: SF1 load and the 22 queries on stock, timings recorded.
 
 ### P0-13 test blind spots: stock tests fail (not skip) under CI=1; NO_INSTALLCHECK contrib, contrib isolation, src/test/modules + ecpg runners
-- status: doing (p0-13b)
+- status: done (p0-13b: FERRO_STRICT/CI fail on missing stock binaries via bindir(), check.sh exports it; scripts/modules-regress.sh baseline 2/8 (28 C-internals modules in DEVIATIONS.md); check.sh --regress runs contrib + modules. Follow-ups in P0-13c)
 - deps: none
 - owns: scripts/, crates/server/tests/stock.rs (skip logic)
 - do: part b landed (2026-12-13): `bindir()` in server/guc stock tests panics under FERRO_STRICT=1 / CI=1 (check.sh exports it); scripts/modules-regress.sh (via contrib-regress.sh with SUITE=modules) + tests/modules-passcount.txt; check.sh --regress now runs contrib and modules `--check`; DEVIATIONS.md lists the C-internals-only modules. Left: P0-13c.
 - done when: see P0-13c.
 
 ### P0-13c ecpg runner; strict mode for the crates/types diff tests; fix modules failures
-- status: todo
+- status: doing (p0-13c)
 - deps: P0-13
 - owns: scripts/
 - do: (1) ecpg: meson test `ecpg/ecpg` (`upstream/src/interfaces/ecpg/test`) needs the stock ecpg preprocessor + compiled programs linked against libpq, run via pg_regress_ecpg against our server; write scripts/ecpg-regress.sh like contrib-regress.sh, baseline tests/ecpg-passcount.txt, call from check.sh --regress. (2) crates/types/tests/*_diff.rs skip with "stock server not running on port 54320": make them fail under FERRO_STRICT (check.sh must then start scripts/stock-server.sh). (3) modules baseline is 2/8: unsafe_tests (public role reserved msg, ALTER DATABASE SET in plpgsql, rules on system catalogs), test_extensions (CASCADE notice for cyclic, old_table1 type, error CONTEXT/QUERY for extension scripts, pg_temp schema in extension script), test_pg_dump (pg_init_privs content).
@@ -4419,6 +4419,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 P0-13b: strict stock tests (FERRO_STRICT), src/test/modules runner 2/8.
 - 2026-12-13 P1-400: no unsafe in query (OnceCell list for search path interning).
 - 2026-12-13 P1-378: lc_monetary/lc_numeric/lc_time drive money and to_char/to_number.
 - 2026-12-13 P1-399: EXPLAIN Result over Sort over partitioned Append shows expressions.
