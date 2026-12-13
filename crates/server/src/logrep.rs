@@ -56,8 +56,8 @@
 //! ponytail: no parallel worker pool (a thread and session per streamed
 //! transaction), binary values are turned into text (receive, then
 //! output) to be applied, sync workers poll each other (no latches), rows are
-//! found by the
-//! publisher's replica identity columns (not the local index), commits are
+//! searched by the publisher's replica identity columns (through the local
+//! index stock would pick, [`ReplScans`]), commits are
 //! synchronous (so the flush position reported is the applied one), the
 //! launcher rereads every database's catalogs each second (and when woken),
 //! and only
