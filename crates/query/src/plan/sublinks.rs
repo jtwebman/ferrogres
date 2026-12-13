@@ -109,13 +109,27 @@ fn convert_quals(
     available: &BTreeSet<usize>,
     nulled: &BTreeSet<usize>,
 ) -> (Vec<JoinTree>, Option<Expr>) {
+    let (mut joins, kept) = convert_quals_to(cat, q, quals, &[(available, nulled)]);
+    (joins.pop().unwrap_or_default(), kept)
+}
+
+/// [`convert_quals`] with the joins going to the first of `targets`
+/// (each a jtlink's available relations and nulled ones) whose relations
+/// the sublink reads; each join's pulled-up quals are processed the same
+/// way, their joins going below it or into its right side.
+fn convert_quals_to(
+    cat: &CatalogSnapshot,
+    q: &mut Query,
+    quals: Option<Expr>,
+    targets: &[(&BTreeSet<usize>, &BTreeSet<usize>)],
+) -> (Vec<Vec<JoinTree>>, Option<Expr>) {
+    let mut joins: Vec<Vec<JoinTree>> = targets.iter().map(|_| Vec::new()).collect();
     let Some(w) = quals else {
-        return (Vec::new(), None);
+        return (joins, None);
     };
     let mut cs = Vec::new();
     conjuncts(w, &mut cs);
     let mut kept = Vec::new();
-    let mut joins = Vec::new();
     for mut c in cs {
         if let Expr::SubLink(s) = &c
             && s.sub_link_type == SubLinkType::Any
@@ -123,28 +137,49 @@ fn convert_quals(
         {
             c = saop;
         }
-        let made = match &c {
-            Expr::SubLink(s) if s.sub_link_type == SubLinkType::Exists => {
-                convert_exists(cat, q, s, false, available)
-            }
-            Expr::SubLink(s) if s.sub_link_type == SubLinkType::Any => {
-                convert_any(cat, q, s, false, available, nulled)
-            }
-            Expr::Bool(b) if b.boolop == BoolExprType::Not => match &b.args[0] {
+        let mut made = None;
+        for (k, &(available, nulled)) in targets.iter().enumerate() {
+            made = match &c {
                 Expr::SubLink(s) if s.sub_link_type == SubLinkType::Exists => {
-                    convert_exists(cat, q, s, true, available)
+                    convert_exists(cat, q, s, false, available)
                 }
                 Expr::SubLink(s) if s.sub_link_type == SubLinkType::Any => {
-                    convert_any(cat, q, s, true, available, nulled)
+                    convert_any(cat, q, s, false, available, nulled)
                 }
+                Expr::Bool(b) if b.boolop == BoolExprType::Not => match &b.args[0] {
+                    Expr::SubLink(s) if s.sub_link_type == SubLinkType::Exists => {
+                        convert_exists(cat, q, s, true, available)
+                    }
+                    Expr::SubLink(s) if s.sub_link_type == SubLinkType::Any => {
+                        convert_any(cat, q, s, true, available, nulled)
+                    }
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        };
-        match made {
-            Some(j) => joins.push(j),
-            None => kept.push(c),
+            }
+            .map(|j| (k, j));
+            if made.is_some() {
+                break;
+            }
         }
+        let Some((k, mut j)) = made else {
+            kept.push(c);
+            continue;
+        };
+        // (the pulled-up join tree's ON quals, then its quals: their
+        // joins go below this one or into its right side)
+        jointree_recurse(cat, q, &mut j.rarg);
+        let (mut child, mut cnulled) = (BTreeSet::new(), BTreeSet::new());
+        rels_of(&j.rarg, &mut child);
+        join_rtis(&j.rarg, &mut child);
+        super::nullable(&j.rarg, &mut cnulled);
+        let (available, nulled) = targets[k];
+        let (mut inner, rest) =
+            convert_quals_to(cat, q, j.quals.take(), &[(available, nulled), (&child, &cnulled)]);
+        j.quals = rest;
+        stack(&mut j.rarg, inner.pop().unwrap_or_default());
+        joins[k].extend(inner.pop().unwrap_or_default());
+        joins[k].push(j);
     }
     (joins, (!kept.is_empty()).then(|| and_of(kept)))
 }
