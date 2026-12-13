@@ -1338,8 +1338,9 @@ struct Flat<'a> {
     req: HashMap<usize, BTreeSet<usize>>,
     /// The PlaceHolderVars' `ph_eval_at`.
     phvs: Vec<BTreeSet<usize>>,
-    /// The constant FALSE quals of a flattened nullable side of one table:
-    /// that table's restrictions (process_implied_equality's qualscope).
+    /// The constant FALSE quals of a flattened nullable side of one table
+    /// (process_implied_equality's qualscope) and volatile variable-free
+    /// quals scoped to one table: that table's restrictions.
     gating: Vec<(usize, usize)>,
 }
 
@@ -1419,12 +1420,24 @@ impl Flat<'_> {
     fn scope_consts(&mut self, p: &mut Problem, rels: &BTreeSet<usize>) {
         for c in std::mem::take(&mut p.consts) {
             let e = &self.clauses[c];
+            let volatile = cost::func_volatility(self.cat, e, b'v');
             match self.scope.get(&c) {
+                // a volatile one isn't a pseudoconstant: it runs per row
+                // where its syntactic level's relations are (first) joined
+                Some(s) if volatile && s.len() < rels.len() && s.is_subset(rels) => {
+                    match s.iter().collect::<Vec<_>>()[..] {
+                        [&r] => self.gating.push((r, c)),
+                        _ => {
+                            self.req.insert(c, s.clone());
+                            p.clauses.push(c);
+                        }
+                    }
+                }
                 Some(s)
                     if s.len() < rels.len()
                         && s.is_subset(rels)
                         && !is_const_false(e)
-                        && !cost::func_volatility(self.cat, e, b'v') =>
+                        && !volatile =>
                 {
                     p.scoped.push(c);
                     self.scoped.push((c, s.clone()));
@@ -7392,13 +7405,17 @@ impl Planner<'_, '_> {
             }
         }
         let mut pool = Vec::new();
-        let mut consts = Vec::new();
+        let (mut consts, mut vol) = (Vec::new(), Vec::new());
         if let Some(w) = q.jointree.quals.clone() {
             let mut cs = Vec::new();
             conjuncts(w, &mut cs);
             for c in cs {
-                if c.vars().is_empty() {
+                // (a volatile one isn't a pseudoconstant: a qual of the top
+                // join, distribute_qual_to_rels' qualscope)
+                if c.vars().is_empty() && !cost::func_volatility(self.cat, &c, b'v') {
                     consts.push(c);
+                } else if c.vars().is_empty() {
+                    vol.push(c);
                 } else {
                     pool.push(c);
                 }
@@ -7462,6 +7479,10 @@ impl Planner<'_, '_> {
             .filter(|r: &BTreeSet<usize>| r.len() > 1)
             .collect();
         b.base_clauses(&mut top);
+        for c in vol {
+            let i = b.add(c);
+            top.consts.push(i);
+        }
         let mut rels = Vec::new();
         collect_rels(&top, &mut rels);
         let mut f = Flat {

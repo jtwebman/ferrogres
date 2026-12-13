@@ -26412,6 +26412,18 @@ fn join_search() {
     assert!(took < Duration::from_secs(6), "planning took {took:?}");
 }
 
+/// `sql/volatile_quals.sql` (P1-394: a volatile Var-free qual is checked
+/// per row as a Filter / Join Filter, not once as a One-Time Filter, in
+/// SELECT, joins, UPDATE ... FROM and DELETE ... USING).
+#[test]
+fn volatile_quals() {
+    difftest_file(
+        "volatile_quals.sql",
+        include_str!("sql/volatile_quals.sql"),
+        30,
+    );
+}
+
 /// `sql/param_join.sql` (P1-308: parameterized join paths: a LEFT join's
 /// nullable side or a star schema's fact table joined under a nested loop
 /// as a join needing the outer side's rows).

@@ -896,7 +896,18 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         // (a FROM list of its own among others: from_collapse_limit sees
         // it, deconstruct_recurse)
         if items.len() > 1 && q.jointree.fromlist.len() > 1 {
-            q.jointree.fromlist[at] = from_node(items);
+            // (a volatile variable-free conjunct runs where they are
+            // joined: distribute_qual_to_rels' qualscope)
+            let (vol, rest): (Vec<Expr>, Vec<Expr>) =
+                wq.into_iter().partition(|e| volatile_const(cat, e));
+            wq = rest;
+            let mut n = from_node(items);
+            if let JoinNode::Join(j) = &mut n
+                && !vol.is_empty()
+            {
+                j.quals = Some(and_of(vol));
+            }
+            q.jointree.fromlist[at] = n;
         } else {
             q.jointree.fromlist.splice(at..=at, items);
         }
@@ -945,6 +956,8 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                 && !matches!(e, Expr::SubLink(_))
                 && !super::cost::func_volatility(cat, e, b'v')
         };
+        // (and a volatile one where the FROM list's items are joined)
+        let many = items.len() > 1;
         let mut n = match items.len() {
             // a lone join's quals are its ON's, not the WHERE's: a
             // FromExpr of its own holds those
@@ -954,7 +967,8 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             _ => from_node(items),
         };
         if let JoinNode::Join(j) = &mut n {
-            let (consts, rest): (Vec<Expr>, Vec<Expr>) = wq.into_iter().partition(is_const);
+            let (consts, rest): (Vec<Expr>, Vec<Expr>) =
+                (wq.into_iter()).partition(|e| is_const(e) || many && volatile_const(cat, e));
             wq = rest;
             if !consts.is_empty() {
                 j.quals = Some(and_of(consts));
@@ -1199,6 +1213,14 @@ fn one_item_from(q: &mut Query, item: JoinNode, slot: usize) -> JoinNode {
         },
     );
     from_node(vec![item, JoinNode::Rel(slot)])
+}
+
+/// A volatile variable-free conjunct: not a pseudoconstant, it stays at
+/// its syntactic level (initsplan.c distribute_qual_to_rels).
+fn volatile_const(cat: &CatalogSnapshot, e: &Expr) -> bool {
+    level_varnos(e, 0).is_empty()
+        && !matches!(e, Expr::SubLink(_))
+        && super::cost::func_volatility(cat, e, b'v')
 }
 
 fn prepend(quals: &mut Option<Expr>, mut wq: Vec<Expr>) {
