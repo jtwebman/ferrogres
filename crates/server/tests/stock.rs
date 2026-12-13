@@ -17530,6 +17530,71 @@ fn base_backup_standby() {
     assert!(!standby.dir.join("data/backup_label").exists());
 }
 
+/// P9-52a (pg_basebackup/010): BASE_BACKUP verifies relation page
+/// checksums (basebackup.c verify_page_checksum): a corrupted page makes
+/// stock pg_basebackup fail with the WARNINGs and counts in
+/// pg_stat_database.checksum_failures; --no-verify-checksums passes.
+#[test]
+fn base_backup_checksum_failure() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    let path = ours.psql(&[
+        "-At",
+        "-c",
+        "create table corrupt1 as select a from generate_series(1, 10000) a",
+        "-c",
+        "select pg_relation_filepath('corrupt1')",
+    ]);
+    stop(&bin, &mut ours);
+    // corrupt_page_checksum: flip pd_checksum of block 0
+    let file = ours.dir.join("data").join(path.lines().last().unwrap());
+    let mut b = std::fs::read(&file).unwrap();
+    b[8] ^= 0xff;
+    std::fs::write(&file, b).unwrap();
+    restart(&bin, &mut ours, false);
+    let dir = PathBuf::from(format!("/tmp/fgst-{}-{}b", std::process::id(), next_tag()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (host, port) = (ours.dir.display().to_string(), ours.port.to_string());
+    let backup = |name: &str, extra: &[&str]| {
+        let out = Command::new(bin.join("pg_basebackup"))
+            .args(["-h", &host, "-p", &port, "-U", "postgres", "-c", "fast"])
+            .arg("-D")
+            .arg(dir.join(name))
+            .args(extra)
+            .output_l()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (ok, err) = backup("a", &[]);
+    assert!(!ok, "{err}");
+    for l in [
+        "WARNING:  checksum verification failed in file \"./base/",
+        "WARNING:  file \"./base/",
+        "has a total of 1 checksum verification failure\n",
+        "WARNING:  1 total checksum verification failure\n",
+        "pg_basebackup: error: checksum error occurred",
+    ] {
+        assert!(err.contains(l), "{l}\n{err}");
+    }
+    assert_eq!(
+        ours.psql(&[
+            "-At",
+            "-c",
+            "select checksum_failures from pg_stat_database where datname = 'postgres'"
+        ]),
+        "1\n"
+    );
+    let (ok, err) = backup("b", &["--no-verify-checksums"]);
+    assert!(ok, "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+    stop(&bin, &mut ours);
+}
+
 /// P9-4c: stock pg_basebackup of our standby (BACKUP FROM: standby, the
 /// end from its pg_control, WAL streamed by a cascading walsender) starts
 /// as our standby cascading from it, consistent at the backup's end; a

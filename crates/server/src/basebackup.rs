@@ -14,6 +14,7 @@ use errors::{PgError, error, sqlstate};
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 use storage::backup::{self as bk, FileKind, FileStat};
+use storage::BLCKSZ;
 use storage::xlog::{self, Lsn};
 use wire::{BackendMessage as B, FieldDescription};
 
@@ -209,6 +210,8 @@ struct Opts {
     ck: Ck,
     /// TARGET 'server': the folder the archives go to.
     server: Option<String>,
+    /// VERIFY_CHECKSUMS false (`noverify_checksums`).
+    noverify: bool,
 }
 
 fn dup(name: &str) -> PgError {
@@ -262,6 +265,7 @@ fn parse_options(options: &[(String, OptVal)]) -> Result<Opts, PgError> {
         manifest: None,
         ck: Ck::Crc32c,
         server: None,
+        noverify: false,
     };
     let mut seen: Vec<&str> = Vec::new();
     let (mut target, mut target_detail, mut compression, mut compression_detail) =
@@ -326,9 +330,7 @@ fn parse_options(options: &[(String, OptVal)]) -> Result<Opts, PgError> {
                 o.maxrate = r as u32;
             }
             "tablespace_map" => o.tblspc_map = get_bool(n, v)?,
-            "verify_checksums" => {
-                get_bool(n, v)?;
-            }
+            "verify_checksums" => o.noverify = !get_bool(n, v)?,
             "manifest" => {
                 let s = get_str(n, v)?;
                 o.manifest = Some(match types::parse_bool(&s) {
@@ -811,6 +813,23 @@ struct Walk<'a> {
     /// The folder has group access: `pg_file_create_mode` 0640 and
     /// `pg_dir_create_mode` 0750, else 0600 and 0700.
     group: bool,
+    /// Verify relation pages written before this LSN (the backup start),
+    /// if checksums are on and not VERIFY_CHECKSUMS false.
+    verify: Option<u64>,
+    stats: &'a query::pgstat::StatsHub,
+    /// `total_checksum_failures`.
+    failures: u64,
+}
+
+/// `verify_page_checksum`: `None` if `page` (block `blkno`) is new, changed
+/// since `start` or its checksum matches, else the calculated checksum.
+fn bad_checksum(page: &[u8], start: u64, blkno: u32) -> Option<u16> {
+    use storage::page;
+    if page::is_new(page) || page::header(page).lsn >= start {
+        return None;
+    }
+    let c = page::checksum(page, blkno);
+    (c != page::header(page).checksum).then_some(c)
 }
 
 /// `parse_filename_for_nontemp_relation`: (relfilenumber, fork) of a
@@ -933,7 +952,12 @@ impl<S: Read + Write> Sink<'_, S> {
                     }
                 }
                 FileKind::File => {
-                    if self.sizeonly || self.send_file(w, &pathbuf, tarname, &st, spcoid)? {
+                    // a relation file: (database, first block of the segment)
+                    let rel = (relation_dir && relation_file(&name).is_some()).then(|| {
+                        let seg = name.split_once('.').map_or(0, |(_, s)| s.parse().unwrap_or(0));
+                        (last.parse().unwrap_or(0), seg * storage::RELSEG_SIZE)
+                    });
+                    if self.sizeonly || self.send_file(w, &pathbuf, tarname, &st, spcoid, rel)? {
                         size += st.size + (TAR_BLOCK as u64 - st.size % TAR_BLOCK as u64) % 512;
                         size += TAR_BLOCK as u64;
                     }
@@ -951,7 +975,8 @@ impl<S: Read + Write> Sink<'_, S> {
         Ok(size)
     }
 
-    /// `sendFile`: `false` if it is gone.
+    /// `sendFile`: `false` if it is gone. `rel`: (database, first block)
+    /// of a relation segment, whose pages' checksums are verified.
     fn send_file(
         &mut self,
         w: &mut Walk,
@@ -959,11 +984,14 @@ impl<S: Read + Write> Sink<'_, S> {
         tarname: &str,
         st: &FileStat,
         spcoid: u32,
+        rel: Option<(u32, u32)>,
     ) -> Result<bool, PgError> {
         let mut chunk = vec![0u8; SINK_BUFFER_LENGTH];
         let mut sum = Sum::new(w.manifest.ck);
         let mut len = 0u64;
         let mut first = true;
+        let mut verify = w.verify.zip(rel);
+        let mut failures = 0u32;
         while len < st.size {
             let want = (st.size - len).min(chunk.len() as u64) as usize;
             let n = match w.smgr.read_at(path, len, &mut chunk[..want]) {
@@ -986,6 +1014,74 @@ impl<S: Read + Write> Sink<'_, S> {
             if n == 0 {
                 break; // truncated meanwhile: zeros follow
             }
+            let mut n = n;
+            let blkno = (len / BLCKSZ as u64) as u32;
+            if let Some((_, (_, base))) = verify
+                && n % BLCKSZ != 0
+            {
+                self.c.send(B::from_error(&errors::report!(
+                    Warning,
+                    sqlstate::WARNING,
+                    "could not verify checksum in file \"%s\", block %u: read buffer size %d and page size %d differ",
+                    path.to_string(),
+                    base + blkno,
+                    n as i32,
+                    BLCKSZ as i32
+                )));
+                verify = None;
+            }
+            if let Some((start, (_, base))) = verify {
+                for i in 0..n / BLCKSZ {
+                    let blk = base + blkno + i as u32;
+                    let page = &mut chunk[i * BLCKSZ..(i + 1) * BLCKSZ];
+                    if bad_checksum(page, start, blk).is_none() {
+                        continue;
+                    }
+                    // retry once: the read may have raced a write of the block
+                    match w.smgr.read_at(path, len + (i * BLCKSZ) as u64, page) {
+                        Ok(0) => {
+                            n = i * BLCKSZ; // truncated meanwhile
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            let (code, m) = storage::smgr::file_error(&e);
+                            return Err(error!(
+                                code,
+                                "could not read file \"%s\": %m",
+                                path.to_string(),
+                                m
+                            ));
+                        }
+                    }
+                    let Some(expected) = bad_checksum(page, start, blk) else {
+                        continue;
+                    };
+                    failures += 1;
+                    if failures <= 5 {
+                        self.c.send(B::from_error(&errors::report!(
+                            Warning,
+                            sqlstate::WARNING,
+                            "checksum verification failed in file \"%s\", block %u: calculated %X but expected %X",
+                            path.to_string(),
+                            blk,
+                            expected as u32,
+                            storage::page::header(page).checksum as u32
+                        )));
+                    }
+                    if failures == 5 {
+                        self.c.send(B::from_error(&errors::report!(
+                            Warning,
+                            sqlstate::WARNING,
+                            "further checksum verification failures in file \"%s\" will not be reported",
+                            path.to_string()
+                        )));
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
             sum.update(&chunk[..n]);
             self.data(&chunk[..n])?;
             len += n as u64;
@@ -1002,6 +1098,19 @@ impl<S: Read + Write> Sink<'_, S> {
             len += n as u64;
         }
         self.padding(len)?;
+        if failures > 0 {
+            let mut e = errors::report!(Warning, sqlstate::WARNING, "");
+            e.message = errors::Msg::plural(
+                "file \"%s\" has a total of %d checksum verification failure",
+                "file \"%s\" has a total of %d checksum verification failures",
+                failures as u64,
+                errors::args![path.to_string(), failures as i32],
+            );
+            self.c.send(B::from_error(&e));
+            let db = rel.map_or(0, |(db, _)| db);
+            w.stats.report_checksum_failures(db, failures);
+        }
+        w.failures += failures as u64;
         w.manifest.add(spcoid, tarname, len, st.mtime, sum);
         Ok(true)
     }
@@ -1049,6 +1158,7 @@ pub(crate) fn base_backup<S: Read + Write>(
     cluster: &storage::Cluster,
     guc: &guc::Guc,
     pid: i32,
+    stats: &query::pgstat::StatsHub,
     options: &[(String, OptVal)],
     may_write_files: &dyn Fn() -> Result<bool, PgError>,
 ) -> Result<(), PgError> {
@@ -1093,6 +1203,9 @@ pub(crate) fn base_backup<S: Read + Write>(
         manifest: &mut manifest,
         owner: (top.uid, top.gid),
         group: top.mode & 0o040 != 0,
+        verify: (!opt.noverify && cluster.checksums()).then_some(state.start),
+        stats,
+        failures: 0,
     };
     // the tablespaces, then the main one (path None) last
     let mut sizes: Vec<Option<u64>> = vec![None; tablespaces.len() + 1];
@@ -1163,6 +1276,7 @@ pub(crate) fn base_backup<S: Read + Write>(
         send_wal(&mut sink, &mut w, &state, seg)?;
         sink.end_archive()?;
     }
+    let failures = w.failures;
     if manifest.on {
         wal_ranges(&mut manifest, smgr, &state)?;
         let sum = types::digest::sha256(manifest.text.as_bytes());
@@ -1186,6 +1300,20 @@ pub(crate) fn base_backup<S: Read + Write>(
     }
     sink.c.send(B::CopyDone);
     send_recptr(sink.c, end, end_tli);
+    if failures > 0 {
+        let mut e = errors::report!(Warning, sqlstate::WARNING, "");
+        e.message = errors::Msg::plural(
+            "%lld total checksum verification failure",
+            "%lld total checksum verification failures",
+            failures,
+            errors::args![failures as i64],
+        );
+        sink.c.send(B::from_error(&e));
+        return Err(error!(
+            sqlstate::DATA_CORRUPTED,
+            "checksum verification failure during base backup"
+        ));
+    }
     Ok(())
 }
 
@@ -1330,7 +1458,7 @@ fn send_wal<S: Read + Write>(
     for n in &hist {
         let path = format!("pg_wal/{n}");
         if let Ok(st) = bk::lstat(w.smgr, &path) {
-            sink.send_file(w, &path, &path, &st, 0)?;
+            sink.send_file(w, &path, &path, &st, 0, None)?;
         }
         sink.send_content(w, &format!("pg_wal/archive_status/{n}.done"), b"")?;
     }

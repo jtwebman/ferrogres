@@ -1050,8 +1050,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_db_conflict_all" => {
             Scalar(|cx, a| db_i64(cx, a, |e| e.conflicts.iter().sum()))
         }
+        "pg_stat_get_db_checksum_failures" => Scalar(|cx, a| {
+            if !cx.env()?.xact.cluster().checksums() {
+                return Ok(None);
+            }
+            db_i64(cx, a, |e| e.checksum_failures)
+        }),
         "pg_stat_get_db_deadlocks"
-        | "pg_stat_get_db_checksum_failures"
         | "pg_stat_get_db_sessions_abandoned"
         | "pg_stat_get_db_sessions_fatal"
         | "pg_stat_get_db_sessions_killed" => Scalar(zero_i64),

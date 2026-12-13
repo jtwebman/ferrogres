@@ -680,7 +680,7 @@ fn exec_command<S: Read + Write>(
                 let cat = s.shared.catalogs().shared()?;
                 Ok(cat.has_privs_of_role(s.role, catalog::ROLE_PG_WRITE_SERVER_FILES))
             };
-            crate::basebackup::base_backup(c, &s.cluster, &s.guc, s.pid, &options, &may_write)?;
+            crate::basebackup::base_backup(c, &s.cluster, &s.guc, s.pid, &s.shared.stats, &options, &may_write)?;
             s.cluster.walsnds.update(s.pid, |w| w.state = "startup");
             "BASE_BACKUP"
         }
