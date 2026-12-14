@@ -1053,6 +1053,11 @@ impl Transaction {
         Ok(self.acquire(tag, mode, wait, peer)? != Got::No)
     }
 
+    /// lock.c `GetAnyGrantedHeavyweightLock`, described (`DescribeLockTag`).
+    pub fn any_granted_lock(&self) -> Option<Msg> {
+        (self.rel_locks.borrow().first()).map(|l| describe(LockTag::Rel(l.0)))
+    }
+
     /// The advisory locks this transaction holds.
     pub fn advisory_locks(&self) -> Vec<(RelTag, i32)> {
         (self.rel_locks.borrow().iter())
@@ -1626,6 +1631,11 @@ impl SessionLocks {
 
     pub fn held(&self) -> Vec<(RelTag, i32)> {
         (self.held.borrow().iter()).map(|h| (h.0, h.1)).collect()
+    }
+
+    /// One held session lock, described (`DescribeLockTag`).
+    pub fn any_held(&self) -> Option<Msg> {
+        (self.held.borrow().first()).map(|h| describe(LockTag::Rel(h.0)))
     }
 }
 

@@ -312,6 +312,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             );
+            // WakeupRecovery: the startup process confirms the pause
+            r.wake();
             Ok(Some(Datum::ByVal(0)))
         }),
         "pg_wal_replay_resume" => Native::Scalar(|cx, _| {

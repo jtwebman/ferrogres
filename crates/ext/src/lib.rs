@@ -1420,6 +1420,14 @@ pub trait Cx {
     fn injection_point_wakeup(&self, _name: &str) -> Result<()> {
         Err(needs_session())
     }
+    /// `WaitLSNWakeup` for test_wait_lsn.
+    fn wait_lsn_wakeup(&self, _mode: &str, _lsn: u64) -> Result<()> {
+        Err(needs_session())
+    }
+    /// Whether backend `pid` waits in `mode` for `lsn` (test_wait_lsn).
+    fn wait_lsn_registered(&self, _pid: i32, _mode: &str, _lsn: u64) -> Result<bool> {
+        Err(needs_session())
+    }
     /// `InjectionPointList`: name, library, function.
     fn injection_point_list(&self) -> Result<Vec<[String; 3]>> {
         Err(needs_session())

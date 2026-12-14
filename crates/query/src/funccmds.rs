@@ -1853,6 +1853,19 @@ impl ext::Cx for ExtCx<'_, '_> {
         ext::host::result(env.xact.cluster().injection_points().wakeup(name))
     }
 
+    fn wait_lsn_wakeup(&self, mode: &str, lsn: u64) -> ext::Result<()> {
+        let env = ext::host::result(self.env())?;
+        let m = ext::host::result(crate::waitcmd::mode_name(mode))?;
+        env.xact.cluster().recovery.wakeup_waiters(m, lsn);
+        Ok(())
+    }
+
+    fn wait_lsn_registered(&self, pid: i32, mode: &str, lsn: u64) -> ext::Result<bool> {
+        let env = ext::host::result(self.env())?;
+        let m = ext::host::result(crate::waitcmd::mode_name(mode))?;
+        Ok(env.xact.cluster().recovery.waiter_registered(pid, m, lsn))
+    }
+
     fn injection_point_list(&self) -> ext::Result<Vec<[String; 3]>> {
         let env = ext::host::result(self.env())?;
         Ok(env.xact.cluster().injection_points().list())
