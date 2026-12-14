@@ -63,7 +63,8 @@ pub fn validate_params(g: &guc::Guc, logical_decoding: bool) -> std::result::Res
     if !g.bool("hot_standby_feedback") {
         return Err(error!(
             sqlstate::INVALID_PARAMETER_VALUE,
-            "replication slot synchronization requires \"%s\" to be enabled", "hot_standby_feedback"
+            "replication slot synchronization requires \"%s\" to be enabled",
+            "hot_standby_feedback"
         ));
     }
     if g.str("primary_conninfo").is_empty() {
@@ -106,9 +107,7 @@ pub fn connect(conninfo: &str, appname: &str) -> Result<Conn> {
     let failed = |e: &str| {
         error!(
             sqlstate::CONNECTION_FAILURE,
-            "synchronization worker \"%s\" could not connect to the primary server: %s",
-            appname,
-            e
+            "synchronization worker \"%s\" could not connect to the primary server: %s", appname, e
         )
     };
     let mut opts = pgclient::conninfo::parse(conninfo).map_err(|e| failed(&e))?;
@@ -310,8 +309,11 @@ impl Cx<'_> {
         {
             // ponytail: no SnapBuildSnapshotExists shortcut (our builder
             // state lives with the slot): always advanced by decoding
-            let consistent =
-                crate::exec::logicalfuncs::advance_and_check_snap_state(self.io, &s, r.confirmed_lsn)?;
+            let consistent = crate::exec::logicalfuncs::advance_and_check_snap_state(
+                self.io,
+                &s,
+                r.confirmed_lsn,
+            )?;
             let after = self.slot(&r.name).unwrap_or_else(|| s.clone());
             if after.confirmed_flush() != r.confirmed_lsn {
                 return Err(error!(
@@ -341,9 +343,22 @@ impl Cx<'_> {
         }
         self.skip(&r.name, reason)?;
         let config = (self.c.slots).modify(&self.c.smgr, &r.name, |s| {
-            let before = (s.database(), s.plugin(), s.two_phase(), s.two_phase_at(), s.failover());
+            let before = (
+                s.database(),
+                s.plugin(),
+                s.two_phase(),
+                s.two_phase_at(),
+                s.failover(),
+            );
             s.set_config(dbid, &r.plugin, (r.two_phase, r.two_phase_at), r.failover);
-            before != (s.database(), s.plugin(), s.two_phase(), s.two_phase_at(), s.failover())
+            before
+                != (
+                    s.database(),
+                    s.plugin(),
+                    s.two_phase(),
+                    s.two_phase_at(),
+                    s.failover(),
+                )
         })?;
         Ok(updated || config == Some(true))
     }
@@ -351,7 +366,10 @@ impl Cx<'_> {
     /// `update_and_persist_local_synced_slot`: whether it is sync-ready now.
     fn update_and_persist(&self, r: &RemoteSlot, dbid: u32, pending: &mut bool) -> Result<bool> {
         self.update_local(r, dbid)?;
-        if self.slot(&r.name).is_none_or(|s| s.slotsync_skip_reason != slot::SS_SKIP_NONE) {
+        if self
+            .slot(&r.name)
+            .is_none_or(|s| s.slotsync_skip_reason != slot::SS_SKIP_NONE)
+        {
             *pending = true;
             return Ok(false);
         }
@@ -525,7 +543,11 @@ pub fn stop_syncing(c: &storage::Cluster) {
 
 /// Promotion asked slot synchronization to stop (`ShutDownSlotSync`).
 pub fn stop_signaled(c: &storage::Cluster) -> bool {
-    c.slots.sync.lock().unwrap_or_else(|e| e.into_inner()).stop_signaled
+    c.slots
+        .sync
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stop_signaled
 }
 
 /// slotsync.c `wait_for_slot_activity`'s naptime: back to 200 ms after a

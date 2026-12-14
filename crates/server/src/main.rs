@@ -22,6 +22,7 @@ mod rusage;
 mod session;
 mod signals;
 mod single;
+mod slotsync;
 mod sockopt;
 mod stmtlog;
 mod tcop;
@@ -29,7 +30,6 @@ mod timer;
 mod tls;
 #[cfg(feature = "tls")]
 mod tls_key;
-mod slotsync;
 mod walreceiver;
 mod walsender;
 mod xact;

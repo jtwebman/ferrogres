@@ -1150,7 +1150,11 @@ fn get_changes(cx: &FnCx, a: &[Option<Datum>], confirm: bool, binary: bool) -> R
     // further than synchronized_standby_slots' standbys have
     // ponytail: the WARNING is logged once, not sent each second
     if s.failover() {
-        let upto = if upto_lsn == 0 { end_of_wal } else { upto_lsn.min(end_of_wal) };
+        let upto = if upto_lsn == 0 {
+            end_of_wal
+        } else {
+            upto_lsn.min(end_of_wal)
+        };
         let mut warned = false;
         loop {
             let list = c.slots.standby_slots.lock().unwrap().clone();

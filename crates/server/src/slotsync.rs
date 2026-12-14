@@ -42,7 +42,10 @@ pub fn launcher(shared: Arc<Shared>) {
             next = Instant::now() + Duration::from_secs(60);
             let g = shared.guc();
             if g.bool("sync_replication_slots") {
-                match query::slotsync::validate_params(&g, query::slotsync::logical_decoding_enabled(&c)) {
+                match query::slotsync::validate_params(
+                    &g,
+                    query::slotsync::logical_decoding_enabled(&c),
+                ) {
                     Err(mut e) => {
                         e.severity = Severity::Log;
                         shared.logger.log_as("postmaster", &e);
@@ -126,9 +129,7 @@ fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Option<PgError> {
         Ok(d) => d,
         Err(e) => return Some(e),
     };
-    let Some(proc) = shared.procs.lock().unwrap().pop_front() else {
-        return None;
-    };
+    let proc = shared.procs.lock().unwrap().pop_front()?;
     let _proc = ProcSlot(shared, proc);
     // InitPostgres(dbname)
     let db = match shared.catalogs().shared() {
@@ -148,9 +149,9 @@ fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Option<PgError> {
         Ok(c) => c,
         Err(e) => return Some(e),
     };
-    let Some(user) = cat.authid(BOOTSTRAP_SUPERUSERID).map(|r| r.rolname.clone()) else {
-        return None;
-    };
+    let user = cat
+        .authid(BOOTSTRAP_SUPERUSERID)
+        .map(|r| r.rolname.clone())?;
     let mut guc = (*g).clone();
     // an always-secure search path
     let opts = [("search_path".to_string(), String::new())];

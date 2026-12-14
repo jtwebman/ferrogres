@@ -882,8 +882,7 @@ impl Slots {
     fn cleanup_with(&self, smgr: &Smgr, pid: i32, synced_only: bool) {
         let mut slots = lk(&self.slots);
         slots.retain(|s| {
-            let gone =
-                s.temporary() && s.active_pid == Some(pid) && (!synced_only || s.synced());
+            let gone = s.temporary() && s.active_pid == Some(pid) && (!synced_only || s.synced());
             if gone && s.database() != 0 {
                 (self.logical).fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1007,7 +1006,9 @@ impl Slots {
     /// false) refusing a slot synchronized from the primary while in
     /// recovery.
     pub fn check_not_synced(&self, name: &str, in_recovery: bool, drop: bool) -> Result<()> {
-        let synced = lk(&self.slots).iter().any(|s| s.name() == name && s.synced());
+        let synced = lk(&self.slots)
+            .iter()
+            .any(|s| s.name() == name && s.synced());
         if !(in_recovery && synced) {
             return Ok(());
         }
@@ -1044,8 +1045,7 @@ impl Slots {
             return None;
         }
         let slots = lk(&self.slots);
-        const WAITING: &str =
-            "Logical replication is waiting on the standby associated with replication slot \"%s\".";
+        const WAITING: &str = "Logical replication is waiting on the standby associated with replication slot \"%s\".";
         for name in list.split(',').map(|n| n.trim().trim_matches('"')) {
             let sl = slots.iter().find(|x| x.name() == name);
             let why = match sl {
