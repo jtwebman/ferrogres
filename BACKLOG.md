@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-48 (failover slot sync), P8-21 (C test modules). Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P9-48 (failover slot sync). Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2882,6 +2882,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: rerun pgbench (tpcb c=1/8/32, select-only) and TPC-H (baseline/pgbench.md, baseline/tpch.md) against stock on the same machine; profile the worst gaps; file one P5 task per hot spot (with numbers), ranked by gap. P5-1/P5-2 already known.
 - done when: baseline/*.md updated with current numbers vs stock and the P5 tasks filed.
 
+### P1-403 catalog test ddl create_and_drop_like_stock fails on main
+- status: todo
+- deps: none
+- owns: crates/catalog (drop checks)
+- do: `cargo test -p catalog --test ddl create_and_drop_like_stock`: stock says `permission denied: "pg_class" is a system catalog`, we say `cannot drop table pg_class because ...` (seen 2026-12-14 on main 6c7610ea; allow_system_table_mods check order in RemoveRelations).
+- done when: the test passes.
+
 ### P1-274 sorted Agg with zero keys: GROUP BY keys all constant must return no rows on empty input
 - status: done (aggregates 7 → 6, groupingsets → 4)
 - note: constant GROUP BY keys dropped outside grouping sets (no Vars / WHERE-constant / constant EC incl. join ECs saved before join search); ORDER BY on a constant key skipped with grouping; Plan::Agg.grouped = sorted Agg with zero keys, no row on empty input (agg_retrieve_direct), partial/finalize carry it; GROUPING() falls back to col 0 with zero keys (crash with P1-269 fixed). No wrong result existed (we kept the keys). Stock test agg_zero_keys. Left: 2419 unused InitPlan from GROUPING() arg; hashed zero-key Agg not considered.
@@ -4490,12 +4497,19 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: each file passes or has a DEVIATIONS entry.
 
 ### P8-21 C test modules on the ext API: dummy_seclabel, test_custom_stats, test_shmem, test_slru
-- status: doing (p8-21)
+- status: done (p8-21: SECURITY LABEL (ExecSecLabelStmt, misccmds.rs) with public Registry::label_provider / LabelProvider, pg_seclabel/pg_shseclabel; custom stats entries via Cx::custom_stat_* (saved at clean shutdown, pgstat file v7); ext Level::Fatal (FATAL in a preload startup hook stops the server); Cx multixact_create/members. TAP pg_upgrade/006 50/50, test_custom_stats 15/15, test_shmem 14/14, test_slru/002 18/18. Left -> P8-21c)
 - deps: none
 - owns: crates/contrib (test modules), crates/ext
 - do: from the TAP baseline: "could not access file $libdir/<module>" kills pg_upgrade/006_transfer_modes (dummy_seclabel, 50 tests), test_custom_stats/001 (15), test_shmem/001 (14), test_slru/002 (17), dummy_seclabel is a tiny security label provider (cheap). test_aio split to P8-21b.
 - done when: each module either runs (TAP passes) or is listed in DEVIATIONS with why.
 
+
+### P8-21c P8-21 leftovers: security label cleanup, test_slru/001
+- status: todo
+- deps: none
+- owns: crates/query (seclabel), crates/catalog, crates/storage (multixact injection point)
+- do: dropping an object does not delete its pg_seclabel row (DeleteSecurityLabel); SECURITY LABEL lacks the relkind check; test_slru/001_multixact skipped: needs an injection point inside multi_create (held lock, restructure); test_slru_page_* need a module-owned SLRU (DEVIATIONS now).
+- done when: TAP test_slru/001 passes; dropped objects leave no pg_seclabel rows.
 
 ### P8-21b test_aio module (TAP test_aio/001+002+004, ~520 tests)
 - status: todo
@@ -4534,6 +4548,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-14 P8-21: dummy_seclabel, test_custom_stats, test_shmem, test_slru on the ext API; 97 TAP tests.
 - 2026-12-14 P9-49: WAIT FOR LSN; TAP recovery/049 68/68.
 - 2026-12-13 P2-81d: standby buffer-pin and tablespace conflicts; tablespace DDL WAL-logged; TAP 031 18/18.
 - 2026-12-13 P9-52a: base backups verify checksums; SECURITY DEFINER event triggers; TAP 001_stream_rep, 039_end_of_wal pass.
