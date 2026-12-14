@@ -2,6 +2,7 @@
 # TPC-H baseline against a running server: load at scale factor SF, run the 22 queries
 # with default substitutions, print each query's time.
 # Usage: scripts/bench-tpch.sh [port] [host] [sf]   (defaults 54320, build/sock, 1)
+# Env: TPCH_TIMEOUT=secs per-query statement_timeout (prints "timeout"); TPCH_SKIP_LOAD=1 reuses the loaded db.
 # dbgen/qgen are the official TPC-H kit, under the TPC EULA: kept in build/tpch, never committed.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,6 +18,7 @@ if [ ! -f "$data/lineitem.tbl" ]; then
   mkdir -p "$data"
   (cd "$kit" && ./dbgen -q -f -s "$sf" && mv ./*.tbl "$data/")
 fi
+if [ -z "${TPCH_SKIP_LOAD:-}" ]; then
 psql -d postgres -c "drop database if exists tpch" -c "create database tpch"
 psql -d tpch -f "$kit/dss.ddl"
 start=$(date +%s)
@@ -33,15 +35,18 @@ psql -d tpch -c "create index on lineitem (l_orderkey)" -c "create index on line
   -c "create index on nation (n_regionkey)"
 psql -d tpch -c "vacuum analyze"
 echo "load (copy + keys + indexes + vacuum analyze): $(( $(date +%s) - start ))s"
+fi
+psql -d tpch -c "drop view if exists revenue0"  # Q15's view, left behind if it timed out
 echo "| query | seconds |"; echo "|---|---|"
 total=0
 for q in $(seq 1 22); do
   sql=$(cd "$kit" && DSS_QUERY=queries ./qgen -d "$q" \
     | sed -e 's/day (3)/day/' | perl -0pe 's/;\s*where rownum <= -1;/;/; s/;\s*where rownum <= (\d+);/\nlimit $1;/')
   t0=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
-  echo "$sql" | psql -d tpch -o /dev/null
-  t1=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
-  s=$(echo "$t1 - $t0" | bc); total=$(echo "$total + $s" | bc)
+  if echo "$sql" | PGOPTIONS="-c statement_timeout=${TPCH_TIMEOUT:-0}s" psql -d tpch -o /dev/null 2>/dev/null; then
+    t1=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+    s=$(echo "$t1 - $t0" | bc); total=$(echo "$total + $s" | bc)
+  else s=timeout; fi
   echo "| Q$q | $s |"
 done
 echo "| total | $total |"
