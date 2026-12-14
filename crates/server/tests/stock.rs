@@ -16604,6 +16604,155 @@ fn ferro_standby_streams_and_promotes() {
     }
 }
 
+/// P9-48: failover slot synchronization, the same on stock and ours. A
+/// standby with primary_conninfo naming a database copies the primary's
+/// failover slot with pg_sync_replication_slots() (synced, persistent);
+/// what the primary consumes from it is synced again; the synced slot
+/// can't be decoded or dropped on the standby; after promotion it is
+/// consumed on the new primary from where it was.
+#[test]
+fn failover_slot_sync_and_promote() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let start = |s: &mut Server, stock: bool| {
+        if stock {
+            restart(&bin, s, true);
+            return;
+        }
+        let _ = std::fs::remove_file(s.socket());
+        s.child = Some(spawn_ours(s));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while s.psql(&["-At", "-c", "select 1"]) != "1\n" {
+            assert!(Instant::now() < deadline, "server did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let run = |stock: bool| -> String {
+        let mut p = Server::start(&bin, stock, next_tag());
+        stop(&bin, &mut p);
+        let conf = p.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += "wal_level = logical\nautovacuum = off\n";
+        std::fs::write(&conf, c).unwrap();
+        start(&mut p, stock);
+        let q = |s: &Server, sql: &str| s.psql(&["-At", "-c", sql]);
+        q(&p, "select pg_create_physical_replication_slot('sb1')");
+        q(&p, "create table t (a int)");
+        let mut out = q(
+            &p,
+            "select slot_name from pg_create_logical_replication_slot('fs', 'test_decoding', false, false, true)",
+        );
+        stop(&bin, &mut p);
+        // the standby: a copy of the stopped primary
+        let dir = PathBuf::from(format!("/tmp/fgst-{}-{}b", std::process::id(), next_tag()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Command::new("cp")
+            .arg("-R")
+            .arg(p.dir.join("data"))
+            .arg(dir.join("data"))
+            .status_l()
+            .unwrap();
+        assert!(st.success());
+        let _ = std::fs::remove_dir_all(dir.join("data/pg_replslot"));
+        std::fs::create_dir_all(dir.join("data/pg_replslot")).unwrap();
+        std::fs::write(dir.join("data/standby.signal"), "").unwrap();
+        let sconf = dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&sconf).unwrap();
+        c += &format!(
+            "primary_conninfo = 'host={} port={} user=postgres dbname=postgres'\nprimary_slot_name = 'sb1'\nhot_standby_feedback = on\n",
+            p.dir.display(),
+            p.port
+        );
+        std::fs::write(&sconf, c).unwrap();
+        let mut sb = Server {
+            bin: bin.clone(),
+            dir,
+            port: free_port(),
+            child: None,
+        };
+        start(&mut p, stock);
+        start(&mut sb, stock);
+        let catch_up = |p: &Server, sb: &Server| {
+            let lsn = q(p, "select pg_current_wal_lsn()");
+            poll_until(
+                sb,
+                &format!("select pg_last_wal_replay_lsn() >= '{}'", lsn.trim()),
+                "t\n",
+            );
+        };
+        let slots = "select slot_name, plugin, synced, temporary, failover, invalidation_reason is null \
+                     from pg_replication_slots where slot_type = 'logical'";
+        let changes = "select data from pg_logical_slot_get_changes('fs', NULL, NULL, \
+                       'include-xids', '0', 'skip-empty-xacts', '1')";
+        // the remote slot must move past the standby's redo pointer and
+        // nextXid first, or the sync waits for it (slotsync.c
+        // update_local_synced_slot); catalog_xmin takes two running_xacts
+        // (a pending candidate blocks a newer one: LogicalIncreaseXminForSlot);
+        // CHECKPOINT logs one and flushes it (pg_log_standby_snapshot doesn't)
+        q(&p, "insert into t values (1)");
+        for _ in 0..2 {
+            q(&p, "checkpoint");
+            out += &q(&p, changes);
+        }
+        catch_up(&p, &sb);
+        out += &q(&sb, "select pg_sync_replication_slots()");
+        out += &q(&sb, slots);
+        // consumed on the primary, synced again
+        q(&p, "insert into t values (2)");
+        out += &q(&p, changes);
+        catch_up(&p, &sb);
+        out += &q(&sb, "select pg_sync_replication_slots()");
+        let cf = q(
+            &p,
+            "select confirmed_flush_lsn from pg_replication_slots where slot_name = 'fs'",
+        );
+        out += &q(
+            &sb,
+            &format!(
+                "select confirmed_flush_lsn = '{}' from pg_replication_slots where slot_name = 'fs'",
+                cf.trim()
+            ),
+        );
+        // not usable on the standby
+        out += &q(&sb, changes);
+        out += &q(&sb, "select pg_drop_replication_slot('fs')");
+        out += &q(&p, "select pg_sync_replication_slots()");
+        // promotion: the slot goes on from where it was
+        q(&p, "insert into t values (3)");
+        catch_up(&p, &sb);
+        out += &q(&sb, "select pg_promote()");
+        out += &q(&sb, slots);
+        q(&sb, "insert into t values (4)");
+        out += &q(&sb, changes);
+        stop(&bin, &mut sb);
+        stop(&bin, &mut p);
+        out
+    };
+    let ours = run(false);
+    assert_eq!(
+        ours,
+        "fs\n\
+         BEGIN\ntable public.t: INSERT: a[integer]:1\nCOMMIT\n\
+         \nfs|test_decoding|t|f|t|t\n\
+         BEGIN\ntable public.t: INSERT: a[integer]:2\nCOMMIT\n\
+         \nt\n\
+         ERROR:  cannot use replication slot \"fs\" for logical decoding\n\
+         DETAIL:  This replication slot is being synchronized from the primary server.\n\
+         HINT:  Specify another replication slot.\n\
+         ERROR:  cannot drop replication slot \"fs\"\n\
+         DETAIL:  This replication slot is being synchronized from the primary server.\n\
+         ERROR:  replication slots can only be synchronized to a standby server\n\
+         t\n\
+         fs|test_decoding|t|f|t|t\n\
+         BEGIN\ntable public.t: INSERT: a[integer]:3\nCOMMIT\n\
+         BEGIN\ntable public.t: INSERT: a[integer]:4\nCOMMIT\n"
+    );
+    assert_eq!(ours, run(true));
+}
+
 /// P9-40a: a fast (then a smart) shutdown of the primary lets its
 /// walsender send the shutdown checkpoint record before it exits (xlog.c
 /// ShutdownXLOG, then walsender.c WalSndDone): the standby replays past

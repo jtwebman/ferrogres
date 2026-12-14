@@ -141,6 +141,9 @@ pub struct Recovery {
     /// The last checkpoint replayed and not yet a restartpoint:
     /// `(record start, CheckPoint)`.
     restart: Mutex<Option<(Lsn, Vec<u8>)>>,
+    /// The WAL settings as last reloaded while WAL isn't open
+    /// ([`crate::Cluster::reload_wal_settings`]): restartpoints use them.
+    pub(crate) reloaded: Mutex<Option<xlog::WalSettings>>,
 }
 
 impl Recovery {
@@ -431,7 +434,7 @@ impl Cluster {
         drop(control_lock);
         // the segments before its redo point go (KeepLogSeg)
         let redo = u64_at(&w.control, xlog::CONTROL_CHECKPOINT_COPY);
-        w.settings = self.buffers.wal_settings;
+        w.settings = (self.recovery.reloaded.lock().unwrap()).unwrap_or(self.buffers.wal_settings);
         // XLogArchiveCheckDone in archive recovery: only archive_mode=always
         // archives here
         if w.settings.archive_mode != crate::xlogarchive::ARCHIVE_MODE_ALWAYS {

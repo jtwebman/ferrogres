@@ -22,6 +22,7 @@ mod rusage;
 mod session;
 mod signals;
 mod single;
+mod slotsync;
 mod sockopt;
 mod stmtlog;
 mod tcop;
@@ -754,8 +755,9 @@ fn start(
     }
     // the startup process of a standby / archive recovery
     if shared.cluster().in_recovery() {
-        let shared = shared.clone();
-        spawn_session(move || walreceiver::startup(shared));
+        let (s, l) = (shared.clone(), shared.clone());
+        spawn_session(move || walreceiver::startup(s));
+        spawn_session(move || slotsync::launcher(l));
     }
     // postmaster.c PgArchStartupAllowed (no standby: archive_mode on or always)
     let mode = pgarch::mode(&shared.guc());
@@ -1018,6 +1020,7 @@ fn reload(shared: &Shared) {
     shared.logger.reload(&g);
     shared.cluster().reload_wal_settings(wal_settings(&g));
     (shared.cluster().syncrep).set_config(walsender::sync_rep_config(&g));
+    standby_slots_setting(shared, &g);
     for m in g.take_messages() {
         log(&m);
     }
@@ -1429,6 +1432,7 @@ fn end_sessions(shared: &Shared, walsenders: bool) -> bool {
 /// ([`storage::slot::SlotHooks`]): the log, SIGTERM to the session
 /// holding a slot, and `-b`.
 fn slot_hooks(shared: &Arc<Shared>) {
+    standby_slots_setting(shared, &shared.guc());
     let logger = shared.logger.clone();
     let weak = Arc::downgrade(shared);
     shared.cluster().slots.set_hooks(storage::slot::SlotHooks {
@@ -1446,6 +1450,12 @@ fn slot_hooks(shared: &Arc<Shared>) {
         }),
         binary_upgrade: shared.binary_upgrade,
     });
+}
+
+/// `synchronized_standby_slots` for sessions waiting mid-statement.
+fn standby_slots_setting(shared: &Shared, g: &Guc) {
+    let v = g.str("synchronized_standby_slots").to_string();
+    *shared.cluster().slots.standby_slots.lock().unwrap() = v;
 }
 
 /// SIGTERM to a session: it ends with a FATAL.
@@ -1578,6 +1588,24 @@ impl LockFile {
     fn write(&self, mut f: std::fs::File, status: &str) {
         use std::io::Write;
         let _ = f.write_all(format!("{}{status}\n", self.head).as_bytes());
+    }
+}
+
+/// The lock file's status line (`AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS)`,
+/// 8 bytes) from outside the postmaster thread.
+pub(crate) fn pm_status_file(data_dir: &Path, status: &str) {
+    use std::io::{Seek, SeekFrom, Write};
+    let path = data_dir.join("postmaster.pid");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Some(at) = text.len().checked_sub(status.len() + 1) else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&path) {
+        let _ = f
+            .seek(SeekFrom::Start(at as u64))
+            .and_then(|_| f.write_all(status.as_bytes()));
     }
 }
 

@@ -160,7 +160,7 @@ fn get_slots(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
                     .flatten(),
                 Some(Datum::from_bool(s.failover())),
                 Some(Datum::from_bool(s.synced())),
-                None,
+                storage::slot::slotsync_skip_reason_name(s.slotsync_skip_reason).and_then(text),
             ])
         })
         .collect();
@@ -221,6 +221,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let env = cx.env()?;
             let cluster = env.xact.cluster();
             let n = name_arg(&a[0]);
+            (cluster.slots).check_not_synced(&n, cluster.in_recovery(), true)?;
             (cluster.slots).drop_slot(&cluster.smgr, &n, env.session.backend_pid)?;
             Ok(Some(Datum::ByVal(0)))
         }),

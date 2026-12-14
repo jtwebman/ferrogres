@@ -159,10 +159,15 @@ fn slot_stats(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
     ] {
         r.push(i8d(v));
     }
-    for v in [s.mem_exceeded_count, s.total_txns, s.total_bytes, 0] {
+    for v in [
+        s.mem_exceeded_count,
+        s.total_txns,
+        s.total_bytes,
+        s.slotsync_skip_count,
+    ] {
         r.push(i8d(v));
     }
-    r.push(None);
+    r.push(ts(s.slotsync_last_skip));
     r.push(ts(reset));
     one(r)
 }

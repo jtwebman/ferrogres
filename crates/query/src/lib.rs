@@ -153,6 +153,7 @@ mod searchcycle;
 mod seqcmds;
 mod sessioncmds;
 pub mod settingcmds;
+pub mod slotsync;
 pub mod snapmgr;
 mod spgistutil;
 pub mod spi;

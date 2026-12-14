@@ -202,6 +202,7 @@ pub fn startup(shared: Arc<Shared>) {
                 let (s, dir) = (shared.clone(), cluster.smgr.root().to_path_buf());
                 crate::spawn_session(move || crate::pgarch::archiver(s, &dir));
             }
+            crate::pm_status_file(cluster.smgr.root(), "ready   ");
             crate::log_msg(&shared, "database system is ready to accept connections");
         }
         Ok(Outcome::Stopped) => {}
@@ -381,6 +382,7 @@ impl Hooks for Startup {
     }
 
     fn recovery_end(&mut self) -> Result<(), PgError> {
+        crate::slotsync::shut_down(&self.shared);
         let cmd = self.shared.guc().str("recovery_end_command").to_string();
         if cmd.is_empty() {
             return Ok(());
@@ -1063,6 +1065,14 @@ fn stream(
                         Log,
                         sqlstate::SUCCESSFUL_COMPLETION,
                         "WAL receiver process shutdown requested"
+                    ),
+                );
+                shared.logger.log_as(
+                    "walreceiver",
+                    &report!(
+                        Fatal,
+                        sqlstate::ADMIN_SHUTDOWN,
+                        "terminating walreceiver process due to administrator command"
                     ),
                 );
                 return false;
