@@ -839,39 +839,43 @@ impl ExecutorHook for Hooks {
     }
 
     fn end(&self, cx: &dyn Cx, _: &dyn QueryDesc) -> Result<()> {
-        if with_session(cx, |s| std::mem::take(&mut s.handed_out))? {
+        let (leaked, batch) = with_session(cx, |s| {
+            (
+                std::mem::take(&mut s.handed_out),
+                std::mem::take(&mut s.batch),
+            )
+        })?;
+        if leaked {
             cx.notice(report!(Warning, sqlstate::WARNING, "leaked AIO handle"));
+        }
+        // ponytail: stock checks at the end of the (sub)transaction
+        // (AtEOXact_Aio), but notices of our transaction callbacks only
+        // reach the server log; no batch outlives a statement anyway
+        if batch {
+            cx.notice(report!(
+                Warning,
+                sqlstate::WARNING,
+                "open AIO batch at end of (sub-)transaction"
+            ));
         }
         Ok(())
     }
 }
 
-/// `AtEOXact_Aio`, `AtEOSubXact_Aio`; an error lets go of the handle
-/// quietly (`pgaio_error_cleanup`).
+/// An error lets go of the handle and leaves batch mode quietly
+/// (`pgaio_error_cleanup`).
 impl XactHook for Hooks {
     fn xact(&self, cx: &dyn Cx, event: XactEvent) -> Result<()> {
-        end_of_xact(cx, event == XactEvent::PreCommit, event == XactEvent::Abort)
+        if event == XactEvent::Abort {
+            with_session(cx, |s| (s.handed_out, s.batch) = (false, false))?;
+        }
+        Ok(())
     }
 
     fn subxact(&self, cx: &dyn Cx, event: SubXactEvent, _: u32) -> Result<()> {
-        end_of_xact(
-            cx,
-            event == SubXactEvent::PreCommit,
-            event == SubXactEvent::Abort,
-        )
+        if event == SubXactEvent::Abort {
+            with_session(cx, |s| (s.handed_out, s.batch) = (false, false))?;
+        }
+        Ok(())
     }
-}
-
-fn end_of_xact(cx: &dyn Cx, commit: bool, abort: bool) -> Result<()> {
-    if abort {
-        with_session(cx, |s| (s.handed_out, s.batch) = (false, false))?;
-    } else if commit && with_session(cx, |s| std::mem::take(&mut s.batch))? {
-        // matches src/backend/storage/aio/aio.c AtEOXact_Aio
-        cx.notice(report!(
-            Warning,
-            sqlstate::WARNING,
-            "open AIO batch at end of (sub-)transaction"
-        ));
-    }
-    Ok(())
 }

@@ -2409,7 +2409,10 @@ impl Buffers {
             let (hit, slot) = lb.read(smgr, checksums, lio, tag, buf, pin)?;
             return Ok((hit, slot.map(|slot| LocalPin { tag, slot })));
         }
-        Ok((self.shared().read(io, smgr, tag, buf)?.0, None))
+        match self.shared().read(io, smgr, tag, buf)? {
+            (hit, true) => Ok((hit, None)),
+            (_, false) => Err(invalid_page(&rel, fork, blk)),
+        }
     }
 
     /// Let go of a pin [`Self::read_pinned`] gave.
