@@ -20829,9 +20829,10 @@ fn panic_restarts_into_recovery() {
     until_ready(&mut idle);
     let out = s.psql(&["-c", "insert into t select generate_series(101, 200)"]);
     assert_eq!(out, "INSERT 0 100\n");
-    // Counters of this run (P2-78: a crash restart discards them).
+    // Counters kept over the clean stop (P9-29) plus this run's; a crash
+    // restart discards them (P2-78).
     let ins = "select n_tup_ins from pg_stat_user_tables where relname = 't'";
-    assert_eq!(s.psql(&["-Atc", ins]), "100\n");
+    assert_eq!(s.psql(&["-Atc", ins]), "200\n");
     let out = s.psql(&["-c", "checkpoint"]);
     let want = format!("PANIC:  could not fsync file \"{path}\": Input/output error");
     assert!(out.contains(&want), "{out}");
