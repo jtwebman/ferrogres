@@ -16631,6 +16631,62 @@ fn ferro_standby_streams_and_promotes() {
     }
 }
 
+/// P9-51: at wal_level replica, effective_wal_level goes logical with the
+/// first logical slot (kept across a restart) and back to replica once the
+/// last is dropped (the checkpointer turns it off); the same on stock and
+/// ours, including the LOG lines of both switches.
+#[test]
+fn effective_wal_level_follows_logical_slots() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let run = |stock: bool| -> String {
+        let mut s = Server::start(&bin, stock, next_tag());
+        // (ours logging to ferro.log)
+        let up = |s: &mut Server| {
+            stop(&bin, s);
+            match stock {
+                true => restart(&bin, s, true),
+                false => {
+                    s.child = Some(spawn_ours(s));
+                    while !s.socket().exists() {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        };
+        up(&mut s);
+        let q = |s: &Server, sql: &str| s.psql(&["-At", "-c", sql]);
+        let level = "select current_setting('wal_level'), current_setting('effective_wal_level')";
+        let mut out = q(&s, level);
+        q(&s, "select pg_create_physical_replication_slot('p')");
+        out += &q(&s, level);
+        q(&s, "select pg_create_logical_replication_slot('l1', 'test_decoding')");
+        q(&s, "select pg_create_logical_replication_slot('l2', 'test_decoding')");
+        out += &q(&s, level);
+        up(&mut s);
+        out += &q(&s, level);
+        q(&s, "select pg_drop_replication_slot('l1')");
+        out += &q(&s, level);
+        q(&s, "select pg_drop_replication_slot('l2')");
+        poll_until(&s, "select current_setting('effective_wal_level')", "replica\n");
+        let log = std::fs::read_to_string(s.dir.join(if stock { "log" } else { "ferro.log" }))
+            .unwrap_or_default();
+        for l in [
+            "LOG:  logical decoding is enabled upon creating a new logical replication slot",
+            "LOG:  logical decoding is disabled because there are no valid logical replication slots",
+        ] {
+            out += &format!("{l}: {}\n", log.matches(l).count());
+        }
+        stop(&bin, &mut s);
+        out
+    };
+    let (want, got) = (run(true), run(false));
+    assert!(want.contains("replica|logical\n"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// P9-48: failover slot synchronization, the same on stock and ours. A
 /// standby with primary_conninfo naming a database copies the primary's
 /// failover slot with pg_sync_replication_slots() (synced, persistent);

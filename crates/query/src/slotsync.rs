@@ -73,6 +73,20 @@ pub fn validate_params(g: &guc::Guc, logical_decoding: bool) -> std::result::Res
     Ok(())
 }
 
+/// `GetOldestSafeDecodingTransactionId(true)` in recovery: nextXid, or
+/// an older slot's xmin.
+pub fn oldest_safe_decoding_xid_in_recovery(c: &storage::Cluster) -> u32 {
+    let mut xmin = c.next_full_xid() as u32;
+    for s in c.slots.list() {
+        for x in [s.xmin(), s.catalog_xmin()] {
+            if x != 0 && storage::xact::xid_precedes(x, xmin) {
+                xmin = x;
+            }
+        }
+    }
+    xmin
+}
+
 /// `IsLogicalDecodingEnabled` (on a standby: the primary's status, as
 /// replayed).
 pub fn logical_decoding_enabled(c: &storage::Cluster) -> bool {
@@ -425,16 +439,7 @@ impl Cx<'_> {
         if slot_min != 0 && min_safe > slot_min {
             min_safe = slot_min;
         }
-        // GetOldestSafeDecodingTransactionId(true) in recovery: nextXid,
-        // or an older slot's xmin
-        let mut xmin = c.next_full_xid() as u32;
-        for s in c.slots.list() {
-            for x in [s.xmin(), s.catalog_xmin()] {
-                if x != 0 && storage::xact::xid_precedes(x, xmin) {
-                    xmin = x;
-                }
-            }
-        }
+        let xmin = oldest_safe_decoding_xid_in_recovery(c);
         let max = self.env.guc.guc().int("max_replication_slots").max(0) as usize;
         storage::injection_point!(self.env.xact, "replication-slot-create-begin")?;
         c.slots.create_synced(

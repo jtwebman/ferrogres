@@ -1034,8 +1034,18 @@ fn find_start_point(
     name: &str,
     pid: i32,
 ) -> Result<(Lsn, storage::xact::Snapshot)> {
-    let (start, end, xmin) = c.log_standby_snapshot()?;
-    c.flush_wal(end)?;
+    // ReplicationSlotReserveWal: a standby starts at the replay position
+    // and waits for the primary's next XLOG_RUNNING_XACTS
+    let standby = c.in_recovery();
+    let replayed = || c.recovery.replay_end.load(std::sync::atomic::Ordering::SeqCst);
+    let (start, xmin) = match standby {
+        true => (replayed(), crate::slotsync::oldest_safe_decoding_xid_in_recovery(c)),
+        false => {
+            let (start, end, xmin) = c.log_standby_snapshot()?;
+            c.flush_wal(end)?;
+            (start, xmin)
+        }
+    };
     let slot = c.slots.acquire(name, pid)?;
     let mut d = Decoding::new(io, &slot, None)?;
     d.next = start;
@@ -1043,7 +1053,10 @@ fn find_start_point(
     c.slots
         .set_logical_progress(&c.smgr, name, 0, Some((start, xmin, Vec::new())), false)?;
     loop {
-        let (flushed, ..) = c.wal_flush_info()?;
+        let flushed = match standby {
+            true => replayed(),
+            false => c.wal_flush_info()?.0,
+        };
         let mut at = None;
         d.run(io, flushed, &mut |d, end| {
             if d.dec.consistent() {
@@ -1078,6 +1091,14 @@ fn find_start_point(
         }
         // XLOG_RUNNING_XACTS again later, once some have ended
         std::thread::sleep(std::time::Duration::from_millis(10));
+        if let Some(env) = io.env {
+            env.xact.check_cancel()?;
+        }
+        if standby {
+            // (replay brings the primary's)
+            check_standby_decoding(c)?;
+            continue;
+        }
         let (_, end, _) = c.log_standby_snapshot()?;
         c.flush_wal(end)?;
     }
