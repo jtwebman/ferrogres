@@ -4517,6 +4517,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - owns: crates/contrib (test_aio), crates/ext, crates/storage (aio hooks)
 - do: "could not access file $libdir/test_aio". test_aio pokes AIO internals (handles, injection, read_buffers); decide port vs DEVIATIONS per subtest group.
 - done when: TAP test_aio files pass or are in DEVIATIONS with why.
+### P8-21d zero_damaged_pages / ignore_checksum_failure in the buffer manager
+- status: todo
+- deps: P8-21b
+- owns: crates/storage (bufmgr, localbuf), crates/server (per-statement setup, notices)
+- do: bufmgr reads ignore both GUCs: a damaged page is always "invalid page in block %u of relation \"%s\"". Stock (bufmgr.c buffer_readv_complete_one + PageIsVerified flags): zero_damaged_pages zeroes the page with WARNING "invalid page in block %u of relation \"%s\"; zeroing out page" (the zeroed page stays valid in the pool, so other sessions read zeros); ignore_checksum_failure accepts a checksum-only failure with WARNING "ignoring checksum failure in block %u of relation \"%s\""; both count pg_stat_database checksum failures (ext `report_checksum_failures` exists). Needs the session's GUCs per statement (SET LOCAL mid-transaction) in SessionIo and a way for storage to send a WARNING to the client. TAP test_aio/001: 16 tests (verify zero_damaged_pages=on, ignore_checksum_failure=on count, completing read by other session).
+- done when: those 16 test_aio/001 tests pass.
+
 ### P9-16 auth methods beyond P9-2: cert, ident, LDAP, GSSAPI/GSS encryption, OAuth
 - status: todo (p9-16a merged: cert/clientcert were already complete (ssl/001 272/272), stock test ssl_cert_dn_map_and_ident added; ident (RFC 1413, no local-address bind: DEVIATIONS); OAuth: SASL OAUTHBEARER (server/auth/oauth.rs), public ext OAuthValidator, hba issuer/scope/validator/validator.*/delegate_ident_mapping + oauth_validator_libraries check, test validators in contrib, TAP oauth_validator 173/173 + 20/20; oauth lines outside hostssl are a classical-crypto startup item (bearer token in clear, like password; DEVIATIONS — owner may revisit); GSSAPI/SSPI/GSS encryption/PAM/BSD: stock's 'not supported by this build' (DEVIATIONS). Left -> P9-16b LDAP; OAuth validator shutdown timing + validator GUCs read from config files) (owner 2026-12-10: post-quantum only (plan.md); a method whose key exchange or credentials rely only on classical public-key crypto (e.g. Kerberos/GSSAPI encryption) is a deviation unless it runs inside the ML-KEM TLS)
 - deps: P9-2, P9-3

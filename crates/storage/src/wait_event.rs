@@ -43,6 +43,11 @@ impl WaitEvent {
         panic!("unknown wait event")
     }
 
+    /// The event `name` of type `ty`, if there is one.
+    pub fn lookup(ty: &str, name: &str) -> Option<WaitEvent> {
+        (WAIT_EVENTS.iter().position(|e| e.0 == ty && e.1 == name)).map(|i| WaitEvent(i as u32 + 1))
+    }
+
     /// (`wait_event_type`, `wait_event`).
     pub fn names(self) -> (&'static str, &'static str) {
         let e = &WAIT_EVENTS[self.0 as usize - 1];

@@ -2042,6 +2042,17 @@ impl ext::Cx for ExtCx<'_, '_> {
             .unwrap_or(false)
     }
 
+    fn wait_event(
+        &self,
+        ty: &str,
+        name: &str,
+        f: &mut dyn FnMut() -> ext::Result<()>,
+    ) -> ext::Result<()> {
+        let c = ext::host::result(self.cluster())?;
+        let _w = storage::wait_event::WaitEvent::lookup(ty, name).map(|e| c.io.wait.start(e));
+        f()
+    }
+
     fn check_for_interrupts(&self) -> ext::Result<()> {
         match self.env() {
             Ok(e) if e.cancel.load(std::sync::atomic::Ordering::Relaxed) => Err(ext::error!(
@@ -2402,6 +2413,90 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
 
     fn page_checksum(&self, page: &[u8], blk: u32) -> u16 {
         storage::page::checksum(page, blk)
+    }
+
+    fn rel_path(&self, rel: &ext::storage::Relation, f: ext::storage::Fork) -> ext::Result<String> {
+        ext::host::result(host_locator(rel).map(|l| l.path(fork(f))))
+    }
+
+    fn data_checksums(&self) -> bool {
+        self.cluster().is_ok_and(|c| c.checksums())
+    }
+
+    fn is_cached(
+        &self,
+        rel: &ext::storage::Relation,
+        f: ext::storage::Fork,
+        blk: u32,
+    ) -> ext::Result<bool> {
+        ext::host::result((|| {
+            Ok(self
+                .cluster()?
+                .buffers()
+                .is_cached(host_locator(rel)?, fork(f), blk))
+        })())
+    }
+
+    fn evict_block(
+        &self,
+        rel: &ext::storage::Relation,
+        f: ext::storage::Fork,
+        blk: u32,
+    ) -> ext::Result<bool> {
+        ext::host::result((|| {
+            let c = self.cluster()?;
+            c.buffers()
+                .evict_block(&c.io, host_locator(rel)?, fork(f), blk)
+        })())
+    }
+
+    fn read_raw(
+        &self,
+        rel: &ext::storage::Relation,
+        f: ext::storage::Fork,
+        blk: u32,
+    ) -> ext::Result<ext::storage::Page> {
+        ext::host::result((|| {
+            let mut p = Box::new([0u8; storage::BLCKSZ]);
+            (self.cluster()?.smgr).read_block(&host_locator(rel)?, fork(f), blk, &mut p)?;
+            Ok(p)
+        })())
+    }
+
+    fn write_raw(
+        &self,
+        rel: &ext::storage::Relation,
+        f: ext::storage::Fork,
+        blk: u32,
+        page: &[u8; storage::BLCKSZ],
+    ) -> ext::Result<()> {
+        ext::host::result((|| {
+            (self.cluster()?.smgr).write_block(&host_locator(rel)?, fork(f), blk, page)
+        })())
+    }
+
+    fn extend(
+        &self,
+        rel: &ext::storage::Relation,
+        f: ext::storage::Fork,
+        n: u32,
+    ) -> ext::Result<()> {
+        ext::host::result((|| {
+            let (c, loc) = (self.cluster()?, host_locator(rel)?);
+            let mut g = c.buffers().write(&c.io);
+            for _ in 0..n {
+                g.extend(&c.smgr, loc, fork(f), |_| {})?;
+            }
+            Ok(())
+        })())
+    }
+
+    fn report_checksum_failures(&self, db: Oid, n: u32) -> ext::Result<()> {
+        let env = ext::host::result(self.env())?;
+        if let Some(hub) = env.session.stats_hub.as_ref() {
+            hub.report_checksum_failures(db, n);
+        }
+        Ok(())
     }
 
     fn bulk_read(&self) -> Box<dyn std::any::Any> {

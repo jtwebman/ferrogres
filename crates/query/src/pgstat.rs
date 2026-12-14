@@ -151,6 +151,8 @@ pub struct DbEntry {
     /// ...; database conflicts aren't counted).
     pub conflicts: [Counter; 8],
     pub checksum_failures: Counter,
+    /// `checksum_last_failure` (0: never).
+    pub checksum_last_failure: i64,
     pub stat_reset_time: i64,
 }
 
@@ -626,7 +628,10 @@ impl StatsHub {
 
     /// `pgstat_report_checksum_failures_in_db` (counted at once).
     pub fn report_checksum_failures(&self, db: Oid, n: u32) {
-        self.store().dbs.entry(db).or_default().checksum_failures += n as Counter;
+        let mut s = self.store();
+        let e = s.dbs.entry(db).or_default();
+        e.checksum_failures += n as Counter;
+        e.checksum_last_failure = now();
     }
 
     /// `pgstat_report_recovery_conflict` (counted at once).

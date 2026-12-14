@@ -73,7 +73,7 @@ impl Fork {
 }
 
 /// Where a relation's files live (`RelFileLocator`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Locator {
     pub spc: Oid,
     pub db: Oid,
@@ -304,6 +304,29 @@ pub trait Storage {
 
     /// `pg_checksum_page` of a page image as block `blk`.
     fn page_checksum(&self, page: &[u8], blk: u32) -> u16;
+    /// `DataChecksumsEnabled()`.
+    fn data_checksums(&self) -> bool;
+    /// `relpath`: the fork's file, relative to the data directory
+    /// (`base/5/16384`, `base/5/t3_16384` for a temporary relation).
+    fn rel_path(&self, rel: &Relation, fork: Fork) -> Result<String>;
+
+    /// Whether block `blk` is in the buffer pool (a temporary relation's:
+    /// in the session's local buffers).
+    fn is_cached(&self, rel: &Relation, fork: Fork, blk: u32) -> Result<bool>;
+    /// Write block `blk` out if dirty and drop it from the buffer pool
+    /// (`EvictUnpinnedBuffer`, `InvalidateLocalBuffer`): whether it was
+    /// there, unpinned, and is gone now.
+    fn evict_block(&self, rel: &Relation, fork: Fork, blk: u32) -> Result<bool>;
+    /// `smgrread`: block `blk` as the file has it, unchecked, past the
+    /// buffer pool.
+    fn read_raw(&self, rel: &Relation, fork: Fork, blk: u32) -> Result<Page>;
+    /// `smgrwrite`: put a page image (checksum as given) in the file as
+    /// block `blk`, past the buffer pool (evict the block first).
+    fn write_raw(&self, rel: &Relation, fork: Fork, blk: u32, page: &[u8; BLCKSZ]) -> Result<()>;
+    /// `ExtendBufferedRelBy`: add `n` new (zeroed) blocks.
+    fn extend(&self, rel: &Relation, fork: Fork, n: u32) -> Result<()>;
+    /// `pgstat_report_checksum_failures_in_db` (`db` 0: shared relations).
+    fn report_checksum_failures(&self, db: Oid, n: u32) -> Result<()>;
 
     /// `GetAccessStrategy(BAS_BULKREAD)`: while the returned guard lives,
     /// [`Storage::read_page`] reads through a 256 kB ring of buffers instead

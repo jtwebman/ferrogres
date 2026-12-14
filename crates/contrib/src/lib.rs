@@ -60,6 +60,8 @@ mod sslinfo;
 mod tablefunc;
 mod tcn;
 #[cfg(any(test, feature = "testpl"))]
+mod test_aio;
+#[cfg(any(test, feature = "testpl"))]
 mod test_custom_stats;
 mod test_decoding;
 #[cfg(any(test, feature = "testpl"))]
@@ -140,6 +142,8 @@ pub const LIBRARIES: &[ext::Library] = &[
     regress::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
     dummy_seclabel::LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
+    test_aio::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
     test_custom_stats::FIXED_LIBRARY,
     #[cfg(any(test, feature = "testpl"))]

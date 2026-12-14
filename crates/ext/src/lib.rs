@@ -1533,6 +1533,13 @@ pub trait Cx {
 
     // Catalog lookups (syscache) and session facts.
 
+    /// Run `f` with the session showing wait event `name` of type `ty`
+    /// in `pg_stat_activity` (`pgstat_report_wait_start`, `_end`); an
+    /// unknown event shows none.
+    fn wait_event(&self, _ty: &str, _name: &str, f: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        f()
+    }
+
     /// `GetUserId()`.
     fn current_user(&self) -> Oid {
         0

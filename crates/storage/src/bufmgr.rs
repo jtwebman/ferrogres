@@ -2385,7 +2385,12 @@ impl Buffers {
         blk: u32,
         buf: &mut [u8; BLCKSZ],
     ) -> Result<bool> {
-        Ok(self.read_pinned(io, smgr, rel, fork, blk, buf, false)?.0)
+        let hit = self.read_pinned(io, smgr, rel, fork, blk, buf, false)?.0;
+        // a miss is checked as read (a hit may be ours, its checksum unset)
+        if !hit && page::verify(&buf[..], blk, self.shared().checksums).is_err() {
+            return Err(invalid_page(&rel, fork, blk));
+        }
+        Ok(hit)
     }
 
     /// [`Self::read`]; `pin`: a temporary relation's block stays pinned
@@ -2598,6 +2603,30 @@ impl Buffers {
                 (r.is_some(), r == Some(true))
             }
         }))
+    }
+
+    /// Write block `blk` out if dirty and drop it from the pool
+    /// (`EvictUnpinnedBuffer`; `InvalidateLocalBuffer` for a temporary
+    /// relation): whether it was there, unpinned, and is gone now.
+    pub fn evict_block(
+        &self,
+        io: &Arc<SessionIo>,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+    ) -> Result<bool> {
+        let tag = (rel, fork, blk);
+        if let Some(b) = rel.backend {
+            let mut pool = self.share(io);
+            let checksums = pool.sh.checksums;
+            let smgr = self.smgr.clone();
+            let (lb, lio) = pool.local_mut(b);
+            return lb.evict(&smgr, checksums, lio, &tag);
+        }
+        let Some(i) = self.shared().mapped(&tag) else {
+            return Ok(false);
+        };
+        Ok(self.evict_buffer(&self.smgr, i)?.is_some_and(|(e, _)| e))
     }
 
     /// A reader's hint (`BufferSetHintBits16` + `MarkBufferDirtyHint`):

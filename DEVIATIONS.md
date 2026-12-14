@@ -479,12 +479,43 @@ API (a `.so` loaded into the backend), which a Rust server cannot load; the list
   test_custom_stats and test_shmem exist as Rust modules for their TAP tests; test_slru's
   `test_slru_page_*` functions, which drive a module-owned SLRU, raise "not supported", and its
   001_multixact needs an injection point inside `multi_create` where our multixact lock is held,
-  so it is skipped with injection points off. dummy_seclabel's pg_regress file stays skipped (stock can't build the
+  so it is skipped with injection points off. test_aio: see "Synchronous I/O" below. dummy_seclabel's pg_regress file stays skipped (stock can't build the
   module); the stock test `dummy_seclabel` runs it against upstream's expected output.)
 - test_copy_callbacks, test_custom_types, test_ddl_deparse, test_parser, test_oat_hooks,
   test_rls_hooks, dummy_index_am, dummy_seclabel, plsample, spgist_name_ops: C hooks, index AM,
   opclass, PL handler and parser callbacks (extension-API C code).
 - test_cplusplusext: checks that C++ extensions compile.
+
+## Synchronous I/O: test_aio acts out AIO, no I/O workers (P8-21b)
+
+Ferrogres reads and writes relation blocks synchronously (stock's `io_method=sync`
+for every setting of `io_method`): there are no AIO handles, batches, read streams
+or I/O worker processes. src/test/modules/test_aio is a Rust module
+(`crates/contrib/src/test_aio.rs`) on the public ext API that does what its
+functions' I/O would do: `read_rel_block_ll` reads through smgr and checks and
+reports the blocks as bufmgr.c's readv completion does (`zero_on_error`,
+`zero_damaged_pages`, `ignore_checksum_failure`, per-block LOG lines, checksum
+failure counts); `read_buffers` / `read_stream_for_blocks` read through the pool
+and report hits and combined misses as `StartReadBuffers` would; the AIO handle
+and batch API is a per-session flag pair (a leaked batch is warned about at the
+end of the statement, not of the transaction: notices of our transaction
+callbacks only reach the server log); buffer ids are the module's own;
+`buffer_call_start_io` / `_terminate_io` keep an "I/O in progress" table other
+sessions wait on (wait event `BufferIo`). The `inj_io_*` functions raise "not
+supported" (their tests are skipped without injection points, as in stock's
+build).
+
+TAP test_aio/001_aio passes 463 of 485 (004_read_stream and 003_initdb all).
+What fails:
+- `zero_damaged_pages` and `ignore_checksum_failure` act only in test_aio's own
+  reads, not in the buffer manager's (scans error out on the damaged page;
+  8 + 4 tests), and a page zeroed by one session's read isn't left in the pool
+  for the next (4 tests). Backlog P8-21d.
+- CREATE DATABASE copies files (see the first section), so a damaged template
+  page is not found (6 tests).
+- test_aio/002_io_workers (19 of 22 fail): it counts `io worker` processes in
+  pg_stat_activity and kills one with `pg_ctl kill INT`; there are no I/O
+  workers, and sessions are threads (next section).
 
 ## Sessions are threads: TAP tests can't SIGSTOP one walsender (P9-50)
 
