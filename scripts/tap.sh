@@ -72,6 +72,8 @@ def run(t):
     env = {**os.environ, **{k: v.replace("tmp_install//", "tmp_install/").replace(tmpi, inst) for k, v in t["env"].items()},
            "TESTDATADIR": d + "/data", "TESTLOGDIR": d + "/log"}
     env["PATH"] += ":" + os.environ["PATH"]
+    # stock's build has no injection points (these tests skip there); ours has, and these pass
+    if inst != tmpi and t["name"] in ("test_slru/001_multixact",): env["enable_injection_points"] = "yes"
     if "PG_TEST_EXTRA" not in os.environ and a("--pg-test-extra"): env["PG_TEST_EXTRA"] = a("--pg-test-extra")
     status = "ok"
     srcdir = a("--srcdir")
