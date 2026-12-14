@@ -514,7 +514,10 @@ impl Hooks for Startup {
             drop(w);
             let streaming =
                 (rec.walrcv.lock().unwrap().as_ref()).is_some_and(|w| w.status != "waiting");
-            if rec.received.load(Ordering::SeqCst) != before || streaming {
+            // a pause request: the caller confirms it (xlogrecovery.c checks
+            // recoveryPauseState in its WAL wait loop)
+            let paused = rec.pause.load(Ordering::SeqCst) != standby::NOT_PAUSED;
+            if rec.received.load(Ordering::SeqCst) != before || streaming || paused {
                 return NeedWal::Retry;
             }
         }
@@ -706,6 +709,11 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
         s.receive_start_tli = tli;
         s.slot_name = slot.clone();
     });
+    // RequestXLogStreaming: flushedUpto starts at the request, before any
+    // connection (pg_last_wal_receive_lsn shows it with the primary down)
+    if rec.received_tli.swap(tli, Ordering::SeqCst) != tli {
+        rec.received.store(start, Ordering::SeqCst);
+    }
     let fatal = |m: &'static str, a: Vec<errors::Arg>| {
         log(&PgError::new(
             Severity::Fatal,

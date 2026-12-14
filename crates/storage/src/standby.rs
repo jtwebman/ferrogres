@@ -1347,6 +1347,11 @@ fn read_rec(
                 }
                 match hooks.need_wal(pos, &reader.candidates(pos)) {
                     NeedWal::End => return Ok(None),
+                    // xlogrecovery.c WaitForWALToBecomeAvailable: confirm a
+                    // requested pause while waiting for WAL
+                    NeedWal::Retry if rec.pause.load(Ordering::SeqCst) != NOT_PAUSED => {
+                        pause_here(c, log, false);
+                    }
                     NeedWal::Rescan if tl.0 => {
                         if let Some(tles) = rescan(c, hooks, *tl.1, log) {
                             *tl.1 = tles[0].0;
