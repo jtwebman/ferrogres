@@ -201,6 +201,7 @@ pub fn startup(shared: Arc<Shared>) {
                 let (s, dir) = (shared.clone(), cluster.smgr.root().to_path_buf());
                 crate::spawn_session(move || crate::pgarch::archiver(s, &dir));
             }
+            crate::pm_status(cluster.smgr.root(), "ready   ");
             crate::log_msg(&shared, "database system is ready to accept connections");
         }
         Ok(Outcome::Stopped) => {}
@@ -549,6 +550,7 @@ impl Hooks for Startup {
             ),
         );
         if self.shared.guc().bool("hot_standby") {
+            crate::pm_status(self.shared.cluster().smgr.root(), "standby ");
             crate::log_msg(
                 &self.shared,
                 "database system is ready to accept read-only connections",

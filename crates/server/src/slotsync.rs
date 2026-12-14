@@ -66,13 +66,6 @@ pub fn launcher(shared: Arc<Shared>) {
     }
 }
 
-/// Why the worker's main loop ended.
-enum Exit {
-    /// Logged already (or nothing to say).
-    Quiet,
-    Error(PgError),
-}
-
 /// One run of the worker, until promotion, a parameter change, an error
 /// or shutdown.
 fn worker(shared: &Arc<Shared>) {
@@ -112,7 +105,7 @@ fn worker(shared: &Arc<Shared>) {
         },
     );
     let _registered = Registered(shared, pid);
-    if let Exit::Error(mut e) = run(shared, pid, &flags) {
+    if let Some(mut e) = run(shared, pid, &flags) {
         if e.severity < Severity::Error {
             e.severity = Severity::Error;
         }
@@ -120,7 +113,7 @@ fn worker(shared: &Arc<Shared>) {
     }
 }
 
-fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Exit {
+fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Option<PgError> {
     let c = shared.cluster();
     let g = shared.guc();
     let conninfo = g.str("primary_conninfo").to_string();
@@ -131,16 +124,16 @@ fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Exit {
     );
     let dbname = match query::slotsync::dbname_from_conninfo(&conninfo) {
         Ok(d) => d,
-        Err(e) => return Exit::Error(e),
+        Err(e) => return Some(e),
     };
     let Some(proc) = shared.procs.lock().unwrap().pop_front() else {
-        return Exit::Quiet;
+        return None;
     };
     let _proc = ProcSlot(shared, proc);
     // InitPostgres(dbname)
     let db = match shared.catalogs().shared() {
         Ok(s) => s.database_by_name(&dbname).map(|d| (d.oid, d.encoding)),
-        Err(e) => return Exit::Error(e),
+        Err(e) => return Some(e),
     };
     let Some((db, encoding)) = db else {
         let mut e = error!(
@@ -149,20 +142,20 @@ fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Exit {
             dbname.as_str()
         );
         e.severity = Severity::Fatal;
-        return Exit::Error(e);
+        return Some(e);
     };
     let cat = match shared.catalogs().get(db, &dbname) {
         Ok(c) => c,
-        Err(e) => return Exit::Error(e),
+        Err(e) => return Some(e),
     };
     let Some(user) = cat.authid(BOOTSTRAP_SUPERUSERID).map(|r| r.rolname.clone()) else {
-        return Exit::Quiet;
+        return None;
     };
     let mut guc = (*g).clone();
     // an always-secure search path
     let opts = [("search_path".to_string(), String::new())];
     if let Err(e) = guc.start_backend(&user, true, &opts, encoding_name(encoding)) {
-        return Exit::Error(e);
+        return Some(e);
     }
     let mut sess = Session::new(
         shared,
@@ -193,10 +186,10 @@ fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Exit {
     drop(g);
     let mut conn = match query::slotsync::connect(&conninfo, &app) {
         Ok(c) => c,
-        Err(e) => return Exit::Error(e),
+        Err(e) => return Some(e),
     };
     if let Err(e) = query::slotsync::validate_remote_info(&mut conn, &started_with.1) {
-        return Exit::Error(e);
+        return Some(e);
     }
     let mut seen = shared.reloads.load(Ordering::SeqCst);
     let mut nap = 200;
@@ -206,10 +199,10 @@ fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Exit {
             sess.log.log(&log_msg(
                 "replication slot synchronization worker will stop because promotion is triggered",
             ));
-            return Exit::Quiet;
+            return None;
         }
         if flags.terminate.load(Ordering::SeqCst) || shared.shutting_down.load(Ordering::SeqCst) {
-            return Exit::Quiet;
+            return None;
         }
         let reloads = shared.reloads.load(Ordering::SeqCst);
         if reloads != seen {
@@ -222,7 +215,7 @@ fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Exit {
                     "replication slot synchronization worker will stop because \"%s\" is disabled",
                     "sync_replication_slots"
                 ));
-                return Exit::Quiet;
+                return None;
             }
             let now = (
                 g.str("primary_conninfo").to_string(),
@@ -235,7 +228,7 @@ fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Exit {
                 ));
                 // the launcher may start it again at once
                 c.slots.sync.lock().unwrap().last_start = None;
-                return Exit::Quiet;
+                return None;
             }
         }
         let r = crate::walsender::in_xact(&mut sess, |io| {
@@ -249,7 +242,7 @@ fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Exit {
                 // (logged by the session's error path, which aborts)
                 let mut out = Vec::new();
                 sess.error(&mut out, e);
-                return Exit::Quiet;
+                return None;
             }
         };
         // wait_for_slot_activity

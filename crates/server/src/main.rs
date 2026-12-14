@@ -860,7 +860,15 @@ fn start(
     }
 
     write_opts_file(&data_dir, &log);
-    lock.set_status("ready   ");
+    // a hot standby is "standby" once it takes connections (the startup
+    // thread says so, pm_status); pg_ctl -w waits for that
+    let c = shared.cluster();
+    if !(c.in_recovery()
+        && shared.guc().bool("hot_standby")
+        && !c.recovery.consistent.load(Ordering::SeqCst))
+    {
+        lock.set_status("ready   ");
+    }
     // (a standby's startup thread says when it takes connections)
     if !shared.cluster().in_recovery() {
         log(&report!(
@@ -1562,6 +1570,24 @@ impl LockFile {
     fn write(&self, mut f: std::fs::File, status: &str) {
         use std::io::Write;
         let _ = f.write_all(format!("{}{status}\n", self.head).as_bytes());
+    }
+}
+
+/// The lock file's status line (`AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS)`,
+/// 8 bytes) from outside the postmaster thread.
+pub(crate) fn pm_status(data_dir: &Path, status: &str) {
+    use std::io::{Seek, SeekFrom, Write};
+    let path = data_dir.join("postmaster.pid");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Some(at) = text.len().checked_sub(status.len() + 1) else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&path) {
+        let _ = f
+            .seek(SeekFrom::Start(at as u64))
+            .and_then(|_| f.write_all(status.as_bytes()));
     }
 }
 
