@@ -45,10 +45,10 @@
 use crate::localbuf::{LocalBuffers, LocalCounters};
 use crate::xlog::{self, Lsn, Record, Wal};
 use crate::{BLCKSZ, Fork, RelFileLocator, Result, Smgr, page};
-use errors::{error, sqlstate};
+use errors::{PgError, error, report, sqlstate};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
@@ -373,7 +373,17 @@ pub struct SessionIo {
     /// The shared heap blocks a scan of ours holds pinned
     /// ([`crate::Cluster::pin`]: `PrivateRefCount`), once per pin.
     pins: Mutex<Vec<Tag>>,
+    /// The running statement's `zero_damaged_pages` and
+    /// `ignore_checksum_failure` (the session sets them as it starts one).
+    pub zero_damaged_pages: AtomicBool,
+    pub ignore_checksum_failure: AtomicBool,
+    /// What reading damaged pages raised ([`Self::take_damaged`]).
+    damaged: Mutex<Damaged>,
 }
+
+/// Messages for the session to send (or log), and checksum failures per
+/// database (0: shared relations) for pg_stat_database.
+pub type Damaged = (Vec<PgError>, Vec<(u32, u32)>);
 
 impl SessionIo {
     /// `HoldingBufferPinThatDelaysRecovery` for block `blk` of `rel`'s
@@ -389,6 +399,74 @@ impl SessionIo {
         } else if let Some(i) = v.iter().position(|t| *t == tag) {
             v.swap_remove(i);
         }
+    }
+
+    /// What reading damaged pages raised since the last call.
+    pub fn take_damaged(&self) -> Damaged {
+        std::mem::take(&mut *lk(&self.damaged))
+    }
+
+    /// Run `f` reading with `zero_damaged_pages` on, saying nothing
+    /// (`RBM_ZERO_ON_ERROR`): damaged pages come into the pool as zeros.
+    pub fn zero_on_error<R>(&self, f: impl FnOnce() -> R) -> R {
+        let was = self.zero_damaged_pages.swap(true, Ordering::Relaxed);
+        let n = (|d: &Damaged| (d.0.len(), d.1.len()))(&lk(&self.damaged));
+        let r = f();
+        self.zero_damaged_pages.store(was, Ordering::Relaxed);
+        let mut d = lk(&self.damaged);
+        d.0.truncate(n.0);
+        d.1.truncate(n.1);
+        r
+    }
+
+    /// `PageIsVerified` of a page just read, with this statement's
+    /// `zero_damaged_pages` / `ignore_checksum_failure`: whether it may be
+    /// used (a damaged page zeroed, or one failing only its checksum let
+    /// through, each with a WARNING).
+    pub(crate) fn verify_read(&self, page: &mut [u8; BLCKSZ], tag: Tag, checksums: bool) -> bool {
+        match page::verify(&page[..], tag.2, checksums) {
+            Ok(()) => true,
+            Err(log) => self.damaged(page, tag, log),
+        }
+    }
+
+    // matches bufmgr.c buffer_readv_complete_one (one block, reported at
+    // once as buffer_readv_report does)
+    #[cold]
+    fn damaged(&self, page: &mut [u8; BLCKSZ], tag: Tag, log: Option<PgError>) -> bool {
+        let (rel, fork, blk) = tag;
+        let mut d = lk(&self.damaged);
+        let checkfail = log.is_some();
+        if checkfail {
+            d.1.push((rel.db, 1));
+        }
+        d.0.extend(log);
+        let path = rel.path(fork);
+        if checkfail
+            && self.ignore_checksum_failure.load(Ordering::Relaxed)
+            && page::header_sane(&page[..])
+        {
+            d.0.push(report!(
+                Warning,
+                sqlstate::DATA_CORRUPTED,
+                "ignoring checksum failure in block %u of relation \"%s\"",
+                blk,
+                path
+            ));
+            return true;
+        }
+        if self.zero_damaged_pages.load(Ordering::Relaxed) {
+            page.fill(0);
+            d.0.push(report!(
+                Warning,
+                sqlstate::DATA_CORRUPTED,
+                "invalid page in block %u of relation \"%s\"; zeroing out page",
+                blk,
+                path
+            ));
+            return true;
+        }
+        false
     }
 
     /// This session's [`BufferUsage`] so far.
@@ -1041,7 +1119,7 @@ impl Shared {
             }
             return Err(e);
         }
-        let ok = page::verify(&page[..], blk, self.checksums).is_ok();
+        let ok = io.verify_read(&mut page, tag, self.checksums);
         Ok(Loaded::Fresh { idx, page, ok })
     }
 
@@ -1371,15 +1449,16 @@ impl Pool {
 
     /// Session `b`'s local buffers (taken out of the shared table for
     /// this pool's life: no other pool of the session can use them
-    /// meanwhile), and the counters for I/O on them.
-    fn local_mut(&mut self, b: u32) -> (&mut LocalBuffers, &mut LocalCounters) {
+    /// meanwhile), the counters for I/O on them, and the session's I/O
+    /// state (what a read of a damaged page needs).
+    fn local_mut(&mut self, b: u32) -> (&mut LocalBuffers, &mut LocalCounters, &SessionIo) {
         let sh = &self.sh;
         let l = self.local.get_mut();
         if let Some((x, lb)) = l.take_if(|(x, _)| *x != b) {
             sh.put_local(x, lb);
         }
         let (_, lb) = l.get_or_insert_with(|| (b, sh.take_local(b)));
-        (&mut **lb, self.local_io.get_mut())
+        (&mut **lb, self.local_io.get_mut(), &self.io)
     }
 
     /// [`Self::local_mut`] through a shared reference.
@@ -1670,8 +1749,8 @@ impl Pool {
         let tag = (rel, fork, blk);
         if let Some(b) = rel.backend {
             let checksums = self.sh.checksums;
-            let (lb, io) = self.local_mut(b);
-            return lb.page(smgr, checksums, io, tag);
+            let (lb, io, sio) = self.local_mut(b);
+            return lb.page(smgr, checksums, io, sio, tag);
         }
         self.need_writer();
         self.hold(smgr, tag, false)?;
@@ -1746,10 +1825,10 @@ impl Pool {
             let w = self.io.wait.start(crate::wait_event::DATA_FILE_READ);
             smgr.read_block(&rel, fork, blk, buf)?;
             drop(w);
-            return match page::verify(&buf[..], blk, checksums) {
-                Ok(()) => Ok(()),
-                Err(_) => Err(invalid_page(&rel, fork, blk)),
-            };
+            if !self.io.verify_read(buf, tag, checksums) {
+                return Err(invalid_page(&rel, fork, blk));
+            }
+            return Ok(());
         }
         match self.sh.read(&self.io, smgr, tag, buf)? {
             (_, true) => Ok(()),
@@ -1769,7 +1848,7 @@ impl Pool {
             let blk = self.nblocks(smgr, rel, fork)?;
             let checksums = self.sh.checksums;
             let sh = self.sh.clone();
-            let (lb, io) = self.local_mut(b);
+            let (lb, io, _) = self.local_mut(b);
             let p = lb.extend(smgr, checksums, io, (rel, fork, blk))?;
             init(&mut p[..]);
             sh.set_nblocks(rel, fork, blk + 1);
@@ -1834,7 +1913,7 @@ impl Pool {
     /// made), after setting its `num_temp_buffers` to `temp_buffers` if
     /// they aren't made yet.
     pub fn local_buffers(&mut self, backend: u32, temp_buffers: i32) -> i32 {
-        let (lb, _) = self.local_mut(backend);
+        let (lb, _, _) = self.local_mut(backend);
         lb.set_size(temp_buffers.max(1) as usize);
         lb.nloc_buffer() as i32
     }
@@ -2373,9 +2452,10 @@ impl Buffers {
     }
 
     /// Copy a block into `buf` for reading: returns whether it was in the
-    /// pool (a hit; else it was read in and stays, unless it failed the
-    /// check, which is the caller's to make). A temporary relation's block
-    /// is read into a local buffer (checked as it's read).
+    /// pool (a hit; else it was read in, checked as read ([`SessionIo`]'s
+    /// `zero_damaged_pages` / `ignore_checksum_failure` apply), and stays
+    /// if it passed). A temporary relation's block is read into a local
+    /// buffer.
     pub fn read(
         &self,
         io: &Arc<SessionIo>,
@@ -2385,12 +2465,7 @@ impl Buffers {
         blk: u32,
         buf: &mut [u8; BLCKSZ],
     ) -> Result<bool> {
-        let hit = self.read_pinned(io, smgr, rel, fork, blk, buf, false)?.0;
-        // a miss is checked as read (a hit may be ours, its checksum unset)
-        if !hit && page::verify(&buf[..], blk, self.shared().checksums).is_err() {
-            return Err(invalid_page(&rel, fork, blk));
-        }
-        Ok(hit)
+        Ok(self.read_pinned(io, smgr, rel, fork, blk, buf, false)?.0)
     }
 
     /// [`Self::read`]; `pin`: a temporary relation's block stays pinned
@@ -2410,17 +2485,20 @@ impl Buffers {
         if let Some(b) = rel.backend {
             let mut pool = self.share(io);
             let checksums = pool.sh.checksums;
-            let (lb, lio) = pool.local_mut(b);
-            let (hit, slot) = lb.read(smgr, checksums, lio, tag, buf, pin)?;
+            let (lb, lio, sio) = pool.local_mut(b);
+            let (hit, slot) = lb.read(smgr, checksums, lio, sio, tag, buf, pin)?;
             return Ok((hit, slot.map(|slot| LocalPin { tag, slot })));
         }
-        Ok((self.shared().read(io, smgr, tag, buf)?.0, None))
+        match self.shared().read(io, smgr, tag, buf)? {
+            (hit, true) => Ok((hit, None)),
+            (_, false) => Err(invalid_page(&rel, fork, blk)),
+        }
     }
 
     /// Let go of a pin [`Self::read_pinned`] gave.
     pub fn unpin(&self, pin: LocalPin) {
         let mut pool = self.share(&Default::default());
-        let (l, _) = pool.local_mut(pin.tag.0.backend.unwrap_or_default());
+        let (l, _, _) = pool.local_mut(pin.tag.0.backend.unwrap_or_default());
         l.unpin(pin.slot, pin.tag);
     }
 
@@ -2521,11 +2599,7 @@ impl Buffers {
                 });
             }
             // the read's error, if that's why; else every frame is pinned
-            let mut p = new_page();
-            self.read(&Default::default(), smgr, rel, fork, blk, &mut p)?;
-            if page::verify(&p[..], blk, self.shared().checksums).is_err() {
-                return Err(invalid_page(&rel, fork, blk));
-            }
+            self.read(&Default::default(), smgr, rel, fork, blk, &mut new_page())?;
             std::thread::yield_now();
         }
         Err(error!(
@@ -2620,7 +2694,7 @@ impl Buffers {
             let mut pool = self.share(io);
             let checksums = pool.sh.checksums;
             let smgr = self.smgr.clone();
-            let (lb, lio) = pool.local_mut(b);
+            let (lb, lio, _) = pool.local_mut(b);
             return lb.evict(&smgr, checksums, lio, &tag);
         }
         let Some(i) = self.shared().mapped(&tag) else {
@@ -2688,8 +2762,8 @@ impl Buffers {
         let tag = (rel, fork, blk);
         if let Some(b) = rel.backend {
             let checksums = pool.sh.checksums;
-            let (lb, io) = pool.local_mut(b);
-            f(lb.page(&self.smgr, checksums, io, tag)?);
+            let (lb, io, sio) = pool.local_mut(b);
+            f(lb.page(&self.smgr, checksums, io, sio, tag)?);
             return Ok(false);
         }
         pool.need_writer();

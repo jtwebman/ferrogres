@@ -2224,7 +2224,6 @@ impl<'a> Node {
                     Some(s) if s.is_ext() => s.next_ext(cx, scan),
                     _ => scan.next().transpose(),
                 };
-                cx.notices.borrow_mut().append(&mut scan.notices);
                 let (h, r) = scan.take_blocks();
                 if h + r > 0 {
                     cx.stat(|s, _| s.count_blocks(*relid, h, r));

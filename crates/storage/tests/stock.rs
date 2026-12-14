@@ -171,7 +171,8 @@ fn rows(c: &Cluster, loc: RelFileLocator, desc: &[Attr], cols: &[&str]) -> Vec<S
                 .join("|")
         })
         .collect();
-    assert!(scan.notices.is_empty(), "{:?}", scan.notices);
+    let (notices, _) = c.io.take_damaged();
+    assert!(notices.is_empty(), "{notices:?}");
     out.sort();
     out
 }
@@ -456,7 +457,7 @@ fn corrupt_pages_error_not_panic() {
     let orig = std::fs::read(&file).unwrap();
     let desc = bootstrap::desc(bootstrap::PG_CLASS).unwrap();
 
-    // One flipped bit: checksum WARNING, then the ERROR.
+    // One flipped bit: checksum LOG, then the ERROR.
     let mut bad = orig.clone();
     bad[4000] ^= 0x10;
     std::fs::write(&file, &bad).unwrap();
@@ -471,9 +472,11 @@ fn corrupt_pages_error_not_panic() {
         )
     );
     assert_eq!(e.code, errors::sqlstate::DATA_CORRUPTED);
-    assert_eq!(scan.notices.len(), 1);
-    assert_eq!(scan.notices[0].severity, errors::Severity::Warning);
-    let w = scan.notices[0].message.render();
+    let (notices, failures) = c.io.take_damaged();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].severity, errors::Severity::Log);
+    assert_eq!(failures, [(loc.db, 1)]);
+    let w = notices[0].message.render();
     assert!(
         w.starts_with("page verification failed, calculated checksum ")
             && w.contains(" but expected "),

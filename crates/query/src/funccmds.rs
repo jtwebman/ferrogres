@@ -2530,6 +2530,18 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
         })())
     }
 
+    fn read_page_zero_on_error(
+        &self,
+        rel: &ext::storage::Relation,
+        f: ext::storage::Fork,
+        blk: u32,
+    ) -> ext::Result<ext::storage::Page> {
+        ext::host::result((|| {
+            let c = self.cluster()?;
+            (c.io).zero_on_error(|| c.read_page(host_locator(rel)?, fork(f), blk))
+        })())
+    }
+
     fn buffers(&self) -> ext::Result<Vec<ext::storage::BufferInfo>> {
         let c = ext::host::result(self.cluster())?;
         Ok((c.buffers().buffer_infos().into_iter())
