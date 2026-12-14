@@ -4332,7 +4332,11 @@ fn testpl_only() {
         .env_remove("PGOPTIONS")
         .output_l()
         .unwrap();
-    let got = String::from_utf8_lossy(&out.stdout).into_owned();
+    // (VERBOSITY verbose shows the Rust source line of each error: unstable)
+    let got: String = String::from_utf8_lossy(&out.stdout)
+        .split_inclusive('\n')
+        .filter(|l| !l.starts_with("LOCATION:"))
+        .collect();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sql/testpl_only.out");
     if std::env::var_os("FERRO_BLESS").is_some() {
         std::fs::write(&path, &got).unwrap();
