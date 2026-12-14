@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: none. Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P9-52c (crash restart TAP), P5-3 (perf baseline). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2876,7 +2876,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: WAL segments stay open between flushes and commits batch their fsyncs (xlog.c XLogFlush / XLogWrite with an open segment fd, commit_delay/group flush as stock); pgbench tpcb c=1 within ~2x of stock (P2-1b measured ~1.1k vs stock ~4.9k tps, profile dominated by open+fsync).
 
 ### P5-3 performance baseline and profile (before the soak run, owner 2026-12-14)
-- status: todo
+- status: doing (p5-3)
 - deps: none
 - owns: baseline/, scripts (bench)
 - do: rerun pgbench (tpcb c=1/8/32, select-only) and TPC-H (baseline/pgbench.md, baseline/tpch.md) against stock on the same machine; profile the worst gaps; file one P5 task per hot spot (with numbers), ranked by gap. P5-1/P5-2 already known.
@@ -4502,6 +4502,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - owns: varies
 - do: recovery/001_stream_rep dies after test 29 ("connection to server on socket ... failed": 38 left); pg_basebackup/010 checksum mismatch not reported (21); psql/001_basic \errverbose (16); test_misc/001_constraint_validation DEBUG messages about scans skipped (24); recovery/039_end_of_wal xl_prev checks (10); test_misc/013_temp_obj_multisession (9); recovery/013 + 022 crash restart with SIGQUIT/KILL of a backend (threads: maybe DEVIATIONS). Diagnose each, fix or record.
 - done when: each file passes or has a DEVIATIONS entry.
+
+### P9-52c TAP recovery/013 + 022: crash restart after a backend is killed (SIGQUIT/KILL)
+- status: doing (p9-52c)
+- deps: none
+- owns: crates/server (postmaster/crash restart), crates/storage (recovery)
+- do: split from P9-52: recovery/013_crash_restart and 022_crash_temp_files kill one backend (pg_ctl kill / kill -9 of a backend pid) and expect the postmaster to reinitialize (all sessions terminated, crash recovery, restart_after_crash, remove_temp_files_after_crash). Sessions are threads here: find what pid the tests see (pg_backend_pid) and what killing it can mean; implement the closest stock-observable behaviour or record a DEVIATIONS entry with a patched .pl override (as P9-50 did for 019).
+- done when: both files pass or have a DEVIATIONS entry with an override that passes.
 
 ### P9-52b TAP bugs: psql/001 \errverbose, test_misc/001 constraint-validation DEBUG, test_misc/013 temp objects
 - status: done (p9-52b: weak implication prover (indxpath.rs implied_by_list_w, BT_NE), DEBUG1 scan-skip messages for SET NOT NULL / ATTACH / PARTITION OF, verifying/rewriting table; PgError carries Rust file/line -> fields F/L (no R); COPY FROM STDIN lost_sync FATAL; check_other_temp in executor. TAP psql/001 134/134, test_misc/001 42/42, test_misc/013 19/19. Gaps: no const-folding in weak prover; no 'skipped scanning foreign table' WARNING; verbose-verbosity stock tests must ignore LOCATION lines)
