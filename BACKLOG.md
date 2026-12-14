@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P0-13f (test_extensions, finished, merging). Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P8-21d (zero_damaged_pages), P9-48b (slot WARNING flake). Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4455,7 +4455,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: modules unsafe_tests/guc_privs passes.
 
 ### P0-13f modules test_extensions leftovers
-- status: doing (p0-13f)
+- status: done (p0-13f: extension.rs script_error_callback (LINE/QUERY, script CONTEXT), cor/cine member checks with DETAIL, schema-name validation, NOTICE kept on cyclic CASCADE error, composite types/FDW/servers/event triggers recorded as members, no temp schema adoption, ALTER EXTENSION ADD/DROP rowtype/multirange; sqlfunc.rs body error positions as LINE/QUERY; inline.rs folds zero-arg immutable fns first. modules 8/8)
 - deps: none
 - owns: crates/query (extension.c paths)
 - do: cyclic DROP CASCADE NOTICE, composite types as extension members, CREATE OR REPLACE / IF NOT EXISTS ownership errors (cor, cine), @extschema@ name validation, DROP EXTENSION with an event trigger, "SQL function ... statement 1" context, extension-script errors with LINE/QUERY, pg_temp in extension scripts.
@@ -4483,7 +4483,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: TAP recovery/019 passes.
 
 ### P9-48b synchronized_standby_slots WARNING per wait loop (recovery/040 flake)
-- status: todo
+- status: doing (p9-48b)
 - deps: none
 - owns: crates/server (walsender), crates/storage (slots)
 - do: stock's StandbySlotsHaveCaughtup warns on each check while a slot in synchronized_standby_slots lags/is inactive; we log once, so recovery/040's wait_for_log after a fresh offset can miss it (failed once at 25/38 on 2026-12-14, passed on rerun).
@@ -4532,7 +4532,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: "could not access file $libdir/test_aio". test_aio pokes AIO internals (handles, injection, read_buffers); decide port vs DEVIATIONS per subtest group.
 - done when: TAP test_aio files pass or are in DEVIATIONS with why.
 ### P8-21d zero_damaged_pages / ignore_checksum_failure in the buffer manager
-- status: todo
+- status: doing (p8-21d)
 - deps: P8-21b
 - owns: crates/storage (bufmgr, localbuf), crates/server (per-statement setup, notices)
 - do: bufmgr reads ignore both GUCs: a damaged page is always "invalid page in block %u of relation \"%s\"". Stock (bufmgr.c buffer_readv_complete_one + PageIsVerified flags): zero_damaged_pages zeroes the page with WARNING "invalid page in block %u of relation \"%s\"; zeroing out page" (the zeroed page stays valid in the pool, so other sessions read zeros); ignore_checksum_failure accepts a checksum-only failure with WARNING "ignoring checksum failure in block %u of relation \"%s\""; both count pg_stat_database checksum failures (ext `report_checksum_failures` exists). Needs the session's GUCs per statement (SET LOCAL mid-transaction) in SessionIo and a way for storage to send a WARNING to the client. TAP test_aio/001: 16 tests (verify zero_damaged_pages=on, ignore_checksum_failure=on count, completing read by other session).
@@ -4569,6 +4569,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-14 P0-13f: test_extensions passes; modules 8/8.
 - 2026-12-14 P9-51: effective_wal_level, logical decoding on demand; TAP recovery/051 31/31.
 - 2026-12-14 P1-403 + stats test: two stale tests found by the batch check fixed (catalog ddl, panic_restarts_into_recovery).
 - 2026-12-14 P9-52b: scan-skip DEBUG1 messages, \errverbose locations, other sessions' temp tables; TAP psql/001, test_misc/001, 013 pass.
