@@ -2883,7 +2883,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: baseline/*.md updated with current numbers vs stock and the P5 tasks filed.
 
 ### P1-403 catalog test ddl create_and_drop_like_stock fails on main
-- status: todo
+- status: done (lead: stale test since P0-13c moved the allow_system_table_mods check to the caller; assertion now expects the pinned-catalog error)
 - deps: none
 - owns: crates/catalog (drop checks)
 - do: `cargo test -p catalog --test ddl create_and_drop_like_stock`: stock says `permission denied: "pg_class" is a system catalog`, we say `cannot drop table pg_class because ...` (seen 2026-12-14 on main 6c7610ea; allow_system_table_mods check order in RemoveRelations).

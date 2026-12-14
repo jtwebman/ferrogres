@@ -309,10 +309,12 @@ fn create_and_drop_like_stock() {
         .unwrap()
         .oid;
 
+    // (the allow_system_table_mods "is a system catalog" check is the
+    // caller's, query/tablecmds.rs; past it, the catalog is pinned)
     let e = cat2.drop_table(&x, 1259).err().unwrap();
     assert_eq!(
         e.message.render(),
-        "permission denied: \"pg_class\" is a system catalog"
+        "cannot drop table pg_class because it is required by the database system"
     );
     let cat3 = cat2.drop_table(&x, victim).unwrap();
     let s1 = cat2.namespace_by_name("s1").unwrap().oid;
