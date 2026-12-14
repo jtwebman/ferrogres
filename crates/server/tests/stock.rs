@@ -16687,12 +16687,20 @@ fn failover_slot_sync_and_promote() {
                      from pg_replication_slots where slot_type = 'logical'";
         let changes = "select data from pg_logical_slot_get_changes('fs', NULL, NULL, \
                        'include-xids', '0', 'skip-empty-xacts', '1')";
+        // the remote slot must move past the standby's redo pointer and
+        // nextXid first, or the sync waits for it (slotsync.c
+        // update_local_synced_slot); catalog_xmin takes two running_xacts
+        // (a pending candidate blocks a newer one: LogicalIncreaseXminForSlot);
+        // CHECKPOINT logs one and flushes it (pg_log_standby_snapshot doesn't)
         q(&p, "insert into t values (1)");
+        for _ in 0..2 {
+            q(&p, "checkpoint");
+            out += &q(&p, changes);
+        }
         catch_up(&p, &sb);
         out += &q(&sb, "select pg_sync_replication_slots()");
         out += &q(&sb, slots);
         // consumed on the primary, synced again
-        out += &q(&p, changes);
         q(&p, "insert into t values (2)");
         out += &q(&p, changes);
         catch_up(&p, &sb);
@@ -16726,9 +16734,9 @@ fn failover_slot_sync_and_promote() {
     let ours = run(false);
     assert_eq!(
         ours,
-        "fs\n\n\
-         fs|test_decoding|t|f|t|t\n\
+        "fs\n\
          BEGIN\ntable public.t: INSERT: a[integer]:1\nCOMMIT\n\
+         \nfs|test_decoding|t|f|t|t\n\
          BEGIN\ntable public.t: INSERT: a[integer]:2\nCOMMIT\n\
          \nt\n\
          ERROR:  cannot use replication slot \"fs\" for logical decoding\n\
