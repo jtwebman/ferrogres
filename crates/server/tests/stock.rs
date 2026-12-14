@@ -17420,6 +17420,29 @@ fn wait_for_lsn() {
         h.join().unwrap()
     });
     assert_eq!(waited, "success\n");
+    // holding a lock, an unsatisfied standby wait is refused, a reached one is not
+    let got = standby.psql(&[
+        "-At",
+        "-c",
+        "begin; select count(*) from w; WAIT FOR LSN 'FFFFFFFF/0' WITH (timeout 100)",
+    ]);
+    assert!(
+        got.contains("ERROR:  cannot wait for a standby LSN while holding locks\nDETAIL:  This session holds a lock on relation "),
+        "{got}"
+    );
+    assert!(
+        got.contains("HINT:  Release the locks, or execute WAIT before acquiring them."),
+        "{got}"
+    );
+    assert!(
+        standby
+            .psql(&[
+                "-At",
+                "-c",
+                &format!("begin; select count(*) from w; WAIT FOR LSN '{l2}'")
+            ])
+            .ends_with("success\n")
+    );
     // promotion ends the wait with an error, then it is "not in recovery"
     let got = std::thread::scope(|sc| {
         let h = sc.spawn(|| standby.psql(&["-At", "-c", "WAIT FOR LSN 'FFFFFFFF/0'"]));

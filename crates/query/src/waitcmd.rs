@@ -232,8 +232,29 @@ pub(crate) fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResul
             vec![],
         ));
     }
-    // ponytail: no "cannot wait for a standby LSN while holding locks" check
-    // (no way to ask for any granted heavyweight lock yet).
+    // wait.c: an unsatisfied standby wait while holding a lock could wait
+    // for recovery that waits for us
+    if mode != Mode::PrimaryFlush
+        && c.in_recovery()
+        && target > current(c, mode)?
+        && let Some(m) = ctx
+            .xact
+            .any_granted_lock()
+            .or_else(|| ctx.session.advisory.get().and_then(|s| s.any_held()))
+    {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot wait for a standby LSN while holding locks"
+        )
+        .detail(
+            "This session holds a lock on %s, which could make recovery wait for this session while this session waits for recovery.",
+            args![m],
+        )
+        .hint(
+            "Release the locks, or execute WAIT before acquiring them.",
+            vec![],
+        ));
+    }
     let status = match wait_for_lsn(ctx, mode, target, timeout)? {
         Res::Success => "success",
         Res::Timeout if throw => {
