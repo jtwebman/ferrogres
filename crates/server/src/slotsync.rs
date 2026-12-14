@@ -42,7 +42,7 @@ pub fn launcher(shared: Arc<Shared>) {
             next = Instant::now() + Duration::from_secs(60);
             let g = shared.guc();
             if g.bool("sync_replication_slots") {
-                match query::slotsync::validate_params(&g, c.slots.logical_info_active()) {
+                match query::slotsync::validate_params(&g, query::slotsync::logical_decoding_enabled(&c)) {
                     Err(mut e) => {
                         e.severity = Severity::Log;
                         shared.logger.log_as("postmaster", &e);

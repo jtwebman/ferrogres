@@ -429,6 +429,18 @@ impl Cluster {
     /// `checkpoint_completion_target`, `max_slot_wal_keep_size`,
     /// `idle_replication_slot_timeout`. (`archive_mode` is postmaster-only.)
     pub fn reload_wal_settings(&self, new: xlog::WalSettings) {
+        if !self.buffers.wal_open() {
+            let mut s = self.buffers.wal_settings;
+            s.max_wal_size_mb = new.max_wal_size_mb;
+            s.min_wal_size_mb = new.min_wal_size_mb;
+            s.wal_keep_size_mb = new.wal_keep_size_mb;
+            s.max_slot_wal_keep_size_mb = new.max_slot_wal_keep_size_mb;
+            s.idle_slot_timeout_secs = new.idle_slot_timeout_secs;
+            s.completion_target = new.completion_target;
+            s.recycle = new.recycle;
+            s.sync_method = new.sync_method;
+            *self.recovery.reloaded.lock().unwrap() = Some(s);
+        }
         if self.buffers.wal_open() {
             let _ = (self.buffers).with_wal(false, |w, _| {
                 let s = &mut w.settings;

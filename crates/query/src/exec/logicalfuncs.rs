@@ -1413,7 +1413,7 @@ fn sync_slots(cx: &FnCx, _: &[Option<Datum>]) -> Result<Option<Datum>> {
         ));
     }
     let g = env.guc.guc();
-    crate::slotsync::validate_params(&g, c.slots.logical_info_active())?;
+    crate::slotsync::validate_params(&g, crate::slotsync::logical_decoding_enabled(c))?;
     let conninfo = g.str("primary_conninfo").to_string();
     crate::slotsync::dbname_from_conninfo(&conninfo)?;
     let app = match g.str("cluster_name") {

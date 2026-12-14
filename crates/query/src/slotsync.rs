@@ -72,6 +72,17 @@ pub fn validate_params(g: &guc::Guc, logical_decoding: bool) -> std::result::Res
     Ok(())
 }
 
+/// `IsLogicalDecodingEnabled` on a standby: the primary's `wal_level`
+/// (as the control file has it from replay) is logical, or a logical slot
+/// exists.
+pub fn logical_decoding_enabled(c: &storage::Cluster) -> bool {
+    let primary = storage::control::ControlFile::read(&c.smgr)
+        .ok()
+        .and_then(|cf| cf.raw.get(180).copied())
+        .is_some_and(|l| l >= 2);
+    primary || c.slots.logical_info_active()
+}
+
 /// `CheckAndGetDbnameFromConninfo`.
 pub fn dbname_from_conninfo(conninfo: &str) -> Result<String> {
     let db = (pgclient::conninfo::parse(conninfo).ok())
