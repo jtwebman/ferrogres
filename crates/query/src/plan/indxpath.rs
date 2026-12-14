@@ -4436,7 +4436,14 @@ fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr, weak: bool) -> bool {
             .collect()
     };
     for (fam, cs, _, ct) in fams(cop.0) {
-        let Some((_, ps, _, pt)) = fams(pop.0).into_iter().find(|f| f.0 == fam) else {
+        // `<>` is its negator's strategy, negated (get_op_btree_interpretation)
+        let neg = cat.oper(pop.0).map_or(0, |o| o.oprnegate);
+        let Some((_, ps, _, pt)) = fams(pop.0).into_iter().find(|f| f.0 == fam).or_else(|| {
+            fams(neg)
+                .into_iter()
+                .find(|f| f.0 == fam && f.1 == BT_EQ)
+                .map(|f| (f.0, BT_NE, f.2, f.3))
+        }) else {
             continue;
         };
         let (Some(cv), Some(pv)) = (&cc.value, &pc.value) else {
@@ -4460,11 +4467,20 @@ fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr, weak: bool) -> bool {
             (BT_EQ, BT_EQ) => r == 0,
             (BT_GE, BT_GT) | (BT_GE, BT_GE) | (BT_GE, BT_EQ) | (BT_GT, BT_GT) => r >= 0,
             (BT_GT, BT_GE) | (BT_GT, BT_EQ) => r > 0,
+            // x <> k2 from x = k1 / x < k1 / x <= k1 / x > k1 / x >= k1
+            (BT_NE, BT_EQ) => r != 0,
+            (BT_NE, BT_LT) => r <= 0,
+            (BT_NE, BT_LE) => r < 0,
+            (BT_NE, BT_GT) => r >= 0,
+            (BT_NE, BT_GE) => r > 0,
             _ => false,
         };
     }
     false
 }
+
+/// Pseudo strategy for `<>` (a negated BTEqualStrategyNumber).
+const BT_NE: i16 = 6;
 
 /// An operator clause `expr op constant` (commuted if the constant is on
 /// the left): the expression, (operator, collation), the constant.

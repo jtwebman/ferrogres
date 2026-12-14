@@ -400,6 +400,21 @@ fn check_partition_qual(
     let mut q = qual.clone();
     part::map_vars(cat, &mut q, over, scan)?;
     let name = &cat.rel(scan).unwrap().relname;
+    // eval_const_expressions pushes a NOT down (negate_clause)
+    fn push_not(cat: &CatalogSnapshot, e: Expr) -> Expr {
+        match e {
+            Expr::Bool(mut b) => {
+                b.args = b.args.into_iter().map(|a| push_not(cat, a)).collect();
+                if b.boolop == ast::BoolExprType::Not {
+                    crate::plan::clauses::negate(cat, b.args.pop().unwrap())
+                } else {
+                    Expr::Bool(b)
+                }
+            }
+            e => e,
+        }
+    }
+    let q = push_not(cat, q);
     if crate::tablecmds::part_constraint_implied_by_rel(cat, scan, std::slice::from_ref(&q))? {
         if default {
             ctx.xact.notice(report!(
