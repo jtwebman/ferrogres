@@ -17686,12 +17686,12 @@ select count(*) from pg_seclabel; select count(*) from pg_shseclabel;
     ] {
         assert!(all.contains(want), "{want}\n{all}");
     }
-    // 6 relation/proc/type/index labels + column; role label is shared
+    // table, column, view, function, type, index; the role label is shared
     let counts: Vec<&str> = all
         .lines()
         .filter(|l| l.chars().all(|c| c.is_ascii_digit()) && !l.is_empty())
         .collect();
-    assert_eq!(counts, ["7", "1", "0", "0"], "{all}");
+    assert_eq!(counts, ["6", "1", "0", "0"], "{all}");
 }
 
 #[test]
