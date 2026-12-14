@@ -134,6 +134,8 @@ pub struct Recovery {
     /// write/flush positions and the end of recovery signal it.
     progress: Mutex<()>,
     progress_cv: Condvar,
+    /// The waiters' registry (`waitLSNState->waitersHeap`): `(pid, mode, target)`.
+    waiters: Mutex<Vec<(i32, &'static str, Lsn)>>,
     /// The walreceiver, while one runs.
     pub walrcv: Mutex<Option<WalRcvStatus>>,
     /// The last checkpoint replayed and not yet a restartpoint:
@@ -153,6 +155,33 @@ impl Recovery {
     pub fn notify_progress(&self) {
         drop(self.progress.lock().unwrap_or_else(|e| e.into_inner()));
         self.progress_cv.notify_all();
+    }
+
+    /// `addLSNWaiter`: register `pid` for `target` in `mode` unless it is.
+    pub fn add_waiter(&self, pid: i32, mode: &'static str, target: Lsn) {
+        let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if !w.contains(&(pid, mode, target)) {
+            w.push((pid, mode, target));
+        }
+    }
+
+    /// `deleteLSNWaiter`.
+    pub fn remove_waiter(&self, pid: i32) {
+        (self.waiters.lock().unwrap_or_else(|e| e.into_inner())).retain(|w| w.0 != pid);
+    }
+
+    pub fn waiter_registered(&self, pid: i32, mode: &str, target: Lsn) -> bool {
+        (self.waiters.lock().unwrap_or_else(|e| e.into_inner()))
+            .iter()
+            .any(|w| *w == (pid, mode, target))
+    }
+
+    /// `WaitLSNWakeup`: drop the waiters of `mode` with a target up to
+    /// `upto` from the registry and wake them.
+    pub fn wakeup_waiters(&self, mode: &str, upto: Lsn) {
+        (self.waiters.lock().unwrap_or_else(|e| e.into_inner()))
+            .retain(|w| !(w.1 == mode && w.2 <= upto));
+        self.notify_progress();
     }
 
     /// Sleep up to `d` until `done()` (checked under the lock, so a

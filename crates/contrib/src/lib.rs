@@ -61,6 +61,8 @@ mod test_decoding;
 #[cfg(any(test, feature = "testpl"))]
 mod test_planner;
 #[cfg(any(test, feature = "testpl"))]
+mod test_wait_lsn;
+#[cfg(any(test, feature = "testpl"))]
 mod testpl;
 mod tsm_system;
 mod unaccent;
@@ -130,6 +132,8 @@ pub const LIBRARIES: &[ext::Library] = &[
     regress::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
     test_planner::LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
+    test_wait_lsn::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
     testpl::LIBRARY,
     tsm_system::ROWS,

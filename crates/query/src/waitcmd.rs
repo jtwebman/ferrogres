@@ -87,6 +87,14 @@ fn wait_for_lsn(ctx: &QueryCtx, mode: Mode, target: u64, timeout_ms: i32) -> Res
         Mode::Write => we::WAIT_FOR_WAL_WRITE,
         Mode::Flush | Mode::PrimaryFlush => we::WAIT_FOR_WAL_FLUSH,
     });
+    let pid = ctx.session.backend_pid;
+    struct Registered<'a>(&'a Cluster, i32);
+    impl Drop for Registered<'_> {
+        fn drop(&mut self) {
+            self.0.recovery.remove_waiter(self.1);
+        }
+    }
+    let _reg = Registered(c, pid);
     loop {
         let cur = current(c, mode)?;
         if mode != Mode::PrimaryFlush && !c.in_recovery() {
@@ -109,6 +117,8 @@ fn wait_for_lsn(ctx: &QueryCtx, mode: Mode, target: u64, timeout_ms: i32) -> Res
                 "canceling statement due to user request"
             ));
         }
+        // (re)register: a stale wakeup removed us though the target is not there
+        c.recovery.add_waiter(pid, mode.name(), target);
         let mut slice = Duration::from_millis(100);
         if let Some(e) = end {
             let left = e.saturating_duration_since(Instant::now());
@@ -119,10 +129,25 @@ fn wait_for_lsn(ctx: &QueryCtx, mode: Mode, target: u64, timeout_ms: i32) -> Res
         }
         c.recovery.wait_progress(slice, || {
             ctx.cancel.load(Ordering::Relaxed)
+                || !c.recovery.waiter_registered(pid, mode.name(), target)
                 || (mode != Mode::PrimaryFlush && !c.in_recovery())
                 || current(c, mode).map_or(true, |v| target <= v)
         });
     }
+}
+
+/// `test_wait_lsn`'s mode argument.
+pub fn mode_name(m: &str) -> Result<&'static str> {
+    [Mode::Replay, Mode::Write, Mode::Flush, Mode::PrimaryFlush]
+        .iter()
+        .map(|m| m.name())
+        .find(|n| n.eq_ignore_ascii_case(m))
+        .ok_or_else(|| {
+            error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "unrecognized WAIT FOR LSN mode \"%s\"", m
+            )
+        })
 }
 
 fn hi(l: u64) -> u32 {
