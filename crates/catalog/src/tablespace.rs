@@ -304,6 +304,7 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_TABLESPACE, 1, |v| {
             v[0].as_ref().map(|d| d.as_oid()) == Some(spc.oid)
         })?;
+        self.delete_shared_labels(x, PG_TABLESPACE, spc.oid)?;
         // deleteSharedDependencyRecordsFor
         self.delete_where(x, PG_SHDEPEND, 4, |v| {
             v[1].as_ref().map(|d| d.as_oid()) == Some(PG_TABLESPACE)

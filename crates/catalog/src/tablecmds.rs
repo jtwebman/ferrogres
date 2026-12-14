@@ -905,6 +905,7 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_DESCRIPTION, 3, |v| {
             objs.contains(&(o(v, 1), o(v, 0), s(v, 2)))
         })?;
+        self.delete_seclabels(x, |c, i, sub| objs.contains(&(c, i, sub)))?;
         Ok(())
     }
 

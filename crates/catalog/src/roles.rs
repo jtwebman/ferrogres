@@ -255,6 +255,7 @@ impl CatalogSnapshot {
         // The role's own entries as the owner/grantee are checked by the
         // caller (nothing may depend on it).
         self.delete_where(x, PG_DB_ROLE_SETTING, 2, |v| o(v, 1) == role)?;
+        self.delete_shared_labels(x, PG_AUTHID, role)?;
         let mut rows = self.rows.clone();
         rows.authid.retain(|a| a.oid != role);
         rows.auth_members

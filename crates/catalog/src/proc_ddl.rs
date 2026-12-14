@@ -458,6 +458,7 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_DESCRIPTION, 2, |v| {
             o_(v, 0) == proc && o_(v, 1) == PG_PROC
         })?;
+        self.delete_seclabels(x, |c, i, _| c == PG_PROC && i == proc)?;
         self.delete_where(x, PG_SHDEPEND, 3, |v| {
             o_(v, 0) == self.db.oid && o_(v, 1) == PG_PROC && o_(v, 2) == proc
         })?;

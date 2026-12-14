@@ -964,6 +964,7 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_DESCRIPTION, 2, |v| {
             o(v, 0) == index && o(v, 1) == PG_CLASS
         })?;
+        self.delete_seclabels(x, |c, i, _| c == PG_CLASS && i == index)?;
         let mut rows = self.rows.clone();
         // a DEFERRABLE constraint's unique_key_recheck trigger
         let recheck = self.proc_named("unique_key_recheck");
