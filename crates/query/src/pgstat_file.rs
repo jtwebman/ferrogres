@@ -16,7 +16,7 @@ use std::path::Path;
 
 /// Not stock's `PGSTAT_FILE_FORMAT_ID`, so stock rejects our file.
 const MAGIC: u32 = 0x4652_5354;
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 const END: u32 = 0x454e_4421;
 
 trait Ser: Sized {
@@ -42,6 +42,18 @@ impl Ser for u32 {
         let (a, b) = r.split_at_checked(4)?;
         *r = b;
         Some(u32::from_le_bytes(a.try_into().ok()?))
+    }
+}
+impl Ser for Vec<u8> {
+    fn put(&self, o: &mut Vec<u8>) {
+        (self.len() as i64).put(o);
+        o.extend(self);
+    }
+    fn get(r: &mut &[u8]) -> Option<Self> {
+        let n = usize::try_from(i64::get(r)?).ok()?;
+        let (a, b) = r.split_at_checked(n)?;
+        *r = b;
+        Some(a.to_vec())
     }
 }
 impl Ser for String {
@@ -126,7 +138,7 @@ ser! {
         last_failed_wal, last_failed_time }
     Fixed { reset, slru_reset, slru_zeroed, ckpt_timed, ckpt_requested, ckpt_performed,
         ckpt_buffers_written, archiver, hits, reads, io_base, wal_base, lock_base }
-    Store { tabs, funcs, dbs, subs, slots, fixed }
+    Store { tabs, funcs, dbs, subs, slots, fixed, custom, custom_reset }
 }
 
 fn path(dir: &Path) -> std::path::PathBuf {
@@ -193,11 +205,17 @@ impl StatsHub {
         let p = path(dir);
         let data = match std::fs::read(&p) {
             Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if crashed {
+                    self.store().custom_reset = now();
+                }
+                return None;
+            }
             Err(e) => return Some(io_log("could not open statistics file \"%s\": %m", &p, &e)),
         };
         let _ = std::fs::remove_file(&p);
         if crashed {
+            self.store().custom_reset = now();
             return None; // pgstat_discard_stats
         }
         let parse = |mut r: &[u8]| {

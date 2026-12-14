@@ -1866,6 +1866,36 @@ impl ext::Cx for ExtCx<'_, '_> {
         Ok(env.xact.cluster().recovery.waiter_registered(pid, m, lsn))
     }
 
+    fn custom_stat_update(
+        &self,
+        kind: &str,
+        key: &str,
+        f: &mut ext::StatUpdate<'_>,
+    ) -> ext::Result<()> {
+        let env = ext::host::result(self.env())?;
+        let hub = env.session.stats_hub.as_ref().ok_or_else(needs_hub)?;
+        let mut st = hub.store();
+        let k = (kind.to_string(), key.to_string());
+        match f(st.custom.get(&k).map(Vec::as_slice)) {
+            Some(v) => st.custom.insert(k, v),
+            None => st.custom.remove(&k),
+        };
+        Ok(())
+    }
+
+    fn custom_stat_get(&self, kind: &str, key: &str) -> ext::Result<Option<Vec<u8>>> {
+        let env = ext::host::result(self.env())?;
+        let hub = env.session.stats_hub.as_ref().ok_or_else(needs_hub)?;
+        let k = (kind.to_string(), key.to_string());
+        Ok(hub.store().custom.get(&k).cloned())
+    }
+
+    fn custom_stats_reset_time(&self) -> ext::Result<i64> {
+        let env = ext::host::result(self.env())?;
+        let hub = env.session.stats_hub.as_ref().ok_or_else(needs_hub)?;
+        Ok(hub.store().custom_reset)
+    }
+
     fn injection_point_list(&self) -> ext::Result<Vec<[String; 3]>> {
         let env = ext::host::result(self.env())?;
         Ok(env.xact.cluster().injection_points().list())
@@ -5572,6 +5602,13 @@ pub(crate) fn run_call(
         None
     };
     Ok((row, ecx.notices.take()))
+}
+
+fn needs_hub() -> ext::Error {
+    ext::host::error(error!(
+        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        "cumulative statistics are not available"
+    ))
 }
 
 #[cfg(test)]

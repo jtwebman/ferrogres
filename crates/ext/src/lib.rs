@@ -1428,6 +1428,23 @@ pub trait Cx {
     fn wait_lsn_registered(&self, _pid: i32, _mode: &str, _lsn: u64) -> Result<bool> {
         Err(needs_session())
     }
+    /// Custom cumulative statistics (`pgstat_register_kind`, simplified to
+    /// opaque entries): update entry `key` of kind `kind` under the stats
+    /// lock; `f` gets the current value and returns the new one (`None`
+    /// drops the entry). Entries are written to the stats file at a clean
+    /// shutdown and lost after a crash.
+    fn custom_stat_update(&self, _kind: &str, _key: &str, _f: &mut StatUpdate) -> Result<()> {
+        Err(needs_session())
+    }
+    /// The entry `key` of custom statistics kind `kind`.
+    fn custom_stat_get(&self, _kind: &str, _key: &str) -> Result<Option<Vec<u8>>> {
+        Err(needs_session())
+    }
+    /// When all statistics were last discarded after a crash (a
+    /// timestamptz; 0: never), for fixed-amount kinds' reset time.
+    fn custom_stats_reset_time(&self) -> Result<i64> {
+        Err(needs_session())
+    }
     /// `InjectionPointList`: name, library, function.
     fn injection_point_list(&self) -> Result<Vec<[String; 3]>> {
         Err(needs_session())
@@ -2275,6 +2292,8 @@ pub type CxFn = fn(&dyn Cx, &[Option<Datum>]) -> Result<Option<Datum>>;
 /// per result column): `funcapi.h`'s value-per-call protocol as an iterator.
 pub type Rows = Box<dyn Iterator<Item = Result<Vec<Option<Datum>>>>>;
 /// A set-returning function: rows of its result columns.
+/// A custom statistics entry's update: old value in, new value out.
+pub type StatUpdate<'a> = dyn FnMut(Option<&[u8]>) -> Option<Vec<u8>> + 'a;
 pub type CxSetFn = fn(&dyn Cx, &[Option<Datum>]) -> Result<Rows>;
 pub type GinFn = fn(&dyn Cx) -> Result<Box<dyn gin::GinOpclass>>;
 /// With the column's opclass options (`name=value`).
