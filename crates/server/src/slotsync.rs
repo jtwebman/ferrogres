@@ -118,10 +118,10 @@ fn worker(shared: &Arc<Shared>) {
 
 fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Option<PgError> {
     let c = shared.cluster();
+    // before the GUCs are read, so a reload while starting is seen
+    let mut seen = shared.reloads.load(Ordering::SeqCst);
     let g = shared.guc();
     let conninfo = g.str("primary_conninfo").to_string();
-    // counted with started_with, so a reload while connecting is seen
-    let mut seen = shared.reloads.load(Ordering::SeqCst);
     let started_with = (
         conninfo.clone(),
         g.str("primary_slot_name").to_string(),
