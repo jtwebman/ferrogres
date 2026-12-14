@@ -819,10 +819,12 @@ pub(crate) fn show(g: &Guc, name: &str) -> Option<String> {
         "data_directory_mode" | "log_file_mode" | "unix_socket_permissions" => {
             format!("{:04o}", g.int(name))
         }
-        "effective_wal_level" => match g.enum_str("wal_level") {
-            "minimal" => "minimal".into(),
-            // ponytail: also "logical" once logical slots raise it at runtime.
-            l => l.into(),
+        // matches src/backend/access/transam/xlog.c show_effective_wal_level
+        "effective_wal_level" => match (g.enum_str("wal_level"), g.effective_wal_logical) {
+            ("minimal", _) => "minimal".into(),
+            (_, Some(true)) => "logical".into(),
+            (_, Some(false)) => "replica".into(),
+            (l, None) => l.into(),
         },
         "seed" => "unavailable".into(),
         // pq_getkeepalives*: what the socket has (0 on a Unix socket).

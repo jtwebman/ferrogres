@@ -932,6 +932,8 @@ impl Session {
         self.xact.stmt_start = types::datetime::current_timestamp();
         self.arm_timeout();
         self.sync_keepalives();
+        let c = self.shared.cluster();
+        self.guc.effective_wal_logical = Some(c.slots.effective_logical(c.in_recovery()));
         self.arm_conn_check();
         if !self.xact_started {
             self.xact.start_command(&mut self.guc);

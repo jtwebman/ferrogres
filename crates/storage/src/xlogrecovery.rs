@@ -85,6 +85,8 @@ pub struct Redo<'a> {
     pub(crate) in_place_tablespaces: bool,
     /// Replication origins replay advances (`replorigin_redo`, commits).
     pub(crate) origins: Option<&'a crate::origin::Origins>,
+    /// The last `XLOG_LOGICAL_DECODING_STATUS_CHANGE` replayed.
+    pub(crate) logical_status: Option<bool>,
 }
 
 impl<'a> Redo<'a> {
@@ -121,6 +123,7 @@ impl<'a> Redo<'a> {
             consistent: false,
             in_place_tablespaces: false,
             origins: None,
+            logical_status: None,
         }
     }
 
@@ -438,9 +441,12 @@ impl<'a> Redo<'a> {
                     self.commit_ts.deactivate(self.smgr);
                 }
             }
+            xlog::XLOG_LOGICAL_DECODING_STATUS_CHANGE => {
+                self.logical_status = Some(r.main.first().is_some_and(|&b| b != 0));
+            }
             // NOOP, SWITCH, BACKUP_END, RESTORE_POINT,
             // FPW_CHANGE, END_OF_RECOVERY, ASSIGN_LSN, OVERWRITE_CONTRECORD,
-            // CHECKPOINT_REDO, LOGICAL_DECODING_STATUS_CHANGE.
+            // CHECKPOINT_REDO.
             _ => {}
         }
         Ok(true)
@@ -1037,6 +1043,9 @@ pub fn recover(
     // the slots keep their WAL (StartupReplicationSlots runs before redo)
     wal.slot_min_lsn = crate::slot::Slots::load(smgr)?.checkpoint(smgr)?;
     origins.checkpoint(smgr)?;
+    if let Some(on) = redo.logical_status {
+        wal.set_logical_decoding(on);
+    }
     wal.checkpoint(smgr, true, next_xid, next_oid, 0)?;
     let last = redo.commit_ts.last();
     Ok(Some((redo.pool, last)))

@@ -1157,6 +1157,28 @@ fn startup(
         Some(standby) => Cluster::open_recovery(data_dir, wal, nbuffers, standby)?,
         None => Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?,
     });
+    let wal_level = match guc.enum_str("wal_level") {
+        "minimal" => 0,
+        "replica" => 1,
+        _ => 2,
+    };
+    // slot.c RestoreSlotFromDisk: slots need wal_level replica
+    if wal_level == 0
+        && let Some(s) = cluster.slots.list().first()
+    {
+        let m = match s.database() {
+            0 => "physical replication slot \"%s\" exists, but \"wal_level\" < \"replica\"",
+            _ => "logical replication slot \"%s\" exists, but \"wal_level\" < \"replica\"",
+        };
+        let e = PgError::new(
+            Severity::Fatal,
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            m,
+            errors::args![s.name()],
+        );
+        return Err(e.hint("Change \"wal_level\" to be \"replica\" or higher.", vec![]));
+    }
+    cluster.startup_logical_decoding(wal_level);
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
     cluster.syncrep.set_config(walsender::sync_rep_config(guc));
     // ponytail: the fd cache is per process, not per session; set after
@@ -1167,11 +1189,6 @@ fn startup(
     cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"))?;
     if recovery.is_none() {
         cluster.set_track_commit_timestamp(guc.bool("track_commit_timestamp"))?;
-        let wal_level = match guc.enum_str("wal_level") {
-            "minimal" => 0,
-            "replica" => 1,
-            _ => 2,
-        };
         cluster.report_parameters([
             wal_level,
             guc.bool("wal_log_hints") as u32,
@@ -1182,6 +1199,7 @@ fn startup(
             guc.int("max_locks_per_transaction") as u32,
             guc.bool("track_commit_timestamp") as u32,
         ])?;
+        cluster.end_of_startup_logical_status(&mut |m| log(&m))?;
         // matches xlog.c StartupXLOG: the control file says DB_IN_PRODUCTION from
         // the end of startup, not from the first WAL write
         cluster.insert_lsn()?;
@@ -1783,6 +1801,10 @@ fn checkpointer(shared: &Shared) {
         if cluster.crashed() {
             crash(shared, "checkpointer", pid);
             continue;
+        }
+        if let Err(mut e) = cluster.disable_logical_decoding_if_necessary() {
+            e.severity = Severity::Log;
+            log(&e);
         }
         if cluster.in_recovery() {
             continue; // restartpoints are replay's

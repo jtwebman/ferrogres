@@ -257,6 +257,7 @@ impl Concurrent {
             toastrelid,
             ident,
         };
+        c.ensure_logical_decoding_enabled(x)?;
         let (start, end, xmin) = c.log_standby_snapshot()?;
         c.flush_wal(end)?;
         // the WAL from here stays while the slot lives

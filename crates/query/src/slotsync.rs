@@ -73,15 +73,10 @@ pub fn validate_params(g: &guc::Guc, logical_decoding: bool) -> std::result::Res
     Ok(())
 }
 
-/// `IsLogicalDecodingEnabled` on a standby: the primary's `wal_level`
-/// (as the control file has it from replay) is logical, or a logical slot
-/// exists.
+/// `IsLogicalDecodingEnabled` (on a standby: the primary's status, as
+/// replayed).
 pub fn logical_decoding_enabled(c: &storage::Cluster) -> bool {
-    let primary = storage::control::ControlFile::read(&c.smgr)
-        .ok()
-        .and_then(|cf| cf.raw.get(180).copied())
-        .is_some_and(|l| l >= 2);
-    primary || c.slots.logical_info_active()
+    c.slots.decoding_enabled()
 }
 
 /// `CheckAndGetDbnameFromConninfo`.
@@ -441,6 +436,7 @@ impl Cx<'_> {
             }
         }
         let max = self.env.guc.guc().int("max_replication_slots").max(0) as usize;
+        storage::injection_point!(self.env.xact, "replication-slot-create-begin")?;
         c.slots.create_synced(
             &c.smgr,
             &r.name,
@@ -449,6 +445,28 @@ impl Cx<'_> {
             (dbid, &r.plugin, r.two_phase, r.failover),
             (r.restart_lsn.max(min_safe), xmin),
         )?;
+        // The remote slot's information can predate a status change
+        // replayed since: WAL after its restart_lsn may lack what decoding
+        // needs. (Checked once replay is past that LSN, with our slot
+        // visible, so a later deactivation invalidates it.)
+        let replayed = c.recovery.replay_end.load(std::sync::atomic::Ordering::SeqCst);
+        if r.restart_lsn <= replayed && !c.slots.decoding_enabled_since(r.restart_lsn) {
+            self.log(
+                report!(
+                    Log,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "could not synchronize replication slot \"%s\"",
+                    r.name.as_str()
+                )
+                .detail(
+                    "Logical decoding was disabled after the remote slot's restart LSN %X/%08X.",
+                    errors::args![hi(r.restart_lsn), lo(r.restart_lsn)],
+                ),
+            );
+            c.slots.drop_slot(&c.smgr, &r.name, self.pid)?;
+            *pending = true;
+            return Ok(false);
+        }
         let _held = Held(self, &r.name);
         self.update_and_persist(r, dbid, pending)?;
         Ok(true)

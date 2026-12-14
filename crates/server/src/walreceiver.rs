@@ -152,6 +152,7 @@ pub fn startup(shared: Arc<Shared>) {
     let cluster = shared.cluster();
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "startup");
+    (cluster.recovery.startup_pid).store(pid, Ordering::SeqCst);
     let mut hooks = Startup {
         wait: shared.stats.wait_slot(pid),
         shared: shared.clone(),

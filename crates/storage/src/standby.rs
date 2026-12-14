@@ -128,6 +128,8 @@ pub struct Recovery {
     pub standby: AtomicBool,
     /// The startup thread left (promoted, stopped or failed).
     pub ended: AtomicBool,
+    /// The startup thread's pid (its injection point waits show there).
+    pub startup_pid: std::sync::atomic::AtomicI32,
     wake: Mutex<bool>,
     cv: Condvar,
     /// WAIT FOR LSN sleeps here (`xlogwait.c`): replay, the walreceiver's
@@ -681,6 +683,8 @@ pub fn run(
         }
         None => return Ok(Outcome::Stopped),
     };
+    // StartupLogicalDecodingStatus(checkPoint.logicalDecodingEnabled)
+    c.slots.startup_logical_status(ckpt.main.get(24).is_some_and(|&b| b != 0));
     // a backup_label's checkpoint that wasn't in pg_wal before: pg_control
     // gets its copy now
     let cp = xlog::CONTROL_CHECKPOINT_COPY;
@@ -894,6 +898,10 @@ pub fn run(
         mr.replaying.store(r.end, Ordering::SeqCst);
         redo.apply(&r)?;
         redo.warnings.drain(..).for_each(&mut *log);
+        if r.rmid == RM_XLOG_ID && r.op() == xlog::XLOG_LOGICAL_DECODING_STATUS_CHANGE {
+            let on = r.main.first().is_some_and(|&b| b != 0);
+            c.replay_logical_status(on, r.end)?;
+        }
         // dbase_redo's ReplicationSlotsDropDBSlots: a dropped database's
         // logical slots go with it
         if r.rmid == xlog::RM_DBASE_ID && r.op() == 0x20 && r.main.len() >= 4 {
@@ -1580,6 +1588,12 @@ fn end_of_recovery(
         .u32(tlis.last)
         .u32(u32_at(&wal.control, 180));
     wal.insert_simple(smgr, &r)?;
+    c.end_of_recovery_logical_status(&mut wal, log)?;
+    #[cfg(feature = "injection-points")]
+    c.injection_run_as(
+        "startup-logical-decoding-status-change-end-of-recovery",
+        c.recovery.startup_pid.load(Ordering::SeqCst),
+    )?;
     wal.set_multi(c.multixact.counters());
     wal.set_oldest_xid(oldest.0, oldest.1);
     wal.set_commit_ts(c.commit_ts.limits());

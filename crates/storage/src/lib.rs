@@ -75,6 +75,7 @@ pub mod injection;
 pub mod lmgr;
 pub mod localbuf;
 pub mod logical;
+mod logicalctl;
 pub mod multixact;
 pub mod nbtree;
 pub mod origin;
