@@ -513,6 +513,7 @@ fn error_response_fields() {
     e.column = Some("foo".into());
     e.datatype = Some("int4".into());
     e.constraint = Some("t_pkey".into());
+    e.location = None; // (the test's own file and line)
     let BackendMessage::ErrorResponse(f) = BackendMessage::from_error(&e) else {
         panic!()
     };
@@ -540,7 +541,8 @@ fn error_response_fields() {
     want.push(('I', errors::message_id(e.message.id)));
     assert_eq!(f, want);
 
-    let n = report!(Notice, sqlstate::SUCCESSFUL_COMPLETION, "hello");
+    let mut n = report!(Notice, sqlstate::SUCCESSFUL_COMPLETION, "hello");
+    n.location = None;
     let m = BackendMessage::from_error(&n);
     let mut buf = Vec::new();
     m.encode(&mut buf);

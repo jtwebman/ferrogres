@@ -4231,13 +4231,28 @@ fn index_pages_fetched(
 /// `predicate_implied_by(preds, clauses)`: the AND of `preds` follows
 /// from the AND of `clauses`.
 pub(crate) fn implied_by_list(cat: &CatalogSnapshot, preds: &[Expr], clauses: &[Expr]) -> bool {
+    implied_by_list_w(cat, preds, clauses, false)
+}
+
+/// `predicate_implied_by(preds, clauses, weak)`.
+pub(crate) fn implied_by_list_w(
+    cat: &CatalogSnapshot,
+    preds: &[Expr],
+    clauses: &[Expr],
+    weak: bool,
+) -> bool {
     if preds.is_empty() {
         return true;
     }
     if clauses.is_empty() {
         return false;
     }
-    implies(cat, &and_of(clauses.to_vec()), &and_of(preds.to_vec()))
+    implies(
+        cat,
+        &and_of(clauses.to_vec()),
+        &and_of(preds.to_vec()),
+        weak,
+    )
 }
 
 /// `predicate_implied_by([pred], clauses)`.
@@ -4330,27 +4345,28 @@ fn classify(cat: &CatalogSnapshot, e: &Expr) -> Class {
 }
 
 /// `predicate_implied_by_recurse` (not weak).
-fn implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
+fn implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr, weak: bool) -> bool {
     let pc = classify(cat, p);
     match (classify(cat, c), pc) {
         (Class::And(_), Class::And(ps)) | (Class::Atom, Class::And(ps)) => {
-            ps.iter().all(|x| implies(cat, c, x))
+            ps.iter().all(|x| implies(cat, c, x, weak))
         }
         (Class::And(cs), Class::Or(ps)) => {
-            ps.iter().any(|x| implies(cat, c, x)) || cs.iter().any(|x| implies(cat, x, p))
+            ps.iter().any(|x| implies(cat, c, x, weak))
+                || cs.iter().any(|x| implies(cat, x, p, weak))
         }
-        (Class::And(cs), Class::Atom) => cs.iter().any(|x| implies(cat, x, p)),
-        (Class::Or(cs), Class::Or(ps)) => {
-            cs.iter().all(|ci| ps.iter().any(|pi| implies(cat, ci, pi)))
-        }
-        (Class::Or(cs), _) => cs.iter().all(|x| implies(cat, x, p)),
-        (Class::Atom, Class::Or(ps)) => ps.iter().any(|x| implies(cat, c, x)),
-        (Class::Atom, Class::Atom) => atom_implies(cat, c, p),
+        (Class::And(cs), Class::Atom) => cs.iter().any(|x| implies(cat, x, p, weak)),
+        (Class::Or(cs), Class::Or(ps)) => cs
+            .iter()
+            .all(|ci| ps.iter().any(|pi| implies(cat, ci, pi, weak))),
+        (Class::Or(cs), _) => cs.iter().all(|x| implies(cat, x, p, weak)),
+        (Class::Atom, Class::Or(ps)) => ps.iter().any(|x| implies(cat, c, x, weak)),
+        (Class::Atom, Class::Atom) => atom_implies(cat, c, p, weak),
     }
 }
 
 /// `predicate_implied_by_simple_clause` with `operator_predicate_proof`.
-fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
+fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr, weak: bool) -> bool {
     if c == p {
         return true;
     }
@@ -4369,8 +4385,10 @@ fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
             return true;
         }
     }
-    // x IS NOT NULL follows from a strict clause on x
-    if let Expr::NullTest(n) = p
+    // x IS NOT NULL follows from a strict clause on x (not weakly:
+    // predtest.c predicate_implied_by_simple_clause)
+    if !weak
+        && let Expr::NullTest(n) = p
         && n.nulltesttype == NullTestType::IsNotNull
         && !n.argisrow
         && let Expr::Op(o) = c
@@ -4424,7 +4442,14 @@ fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
             .collect()
     };
     for (fam, cs, _, ct) in fams(cop.0) {
-        let Some((_, ps, _, pt)) = fams(pop.0).into_iter().find(|f| f.0 == fam) else {
+        // `<>` is its negator's strategy, negated (get_op_btree_interpretation)
+        let neg = cat.oper(pop.0).map_or(0, |o| o.oprnegate);
+        let Some((_, ps, _, pt)) = fams(pop.0).into_iter().find(|f| f.0 == fam).or_else(|| {
+            fams(neg)
+                .into_iter()
+                .find(|f| f.0 == fam && f.1 == BT_EQ)
+                .map(|f| (f.0, BT_NE, f.2, f.3))
+        }) else {
             continue;
         };
         let (Some(cv), Some(pv)) = (&cc.value, &pc.value) else {
@@ -4448,11 +4473,20 @@ fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
             (BT_EQ, BT_EQ) => r == 0,
             (BT_GE, BT_GT) | (BT_GE, BT_GE) | (BT_GE, BT_EQ) | (BT_GT, BT_GT) => r >= 0,
             (BT_GT, BT_GE) | (BT_GT, BT_EQ) => r > 0,
+            // x <> k2 from x = k1 / x < k1 / x <= k1 / x > k1 / x >= k1
+            (BT_NE, BT_EQ) => r != 0,
+            (BT_NE, BT_LT) => r <= 0,
+            (BT_NE, BT_LE) => r < 0,
+            (BT_NE, BT_GT) => r >= 0,
+            (BT_NE, BT_GE) => r > 0,
             _ => false,
         };
     }
     false
 }
+
+/// Pseudo strategy for `<>` (a negated BTEqualStrategyNumber).
+const BT_NE: i16 = 6;
 
 /// An operator clause `expr op constant` (commuted if the constant is on
 /// the left): the expression, (operator, collation), the constant.

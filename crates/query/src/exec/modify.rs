@@ -629,6 +629,7 @@ fn target<'c>(
         )
     })?;
     // ExecInitResultRelation, ExecOpenIndices (not for DELETE)
+    cx.check_other_temp(relid)?;
     cx.hold(relid);
     if operation != CmdType::Delete {
         for i in cat.indexes_of(relid) {

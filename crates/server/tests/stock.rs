@@ -4332,7 +4332,11 @@ fn testpl_only() {
         .env_remove("PGOPTIONS")
         .output_l()
         .unwrap();
-    let got = String::from_utf8_lossy(&out.stdout).into_owned();
+    // (VERBOSITY verbose shows the Rust source line of each error: unstable)
+    let got: String = String::from_utf8_lossy(&out.stdout)
+        .split_inclusive('\n')
+        .filter(|l| !l.starts_with("LOCATION:"))
+        .collect();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sql/testpl_only.out");
     if std::env::var_os("FERRO_BLESS").is_some() {
         std::fs::write(&path, &got).unwrap();
@@ -9567,6 +9571,29 @@ fn partition() {
         "stock:\n{a}"
     );
     assert!(a == b, "partition.sql: {}", first_diff(&a, &b));
+}
+
+/// P9-52b: ALTER TABLE SET NOT NULL / ATTACH PARTITION / CREATE ... PARTITION
+/// OF skip the validation scan when existing constraints prove the new one
+/// (DEBUG1 "... implied by existing constraints" / "verifying table"):
+/// identical output through psql.
+#[test]
+fn validation_scan_skipped() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-f", "validation_skip.sql"]));
+        let b = s.spawn(|| ours.psql(&["-f", "validation_skip.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(
+        a.contains("is implied by existing constraints"),
+        "stock:\n{a}"
+    );
+    assert!(a == b, "validation_skip.sql: {}", first_diff(&a, &b));
 }
 
 /// P1-90 slice 2: `sql/partition_prune.sql` (plan-time partition pruning
@@ -22645,6 +22672,20 @@ fn domain_validate_and_other_temp_children() {
         (1, Run("update ip set a = a + 10 returning a")),
         (1, Run("delete from ip returning a")),
         (0, Run("select a from ip order by a")),
+        // no data access to another session's temp table
+        (0, Run("create temp table tmp_other (a int)")),
+        (
+            1,
+            Run(
+                "do $$ begin execute format('select * from %I.tmp_other', (select n.nspname from pg_namespace n join pg_class c on c.relnamespace = n.oid where c.relname = 'tmp_other')); end $$",
+            ),
+        ),
+        (
+            1,
+            Run(
+                "do $$ begin execute format('insert into %I.tmp_other values (1)', (select n.nspname from pg_namespace n join pg_class c on c.relnamespace = n.oid where c.relname = 'tmp_other')); end $$",
+            ),
+        ),
     ];
     let (stock, ours) = both(&bin);
     let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
