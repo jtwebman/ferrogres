@@ -22,7 +22,11 @@ fn lk<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// The status change record (`xl_logical_decoding_status`: one bool).
 pub(crate) fn status_record(on: bool) -> xlog::Record {
-    let mut r = xlog::Record::new(xlog::RM_XLOG_ID, xlog::XLOG_LOGICAL_DECODING_STATUS_CHANGE, 0);
+    let mut r = xlog::Record::new(
+        xlog::RM_XLOG_ID,
+        xlog::XLOG_LOGICAL_DECODING_STATUS_CHANGE,
+        0,
+    );
     r.main.push(on as u8);
     r
 }
@@ -191,7 +195,10 @@ impl Cluster {
 
     /// [`Cluster::end_of_recovery_logical_status`] for a server that
     /// started without archive recovery (its WAL is open).
-    pub fn end_of_startup_logical_status(&self, log: &mut dyn FnMut(errors::PgError)) -> Result<()> {
+    pub fn end_of_startup_logical_status(
+        &self,
+        log: &mut dyn FnMut(errors::PgError),
+    ) -> Result<()> {
         self.buffers.with_wal(true, |w, _| {
             self.end_of_recovery_logical_status(w, log)?;
             Ok(())

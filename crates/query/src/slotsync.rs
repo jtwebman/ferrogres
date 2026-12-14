@@ -454,7 +454,10 @@ impl Cx<'_> {
         // replayed since: WAL after its restart_lsn may lack what decoding
         // needs. (Checked once replay is past that LSN, with our slot
         // visible, so a later deactivation invalidates it.)
-        let replayed = c.recovery.replay_end.load(std::sync::atomic::Ordering::SeqCst);
+        let replayed = c
+            .recovery
+            .replay_end
+            .load(std::sync::atomic::Ordering::SeqCst);
         if r.restart_lsn <= replayed && !c.slots.decoding_enabled_since(r.restart_lsn) {
             self.log(
                 report!(

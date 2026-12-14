@@ -684,7 +684,8 @@ pub fn run(
         None => return Ok(Outcome::Stopped),
     };
     // StartupLogicalDecodingStatus(checkPoint.logicalDecodingEnabled)
-    c.slots.startup_logical_status(ckpt.main.get(24).is_some_and(|&b| b != 0));
+    c.slots
+        .startup_logical_status(ckpt.main.get(24).is_some_and(|&b| b != 0));
     // a backup_label's checkpoint that wasn't in pg_wal before: pg_control
     // gets its copy now
     let cp = xlog::CONTROL_CHECKPOINT_COPY;

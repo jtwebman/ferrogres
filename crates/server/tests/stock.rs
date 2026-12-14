@@ -16662,15 +16662,25 @@ fn effective_wal_level_follows_logical_slots() {
         let mut out = q(&s, level);
         q(&s, "select pg_create_physical_replication_slot('p')");
         out += &q(&s, level);
-        q(&s, "select pg_create_logical_replication_slot('l1', 'test_decoding')");
-        q(&s, "select pg_create_logical_replication_slot('l2', 'test_decoding')");
+        q(
+            &s,
+            "select pg_create_logical_replication_slot('l1', 'test_decoding')",
+        );
+        q(
+            &s,
+            "select pg_create_logical_replication_slot('l2', 'test_decoding')",
+        );
         out += &q(&s, level);
         up(&mut s);
         out += &q(&s, level);
         q(&s, "select pg_drop_replication_slot('l1')");
         out += &q(&s, level);
         q(&s, "select pg_drop_replication_slot('l2')");
-        poll_until(&s, "select current_setting('effective_wal_level')", "replica\n");
+        poll_until(
+            &s,
+            "select current_setting('effective_wal_level')",
+            "replica\n",
+        );
         let log = std::fs::read_to_string(s.dir.join(if stock { "log" } else { "ferro.log" }))
             .unwrap_or_default();
         for l in [

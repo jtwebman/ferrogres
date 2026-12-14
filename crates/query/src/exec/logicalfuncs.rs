@@ -1037,9 +1037,16 @@ fn find_start_point(
     // ReplicationSlotReserveWal: a standby starts at the replay position
     // and waits for the primary's next XLOG_RUNNING_XACTS
     let standby = c.in_recovery();
-    let replayed = || c.recovery.replay_end.load(std::sync::atomic::Ordering::SeqCst);
+    let replayed = || {
+        c.recovery
+            .replay_end
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
     let (start, xmin) = match standby {
-        true => (replayed(), crate::slotsync::oldest_safe_decoding_xid_in_recovery(c)),
+        true => (
+            replayed(),
+            crate::slotsync::oldest_safe_decoding_xid_in_recovery(c),
+        ),
         false => {
             let (start, end, xmin) = c.log_standby_snapshot()?;
             c.flush_wal(end)?;
