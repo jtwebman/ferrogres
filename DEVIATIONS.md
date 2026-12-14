@@ -475,7 +475,12 @@ API (a `.so` loaded into the backend), which a Rust server cannot load; the list
 - test_regex, test_predtest, test_saslprep: wrappers around C internals (regex engine
   structures, predtest.c, SASLprep in common/) with their own Rust implementations tested elsewhere.
 - test_resowner, test_shm_mq, test_dsm_registry, test_lwlock_tranches, test_slru: shared memory,
-  ResourceOwner and LWLock C APIs, which we have no equivalent of.
+  ResourceOwner and LWLock C APIs, which we have no equivalent of. (test_slru, dummy_seclabel,
+  test_custom_stats and test_shmem exist as Rust modules for their TAP tests; test_slru's
+  `test_slru_page_*` functions, which drive a module-owned SLRU, raise "not supported", and its
+  001_multixact needs an injection point inside `multi_create` where our multixact lock is held,
+  so it is skipped with injection points off. dummy_seclabel's pg_regress file stays skipped (stock can't build the
+  module); the stock test `dummy_seclabel` runs it against upstream's expected output.)
 - test_copy_callbacks, test_custom_types, test_ddl_deparse, test_parser, test_oat_hooks,
   test_rls_hooks, dummy_index_am, dummy_seclabel, plsample, spgist_name_ops: C hooks, index AM,
   opclass, PL handler and parser callbacks (extension-API C code).
