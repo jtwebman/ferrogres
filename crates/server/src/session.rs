@@ -45,6 +45,10 @@ pub struct Session {
     /// Prepared statements by name (the unnamed one under `b""`).
     pub prepared: HashMap<Vec<u8>, tcop::Prepared>,
     pub portals: HashMap<Vec<u8>, tcop::Portal>,
+    /// A COPY FROM STDIN stopped at a message that wasn't COPY's: postgres
+    /// has read only its type byte, so the connection can't go on
+    /// (`pq_is_reading_msg`).
+    pub lost_sync: bool,
     /// The protocol portal running a utility statement (DISCARD ALL keeps it).
     pub active_portal: Option<Vec<u8>>,
     /// NOTICEs and WARNINGs not sent yet.
@@ -195,6 +199,7 @@ impl Session {
             no_snapshot: false,
             kept_snapshot: None,
             prepared: HashMap::new(),
+            lost_sync: false,
             portals: HashMap::new(),
             active_portal: None,
             notices: Vec::new(),
@@ -1866,6 +1871,14 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             // elog.c send_message_to_frontend flushes every error, so a
             // pipelining client sees it before its Sync (psql's \getresults).
             c.flush()?;
+            // PostgresMain: after an error while reading a message
+            if sess.lost_sync {
+                return c.report(&report!(
+                    Fatal,
+                    sqlstate::PROTOCOL_VIOLATION,
+                    "terminating connection because protocol synchronization was lost"
+                ));
+            }
             if extended {
                 ignore_till_sync = true;
             }

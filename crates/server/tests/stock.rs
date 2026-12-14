@@ -9569,6 +9569,26 @@ fn partition() {
     assert!(a == b, "partition.sql: {}", first_diff(&a, &b));
 }
 
+/// P9-52b: ALTER TABLE SET NOT NULL / ATTACH PARTITION / CREATE ... PARTITION
+/// OF skip the validation scan when existing constraints prove the new one
+/// (DEBUG1 "... implied by existing constraints" / "verifying table"):
+/// identical output through psql.
+#[test]
+fn validation_scan_skipped() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-f", "validation_skip.sql"]));
+        let b = s.spawn(|| ours.psql(&["-f", "validation_skip.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("is implied by existing constraints"), "stock:\n{a}");
+    assert!(a == b, "validation_skip.sql: {}", first_diff(&a, &b));
+}
+
 /// P1-90 slice 2: `sql/partition_prune.sql` (plan-time partition pruning
 /// for list/range/hash keys, multi-level, defaults, booleans; initial
 /// run-time pruning with stable functions; constraint exclusion of

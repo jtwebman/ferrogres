@@ -113,6 +113,8 @@ struct CopyFe<'a> {
     /// The client's message language.
     cat: Option<Arc<errors::Catalog>>,
     conv: Conv,
+    /// Stopped at a message that isn't COPY's (see `Session::lost_sync`).
+    lost_sync: bool,
 }
 
 impl CopyFe<'_> {
@@ -166,11 +168,14 @@ impl query::copy::Frontend for CopyFe<'_> {
                     sqlstate::CONNECTION_FAILURE,
                     "unexpected EOF on client connection with an open transaction"
                 )),
-                other => Err(error!(
-                    sqlstate::PROTOCOL_VIOLATION,
-                    "unexpected message type 0x%02X during COPY from stdin",
-                    frontend_tag(&other) as u32
-                )),
+                other => {
+                    self.lost_sync = true;
+                    Err(error!(
+                        sqlstate::PROTOCOL_VIOLATION,
+                        "unexpected message type 0x%02X during COPY from stdin",
+                        frontend_tag(&other) as u32
+                    ))
+                }
             };
         }
     }
@@ -1722,8 +1727,11 @@ impl Session {
                 min,
                 cat: self.client_catalog(),
                 conv: self.conv(),
+                lost_sync: false,
             };
-            self.with_query_ctx(|ctx| query::copy::run(sql, c, ctx, &mut fe))?
+            let r = self.with_query_ctx(|ctx| query::copy::run(sql, c, ctx, &mut fe));
+            self.lost_sync |= fe.lost_sync;
+            r?
         };
         self.notices.extend(r.notices);
         Ok(Done::tag(&r.tag))
