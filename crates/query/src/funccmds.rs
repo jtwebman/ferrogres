@@ -1896,6 +1896,22 @@ impl ext::Cx for ExtCx<'_, '_> {
         Ok(hub.store().custom_reset)
     }
 
+    fn current_xid(&self) -> ext::Result<u32> {
+        let env = ext::host::result(self.env())?;
+        ext::host::result(env.xact.xid())
+    }
+
+    fn multixact_create(&self, members: &[(u32, u8)]) -> ext::Result<u32> {
+        let env = ext::host::result(self.env())?;
+        ext::host::result((env.xact.cluster()).multi_create_members(env.xact, members))
+    }
+
+    fn multixact_members(&self, multi: u32) -> ext::Result<Vec<(u32, u8)>> {
+        let env = ext::host::result(self.env())?;
+        let m = ext::host::result(env.xact.cluster().multi_members(multi))?;
+        Ok(m.into_iter().map(|(x, s)| (x, s as u8)).collect())
+    }
+
     fn injection_point_list(&self) -> ext::Result<Vec<[String; 3]>> {
         let env = ext::host::result(self.env())?;
         Ok(env.xact.cluster().injection_points().list())

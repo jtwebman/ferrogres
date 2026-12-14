@@ -67,6 +67,8 @@ mod test_planner;
 #[cfg(any(test, feature = "testpl"))]
 mod test_shmem;
 #[cfg(any(test, feature = "testpl"))]
+mod test_slru;
+#[cfg(any(test, feature = "testpl"))]
 mod test_wait_lsn;
 #[cfg(any(test, feature = "testpl"))]
 mod testpl;
@@ -146,6 +148,8 @@ pub const LIBRARIES: &[ext::Library] = &[
     test_planner::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
     test_shmem::LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
+    test_slru::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
     test_wait_lsn::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]

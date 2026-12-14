@@ -1447,6 +1447,19 @@ pub trait Cx {
     fn custom_stats_reset_time(&self) -> Result<i64> {
         Err(needs_session())
     }
+    /// `GetCurrentTransactionId`: the transaction's xid, assigning one.
+    fn current_xid(&self) -> Result<u32> {
+        Err(needs_session())
+    }
+    /// `MultiXactIdCreateFromMembers`: a multixact of `members` (xid,
+    /// status 0 = FOR KEY SHARE .. 5 = UPDATE).
+    fn multixact_create(&self, _members: &[(u32, u8)]) -> Result<u32> {
+        Err(needs_session())
+    }
+    /// `GetMultiXactIdMembers`, reading the SLRU (xid, status).
+    fn multixact_members(&self, _multi: u32) -> Result<Vec<(u32, u8)>> {
+        Err(needs_session())
+    }
     /// `InjectionPointList`: name, library, function.
     fn injection_point_list(&self) -> Result<Vec<[String; 3]>> {
         Err(needs_session())
