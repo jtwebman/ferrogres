@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-48 (failover slot sync), P9-52b (TAP bugs). Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: none. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4462,7 +4462,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: modules test_extensions passes.
 
 ### P9-48 failover slot sync: pg_sync_replication_slots, slotsync worker (TAP ~67)
-- status: doing (p9-48)
+- status: done (p9-48: pg_sync_replication_slots, synced slots (no use/drop on standby, kept at promotion), slotsync worker (query/slotsync.rs, server/slotsync.rs); logical decoding check from the primary's wal_level; restartpoints see reloaded WAL settings; 'ready' after promotion (pm_status_file). TAP recovery/040 38/38, pg_basebackup/040 59/59. Gaps: synchronized_standby_slots WARNING logged once, not per wait loop (recovery/040 flaked once at 25/38 -> P9-48b); slot sync always decodes (no snapshot fast path))
 - deps: none
 - owns: crates/server (slotsync), crates/storage (slots)
 - do: from the 2026-12-13 TAP baseline: recovery/040_standby_failover_slots_sync dies at "function pg_sync_replication_slots is not implemented" (32 tests left), pg_basebackup/040_pg_createsubscriber the same (35). Stock slotsync.c: sync_replication_slots GUC, slotsync worker on the standby, pg_sync_replication_slots(), synced flag.
@@ -4482,6 +4482,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: from the TAP baseline: recovery/019_replslot_limit 7/13 timeout. Without max_slot_wal_keep_size a stuck slot keeps WAL forever (disk fills). Stock: KeepLogSeg limits, InvalidateObsoleteReplicationSlots at checkpoint (wal_status lost/unreserved, invalidation_reason), idle_replication_slot_timeout; logical slots skipped in -b (P9-47 note).
 - done when: TAP recovery/019 passes.
 
+### P9-48b synchronized_standby_slots WARNING per wait loop (recovery/040 flake)
+- status: todo
+- deps: none
+- owns: crates/server (walsender), crates/storage (slots)
+- do: stock's StandbySlotsHaveCaughtup warns on each check while a slot in synchronized_standby_slots lags/is inactive; we log once, so recovery/040's wait_for_log after a fresh offset can miss it (failed once at 25/38 on 2026-12-14, passed on rerun).
+- done when: the WARNING repeats like stock; recovery/040 passes 5 runs in a row.
+
 ### P9-51 effective_wal_level: logical decoding enabled on demand (TAP recovery/051, 27 left)
 - status: todo
 - deps: none
@@ -4497,7 +4504,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: each file passes or has a DEVIATIONS entry.
 
 ### P9-52b TAP bugs: psql/001 \errverbose, test_misc/001 constraint-validation DEBUG, test_misc/013 temp objects
-- status: doing (p9-52b)
+- status: done (p9-52b: weak implication prover (indxpath.rs implied_by_list_w, BT_NE), DEBUG1 scan-skip messages for SET NOT NULL / ATTACH / PARTITION OF, verifying/rewriting table; PgError carries Rust file/line -> fields F/L (no R); COPY FROM STDIN lost_sync FATAL; check_other_temp in executor. TAP psql/001 134/134, test_misc/001 42/42, test_misc/013 19/19. Gaps: no const-folding in weak prover; no 'skipped scanning foreign table' WARNING; verbose-verbosity stock tests must ignore LOCATION lines)
 - deps: none
 - owns: crates/server (error reporting), crates/query (ALTER TABLE validation, temp namespace)
 - do: split from P9-52: psql/001_basic \errverbose (16 left), test_misc/001_constraint_validation DEBUG1 messages about skipped validation scans (24), test_misc/013_temp_obj_multisession (9). Diagnose each against --stock, fix or record in DEVIATIONS.
@@ -4562,6 +4569,8 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-14 P9-52b: scan-skip DEBUG1 messages, \errverbose locations, other sessions' temp tables; TAP psql/001, test_misc/001, 013 pass.
+- 2026-12-14 P9-48: failover slot sync; TAP recovery/040 38/38, pg_basebackup/040 59/59.
 - 2026-12-14 P8-21b: test_aio module; TAP test_aio 482/526 (002 io_workers is a deviation).
 - 2026-12-14 P8-21: dummy_seclabel, test_custom_stats, test_shmem, test_slru on the ext API; 97 TAP tests.
 - 2026-12-14 P9-49: WAIT FOR LSN; TAP recovery/049 68/68.
