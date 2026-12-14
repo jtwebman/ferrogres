@@ -356,8 +356,7 @@ fn put_fields(out: &mut Vec<u8>, tag: u8, fields: &[(u8, Vec<u8>)]) {
 
 /// ErrorResponse/NoticeResponse fields for `e`, in the order elog.c
 /// `send_message_to_frontend` sends them. Text is English for now.
-// ponytail: PgError has no internal position/query (p, q) or source
-// location (F, L, R) yet; add them here when it does.
+// ponytail: no function name (R) yet.
 pub fn error_fields(e: &PgError) -> Vec<(u8, Vec<u8>)> {
     error_fields_in(e, None)
 }
@@ -397,6 +396,10 @@ pub fn error_fields_in(e: &PgError, cat: Option<&errors::Catalog>) -> Vec<(u8, V
     }
     if let Some(q) = &e.internal_query {
         f.push((b'q', q.as_str().into()));
+    }
+    if let Some((file, line)) = e.location {
+        f.push((b'F', file.into()));
+        f.push((b'L', line.to_string().into()));
     }
     f.push((b'I', errors::message_id(e.message.id).into()));
     f

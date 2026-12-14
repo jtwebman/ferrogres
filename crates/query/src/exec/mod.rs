@@ -270,6 +270,27 @@ impl<'a> ExecCx<'a> {
         }
     }
 
+    /// The buffer manager's `RELATION_IS_OTHER_TEMP` check (`ReadBuffer_common`,
+    /// `RelationAddBlocks`): no data access to another session's temp relation.
+    pub(crate) fn check_other_temp(&self, relid: Oid) -> Result<()> {
+        let (Some(env), Some(r)) = (&self.io.env, self.io.cat.rel(relid)) else {
+            return Ok(());
+        };
+        if r.relpersistence == b't'
+            && self
+                .io
+                .cat
+                .temp_backend(r.relnamespace)
+                .is_some_and(|b| b != env.session.proc_number)
+        {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot access temporary tables of other sessions"
+            ));
+        }
+        Ok(())
+    }
+
     /// `relation_open` of `relid` for as long as this runs.
     pub(crate) fn hold(&self, relid: Oid) {
         if let Some(env) = &self.io.env
@@ -1221,8 +1242,12 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     match plan {
         Plan::SeqScan { relid, .. }
         | Plan::BitmapHeapScan { relid, .. }
-        | Plan::TidScan { relid, .. } => cx.hold(*relid),
+        | Plan::TidScan { relid, .. } => {
+            cx.check_other_temp(*relid)?;
+            cx.hold(*relid)
+        }
         Plan::IndexScan { relid, index, .. } => {
+            cx.check_other_temp(*relid)?;
             cx.hold(*relid);
             cx.hold(index.indexid);
         }

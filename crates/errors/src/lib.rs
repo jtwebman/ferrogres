@@ -194,13 +194,19 @@ pub struct PgError {
     pub column: Option<String>,
     pub datatype: Option<String>,
     pub constraint: Option<String>,
+    /// Where the error was raised (protocol fields `F`, `L`): the Rust
+    /// source file and line, for `\errverbose`.
+    pub location: Option<(&'static str, u32)>,
 }
 
 pub type Result<T, E = PgError> = std::result::Result<T, E>;
 
 impl PgError {
+    #[track_caller]
     pub fn new(severity: Severity, code: SqlState, id: &'static str, args: Vec<Arg>) -> PgError {
+        let at = std::panic::Location::caller();
         PgError {
+            location: Some((at.file(), at.line())),
             severity,
             code,
             message: Msg { id, args },
