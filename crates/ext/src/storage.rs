@@ -301,6 +301,9 @@ pub trait Storage {
     /// A copy of block `blk` as the buffer pool has it (read in if needed,
     /// which is also what prewarming is).
     fn read_page(&self, rel: &Relation, fork: Fork, blk: u32) -> Result<Page>;
+    /// [`Storage::read_page`] with `RBM_ZERO_ON_ERROR`: a damaged page
+    /// comes in (and stays in the pool) as zeros, silently.
+    fn read_page_zero_on_error(&self, rel: &Relation, fork: Fork, blk: u32) -> Result<Page>;
 
     /// `pg_checksum_page` of a page image as block `blk`.
     fn page_checksum(&self, page: &[u8], blk: u32) -> u16;

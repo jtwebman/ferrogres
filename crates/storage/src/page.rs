@@ -339,8 +339,19 @@ pub fn checksum(page: &[u8], blkno: u32) -> u16 {
     ((c % 65535) + 1) as u16
 }
 
-/// `PageIsVerified` (with `PIV_LOG_WARNING`): `Ok` for a sane page or an
-/// all-zero one. `Err(Some(warning))` on a checksum failure, `Err(None)` for
+/// `PageIsVerified`'s check that the header looks sane enough to allow
+/// the page into the buffer pool.
+pub fn header_sane(page: &[u8]) -> bool {
+    let h = header(page);
+    h.flags & !PD_VALID_FLAG_BITS == 0
+        && h.lower <= h.upper
+        && h.upper <= h.special
+        && h.special as usize <= BLCKSZ
+        && h.special.is_multiple_of(8)
+}
+
+/// `PageIsVerified` (with `PIV_LOG_LOG`): `Ok` for a sane page or an
+/// all-zero one. `Err(Some(log message))` on a checksum failure, `Err(None)` for
 /// a bad header; the caller then reports `invalid page in block ...`.
 pub fn verify(page: &[u8], blkno: u32, checksums: bool) -> Result<(), Option<PgError>> {
     let h = header(page);
@@ -352,12 +363,7 @@ pub fn verify(page: &[u8], blkno: u32, checksums: bool) -> Result<(), Option<PgE
                 failed = Some(c);
             }
         }
-        let sane = h.flags & !PD_VALID_FLAG_BITS == 0
-            && h.lower <= h.upper
-            && h.upper <= h.special
-            && h.special as usize <= BLCKSZ
-            && h.special.is_multiple_of(8);
-        if sane && failed.is_none() {
+        if header_sane(page) && failed.is_none() {
             return Ok(());
         }
     }
@@ -366,7 +372,7 @@ pub fn verify(page: &[u8], blkno: u32, checksums: bool) -> Result<(), Option<PgE
     }
     Err(failed.map(|c| {
         report!(
-            Warning,
+            Log,
             sqlstate::DATA_CORRUPTED,
             "page verification failed, calculated checksum %u but expected %u",
             c,

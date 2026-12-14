@@ -664,6 +664,16 @@ impl Session {
         let cat = self.client_catalog();
         let conv = self.conv();
         let mut all = std::mem::take(&mut self.notices);
+        // (storage's: pages read damaged)
+        if let Some(io) = self.flags.io.get() {
+            let (mut n, failures) = io.take_damaged();
+            all.append(&mut n);
+            if let Some(h) = &self.query.stats_hub {
+                for (db, k) in failures {
+                    h.report_checksum_failures(db, k);
+                }
+            }
+        }
         all.append(&mut self.query.notices.take());
         all.append(&mut self.xact.notices);
         if let Ok(t) = self.xact.tx() {
@@ -934,6 +944,14 @@ impl Session {
         self.sync_keepalives();
         let c = self.shared.cluster();
         self.guc.effective_wal_logical = Some(c.slots.effective_logical(c.in_recovery()));
+        // ponytail: per statement; a function's SET of these applies from
+        // the next statement on
+        if let Some(io) = self.flags.io.get() {
+            let g = &self.guc;
+            (io.zero_damaged_pages).store(g.bool("zero_damaged_pages"), Ordering::Relaxed);
+            (io.ignore_checksum_failure)
+                .store(g.bool("ignore_checksum_failure"), Ordering::Relaxed);
+        }
         self.arm_conn_check();
         if !self.xact_started {
             self.xact.start_command(&mut self.guc);

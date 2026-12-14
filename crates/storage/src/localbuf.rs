@@ -10,7 +10,7 @@
 //! its one lock; per-session ownership comes with the phase 2 buffer
 //! manager.
 
-use crate::bufmgr::{Page, Tag};
+use crate::bufmgr::{Page, SessionIo, Tag};
 use crate::{BLCKSZ, Fork, RelFileLocator, Result, Smgr, page};
 use errors::{error, sqlstate};
 use std::collections::HashMap;
@@ -92,7 +92,7 @@ impl LocalBuffers {
         checksums: bool,
         stats: &mut LocalCounters,
         tag: Tag,
-        load: bool,
+        load: Option<&SessionIo>,
     ) -> Result<(usize, bool)> {
         if self.bufs.is_empty() {
             // InitLocalBuffers
@@ -109,11 +109,11 @@ impl LocalBuffers {
         let i = self.victim(smgr, checksums, stats)?;
         let b = &mut self.bufs[i];
         let p = b.page.get_or_insert_with(|| Box::new([0; BLCKSZ]));
-        if load {
+        if let Some(io) = load {
             let (rel, fork, blk) = tag;
             smgr.read_block(&rel, fork, blk, p)?;
             stats.reads += 1;
-            if page::verify(&p[..], blk, checksums).is_err() {
+            if !io.verify_read(p, tag, checksums) {
                 return Err(error!(
                     sqlstate::DATA_CORRUPTED,
                     "invalid page in block %u of relation \"%s\"",
@@ -184,9 +184,10 @@ impl LocalBuffers {
         smgr: &Smgr,
         checksums: bool,
         stats: &mut LocalCounters,
+        io: &SessionIo,
         tag: Tag,
     ) -> Result<&mut [u8; BLCKSZ]> {
-        let (i, _) = self.alloc(smgr, checksums, stats, tag, true)?;
+        let (i, _) = self.alloc(smgr, checksums, stats, tag, Some(io))?;
         let b = &mut self.bufs[i];
         stats.dirtied += !b.dirty as u64;
         b.dirty = true;
@@ -202,7 +203,7 @@ impl LocalBuffers {
         tag: Tag,
     ) -> Result<&mut [u8; BLCKSZ]> {
         smgr.zero_extend(&tag.0, tag.1, tag.2)?;
-        let (i, _) = self.alloc(smgr, checksums, stats, tag, false)?;
+        let (i, _) = self.alloc(smgr, checksums, stats, tag, None)?;
         stats.extends += 1;
         let b = &mut self.bufs[i];
         stats.dirtied += !b.dirty as u64;
@@ -214,16 +215,18 @@ impl LocalBuffers {
 
     /// Copy a block into `buf` through the pool; `pin` keeps its slot
     /// pinned (`PinLocalBuffer`) and returns it. `hit`: it was cached.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn read(
         &mut self,
         smgr: &Smgr,
         checksums: bool,
         stats: &mut LocalCounters,
+        io: &SessionIo,
         tag: Tag,
         buf: &mut [u8; BLCKSZ],
         pin: bool,
     ) -> Result<(bool, Option<usize>)> {
-        let (i, hit) = self.alloc(smgr, checksums, stats, tag, true)?;
+        let (i, hit) = self.alloc(smgr, checksums, stats, tag, Some(io))?;
         let b = &mut self.bufs[i];
         buf.copy_from_slice(&b.page.as_ref().unwrap()[..]);
         if pin {
@@ -336,6 +339,7 @@ mod tests {
         lb.set_size(3);
         let mut st = LocalCounters::default();
         let tag = |b| (rel(), Fork::Main, b);
+        let io = SessionIo::default();
         for b in 0..5 {
             let p = lb.extend(&smgr, false, &mut st, tag(b)).unwrap();
             page::init(&mut p[..], 0);
@@ -349,18 +353,18 @@ mod tests {
         let mut pins = Vec::new();
         for b in 0..3 {
             let (_, pin) = lb
-                .read(&smgr, false, &mut st, tag(b), &mut buf, true)
+                .read(&smgr, false, &mut st, &io, tag(b), &mut buf, true)
                 .unwrap();
             assert_eq!(buf[100], b as u8 + 1);
             pins.push((pin.unwrap(), tag(b)));
         }
         let e = lb
-            .read(&smgr, false, &mut st, tag(4), &mut buf, false)
+            .read(&smgr, false, &mut st, &io, tag(4), &mut buf, false)
             .unwrap_err();
         assert_eq!(e.message.id, "no empty local buffer available");
         let (i, t) = pins.pop().unwrap();
         lb.unpin(i, t);
-        lb.read(&smgr, false, &mut st, tag(4), &mut buf, false)
+        lb.read(&smgr, false, &mut st, &io, tag(4), &mut buf, false)
             .unwrap();
         assert_eq!(buf[100], 5);
         lb.drop_rel(rel(), None);

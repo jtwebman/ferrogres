@@ -17996,6 +17996,78 @@ fn base_backup_checksum_failure() {
     stop(&bin, &mut ours);
 }
 
+/// P8-21d: a damaged page read follows the statement's zero_damaged_pages
+/// and ignore_checksum_failure (bufmgr.c buffer_readv_complete_one): a page
+/// failing only its checksum is used with a WARNING under
+/// ignore_checksum_failure, a bad header is zeroed with a WARNING under
+/// zero_damaged_pages (SET LOCAL too), both stay in the pool for the next
+/// session; else the ERROR. Checksum failures count in pg_stat_database.
+#[test]
+fn damaged_page_gucs() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    let path = ours.psql(&[
+        "-At",
+        "-c",
+        "create table dmg as select a from generate_series(1, 10000) a",
+        "-c",
+        "select pg_relation_filepath('dmg')",
+    ]);
+    let rel = path.lines().last().unwrap().to_string();
+    stop(&bin, &mut ours);
+    // block 0: pd_checksum flipped; block 1: pd_lower past pd_upper
+    let file = ours.dir.join("data").join(&rel);
+    let mut b = std::fs::read(&file).unwrap();
+    b[8] ^= 0xff;
+    b[8192 + 12..8192 + 14].copy_from_slice(&[0xff, 0xff]);
+    std::fs::write(&file, b).unwrap();
+    restart(&bin, &mut ours, false);
+    let count = "select count(*) from dmg";
+    let out = ours.psql(&["-At", "-c", count]);
+    assert!(
+        out.contains(&format!(
+            "ERROR:  invalid page in block 0 of relation \"{rel}\""
+        )),
+        "{out}"
+    );
+    let out = ours.psql(&["-At", "-c", "set ignore_checksum_failure = on", "-c", count]);
+    for l in [
+        format!("WARNING:  ignoring checksum failure in block 0 of relation \"{rel}\""),
+        format!("ERROR:  invalid page in block 1 of relation \"{rel}\""),
+    ] {
+        assert!(out.contains(&l), "{l}\n{out}");
+    }
+    let out = ours.psql(&[
+        "-At",
+        "-c",
+        "begin",
+        "-c",
+        "set local zero_damaged_pages = on",
+        "-c",
+        count,
+        "-c",
+        "commit",
+    ]);
+    assert!(
+        out.contains(&format!(
+            "WARNING:  invalid page in block 1 of relation \"{rel}\"; zeroing out page"
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("ERROR"), "{out}");
+    // both pages are in the pool now, valid: no message
+    let out = ours.psql(&["-At", "-c", count]);
+    assert!(
+        out.lines().count() == 1 && out.trim().parse::<u32>().unwrap() < 10000,
+        "{out}"
+    );
+    let q = "select checksum_failures >= 2 from pg_stat_database where datname = 'postgres'";
+    assert_eq!(ours.psql(&["-At", "-c", q]), "t\n");
+    stop(&bin, &mut ours);
+}
+
 /// P9-52a (recovery/001): in a `replication=database` session BASE_BACKUP
 /// is refused while pg_backup_start's backup runs; a throttled one shows
 /// in pg_stat_progress_basebackup and pg_cancel_backend ends it (the

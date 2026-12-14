@@ -427,8 +427,8 @@ fn read_rel_block_ll(cx: &dyn Cx, a: Args) -> Result<Option<Datum>> {
         res.zeroed_count += zeroed as u32;
         res.ignored_count += ignored as u32;
         res.checkfail_count += checkfail as u32;
-        if ok && !checkfail {
-            valid.push(blk);
+        if ok && !checkfail || zeroed {
+            valid.push((blk, zeroed));
         }
         if invalid || checkfail || zeroed {
             // the server log learns of each block at once
@@ -450,9 +450,13 @@ fn read_rel_block_ll(cx: &dyn Cx, a: Args) -> Result<Option<Datum>> {
     if batch_exit {
         batch_end(cx, a)?;
     }
-    // the blocks read stay in the pool, valid
-    for b in valid {
-        let _ = st.read_page(&r, Fork::Main, b);
+    // the blocks read stay in the pool, valid (zeroed ones as zeros)
+    for (b, zeroed) in valid {
+        let _ = if zeroed {
+            st.read_page_zero_on_error(&r, Fork::Main, b)
+        } else {
+            st.read_page(&r, Fork::Main, b)
+        };
     }
     if wait_complete && (res.error_count + res.zeroed_count + res.ignored_count) > 0 {
         if res.is_error() {

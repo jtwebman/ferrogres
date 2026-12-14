@@ -1101,9 +1101,6 @@ pub struct HeapScan<'a> {
     /// from disk.
     hits: u32,
     reads: u32,
-    /// WARNINGs raised while reading (checksum failures), for the caller to
-    /// pass on to the client and log.
-    pub notices: Vec<PgError>,
     /// Prune pages on reaching them ([`Self::prune_on_access`]), and the
     /// dead tuples that removed since [`Self::take_pruned`].
     prune: Option<crate::vacuumlazy::PruneOpt>,
@@ -1204,7 +1201,6 @@ impl<'a> HeapScan<'a> {
             done: false,
             hits: 0,
             reads: 0,
-            notices: Vec::new(),
             prune: None,
             pruned: 0,
             pin: None,
@@ -1285,21 +1281,6 @@ impl<'a> HeapScan<'a> {
             self.hits += 1;
         } else {
             self.reads += 1;
-        }
-        // Pages we modified have no up-to-date checksum until written.
-        let checked = if ours {
-            Ok(())
-        } else {
-            page::verify(&self.page[..], blkno, c.checksums())
-        };
-        if let Err(warning) = checked {
-            self.notices.extend(warning);
-            return Err(error!(
-                sqlstate::DATA_CORRUPTED,
-                "invalid page in block %u of relation \"%s\"",
-                blkno,
-                self.rel.path(Fork::Main)
-            ));
         }
         if let Some(o) = &self.prune
             && crate::vacuumlazy::prune_wanted(c, self.rel, &self.page[..], o)
