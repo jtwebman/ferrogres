@@ -515,6 +515,8 @@ pub enum Level {
     Notice,
     Warning,
     Error,
+    /// Ends the session (a startup hook's: the server).
+    Fatal,
 }
 
 /// One printf argument of a [`Msg`].
