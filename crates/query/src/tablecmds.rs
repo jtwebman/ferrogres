@@ -227,6 +227,47 @@ pub(crate) fn run_plan(
     Ok(rows)
 }
 
+/// `ConstraintImpliedByRelConstraint`: the validated CHECK constraints of
+/// `relid` (plus `proven`) weakly imply every clause of `test` (Vars of
+/// table 1 over `relid`'s columns).
+pub(crate) fn constraint_implied_by_rel(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    test: &[Expr],
+    mut proven: Vec<Expr>,
+) -> Result<bool> {
+    for con in cat.constraints_of(relid) {
+        if con.contype != b'c' || !con.convalidated || !con.conenforced {
+            continue;
+        }
+        let e = string_to_node(con.conbin.as_deref().unwrap_or_default())?;
+        proven.push(crate::plan::clauses::canonicalize(e));
+    }
+    Ok(crate::plan::indxpath::implied_by_list_w(
+        cat, test, &proven, true,
+    ))
+}
+
+/// `PartConstraintImpliedByRelConstraint`: also the valid NOT NULL columns.
+pub(crate) fn part_constraint_implied_by_rel(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    test: &[Expr],
+) -> Result<bool> {
+    let proven = (cat.columns(relid).iter())
+        .filter(|a| !a.attisdropped && cat.att_not_null_valid(a))
+        .map(|a| {
+            Expr::NullTest(crate::nodes::NullTest {
+                arg: Box::new(var(1, a.attnum, a.atttypid, a.atttypmod, a.attcollation)),
+                nulltesttype: ast::NullTestType::IsNotNull,
+                argisrow: false,
+                location: crate::nodes::Loc(-1),
+            })
+        })
+        .collect();
+    constraint_implied_by_rel(cat, relid, test, proven)
+}
+
 /// `tlist` over every row of table `relid` (as `cat` describes it), the
 /// table's columns as `Var(1, attnum)`.
 pub(crate) fn scan_table(
@@ -2132,7 +2173,25 @@ fn exec_cmd<'a>(
                 x.command_counter_increment()?;
                 tab.cur = tab.cur.set_convalidated(x, con, false)?;
             } else if !had {
-                tab.verify_not_null = true;
+                // NotNullImpliedByRelConstraints
+                let a = tab.cur.attribute(relid, attnum).unwrap();
+                let test = Expr::NullTest(crate::nodes::NullTest {
+                    arg: Box::new(var(1, attnum, a.atttypid, a.atttypmod, a.attcollation)),
+                    nulltesttype: ast::NullTestType::IsNotNull,
+                    argisrow: false,
+                    location: crate::nodes::Loc(-1),
+                });
+                if constraint_implied_by_rel(&tab.cur, relid, &[test], Vec::new())? {
+                    ctx.xact.notice(report!(
+                        Debug1,
+                        sqlstate::SUCCESSFUL_COMPLETION,
+                        "existing constraints on column \"%s.%s\" are sufficient to prove that it does not contain nulls",
+                        &relname,
+                        &a.attname
+                    ));
+                } else {
+                    tab.verify_not_null = true;
+                }
             }
             // ADD CONSTRAINT ... NOT NULL NO INHERIT
             if !propagate {
@@ -3260,6 +3319,12 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
         {
             return Err(null_values(&tab.cur, relid, name, &tab.relname));
         }
+        x.notice(report!(
+            Debug1,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "rewriting table \"%s\"",
+            &tab.relname
+        ));
         let (st, next) = tab.cur.rewrite_table(x, relid)?;
         tab.cur = next;
         let desc = tab.cur.tuple_desc(relid);
@@ -3309,6 +3374,12 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             tab.cur = crate::indexcmds::build_index(ctx, &next, ix, true, false)?;
         }
     } else if tab.verify_not_null {
+        x.notice(report!(
+            Debug1,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "verifying table \"%s\"",
+            &tab.relname
+        ));
         let cols: Vec<_> = (tab.cur.columns(relid).iter())
             .filter(|a| tab.cur.att_not_null_valid(a) && !a.attisdropped)
             .cloned()

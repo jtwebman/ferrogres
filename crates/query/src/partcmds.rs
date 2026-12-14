@@ -11,7 +11,7 @@ use crate::nodes::out::{list_to_string, partbound_to_string};
 use crate::nodes::*;
 use crate::partition::{self as part, BTREE_AM, HASH_AM, PartKey};
 use catalog::{CatalogSnapshot, PartitionKeyDef};
-use errors::{Result, error, sqlstate};
+use errors::{Result, error, report, sqlstate};
 use parser::ast;
 use storage::Oid;
 
@@ -384,6 +384,68 @@ fn violated(
     Ok(false)
 }
 
+/// `QueuePartitionConstraintValidation` (and phase 3's scan): `qual` (over
+/// `over`'s columns) holds for every row of `scan`, unless its existing
+/// constraints already imply it. Returns the leaf with a violating row.
+/// `announce`: the phase 3 DEBUG1 "verifying table" message.
+fn check_partition_qual(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    over: Oid,
+    scan: Oid,
+    qual: &Expr,
+    default: bool,
+    announce: bool,
+) -> Result<Option<Oid>> {
+    let mut q = qual.clone();
+    part::map_vars(cat, &mut q, over, scan)?;
+    let name = &cat.rel(scan).unwrap().relname;
+    if crate::tablecmds::part_constraint_implied_by_rel(cat, scan, std::slice::from_ref(&q))? {
+        if default {
+            ctx.xact.notice(report!(
+                Debug1,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "updated partition constraint for default partition \"%s\" is implied by existing constraints",
+                name
+            ));
+        } else {
+            ctx.xact.notice(report!(
+                Debug1,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "partition constraint for table \"%s\" is implied by existing constraints",
+                name
+            ));
+        }
+        return Ok(None);
+    }
+    match cat.rel(scan).unwrap().relkind {
+        b'r' => {
+            if announce {
+                ctx.xact.notice(report!(
+                    Debug1,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "verifying table \"%s\"",
+                    name
+                ));
+            }
+            if violated(cat, ctx, over, scan, qual)? {
+                return Ok(Some(scan));
+            }
+        }
+        b'p' => {
+            for child in cat.inheritance_children(scan) {
+                if let Some(l) =
+                    check_partition_qual(cat, ctx, over, child, qual, default, announce)?
+                {
+                    return Ok(Some(l));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
 /// `check_default_partition_contents`: no row of the default partition
 /// may belong to the new partition.
 fn check_default_partition_contents(
@@ -401,7 +463,7 @@ fn check_default_partition_contents(
         args: vec![part::ands_explicit(q)],
         location: Loc(-1),
     });
-    if violated(cat, ctx, parent, def, &not)? {
+    if check_partition_qual(cat, ctx, parent, def, &not, true, false)?.is_some() {
         let rel = cat.rel(def).unwrap();
         let mut e = error!(
             sqlstate::CHECK_VIOLATION,
@@ -780,10 +842,8 @@ pub(crate) fn attach_partition(
     q.extend(part::partition_qual(&snap, parent)?);
     if !q.is_empty() {
         let e = part::ands_explicit(q);
-        for leaf in leaves(&snap, child) {
-            if violated(&snap, ctx, parent, leaf, &e)? {
-                return Err(violation(&snap, leaf, false));
-            }
+        if let Some(leaf) = check_partition_qual(&snap, ctx, parent, child, &e, false, true)? {
+            return Err(violation(&snap, leaf, false));
         }
     }
     if let Some(def) = desc.default_oid() {
@@ -792,10 +852,8 @@ pub(crate) fn attach_partition(
             args: vec![part::ands_explicit(bound_qual)],
             location: Loc(-1),
         });
-        for leaf in leaves(&snap, def) {
-            if violated(&snap, ctx, parent, leaf, &not)? {
-                return Err(violation(&snap, leaf, true));
-            }
+        if let Some(leaf) = check_partition_qual(&snap, ctx, parent, def, &not, true, true)? {
+            return Err(violation(&snap, leaf, true));
         }
     }
     for con in verify_fks {
