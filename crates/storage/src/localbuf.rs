@@ -215,6 +215,7 @@ impl LocalBuffers {
 
     /// Copy a block into `buf` through the pool; `pin` keeps its slot
     /// pinned (`PinLocalBuffer`) and returns it. `hit`: it was cached.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn read(
         &mut self,
         smgr: &Smgr,

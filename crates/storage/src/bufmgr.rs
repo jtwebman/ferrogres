@@ -410,7 +410,10 @@ impl SessionIo {
     /// (`RBM_ZERO_ON_ERROR`): damaged pages come into the pool as zeros.
     pub fn zero_on_error<R>(&self, f: impl FnOnce() -> R) -> R {
         let was = self.zero_damaged_pages.swap(true, Ordering::Relaxed);
-        let n = (|d: &Damaged| (d.0.len(), d.1.len()))(&lk(&self.damaged));
+        let n = {
+            let d = lk(&self.damaged);
+            (d.0.len(), d.1.len())
+        };
         let r = f();
         self.zero_damaged_pages.store(was, Ordering::Relaxed);
         let mut d = lk(&self.damaged);
