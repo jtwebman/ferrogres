@@ -680,6 +680,21 @@ impl Cluster {
         Ok(multi)
     }
 
+    /// `MultiXactIdCreateFromMembers` for a caller outside the heap code
+    /// (test_slru's `test_create_multixact`): `members` are (xid, status
+    /// code, 0 = FOR KEY SHARE .. 5 = UPDATE); `x` logs it and caches it.
+    pub fn multi_create_members(
+        &self,
+        x: &crate::xact::Transaction,
+        members: &[(TransactionId, u8)],
+    ) -> Result<MultiXactId> {
+        let members = members
+            .iter()
+            .map(|&(xid, s)| (xid, Status::from_bits(s as u32)))
+            .collect();
+        self.multi_create(x.xid()?, members, Some(x))
+    }
+
     /// `MultiXactIdExpand`: `multi` plus this transaction's `xid` with
     /// `status`, as a new multixact keeping the members still running and
     /// committed updaters; `multi` itself if that member is in it already.

@@ -187,6 +187,10 @@ pub struct Store {
     /// with their reset time (0: never). Creating a slot clears its entry.
     pub slots: HashMap<String, (storage::logical::Stats, i64)>,
     pub fixed: Fixed,
+    /// Custom statistics of loadable modules by (kind, key): opaque bytes.
+    pub custom: HashMap<(String, String), Vec<u8>>,
+    /// When the statistics were last discarded after a crash (0: never).
+    pub custom_reset: i64,
 }
 
 /// The shared catalogs (`BKI_SHARED_RELATION`), their indexes and TOAST
@@ -575,7 +579,10 @@ impl StatsHub {
     /// Crash recovery discards all statistics (pgstat.c `pgstat_discard_stats`
     /// from `StartupXLOG` after an unclean shutdown).
     pub fn discard_all(&self) {
-        *self.store.lock().unwrap() = Store::default();
+        *self.store.lock().unwrap() = Store {
+            custom_reset: now(),
+            ..Default::default()
+        };
         self.dropped.lock().unwrap().clear();
     }
 

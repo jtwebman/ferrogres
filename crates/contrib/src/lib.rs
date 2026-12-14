@@ -17,6 +17,8 @@ mod dblink;
 mod dict_int;
 mod dict_xsyn;
 mod dmetaphone;
+#[cfg(any(test, feature = "testpl"))]
+mod dummy_seclabel;
 mod earthdistance;
 mod file_fdw;
 mod fuzzystrmatch;
@@ -57,9 +59,15 @@ mod spi;
 mod sslinfo;
 mod tablefunc;
 mod tcn;
+#[cfg(any(test, feature = "testpl"))]
+mod test_custom_stats;
 mod test_decoding;
 #[cfg(any(test, feature = "testpl"))]
 mod test_planner;
+#[cfg(any(test, feature = "testpl"))]
+mod test_shmem;
+#[cfg(any(test, feature = "testpl"))]
+mod test_slru;
 #[cfg(any(test, feature = "testpl"))]
 mod test_wait_lsn;
 #[cfg(any(test, feature = "testpl"))]
@@ -131,7 +139,17 @@ pub const LIBRARIES: &[ext::Library] = &[
     #[cfg(any(test, feature = "testpl"))]
     regress::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
+    dummy_seclabel::LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
+    test_custom_stats::FIXED_LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
+    test_custom_stats::VAR_LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
     test_planner::LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
+    test_shmem::LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
+    test_slru::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
     test_wait_lsn::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]

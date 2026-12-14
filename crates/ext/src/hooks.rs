@@ -40,6 +40,8 @@ pub struct Hooks {
     pub planner: Vec<&'static dyn PlannerHook>,
     pub xact: Vec<&'static dyn XactHook>,
     pub password_check: Vec<&'static dyn PasswordCheckHook>,
+    /// `register_label_provider`: (provider name, provider).
+    pub label_providers: Vec<(&'static str, &'static dyn LabelProvider)>,
     /// `ClientAuthentication_hook`.
     pub client_auth: Vec<&'static dyn ClientAuthHook>,
     /// `_PG_archive_module_init` (`archive_library`).
@@ -110,6 +112,11 @@ impl Registry {
     }
 
     /// `check_password_hook`.
+    /// `register_label_provider`.
+    pub fn label_provider(&mut self, name: &'static str, p: &'static dyn LabelProvider) {
+        self.hooks.label_providers.push((name, p));
+    }
+
     pub fn password_check_hook(&mut self, h: &'static dyn PasswordCheckHook) {
         self.hooks.password_check.push(h);
     }
@@ -275,6 +282,20 @@ pub trait PasswordCheckHook: Sync {
         shadow_pass: &str,
         password_type: PasswordType,
         valid_until: Option<i64>,
+    ) -> Result<()>;
+}
+
+/// A security label provider (`check_object_relabel_type`): SECURITY LABEL
+/// has checked ownership of the object `(classoid, objoid, objsubid)`;
+/// an error rejects `label` (`None` drops the label).
+pub trait LabelProvider: Sync {
+    fn relabel(
+        &self,
+        cx: &dyn Cx,
+        classoid: Oid,
+        objoid: Oid,
+        objsubid: i32,
+        label: Option<&str>,
     ) -> Result<()>;
 }
 

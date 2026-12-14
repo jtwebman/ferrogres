@@ -65,7 +65,8 @@ pub fn opt_datums(a: &[Option<types::Datum>]) -> Vec<Option<Datum>> {
 pub fn error(e: PgError) -> Error {
     Error {
         level: match e.severity {
-            Severity::Error | Severity::Fatal | Severity::Panic => Level::Error,
+            Severity::Error | Severity::Panic => Level::Error,
+            Severity::Fatal => Level::Fatal,
             Severity::Warning => Level::Warning,
             Severity::Info => Level::Info,
             Severity::Log => Level::Log,
@@ -138,6 +139,7 @@ fn host_error_only(e: Error) -> PgError {
         Level::Notice => Severity::Notice,
         Level::Warning => Severity::Warning,
         Level::Error => Severity::Error,
+        Level::Fatal => Severity::Fatal,
     };
     let mut p = PgError::new(
         severity,

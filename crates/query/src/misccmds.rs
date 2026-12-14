@@ -60,7 +60,10 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     };
     let mut notices = Vec::new();
     let catalog = match stmt {
-        Stmt::SecLabel(s) => return Err(sec_label(s)),
+        Stmt::SecLabel(s) => {
+            sec_label(sql, ctx, s)?;
+            None
+        }
         Stmt::CreatePLang(s) => Some(create_language(&cx, ctx, s)?),
         Stmt::CreateAm(s) => Some(create_am(&cx, ctx, s)?),
         Stmt::Drop(d) => drop_objects(&cx, ctx, d, &mut notices)?,
@@ -77,19 +80,72 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     })
 }
 
-/// `ExecSecLabelStmt` with no label provider loaded.
-fn sec_label(s: &ast::SecLabelStmt) -> PgError {
-    match &s.provider {
-        None => error!(
-            sqlstate::INVALID_PARAMETER_VALUE,
-            "no security label providers have been loaded"
-        ),
-        Some(p) => error!(
-            sqlstate::INVALID_PARAMETER_VALUE,
-            "security label provider \"%s\" is not loaded",
-            p.as_str()
-        ),
-    }
+/// `ExecSecLabelStmt` (commands/seclabel.c): pick the provider among the
+/// loaded libraries, check ownership as COMMENT does, let the provider
+/// vet the label, then store it.
+fn sec_label(sql: &str, ctx: &QueryCtx, s: &ast::SecLabelStmt) -> Result<()> {
+    let providers = crate::modules::label_providers(&ctx.catalog.rows.libraries, &ctx.guc.guc());
+    let (pname, prov) = match &s.provider {
+        Some(p) => *providers
+            .iter()
+            .find(|(n, _)| *n == p.as_str())
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "security label provider \"%s\" is not loaded",
+                    p.as_str()
+                )
+            })?,
+        None => match providers.as_slice() {
+            [] => {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "no security label providers have been loaded"
+                ));
+            }
+            [p] => *p,
+            _ => {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "must specify provider when multiple security label providers have been loaded"
+                ));
+            }
+        },
+    };
+    let cx = crate::analyze::Cx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        dt: ctx.dt,
+        sql,
+        params: None,
+        warnings: Default::default(),
+        opened: Default::default(),
+    };
+    let c = ast::CommentStmt {
+        objtype: s.objtype,
+        object: s.object.clone(),
+        comment: None,
+    };
+    let (class, obj, sub) = crate::comment::resolve(&cx, ctx, &c)?;
+    let spi = crate::spi::Spi::from_ctx(ctx);
+    let io = spi.io(ctx.catalog);
+    let ecx = crate::funccmds::ExtCx::statement(ctx, &io, 0);
+    ext::host::host_result(prov.relabel(&ecx, class, obj, sub, s.label.as_deref()))?;
+    let shared = matches!(
+        s.objtype,
+        ast::ObjectType::Database
+            | ast::ObjectType::Tablespace
+            | ast::ObjectType::Role
+            | ast::ObjectType::Subscription
+    );
+    ctx.catalog.set_security_label(
+        ctx.xact,
+        shared,
+        (class, obj, sub),
+        pname,
+        s.label.as_deref(),
+    )?;
+    Ok(())
 }
 
 /// `CreateAccessMethod`.

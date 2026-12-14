@@ -15,6 +15,8 @@ const PG_AUTHID: Oid = 1260;
 const PG_SHDEPEND: Oid = 1214;
 const PG_DESCRIPTION: Oid = 2609;
 const PG_SHDESCRIPTION: Oid = 2396;
+const PG_SECLABEL: Oid = 3596;
+const PG_SHSECLABEL: Oid = 3592;
 
 fn o(v: &[Option<Datum>], i: usize) -> Oid {
     v[i].as_ref().map_or(0, |d| d.as_oid())
@@ -163,6 +165,59 @@ impl CatalogSnapshot {
                     ("description", text(c)),
                 ],
             )?;
+        }
+        Ok(())
+    }
+    /// `SetSecurityLabel` / `SetSharedSecurityLabel`: replace the object's
+    /// label of `provider`; `None` deletes it. `shared` picks `pg_shseclabel`
+    /// (databases, tablespaces, roles), which has no `objsubid`.
+    pub fn set_security_label(
+        &self,
+        x: &Transaction,
+        shared: bool,
+        (classoid, objoid, subid): (Oid, Oid, i32),
+        provider: &str,
+        label: Option<&str>,
+    ) -> Result<()> {
+        let is_prov = |d: &Option<Datum>| {
+            d.as_ref()
+                .is_some_and(|d| d.as_bytes() == provider.as_bytes())
+        };
+        let w = Writer { snap: self, x };
+        if shared {
+            self.delete_where(x, PG_SHSECLABEL, 3, |v| {
+                o(v, 0) == objoid && o(v, 1) == classoid && is_prov(&v[2])
+            })?;
+            if let Some(l) = label {
+                w.insert(
+                    PG_SHSECLABEL,
+                    vec![
+                        ("objoid", oid(objoid)),
+                        ("classoid", oid(classoid)),
+                        ("provider", text(provider)),
+                        ("label", text(l)),
+                    ],
+                )?;
+            }
+        } else {
+            self.delete_where(x, PG_SECLABEL, 4, |v| {
+                o(v, 0) == objoid
+                    && o(v, 1) == classoid
+                    && v[2].as_ref().map_or(0, |d| d.as_i32()) == subid
+                    && is_prov(&v[3])
+            })?;
+            if let Some(l) = label {
+                w.insert(
+                    PG_SECLABEL,
+                    vec![
+                        ("objoid", oid(objoid)),
+                        ("classoid", oid(classoid)),
+                        ("objsubid", int4(subid)),
+                        ("provider", text(provider)),
+                        ("label", text(l)),
+                    ],
+                )?;
+            }
         }
         Ok(())
     }

@@ -727,7 +727,13 @@ fn start(
     }
     slot_hooks(&shared);
     // shmem_startup_hook of the preloaded libraries
-    server_hooks(&shared, true, &log);
+    if server_hooks(&shared, true, &log).is_err() {
+        return Err(report!(
+            Fatal,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "startup failed in a preloaded library"
+        ));
+    }
     {
         let shared = shared.clone();
         spawn_session(move || checkpointer(&shared));
@@ -1592,7 +1598,7 @@ impl Drop for LockFile {
 /// return, and the next server finds the file stale.
 /// The preloaded libraries' [`ext::hooks::ServerHook`]s: `startup` or
 /// shutdown, with the server's settings and the extensions' shared state.
-fn server_hooks(shared: &Shared, startup: bool, log: &dyn Fn(&PgError)) {
+fn server_hooks(shared: &Shared, startup: bool, log: &dyn Fn(&PgError)) -> Result<(), ()> {
     let mut g = (*shared.guc()).clone();
     let libs = guc::split_guc_list(g.str("shared_preload_libraries"), b',').unwrap_or_default();
     for lib in libs {
@@ -1602,7 +1608,7 @@ fn server_hooks(shared: &Shared, startup: bool, log: &dyn Fn(&PgError)) {
     }
     let hooks = query::modules::server_hooks(&shared.libraries, &g);
     if hooks.is_empty() {
-        return;
+        return Ok(());
     }
     let mut session = query::Session::new(0);
     session.ext_shared = shared.ext_shared.clone();
@@ -1620,8 +1626,13 @@ fn server_hooks(shared: &Shared, startup: bool, log: &dyn Fn(&PgError)) {
         };
         if let Err(e) = ext::host::host_result(r) {
             log(&e);
+            // a FATAL error of a startup hook stops the server
+            if startup && e.severity == errors::Severity::Fatal {
+                return Err(());
+            }
         }
     }
+    Ok(())
 }
 
 fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: bool) {
@@ -1703,7 +1714,7 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
         log(&e);
     }
     // on_shmem_exit of the preloaded libraries
-    server_hooks(shared, false, &log);
+    let _ = server_hooks(shared, false, &log);
     log(&report!(
         Log,
         sqlstate::SUCCESSFUL_COMPLETION,
