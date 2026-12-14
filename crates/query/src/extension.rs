@@ -503,6 +503,222 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     })
 }
 
+/// `extension_search_path_element_check`: no temp schemas or "$user".
+fn extension_search_path_element_check(name: &str) -> Result<()> {
+    if name.starts_with("pg_temp_")
+        || name.starts_with("pg_toast_temp_")
+        || name == "pg_temp"
+        || name == "$user"
+    {
+        return Err(error!(
+            sqlstate::RESERVED_NAME,
+            "unacceptable extension schema name \"%s\"", name
+        ));
+    }
+    Ok(())
+}
+
+/// `check_substitution_name`: `extname` is None for the owner's name.
+fn check_substitution_name(name: &str, extname: Option<&str>) -> Result<()> {
+    const QUOTING: &str = "\"$'\\";
+    let code = sqlstate::INVALID_TEXT_REPRESENTATION;
+    let bad = if name.contains(|c| QUOTING.contains(c)) {
+        match extname {
+            Some(e) => error!(
+                code,
+                "invalid character in extension \"%s\" schema: must not contain any of \"%s\"",
+                e,
+                QUOTING
+            ),
+            None => error!(
+                code,
+                "invalid character in extension owner: must not contain any of \"%s\"", QUOTING
+            ),
+        }
+    } else if name.contains(['\n', '\r']) || ["--", "/*", "*/"].iter().any(|t| name.contains(t)) {
+        match extname {
+            Some(e) => error!(
+                code,
+                "invalid string in extension \"%s\" schema: must not contain newline, carriage return, \"--\", \"/*\", or \"*/\"",
+                e
+            ),
+            None => error!(
+                code,
+                "invalid string in extension owner: must not contain newline, carriage return, \"--\", \"/*\", or \"*/\""
+            ),
+        }
+    } else if ["@extowner@", "@extschema", "MODULE_PATHNAME"]
+        .iter()
+        .any(|t| name.contains(t))
+    {
+        match extname {
+            Some(e) => error!(
+                code,
+                "invalid string in extension \"%s\" schema: must not contain \"@extowner@\", \"@extschema\", or \"MODULE_PATHNAME\"",
+                e
+            ),
+            None => error!(
+                code,
+                "invalid string in extension owner: must not contain \"@extowner@\", \"@extschema\", or \"MODULE_PATHNAME\""
+            ),
+        }
+    } else {
+        return Ok(());
+    };
+    Err(bad)
+}
+
+/// `script_error_callback`: a syntax error position becomes an internal
+/// query; otherwise the statement is context. `stmt` is the failing
+/// statement's byte offset and length in `text` (None: raw parsing failed),
+/// and a position in `e` is relative to the statement (or `text` if None).
+/// Positions count bytes here (scripts are nearly always ASCII).
+fn script_error_context(
+    mut e: PgError,
+    text: &str,
+    stmt: Option<(usize, usize)>,
+    file: &Path,
+) -> PgError {
+    let (mut location, mut len) = match stmt {
+        Some((s, l)) => (Some(s), l),
+        None => (None, 0),
+    };
+    let abs = e
+        .position
+        .take()
+        .map(|p| p as usize + location.unwrap_or(0));
+    let ctx = |e: &mut PgError, id: &'static str, args: Vec<Arg>| {
+        *e = crate::exec::sqlfunc::add_context(e.clone(), errors::Msg { id, args });
+    };
+    let trim = |loc: usize, len: usize| {
+        let end = if len == 0 {
+            text.len()
+        } else {
+            (loc + len).min(text.len())
+        };
+        let s = &text[loc.min(end)..end];
+        let lead = s.len() - s.trim_start().len();
+        let t = s.trim();
+        (loc + lead, t.len())
+    };
+    if let Some(pos) = abs.filter(|&p| p > 0) {
+        if location.is_none_or(|l| pos < l || (len > 0 && pos > l + len)) {
+            // semicolon-newline heuristic
+            let b = text.as_bytes();
+            let (mut lo, mut hi) = (0usize, 0usize);
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b';' {
+                    if b.get(i + 1) == Some(&b'\r') {
+                        i += 1;
+                    }
+                    if b.get(i + 1) == Some(&b'\n') {
+                        let bkpt = i + 2;
+                        if bkpt < pos {
+                            lo = bkpt;
+                        } else if bkpt > pos {
+                            hi = bkpt - lo;
+                            break;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            location = Some(lo);
+            len = hi;
+        }
+        let (l, n) = trim(location.unwrap(), len);
+        location = Some(l);
+        let p = pos.saturating_sub(l).min(n);
+        e.internal_position = Some(p as u32);
+        e.internal_query = Some(text[l..l + n].to_string());
+    } else if let Some(l) = location {
+        let (l, n) = trim(l, len);
+        location = Some(l);
+        ctx(&mut e, "SQL statement \"%s\"", args![&text[l..l + n]]);
+    }
+    let f = file
+        .file_name()
+        .map_or(String::new(), |f| f.to_string_lossy().into_owned());
+    match location {
+        Some(l) => {
+            let line = 1 + text.as_bytes()[..l.min(text.len())]
+                .iter()
+                .filter(|&&c| c == b'\n')
+                .count();
+            ctx(
+                &mut e,
+                "extension script file \"%s\", near line %d",
+                args![f, line as i32],
+            );
+        }
+        None => ctx(&mut e, "extension script file \"%s\"", args![f]),
+    }
+    e
+}
+
+/// `checkMembershipInCurrentExtension`: a CREATE IF NOT EXISTS that found
+/// an existing object may skip it only if the running script's extension owns it.
+pub(crate) fn check_membership_in_current_extension(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    obj: catalog::ObjAddr,
+) -> Result<()> {
+    membership(cx, ctx, obj, false)
+}
+
+/// `recordDependencyOnCurrentExtension(obj, isReplace = true)`: replacing
+/// an existing object requires that the running script's extension owns it.
+pub(crate) fn check_replace_in_current_extension(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    obj: catalog::ObjAddr,
+) -> Result<()> {
+    membership(cx, ctx, obj, true)
+}
+
+fn membership(cx: &Cx, ctx: &QueryCtx, obj: catalog::ObjAddr, replace: bool) -> Result<()> {
+    let cur = ctx.session.creating_extension.get();
+    if cur == 0 {
+        return Ok(());
+    }
+    let old = cx.cat.extension_of_object(ctx.xact, obj)?;
+    if old == Some(cur) {
+        return Ok(());
+    }
+    let name = |o: Oid| {
+        cx.cat
+            .extension_by_oid(o)
+            .map_or("", |e| e.extname.as_str())
+    };
+    let d = Arg::Msg(describe(cx, obj));
+    if let (true, Some(o)) = (replace, old) {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "%s is already a member of extension \"%s\"",
+            d,
+            name(o)
+        ));
+    }
+    let e = error!(
+        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        "%s is not a member of extension \"%s\"",
+        d,
+        name(cur)
+    );
+    Err(if replace {
+        e.detail(
+            "An extension is not allowed to replace an object that it does not own.",
+            args![],
+        )
+    } else {
+        e.detail(
+            "An extension may only use CREATE ... IF NOT EXISTS to skip object creation if the conflicting object is one that it already owns.",
+            args![],
+        )
+    })
+}
+
 fn string_arg(d: &DefElem) -> Option<&str> {
     match &d.arg {
         Some(Node::String(s)) => Some(s),
@@ -788,7 +1004,8 @@ impl Run<'_, '_> {
                 "cyclic dependency detected between extensions \"%s\" and \"%s\"", req, name
             ));
         }
-        self.notices.push(report!(
+        // (the session's queue, so an error after it still delivers it)
+        self.ctx.session.notices.borrow_mut().push(report!(
             Notice,
             sqlstate::SUCCESSFUL_COMPLETION,
             "installing required extension \"%s\"",
@@ -932,13 +1149,20 @@ impl Run<'_, '_> {
             .join("\n");
         let q = |s: &str| guc::quote_identifier(s, false);
         if text.contains("@extowner@") {
-            text = text.replace("@extowner@", &q(&self.role_name(ctx.role)));
+            let user = self.role_name(ctx.role);
+            text = text.replace("@extowner@", &q(&user));
+            check_substitution_name(&user, None)?;
         }
-        if !control.relocatable {
+        if !control.relocatable && text.contains("@extschema@") {
             text = text.replace("@extschema@", &q(schema_name));
+            check_substitution_name(schema_name, Some(&control.name))?;
         }
         for (req, sch) in control.requires.iter().zip(required_schemas) {
-            text = text.replace(&format!("@extschema:{req}@"), &q(sch));
+            let tok = format!("@extschema:{req}@");
+            if text.contains(&tok) {
+                text = text.replace(&tok, &q(sch));
+                check_substitution_name(sch, Some(req))?;
+            }
         }
         if let Some(m) = &control.module_pathname {
             text = text.replace("MODULE_PATHNAME", m);
@@ -946,8 +1170,10 @@ impl Run<'_, '_> {
 
         // client_min_messages >= warning, no function body checks, the
         // extension's schema first in the search path
+        extension_search_path_element_check(schema_name)?;
         let mut path = q(schema_name);
         for r in required_schemas {
+            extension_search_path_element_check(r)?;
             if r != "pg_catalog" {
                 path.push_str(&format!(", {}", q(r)));
             }
@@ -1039,7 +1265,8 @@ impl Run<'_, '_> {
             parser::RawParseMode::Default,
             Default::default(),
             &mut notices,
-        )?;
+        )
+        .map_err(|e| script_error_context(e, text, None, file))?;
         for raw in raws {
             let start = raw.stmt_location.max(0) as usize;
             let end = if raw.stmt_len > 0 {
@@ -1063,19 +1290,13 @@ impl Run<'_, '_> {
                 self.cci()?;
                 Ok(())
             };
-            if let Err(mut e) = run() {
-                // script_error_callback: where in which file
-                let line = 1 + text[..start].matches('\n').count();
-                if e.context.is_none() {
-                    let f = file
-                        .file_name()
-                        .map_or(String::new(), |f| f.to_string_lossy().into_owned());
-                    e.context = Some(errors::Msg {
-                        id: "extension script file \"%s\", near line %d",
-                        args: args![f, line as i32],
-                    });
-                }
-                return Err(e);
+            if let Err(e) = run() {
+                return Err(script_error_context(
+                    e,
+                    text,
+                    Some((start, stmt_text.len())),
+                    file,
+                ));
             }
         }
         Ok(())
@@ -1256,6 +1477,17 @@ impl Run<'_, '_> {
             && t.typarray != 0
         {
             self.contents_recurse(stmt, ext, (1247, t.typarray, 0))?;
+        }
+        // the multirange type of a range type
+        if obj.0 == 1247
+            && let Some(r) = cat.range(obj.1)
+        {
+            self.contents_recurse(stmt, ext, (1247, r.rngmultitypid, 0))?;
+        }
+        if obj.0 == 1259
+            && let Some(t) = cat.rel(obj.1).map(|r| r.reltype).filter(|&t| t != 0)
+        {
+            self.contents_recurse(stmt, ext, (1247, t, 0))?;
         }
         Ok(())
     }

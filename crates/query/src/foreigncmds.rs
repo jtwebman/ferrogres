@@ -590,8 +590,9 @@ fn create_server(
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
-    if cat.server_by_name(&s.servername).is_some() {
+    if let Some(sv) = cat.server_by_name(&s.servername) {
         if s.if_not_exists {
+            crate::extension::check_membership_in_current_extension(cx, ctx, (1417, sv.oid, 0))?;
             notices.push(PgError::new(
                 errors::Severity::Notice,
                 sqlstate::DUPLICATE_OBJECT,

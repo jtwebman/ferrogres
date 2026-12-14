@@ -123,8 +123,7 @@ fn inline_expr(
     // simplify_function tries evaluate_function before inline_function:
     // an immutable call with constant arguments is run (as a SQL function,
     // with its CONTEXT line) when constants are folded.
-    if !args.is_empty()
-        && args.iter().all(|a| matches!(a, Expr::Const(_)))
+    if args.iter().all(|a| matches!(a, Expr::Const(_)))
         && cat
             .proc(funcid)
             .is_some_and(|p| p.provolatile == b'i' && p.prorettype != catalog::pseudo::RECORD)

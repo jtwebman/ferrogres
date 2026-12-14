@@ -345,6 +345,14 @@ fn function_is_visible(cx: &IoCx, p: &catalog::PgProc) -> bool {
     cx.sp
         .path
         .iter()
+        .filter(|&&n| {
+            // FunctionIsVisible does not look in the temp namespace
+            Some(n) != cx.sp.temp
+                && !cx
+                    .cat
+                    .namespace(n)
+                    .is_some_and(|s| s.nspname.starts_with("pg_temp_"))
+        })
         .find_map(|&n| cx.cat.proc_by_signature(&p.proname, &p.proargtypes, n))
         .is_some_and(|f| f.oid == p.oid)
 }

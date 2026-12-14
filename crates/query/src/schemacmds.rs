@@ -237,7 +237,10 @@ fn create_schema(
     check_database_create(ctx)?;
     check_can_set_role(ctx, owner)?;
     check_reserved(ctx, &name)?;
-    if s.if_not_exists && cat.namespace_by_name(&name).is_some() {
+    if s.if_not_exists
+        && let Some(n) = cat.namespace_by_name(&name)
+    {
+        crate::extension::check_membership_in_current_extension(cx, ctx, (2615, n.oid, 0))?;
         notices.push(report!(
             Notice,
             sqlstate::DUPLICATE_SCHEMA,

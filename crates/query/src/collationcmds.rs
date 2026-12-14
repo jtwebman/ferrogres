@@ -555,6 +555,9 @@ fn define(
     if let Some(e) = exists_msg {
         let same = e == enc;
         if d.if_not_exists {
+            if let Some(c) = cat.collation_by_name(&name, e, ns) {
+                crate::extension::check_membership_in_current_extension(cx, ctx, (3456, c.oid, 0))?;
+            }
             notices.push(if same && enc != -1 {
                 report!(
                     Notice,
