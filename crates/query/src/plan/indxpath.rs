@@ -4247,7 +4247,12 @@ pub(crate) fn implied_by_list_w(
     if clauses.is_empty() {
         return false;
     }
-    implies(cat, &and_of(clauses.to_vec()), &and_of(preds.to_vec()), weak)
+    implies(
+        cat,
+        &and_of(clauses.to_vec()),
+        &and_of(preds.to_vec()),
+        weak,
+    )
 }
 
 /// `predicate_implied_by([pred], clauses)`.
@@ -4347,12 +4352,13 @@ fn implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr, weak: bool) -> bool {
             ps.iter().all(|x| implies(cat, c, x, weak))
         }
         (Class::And(cs), Class::Or(ps)) => {
-            ps.iter().any(|x| implies(cat, c, x, weak)) || cs.iter().any(|x| implies(cat, x, p, weak))
+            ps.iter().any(|x| implies(cat, c, x, weak))
+                || cs.iter().any(|x| implies(cat, x, p, weak))
         }
         (Class::And(cs), Class::Atom) => cs.iter().any(|x| implies(cat, x, p, weak)),
-        (Class::Or(cs), Class::Or(ps)) => {
-            cs.iter().all(|ci| ps.iter().any(|pi| implies(cat, ci, pi, weak)))
-        }
+        (Class::Or(cs), Class::Or(ps)) => cs
+            .iter()
+            .all(|ci| ps.iter().any(|pi| implies(cat, ci, pi, weak))),
         (Class::Or(cs), _) => cs.iter().all(|x| implies(cat, x, p, weak)),
         (Class::Atom, Class::Or(ps)) => ps.iter().any(|x| implies(cat, c, x, weak)),
         (Class::Atom, Class::Atom) => atom_implies(cat, c, p, weak),

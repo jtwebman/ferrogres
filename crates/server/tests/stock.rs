@@ -9585,7 +9585,10 @@ fn validation_scan_skipped() {
         let b = s.spawn(|| ours.psql(&["-f", "validation_skip.sql"]));
         (a.join().unwrap(), b.join().unwrap())
     });
-    assert!(a.contains("is implied by existing constraints"), "stock:\n{a}");
+    assert!(
+        a.contains("is implied by existing constraints"),
+        "stock:\n{a}"
+    );
     assert!(a == b, "validation_skip.sql: {}", first_diff(&a, &b));
 }
 
@@ -22516,6 +22519,20 @@ fn domain_validate_and_other_temp_children() {
         (1, Run("update ip set a = a + 10 returning a")),
         (1, Run("delete from ip returning a")),
         (0, Run("select a from ip order by a")),
+        // no data access to another session's temp table
+        (0, Run("create temp table tmp_other (a int)")),
+        (
+            1,
+            Run(
+                "do $$ begin execute format('select * from %I.tmp_other', (select n.nspname from pg_namespace n join pg_class c on c.relnamespace = n.oid where c.relname = 'tmp_other')); end $$",
+            ),
+        ),
+        (
+            1,
+            Run(
+                "do $$ begin execute format('insert into %I.tmp_other values (1)', (select n.nspname from pg_namespace n join pg_class c on c.relnamespace = n.oid where c.relname = 'tmp_other')); end $$",
+            ),
+        ),
     ];
     let (stock, ours) = both(&bin);
     let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));

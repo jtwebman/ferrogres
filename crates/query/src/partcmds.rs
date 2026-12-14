@@ -384,19 +384,18 @@ fn violated(
     Ok(false)
 }
 
-/// `QueuePartitionConstraintValidation` (and phase 3's scan): `qual` (over
-/// `over`'s columns) holds for every row of `scan`, unless its existing
-/// constraints already imply it. Returns the leaf with a violating row.
-/// `announce`: the phase 3 DEBUG1 "verifying table" message.
-fn check_partition_qual(
+/// `QueuePartitionConstraintValidation`: the leaves under `scan` that must
+/// be checked against `qual` (over `over`'s columns) because their existing
+/// constraints don't imply it (that is said at DEBUG1).
+fn queue_partition_qual(
     cat: &CatalogSnapshot,
     ctx: &QueryCtx,
     over: Oid,
     scan: Oid,
     qual: &Expr,
     default: bool,
-    announce: bool,
-) -> Result<Option<Oid>> {
+    queue: &mut Vec<Oid>,
+) -> Result<()> {
     let mut q = qual.clone();
     part::map_vars(cat, &mut q, over, scan)?;
     let name = &cat.rel(scan).unwrap().relname;
@@ -431,32 +430,42 @@ fn check_partition_qual(
                 name
             ));
         }
-        return Ok(None);
+        return Ok(());
     }
     match cat.rel(scan).unwrap().relkind {
-        b'r' => {
-            if announce {
-                ctx.xact.notice(report!(
-                    Debug1,
-                    sqlstate::SUCCESSFUL_COMPLETION,
-                    "verifying table \"%s\"",
-                    name
-                ));
-            }
-            if violated(cat, ctx, over, scan, qual)? {
-                return Ok(Some(scan));
-            }
-        }
+        b'r' => queue.push(scan),
         b'p' => {
             for child in cat.inheritance_children(scan) {
-                if let Some(l) =
-                    check_partition_qual(cat, ctx, over, child, qual, default, announce)?
-                {
-                    return Ok(Some(l));
-                }
+                queue_partition_qual(cat, ctx, over, child, qual, default, queue)?;
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Phase 3 of the above: the first queued table with a row violating
+/// `qual` (`announce`: the DEBUG1 "verifying table" message).
+fn check_queued(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    over: Oid,
+    qual: &Expr,
+    queue: &[Oid],
+    announce: bool,
+) -> Result<Option<Oid>> {
+    for &t in queue {
+        if announce {
+            ctx.xact.notice(report!(
+                Debug1,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "verifying table \"%s\"",
+                &cat.rel(t).unwrap().relname
+            ));
+        }
+        if violated(cat, ctx, over, t, qual)? {
+            return Ok(Some(t));
+        }
     }
     Ok(None)
 }
@@ -478,7 +487,9 @@ fn check_default_partition_contents(
         args: vec![part::ands_explicit(q)],
         location: Loc(-1),
     });
-    if check_partition_qual(cat, ctx, parent, def, &not, true, false)?.is_some() {
+    let mut queue = Vec::new();
+    queue_partition_qual(cat, ctx, parent, def, &not, true, &mut queue)?;
+    if check_queued(cat, ctx, parent, &not, &queue, false)?.is_some() {
         let rel = cat.rel(def).unwrap();
         let mut e = error!(
             sqlstate::CHECK_VIOLATION,
@@ -855,21 +866,33 @@ pub(crate) fn attach_partition(
     let bound_qual = part::qual_from_bound(&snap, parent, &key, &spec)?;
     let mut q = bound_qual.clone();
     q.extend(part::partition_qual(&snap, parent)?);
+    // all the DEBUG1 verdicts first, then the scans (phase 3)
+    let (mut new_q, mut new_scan) = (None, Vec::new());
     if !q.is_empty() {
         let e = part::ands_explicit(q);
-        if let Some(leaf) = check_partition_qual(&snap, ctx, parent, child, &e, false, true)? {
-            return Err(violation(&snap, leaf, false));
-        }
+        queue_partition_qual(&snap, ctx, parent, child, &e, false, &mut new_scan)?;
+        new_q = Some(e);
     }
+    let mut def_q = None;
+    let mut def_scan = Vec::new();
     if let Some(def) = desc.default_oid() {
         let not = Expr::Bool(BoolExpr {
             boolop: ast::BoolExprType::Not,
             args: vec![part::ands_explicit(bound_qual)],
             location: Loc(-1),
         });
-        if let Some(leaf) = check_partition_qual(&snap, ctx, parent, def, &not, true, true)? {
-            return Err(violation(&snap, leaf, true));
-        }
+        queue_partition_qual(&snap, ctx, parent, def, &not, true, &mut def_scan)?;
+        def_q = Some(not);
+    }
+    if let Some(e) = &new_q
+        && let Some(leaf) = check_queued(&snap, ctx, parent, e, &new_scan, true)?
+    {
+        return Err(violation(&snap, leaf, false));
+    }
+    if let Some(not) = &def_q
+        && let Some(leaf) = check_queued(&snap, ctx, parent, not, &def_scan, true)?
+    {
+        return Err(violation(&snap, leaf, true));
     }
     for con in verify_fks {
         x.command_counter_increment()?;
