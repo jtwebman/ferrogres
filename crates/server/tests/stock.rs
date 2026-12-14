@@ -17338,6 +17338,52 @@ fn ferro_standby_cascades_and_follows_timeline() {
 /// P9-26: WAIT FOR LSN on a primary is stock's (errors, options), and on
 /// our standby it waits for replay, times out, honours statement_timeout
 /// and ends with an error at promotion.
+/// dummy_seclabel (src/test/modules/dummy_seclabel): SECURITY LABEL
+/// through a label provider, against upstream's expected output (stock
+/// builds don't have the module).
+#[test]
+fn dummy_seclabel() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    // like pg_regress: the script on stdin, errors interleaved with output
+    let share = Path::new(env!("CARGO_MANIFEST_DIR")).join("../contrib/share");
+    let script = format!(
+        "{} -X -a -q -h {} -p {} -U postgres -d postgres -c \"set extension_control_path = '\\$system:{}'\" -f - < tests/sql/dummy_seclabel.sql 2>&1",
+        bin.join("psql").display(),
+        ours.dir.display(),
+        ours.port,
+        share.display()
+    );
+    let out = Command::new("sh")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    stop(&bin, &mut ours);
+    let strip = |s: &str| {
+        s.lines()
+            .filter(|l| !l.starts_with("set extension_control_path"))
+            .map(|l| match l.strip_prefix("psql:<stdin>:") {
+                Some(r) => r.split_once(": ").map_or(l, |x| x.1).to_string(),
+                None => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let want = include_str!(
+        "../../../upstream/src/test/modules/dummy_seclabel/expected/dummy_seclabel.out"
+    );
+    let (got, want) = (strip(&out), strip(want));
+    let _ = std::fs::write(
+        "/private/tmp/claude-91975205/s/554560848382/scratchpad/dsl.out",
+        &got,
+    );
+    assert!(got.trim() == want.trim(), "{}", first_diff(&got, &want));
+}
+
 #[test]
 fn wait_for_lsn() {
     difftest_file("wait_for_lsn.sql", include_str!("sql/wait_for_lsn.sql"), 20);

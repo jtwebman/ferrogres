@@ -214,6 +214,13 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
         O::Column => {
             let mut ns = names(&c.object);
             let col = ns.pop().unwrap_or("");
+            if ns.is_empty() {
+                // matches objectaddress.c get_object_address_attribute
+                return Err(error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "column name must be qualified"
+                ));
+            }
             let relid = relation(cx, &ns)?;
             let r = cat.rel(relid).unwrap();
             let attnum = cat

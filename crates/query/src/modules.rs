@@ -33,6 +33,16 @@ pub(crate) fn password_check_hooks(
         .collect()
 }
 
+/// The security label providers of the loaded libraries.
+pub(crate) fn label_providers(
+    libs: &ext::Libraries,
+    g: &Guc,
+) -> Vec<(&'static str, &'static dyn eh::LabelProvider)> {
+    (loaded(libs, g))
+        .flat_map(|(_, h)| h.label_providers.iter().copied())
+        .collect()
+}
+
 /// The `ClientAuthentication_hook`s of the loaded libraries.
 pub fn client_auth_hooks(libs: &ext::Libraries, g: &Guc) -> Vec<&'static dyn eh::ClientAuthHook> {
     (loaded(libs, g))

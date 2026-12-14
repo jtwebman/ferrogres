@@ -17,6 +17,8 @@ mod dblink;
 mod dict_int;
 mod dict_xsyn;
 mod dmetaphone;
+#[cfg(any(test, feature = "testpl"))]
+mod dummy_seclabel;
 mod earthdistance;
 mod file_fdw;
 mod fuzzystrmatch;
@@ -130,6 +132,8 @@ pub const LIBRARIES: &[ext::Library] = &[
     oauth_validator::MAGIC_VALIDATOR,
     #[cfg(any(test, feature = "testpl"))]
     regress::LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
+    dummy_seclabel::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
     test_planner::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
