@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P8-21d (zero_damaged_pages, finished, merging). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: none. Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4532,7 +4532,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: "could not access file $libdir/test_aio". test_aio pokes AIO internals (handles, injection, read_buffers); decide port vs DEVIATIONS per subtest group.
 - done when: TAP test_aio files pass or are in DEVIATIONS with why.
 ### P8-21d zero_damaged_pages / ignore_checksum_failure in the buffer manager
-- status: doing (p8-21d)
+- status: done (p8-21d: SessionIo flags set in start_xact_command; one #[cold] damaged-page check for shared/local/Pool::get reads; WARNING + checksum-failure queue drained by send_notices per statement; duplicate checks in Buffers::read/pin_block/heap scan removed; 'page verification failed' at LOG (stock bufmgr PIV_LOG_LOG); ext Storage::read_page_zero_on_error. TAP test_aio/001 479/485 (6 = CREATE DATABASE deviation). Gaps: function-level SET applies from the next statement; no combined multi-block messages)
 - deps: P8-21b
 - owns: crates/storage (bufmgr, localbuf), crates/server (per-statement setup, notices)
 - do: bufmgr reads ignore both GUCs: a damaged page is always "invalid page in block %u of relation \"%s\"". Stock (bufmgr.c buffer_readv_complete_one + PageIsVerified flags): zero_damaged_pages zeroes the page with WARNING "invalid page in block %u of relation \"%s\"; zeroing out page" (the zeroed page stays valid in the pool, so other sessions read zeros); ignore_checksum_failure accepts a checksum-only failure with WARNING "ignoring checksum failure in block %u of relation \"%s\""; both count pg_stat_database checksum failures (ext `report_checksum_failures` exists). Needs the session's GUCs per statement (SET LOCAL mid-transaction) in SessionIo and a way for storage to send a WARNING to the client. TAP test_aio/001: 16 tests (verify zero_damaged_pages=on, ignore_checksum_failure=on count, completing read by other session).
@@ -4569,6 +4569,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-14 P8-21d: zero_damaged_pages / ignore_checksum_failure in the buffer manager; TAP test_aio/001 479/485.
 - 2026-12-14 P8-21c: security labels deleted on drop, relkind check; TAP test_slru/001 2/2.
 - 2026-12-14 batch check green (aca97687): regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66.
 - 2026-12-14 P9-48b: slot WARNINGs repeat like stock, slotsync reload race; recovery/040 stable.
