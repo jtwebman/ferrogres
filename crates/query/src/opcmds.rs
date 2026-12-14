@@ -792,6 +792,9 @@ fn operator_create(cx: &Cx, ctx: &QueryCtx, p: OprParams) -> Result<CatalogSnaps
         ));
     }
     let shell_id = existing.as_ref().map_or(0, |e| e.oid);
+    if shell_id != 0 {
+        crate::extension::check_replace_in_current_extension(cx, ctx, (2617, shell_id, 0))?;
+    }
     let (old_com, old_neg) = existing
         .as_ref()
         .map_or((0, 0), |e| (e.oprcom, e.oprnegate));

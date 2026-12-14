@@ -555,6 +555,7 @@ pub(crate) fn create_view(
                 "\"%s\" is not a view", &old.relname
             ));
         }
+        crate::extension::check_replace_in_current_extension(cx, ctx, (1259, relid, 0))?;
         if !ctx.superuser && old.relowner != ctx.role {
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,

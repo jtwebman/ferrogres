@@ -529,7 +529,10 @@ fn create_sequence_owned(
     let (namespace, persistence) =
         creation_namespace(cx, ctx, rv, &mut made).map_err(|e| cx.pos(e, rv.location))?;
     let cat = made.as_ref().unwrap_or(cx.cat);
-    if stmt.if_not_exists && cat.rel_by_name(&rv.relname, namespace).is_some() {
+    if stmt.if_not_exists
+        && let Some(r) = cat.rel_by_name(&rv.relname, namespace)
+    {
+        crate::extension::check_membership_in_current_extension(cx, ctx, (1259, r.oid, 0))?;
         notices.push(report!(
             Notice,
             sqlstate::DUPLICATE_TABLE,

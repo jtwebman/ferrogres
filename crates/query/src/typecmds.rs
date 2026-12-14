@@ -210,6 +210,9 @@ fn create_enum(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateEnumStmt) -> Result<Catal
     if cat.typ_by_name(&name, ns).is_some_and(|t| t.typisdefined) {
         return Err(already_exists(&name));
     }
+    if let Some(t) = cat.typ_by_name(&name, ns) {
+        crate::extension::check_replace_in_current_extension(cx, ctx, (1247, t.oid, 0))?;
+    }
     let (typ, snap) = cat.create_enum(ctx.xact, &name, ns, ctx.role, &s.vals)?;
     ctx.session.enum_type_created(typ);
     Ok(snap)
@@ -222,6 +225,9 @@ fn define_type(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<CatalogSn
     let cat = moved.as_ref().unwrap_or(cx.cat);
     let existing = cat.typ_by_name(&name, ns).map(|t| t.oid);
     if !d.definition.is_empty() {
+        if let Some(o) = existing {
+            crate::extension::check_replace_in_current_extension(cx, ctx, (1247, o, 0))?;
+        }
         return crate::basetype::define(cx, ctx, d, cat, &name, ns, existing);
     }
     if existing.is_some() {
@@ -301,6 +307,9 @@ fn create_range(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateRangeStmt) -> Result<Cat
         Some(t) => Some(t.oid),
         None => None,
     };
+    if let Some(o) = shell {
+        crate::extension::check_replace_in_current_extension(cx, ctx, (1247, o, 0))?;
+    }
     let cat = cx.cat;
     let mut subtype = None;
     let (mut opc, mut coll, mut canon, mut diff, mut mr) = (None, None, None, None, None);

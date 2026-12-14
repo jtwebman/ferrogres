@@ -4298,13 +4298,14 @@ pub(crate) fn create_table_as(
     let rv = &into.rel;
     let (nsp, persistence) = creation_namespace(cx, ctx, rv, &mut made)?;
     let cat = made.as_ref().unwrap_or(cx.cat);
-    if cat.rel_by_name(&rv.relname, nsp).is_some() {
+    if let Some(r) = cat.rel_by_name(&rv.relname, nsp) {
         if !if_not_exists {
             return Err(error!(
                 sqlstate::DUPLICATE_TABLE,
                 "relation \"%s\" already exists", &rv.relname
             ));
         }
+        crate::extension::check_membership_in_current_extension(cx, ctx, (1259, r.oid, 0))?;
         notices.push(report!(
             Notice,
             sqlstate::DUPLICATE_TABLE,

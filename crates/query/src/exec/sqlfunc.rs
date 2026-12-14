@@ -362,6 +362,17 @@ impl Body {
         }
     }
 
+    /// `sql_exec_error_callback`: a position in the body becomes an internal
+    /// one (the body is the internal query), and the statement is context.
+    fn error_context(&self, mut e: PgError, i: usize) -> PgError {
+        if let (Some(pos), Source::Text(src, _)) = (e.position.filter(|&p| p > 0), &self.src) {
+            e.position = None;
+            e.internal_position = Some(pos);
+            e.internal_query = Some(src.clone());
+        }
+        add_context(e, self.statement_context(i))
+    }
+
     /// Statement `i` (0-based), analyzed and planned on first use
     /// (`prepare_next_query`).
     fn prepare(&self, i: usize, io: &IoCx) -> Result<Rc<Prepared>> {
@@ -450,10 +461,7 @@ impl Body {
                     }
                     return Ok(p);
                 }
-                let q = crate::analyze::analyze(&cx, &raw.stmt).map_err(|mut e| {
-                    e.position = None; // internalerrposition: no field for it
-                    e
-                })?;
+                let q = crate::analyze::analyze(&cx, &raw.stmt)?;
                 span = (raw.stmt_location, raw.stmt_len);
                 query_id = crate::modules::analyzed(io, sql, span, &q)?;
                 q
@@ -1163,7 +1171,7 @@ impl SqlFnCall {
         let mut fresh = false;
         let mut out = (Vec::new(), false);
         for i in 0..n {
-            let ctx = |e| add_context(e, body.statement_context(i));
+            let ctx = |e| body.error_context(e, i);
             let _notices = NoticeContext {
                 session,
                 mark: session.map_or(0, |s| s.notices.borrow().len()),

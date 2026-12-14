@@ -247,6 +247,11 @@ impl CatalogSnapshot {
             // a function in pg_catalog may depend only on pinned objects
             // (plpgsql's handlers, made by initdb): no pg_depend row
             .chain(self.rows.proc.iter().map(|p| (1255, p.oid, 0)))
+            // a composite type has no pg_depend row of its own
+            .chain(self.rows.typ.iter().map(|t| (1247, t.oid, 0)))
+            // wrappers and servers may have no pg_depend row either
+            .chain(self.rows.fdw.iter().map(|f| (2328, f.oid, 0)))
+            .chain(self.rows.foreign_server.iter().map(|f| (1417, f.oid, 0)))
             // an access method whose handler is pinned
             .chain(self.rows.am.iter().map(|a| (2601, a.oid, 0)))
             .collect();
@@ -288,6 +293,7 @@ impl CatalogSnapshot {
             | 3600..=3602
             // foreigncmds.c: wrappers and servers
             | 2328
+            | 3466
             | 1417
             | 3764 => true,
             _ => false,
@@ -324,8 +330,16 @@ impl CatalogSnapshot {
         }
         // schemas record no pg_depend row of their own; nor may functions
         // and access methods
-        let objs = (self.rows.namespace.iter().map(|n| (PG_NAMESPACE, n.oid)))
+        let objs = (self.rows.namespace.iter())
+            // a session's temp schemas are not members (InitTempTableNamespace)
+            .filter(|n| {
+                !n.nspname.starts_with("pg_temp_") && !n.nspname.starts_with("pg_toast_temp_")
+            })
+            .map(|n| (PG_NAMESPACE, n.oid))
             .chain(self.rows.proc.iter().map(|p| (1255, p.oid)))
+            .chain(self.rows.typ.iter().map(|t| (1247, t.oid)))
+            .chain(self.rows.fdw.iter().map(|f| (2328, f.oid)))
+            .chain(self.rows.foreign_server.iter().map(|f| (1417, f.oid)))
             .chain(self.rows.am.iter().map(|a| (PG_AM, a.oid)));
         for (class, id) in objs {
             if !before.contains(&(class, id, 0))

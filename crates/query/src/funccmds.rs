@@ -3471,6 +3471,12 @@ pub fn format_procedure(cx: &Cx, oid: Oid) -> String {
         .sp
         .path
         .iter()
+        // FunctionIsVisible does not look in the temp namespace
+        .filter(|&&n| {
+            !cx.cat
+                .namespace(n)
+                .is_some_and(|s| s.nspname.starts_with("pg_temp_"))
+        })
         .find_map(|&n| cx.cat.proc_by_signature(&p.proname, &p.proargtypes, n))
         .is_some_and(|f| f.oid == oid);
     let quote =
@@ -4583,6 +4589,7 @@ fn create_function(
                 ));
             }
             check_replace(cx, ctx, old, &def, &params)?;
+            crate::extension::check_replace_in_current_extension(cx, ctx, (1255, old.oid, 0))?;
             (old.oid, cat.replace_proc(ctx.xact, old.oid, &def)?)
         }
         None => cat.create_proc(ctx.xact, &def)?,
@@ -4903,7 +4910,17 @@ fn sql_validator(
             let src = &p.prosrc;
             let fix = |mut e: PgError| match e.position {
                 Some(pos) => {
-                    e.position = transpose(cx.sql, src, pos);
+                    // function_parse_error_transpose: the portal's text (an
+                    // extension script runs inside ALTER/CREATE EXTENSION's)
+                    // must hold the body, else the body is the internal query
+                    let t = (ctx.session.creating_extension.get() == 0)
+                        .then(|| transpose(cx.sql, src, pos))
+                        .flatten();
+                    e.position = t;
+                    if t.is_none() {
+                        e.internal_position = Some(pos);
+                        e.internal_query = Some(src.clone());
+                    }
                     e
                 }
                 None => context(e),
