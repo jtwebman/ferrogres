@@ -89,6 +89,7 @@ pub const XLOG_NEXTOID: u8 = 0x30;
 pub const XLOG_FPI: u8 = 0xB0;
 pub const XLOG_FPI_FOR_HINT: u8 = 0xA0;
 pub const XLOG_CHECKPOINT_REDO: u8 = 0xE0;
+pub const XLOG_LOGICAL_DECODING_STATUS_CHANGE: u8 = 0xF0;
 /// `XLR_SPECIAL_REL_UPDATE`.
 pub const XLR_SPECIAL_REL_UPDATE: u8 = 0x01;
 
@@ -684,6 +685,11 @@ impl Wal {
 
     pub fn wal_level(&self) -> u32 {
         u32_at(&self.checkpoint, 20)
+    }
+
+    /// `CheckPoint.logicalDecodingEnabled` of the next checkpoint.
+    pub(crate) fn set_logical_decoding(&mut self, on: bool) {
+        self.checkpoint[24] = on as u8;
     }
 
     fn page_header_len(&self, page: u64) -> u64 {

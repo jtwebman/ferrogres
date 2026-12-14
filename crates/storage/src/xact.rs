@@ -1029,7 +1029,9 @@ impl Cluster {
         let commit_ts = self.commit_ts.limits();
         let slot_min = self.slots.checkpoint(&self.smgr)?;
         self.origins.checkpoint(&self.smgr)?;
+        let logical = self.logical_decoding_for_checkpoint();
         self.buffers.with_wal(false, |w, smgr| {
+            w.set_logical_decoding(logical);
             w.set_multi(multi);
             w.set_oldest_xid(oldest, oldest_db);
             w.set_commit_ts(commit_ts);
@@ -1108,7 +1110,9 @@ impl Cluster {
         let commit_ts = self.commit_ts.limits();
         let slot_min = self.slots.checkpoint(&self.smgr)?;
         self.origins.checkpoint(&self.smgr)?;
+        let logical = self.logical_decoding_for_checkpoint();
         self.buffers.with_wal(true, |w, smgr| {
+            w.set_logical_decoding(logical);
             if let Some(l) = &locks {
                 w.insert_simple(smgr, l)?;
             }

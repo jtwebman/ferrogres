@@ -339,6 +339,9 @@ pub struct Guc {
     /// `_count` and `tcp_user_timeout` (0 on a Unix socket): what SHOW reports
     /// (pqcomm.c pq_getkeepalives*); kept current by the server.
     pub ka_shown: [i32; 4],
+    /// `effective_wal_level` is logical (rather than replica) as of the
+    /// statement's start, kept current by the server (None: as `wal_level`).
+    pub effective_wal_logical: Option<bool>,
 }
 
 /// `guc_name_compare`: ASCII-only case folding.
@@ -476,6 +479,7 @@ impl Guc {
             tzdb: None,
             nloc_buffer: 0,
             ka_shown: [0; 4],
+            effective_wal_logical: None,
         };
         for (n, v) in [
             ("transaction_isolation", "read committed"),

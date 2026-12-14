@@ -1083,6 +1083,7 @@ fn start_logical<S: Read + Write>(
     options: &[(String, Option<String>)],
 ) -> Result<Flow, PgError> {
     query::exec::slotfuncs::check_slot_requirements(&s.guc)?;
+    query::exec::logicalfuncs::check_standby_decoding(&s.cluster)?;
     let sl = s.cluster.slots.acquire_valid(slot, s.pid)?;
     if sl.database() == 0 {
         return Err(error!(

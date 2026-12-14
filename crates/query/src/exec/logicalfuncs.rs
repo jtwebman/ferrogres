@@ -876,6 +876,22 @@ fn check(cx: &FnCx) -> Result<()> {
     super::slotfuncs::check(cx)
 }
 
+/// `CheckLogicalDecodingRequirements`' check on a standby: the primary
+/// has logical decoding on.
+pub fn check_standby_decoding(c: &storage::Cluster) -> Result<()> {
+    if c.in_recovery() && !c.slots.decoding_enabled() {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "logical decoding on standby requires \"effective_wal_level\" >= \"logical\" on the primary"
+        )
+        .hint(
+            "Set \"wal_level\" >= \"logical\" or create at least one logical slot when \"wal_level\" = \"replica\".",
+            vec![],
+        ));
+    }
+    Ok(())
+}
+
 /// The slot `name`, acquired by this backend for the call and released
 /// when dropped.
 struct Acquired<'a> {
@@ -974,6 +990,8 @@ pub fn create_logical_slot(
         ));
     }
     let c = env.xact.cluster();
+    check_standby_decoding(c)?;
+    storage::injection_point!(env.xact, "replication-slot-create-begin")?;
     let max = env.guc.guc().int("max_replication_slots").max(0) as usize;
     let pid = env.session.backend_pid;
     let db = io.cat.db.oid;
@@ -986,6 +1004,7 @@ pub fn create_logical_slot(
         Some((db, plugin, two_phase, failover)),
     )?;
     let made = (|| {
+        c.ensure_logical_decoding_enabled(env.xact)?;
         let p = output_plugin(io, plugin)?;
         let ecx = crate::funccmds::ExtCx::new(Some(io));
         let (mut st, _) = p.startup(&ecx, &[], true).map_err(ext::host::host_error)?;
@@ -1015,8 +1034,25 @@ fn find_start_point(
     name: &str,
     pid: i32,
 ) -> Result<(Lsn, storage::xact::Snapshot)> {
-    let (start, end, xmin) = c.log_standby_snapshot()?;
-    c.flush_wal(end)?;
+    // ReplicationSlotReserveWal: a standby starts at the replay position
+    // and waits for the primary's next XLOG_RUNNING_XACTS
+    let standby = c.in_recovery();
+    let replayed = || {
+        c.recovery
+            .replay_end
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let (start, xmin) = match standby {
+        true => (
+            replayed(),
+            crate::slotsync::oldest_safe_decoding_xid_in_recovery(c),
+        ),
+        false => {
+            let (start, end, xmin) = c.log_standby_snapshot()?;
+            c.flush_wal(end)?;
+            (start, xmin)
+        }
+    };
     let slot = c.slots.acquire(name, pid)?;
     let mut d = Decoding::new(io, &slot, None)?;
     d.next = start;
@@ -1024,7 +1060,10 @@ fn find_start_point(
     c.slots
         .set_logical_progress(&c.smgr, name, 0, Some((start, xmin, Vec::new())), false)?;
     loop {
-        let (flushed, ..) = c.wal_flush_info()?;
+        let flushed = match standby {
+            true => replayed(),
+            false => c.wal_flush_info()?.0,
+        };
         let mut at = None;
         d.run(io, flushed, &mut |d, end| {
             if d.dec.consistent() {
@@ -1059,6 +1098,14 @@ fn find_start_point(
         }
         // XLOG_RUNNING_XACTS again later, once some have ended
         std::thread::sleep(std::time::Duration::from_millis(10));
+        if let Some(env) = io.env {
+            env.xact.check_cancel()?;
+        }
+        if standby {
+            // (replay brings the primary's)
+            check_standby_decoding(c)?;
+            continue;
+        }
         let (_, end, _) = c.log_standby_snapshot()?;
         c.flush_wal(end)?;
     }
@@ -1120,6 +1167,7 @@ fn get_changes(cx: &FnCx, a: &[Option<Datum>], confirm: bool, binary: bool) -> R
     let opts = options(a.get(3).and_then(|d| d.as_ref()))?;
     let env = cx.env()?;
     let c = env.xact.cluster();
+    check_standby_decoding(c)?;
     let held = Acquired::new(c, &slot_name, env.session.backend_pid)?;
     let s = &held.slot;
     if s.database() == 0 {
@@ -1318,6 +1366,9 @@ fn copy_slot(cx: &FnCx, a: &[Option<Datum>], logical: bool) -> Result<Rows> {
     let env = cx.env()?;
     let (src, dst) = (name_arg(&a[0]), name_arg(&a[1]));
     let c = env.xact.cluster();
+    if logical {
+        check_standby_decoding(c)?;
+    }
     let s = (c.slots.list().into_iter())
         .find(|s| s.name() == src)
         .ok_or_else(|| {
@@ -1375,7 +1426,7 @@ fn copy_slot(cx: &FnCx, a: &[Option<Datum>], logical: bool) -> Result<Rows> {
         lg,
     )?;
     let done = match logical {
-        true => {
+        true => c.ensure_logical_decoding_enabled(env.xact).and_then(|()| {
             let restart = (s.restart_lsn(), s.catalog_xmin(), s.snapbuild.to_vec());
             (c.slots).set_logical_progress(
                 &c.smgr,
@@ -1384,7 +1435,7 @@ fn copy_slot(cx: &FnCx, a: &[Option<Datum>], logical: bool) -> Result<Rows> {
                 Some(restart),
                 !temporary,
             )
-        }
+        }),
         false => {
             c.slots.set_xmin(&dst, s.xmin(), s.catalog_xmin());
             Ok(())

@@ -1296,6 +1296,15 @@ impl Decoder {
             xlog::RM_HEAP_ID if !self.fast_forward => self.heap(r, &mut ev)?,
             xlog::RM_HEAP2_ID if !self.fast_forward => self.heap2(r, &mut ev)?,
             RM_LOGICALMSG_ID if op == 0 => self.message(r, &mut ev)?,
+            // xlog_decode: no slot's decoding can start before the record
+            // that turned decoding on, nor run past one turning it off
+            xlog::RM_XLOG_ID if op == xlog::XLOG_LOGICAL_DECODING_STATUS_CHANGE => {
+                return Err(errors::error!(
+                    errors::sqlstate::INTERNAL_ERROR,
+                    "unexpected logical decoding status change %d",
+                    r.main.first().copied().unwrap_or(0) as i32
+                ));
+            }
             _ => {}
         }
         Ok(ev)

@@ -385,16 +385,32 @@ pub struct Slots {
     released: std::sync::Condvar,
     /// Set by the server once ([`Slots::set_hooks`]).
     hooks: std::sync::OnceLock<SlotHooks>,
-    /// `wal_level` is `logical` ([`Slots::set_wal_level_logical`]).
+    /// `wal_level` is `logical` / `minimal` ([`Slots::set_wal_level`]);
+    /// neither: `replica`.
     wal_logical: std::sync::atomic::AtomicBool,
-    /// How many logical slots exist: with one, `wal_level` `replica`
-    /// logs for logical decoding too (PG19's `effective_wal_level`).
-    logical: std::sync::atomic::AtomicUsize,
+    wal_minimal: std::sync::atomic::AtomicBool,
+    /// logicalctl.c `LogicalDecodingCtl` (under its lock).
+    pub(crate) ctl: Mutex<DecodingCtl>,
+    /// `ctl.xlog_logical_info`, read without the lock. Every backend reads
+    /// it here (no per-process `XLogLogicalInfo` cache, so no barrier).
+    xlog_info: std::sync::atomic::AtomicBool,
     /// Slot synchronization from the primary (slotsync.c `SlotSyncCtx`).
     pub sync: Mutex<SlotSyncCtx>,
     /// `synchronized_standby_slots` as last (re)loaded by the server, for
     /// sessions waiting in the middle of a statement.
     pub standby_slots: Mutex<String>,
+}
+
+/// logicalctl.c `LogicalDecodingCtlData`: whether WAL carries what
+/// logical decoding needs, whether decoding may run, a pending request to
+/// turn both off (the checkpointer acts on it), and the end of the last
+/// enabling status change replayed (0: none since start).
+#[derive(Debug, Default)]
+pub(crate) struct DecodingCtl {
+    pub(crate) xlog_logical_info: bool,
+    pub(crate) enabled: bool,
+    pub(crate) pending_disable: bool,
+    pub(crate) last_replayed_enable_lsn: Lsn,
 }
 
 /// The output plugin of REPACK (CONCURRENTLY)'s slots.
@@ -507,23 +523,105 @@ impl Slots {
             }
             out.push(slot);
         }
-        let logical = out.iter().filter(|s| s.database() != 0).count();
         Ok(Slots {
             slots: Mutex::new(out),
-            logical: logical.into(),
             ..Default::default()
         })
     }
 
-    /// `wal_level = logical` (from the server's settings at startup).
-    pub fn set_wal_level_logical(&self, on: bool) {
-        (self.wal_logical).store(on, std::sync::atomic::Ordering::Relaxed);
+    /// The server's `wal_level` (0 minimal, 1 replica, 2 logical).
+    pub fn set_wal_level(&self, level: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.wal_logical.store(level >= 2, Relaxed);
+        self.wal_minimal.store(level == 0, Relaxed);
     }
 
-    /// `XLogLogicalInfoActive`: `wal_level` logical, or a logical slot exists.
-    pub fn logical_info_active(&self) -> bool {
+    /// `wal_level` is `logical`.
+    pub fn wal_level_logical(&self) -> bool {
+        self.wal_logical.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `wal_level` is `replica`: the only level where logical decoding
+    /// goes on and off with logical slots.
+    pub(crate) fn wal_level_replica(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        self.wal_logical.load(Relaxed) || self.logical.load(Relaxed) > 0
+        !self.wal_logical.load(Relaxed) && !self.wal_minimal.load(Relaxed)
+    }
+
+    // matches src/backend/replication/logical/logicalctl.c StartupLogicalDecodingStatus
+    /// The status the last checkpoint recorded, at startup.
+    pub fn startup_logical_status(&self, last: bool) {
+        if self.wal_minimal.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let mut ctl = lk(&self.ctl);
+        ctl.xlog_logical_info = last;
+        ctl.enabled = last;
+        self.set_xlog_info(&ctl);
+    }
+
+    pub(crate) fn set_xlog_info(&self, ctl: &DecodingCtl) {
+        (self.xlog_info).store(ctl.xlog_logical_info, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// `XLogLogicalInfoActive`: `wal_level` logical, or logical decoding
+    /// was turned on (`effective_wal_level` logical).
+    pub fn logical_info_active(&self) -> bool {
+        self.wal_level_logical() || self.xlog_logical_info()
+    }
+
+    /// `IsXLogLogicalInfoEnabled`: the shared status (during recovery, the
+    /// primary's).
+    pub fn xlog_logical_info(&self) -> bool {
+        self.xlog_info.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `show_effective_wal_level`'s choice between logical and replica.
+    pub fn effective_logical(&self, in_recovery: bool) -> bool {
+        if in_recovery {
+            self.xlog_logical_info()
+        } else {
+            self.logical_info_active()
+        }
+    }
+
+    /// `IsLogicalDecodingEnabled`.
+    pub fn decoding_enabled(&self) -> bool {
+        lk(&self.ctl).enabled
+    }
+
+    /// `StandbyLogicalDecodingEnabledSince`: decoding was on from `lsn`
+    /// (replayed already) up to the replay position.
+    pub fn decoding_enabled_since(&self, lsn: Lsn) -> bool {
+        let ctl = lk(&self.ctl);
+        ctl.enabled && lsn >= ctl.last_replayed_enable_lsn
+    }
+
+    /// slot.c `CheckLogicalSlotExists`: a valid logical slot exists.
+    pub fn logical_slot_exists(&self) -> bool {
+        (lk(&self.slots).iter()).any(|s| s.database() != 0 && s.invalidated() == 0)
+    }
+
+    /// The server's log (DEBUG and LOG messages of the slots' own).
+    pub(crate) fn log(&self, e: PgError) {
+        if let Some(h) = self.hooks.get() {
+            (h.log)(e)
+        }
+    }
+
+    // matches src/backend/replication/logical/logicalctl.c RequestDisableLogicalDecoding
+    /// Ask the checkpointer to turn logical decoding off if no valid
+    /// logical slot is left by then.
+    pub fn request_disable(&self) {
+        if !self.wal_level_replica() {
+            return;
+        }
+        lk(&self.ctl).pending_disable = true;
+        self.log(errors::report!(
+            Debug1,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "requested disabling logical decoding"
+        ));
     }
 
     /// Every slot.
@@ -655,9 +753,6 @@ impl Slots {
             smgr.sync(&dir)?;
             smgr.sync(DIR)?;
         }
-        if logical.is_some() {
-            (self.logical).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         slots.push(slot);
         Ok(())
     }
@@ -723,6 +818,21 @@ impl Slots {
         idle_secs: u32,
         in_recovery: bool,
     ) -> bool {
+        self.invalidate(smgr, (oldest_lsn, idle_secs, false), in_recovery)
+    }
+
+    /// `InvalidateObsoleteReplicationSlots(RS_INVAL_WAL_LEVEL)`: replay
+    /// turned logical decoding off, so every logical slot goes invalid.
+    pub fn invalidate_wal_level(&self, smgr: &Smgr) -> bool {
+        self.invalidate(smgr, (0, 0, true), true)
+    }
+
+    fn invalidate(
+        &self,
+        smgr: &Smgr,
+        (oldest_lsn, idle_secs, wal_level): (Lsn, u32, bool),
+        in_recovery: bool,
+    ) -> bool {
         let hooks = self.hooks.get();
         let log = |e: PgError| {
             if let Some(h) = hooks {
@@ -732,6 +842,7 @@ impl Slots {
         let binary_upgrade = hooks.is_some_and(|h| h.binary_upgrade);
         let names: Vec<String> = lk(&self.slots).iter().map(|s| s.name()).collect();
         let mut invalidated = false;
+        let mut invalidated_logical = false;
         for name in names {
             let mut last_signaled = 0;
             let mut slots = lk(&self.slots);
@@ -745,6 +856,8 @@ impl Slots {
                 // DetermineSlotInvalidationCause
                 let cause = if oldest_lsn != 0 && restart != 0 && restart < oldest_lsn {
                     RS_INVAL_WAL_REMOVED
+                } else if wal_level && s.database() != 0 {
+                    RS_INVAL_WAL_LEVEL
                 } else if idle_secs != 0
                     && restart != 0
                     && s.inactive_since > 0
@@ -785,6 +898,11 @@ impl Slots {
                             "You might need to increase \"%s\".",
                             errors::args!["max_slot_wal_keep_size"],
                         );
+                    } else if cause == RS_INVAL_WAL_LEVEL {
+                        e = e.detail(
+                            "Logical decoding on standby requires the primary server to either set \"wal_level\" >= \"logical\" or have at least one logical slot when \"wal_level\" = \"replica\".",
+                            vec![],
+                        );
                     } else {
                         e = e
                             .detail(
@@ -821,6 +939,7 @@ impl Slots {
                             }
                         }
                         let e = report(None);
+                        invalidated_logical |= s.database() != 0;
                         drop(slots);
                         log(e);
                         invalidated = true;
@@ -848,6 +967,9 @@ impl Slots {
                     }
                 }
             }
+        }
+        if invalidated_logical && !self.logical_slot_exists() {
+            self.request_disable();
         }
         invalidated
     }
@@ -881,11 +1003,10 @@ impl Slots {
 
     fn cleanup_with(&self, smgr: &Smgr, pid: i32, synced_only: bool) {
         let mut slots = lk(&self.slots);
+        let mut dropped_logical = false;
         slots.retain(|s| {
             let gone = s.temporary() && s.active_pid == Some(pid) && (!synced_only || s.synced());
-            if gone && s.database() != 0 {
-                (self.logical).fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            }
+            dropped_logical |= gone && s.database() != 0;
             if gone {
                 let _ = remove_dir(smgr, &s.name());
             }
@@ -896,6 +1017,10 @@ impl Slots {
             s.inactive_since = crate::xlog::timestamp_now();
         }
         self.released.notify_all();
+        drop(slots);
+        if dropped_logical && !self.logical_slot_exists() {
+            self.request_disable();
+        }
     }
 
     /// `ReplicationSlotDrop` (nowait): the slot must not be in use by
@@ -908,11 +1033,13 @@ impl Slots {
             _ => {}
         }
         let s = slots.remove(i);
-        if s.database() != 0 {
-            (self.logical).fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        }
         self.released.notify_all();
-        remove_dir(smgr, name)
+        drop(slots);
+        let r = remove_dir(smgr, name);
+        if s.database() != 0 {
+            self.request_disable();
+        }
+        r
     }
 
     /// `PhysicalConfirmReceivedLocation`.

@@ -303,6 +303,13 @@ impl Cluster {
         let notice = |e: PgError| eprintln!("NOTICE:  {}", e.message.render());
         self.injection.run(name, None, 0, &notice, &|| Ok(()))
     }
+
+    /// [`Cluster::injection_run`] in auxiliary process `pid` (its waits
+    /// show in `pg_stat_activity`).
+    pub fn injection_run_as(&self, name: &str, pid: i32) -> Result<()> {
+        let notice = |e: PgError| eprintln!("NOTICE:  {}", e.message.render());
+        self.injection.run(name, None, pid, &notice, &|| Ok(()))
+    }
 }
 
 impl Transaction {
