@@ -14,7 +14,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
-- Worktrees cleaned 2026-12-07: only agent-a219d0e2da5ac97f1 (p1-340e) and agent-a611ab49a5ad06d6d (p1-348) remain under .claude/worktrees. Merged task/batch branches still exist (refs only).
+- Worktrees cleaned 2026-12-14 (141 merged ones removed). The lead now removes each task's worktree, branch and TAP dirs right after merging (CLAUDE.md).
 
 ## Questions
 
@@ -4482,13 +4482,20 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: recovery/001_stream_rep dies after test 29 ("connection to server on socket ... failed": 38 left); pg_basebackup/010 checksum mismatch not reported (21); psql/001_basic \errverbose (16); test_misc/001_constraint_validation DEBUG messages about scans skipped (24); recovery/039_end_of_wal xl_prev checks (10); test_misc/013_temp_obj_multisession (9); recovery/013 + 022 crash restart with SIGQUIT/KILL of a backend (threads: maybe DEVIATIONS). Diagnose each, fix or record.
 - done when: each file passes or has a DEVIATIONS entry.
 
-### P8-19 C test modules on the ext API: dummy_seclabel, test_custom_stats, test_shmem, test_slru, test_aio
-- status: todo
+### P8-21 C test modules on the ext API: dummy_seclabel, test_custom_stats, test_shmem, test_slru
+- status: doing (p8-21)
 - deps: none
 - owns: crates/contrib (test modules), crates/ext
-- do: from the TAP baseline: "could not access file $libdir/<module>" kills pg_upgrade/006_transfer_modes (dummy_seclabel, 50 tests), test_custom_stats/001 (15), test_shmem/001 (14), test_slru/002 (17), test_aio/001+002+004 (~520). dummy_seclabel is a tiny security label provider (cheap); test_aio pokes AIO internals (decide port vs DEVIATIONS).
+- do: from the TAP baseline: "could not access file $libdir/<module>" kills pg_upgrade/006_transfer_modes (dummy_seclabel, 50 tests), test_custom_stats/001 (15), test_shmem/001 (14), test_slru/002 (17), dummy_seclabel is a tiny security label provider (cheap). test_aio split to P8-21b.
 - done when: each module either runs (TAP passes) or is listed in DEVIATIONS with why.
 
+
+### P8-21b test_aio module (TAP test_aio/001+002+004, ~520 tests)
+- status: todo
+- deps: P8-21
+- owns: crates/contrib (test_aio), crates/ext, crates/storage (aio hooks)
+- do: "could not access file $libdir/test_aio". test_aio pokes AIO internals (handles, injection, read_buffers); decide port vs DEVIATIONS per subtest group.
+- done when: TAP test_aio files pass or are in DEVIATIONS with why.
 ### P9-16 auth methods beyond P9-2: cert, ident, LDAP, GSSAPI/GSS encryption, OAuth
 - status: todo (p9-16a merged: cert/clientcert were already complete (ssl/001 272/272), stock test ssl_cert_dn_map_and_ident added; ident (RFC 1413, no local-address bind: DEVIATIONS); OAuth: SASL OAUTHBEARER (server/auth/oauth.rs), public ext OAuthValidator, hba issuer/scope/validator/validator.*/delegate_ident_mapping + oauth_validator_libraries check, test validators in contrib, TAP oauth_validator 173/173 + 20/20; oauth lines outside hostssl are a classical-crypto startup item (bearer token in clear, like password; DEVIATIONS — owner may revisit); GSSAPI/SSPI/GSS encryption/PAM/BSD: stock's 'not supported by this build' (DEVIATIONS). Left -> P9-16b LDAP; OAuth validator shutdown timing + validator GUCs read from config files) (owner 2026-12-10: post-quantum only (plan.md); a method whose key exchange or credentials rely only on classical public-key crypto (e.g. Kerberos/GSSAPI encryption) is a deviation unless it runs inside the ML-KEM TLS)
 - deps: P9-2, P9-3

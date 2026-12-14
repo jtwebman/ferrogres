@@ -102,7 +102,9 @@ The lead session coordinates; agents do the tasks in git worktrees.
   (`| tail`) with `&&`: the pipe hides the failure and the next command runs anyway.
 - After each merge: `cargo fmt --check && cargo clippy -q --all-targets -- -D warnings`
   (merges without conflicts still break the build) plus the merged task's own stock test;
-  update `BACKLOG.md` (status, Done-log line); push. Planner/executor or shared-catalog tasks:
+  update `BACKLOG.md` (status, Done-log line); push. Then clean up the merged task: stop processes it started
+  (`ps -axo pid,command | grep -F <worktree-name>`, kill those PIDs only), `git worktree remove --force <path>`,
+  `git branch -d <branch>`, and `rm -rf build/tap-install-<worktree-name> build/tap/ferro-<worktree-name>`. Planner/executor or shared-catalog tasks:
   run the whole stock binary (`cargo test -p server --test stock`) before merging, not just the task's test.
 - About every 10 merges: `scripts/check.sh --regress` in the background (wait for its single
   completion notice, no polling), then `scripts/ferro-regress.sh --save` if the count rose.
