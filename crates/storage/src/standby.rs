@@ -170,10 +170,8 @@ impl Recovery {
         (self.waiters.lock().unwrap_or_else(|e| e.into_inner())).retain(|w| w.0 != pid);
     }
 
-    pub fn waiter_registered(&self, pid: i32, mode: &str, target: Lsn) -> bool {
-        (self.waiters.lock().unwrap_or_else(|e| e.into_inner()))
-            .iter()
-            .any(|w| *w == (pid, mode, target))
+    pub fn waiter_registered(&self, pid: i32, mode: &'static str, target: Lsn) -> bool {
+        (self.waiters.lock().unwrap_or_else(|e| e.into_inner())).contains(&(pid, mode, target))
     }
 
     /// `WaitLSNWakeup`: drop the waiters of `mode` with a target up to
