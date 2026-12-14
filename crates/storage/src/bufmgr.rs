@@ -2385,7 +2385,12 @@ impl Buffers {
         blk: u32,
         buf: &mut [u8; BLCKSZ],
     ) -> Result<bool> {
-        Ok(self.read_pinned(io, smgr, rel, fork, blk, buf, false)?.0)
+        let hit = self.read_pinned(io, smgr, rel, fork, blk, buf, false)?.0;
+        // a miss is checked as read (a hit may be ours, its checksum unset)
+        if !hit && page::verify(&buf[..], blk, self.shared().checksums).is_err() {
+            return Err(invalid_page(&rel, fork, blk));
+        }
+        Ok(hit)
     }
 
     /// [`Self::read`]; `pin`: a temporary relation's block stays pinned
@@ -2409,10 +2414,7 @@ impl Buffers {
             let (hit, slot) = lb.read(smgr, checksums, lio, tag, buf, pin)?;
             return Ok((hit, slot.map(|slot| LocalPin { tag, slot })));
         }
-        match self.shared().read(io, smgr, tag, buf)? {
-            (hit, true) => Ok((hit, None)),
-            (_, false) => Err(invalid_page(&rel, fork, blk)),
-        }
+        Ok((self.shared().read(io, smgr, tag, buf)?.0, None))
     }
 
     /// Let go of a pin [`Self::read_pinned`] gave.
