@@ -1068,7 +1068,14 @@ pub fn native(prosrc: &str) -> Option<Native> {
         | "pg_stat_get_db_session_time"
         | "pg_stat_get_db_active_time"
         | "pg_stat_get_db_idle_in_transaction_time" => Scalar(zero_f64),
-        "pg_stat_get_db_checksum_last_failure" => Scalar(|_, _| Ok(None)),
+        "pg_stat_get_db_checksum_last_failure" => Scalar(|cx, a| {
+            if !cx.env()?.xact.cluster().checksums() {
+                return Ok(None);
+            }
+            let db = oid0(a);
+            let e = stats(cx, |l, h, m| l.fetch_db(h, m, db))?.flatten();
+            Ok(e.and_then(|e| ts(e.checksum_last_failure)))
+        }),
         "pg_stat_get_db_stat_reset_time" => Scalar(|cx, a| {
             let db = oid0(a);
             let e = stats(cx, |l, h, m| l.fetch_db(h, m, db))?.flatten();

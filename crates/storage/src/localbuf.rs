@@ -243,6 +243,38 @@ impl LocalBuffers {
         }
     }
 
+    /// `FlushLocalBuffer` + `InvalidateLocalBuffer` of `tag`'s slot:
+    /// whether it was cached and unpinned (and is gone now).
+    pub(crate) fn evict(
+        &mut self,
+        smgr: &Smgr,
+        checksums: bool,
+        stats: &mut LocalCounters,
+        tag: &Tag,
+    ) -> Result<bool> {
+        let Some(&i) = self.map.get(tag) else {
+            return Ok(false);
+        };
+        let b = &mut self.bufs[i];
+        if b.refs > 0 {
+            return Ok(false);
+        }
+        if b.dirty {
+            let p = b.page.as_mut().unwrap();
+            if checksums && !page::is_new(&p[..]) {
+                page::set_checksum(&mut p[..], tag.2);
+            }
+            smgr.write_block(&tag.0, tag.1, tag.2, p)?;
+            stats.writes += 1;
+        }
+        *b = Buf {
+            page: b.page.take(),
+            ..Buf::default()
+        };
+        self.map.remove(tag);
+        Ok(true)
+    }
+
     /// Whether `tag` is cached and changed since read.
     pub(crate) fn is_cached(&self, tag: &Tag) -> bool {
         self.map.contains_key(tag)

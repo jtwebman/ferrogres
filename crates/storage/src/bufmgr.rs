@@ -2600,6 +2600,30 @@ impl Buffers {
         }))
     }
 
+    /// Write block `blk` out if dirty and drop it from the pool
+    /// (`EvictUnpinnedBuffer`; `InvalidateLocalBuffer` for a temporary
+    /// relation): whether it was there, unpinned, and is gone now.
+    pub fn evict_block(
+        &self,
+        io: &Arc<SessionIo>,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+    ) -> Result<bool> {
+        let tag = (rel, fork, blk);
+        if let Some(b) = rel.backend {
+            let mut pool = self.share(io);
+            let checksums = pool.sh.checksums;
+            let smgr = self.smgr.clone();
+            let (lb, lio) = pool.local_mut(b);
+            return lb.evict(&smgr, checksums, lio, &tag);
+        }
+        let Some(i) = self.shared().mapped(&tag) else {
+            return Ok(false);
+        };
+        Ok(self.evict_buffer(&self.smgr, i)?.is_some_and(|(e, _)| e))
+    }
+
     /// A reader's hint (`BufferSetHintBits16` + `MarkBufferDirtyHint`):
     /// `f` changes block `blk`'s page in its frame by hints only (whether
     /// it changed anything). Skipped if a writer has the page out (stock's
