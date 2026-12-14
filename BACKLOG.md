@@ -4455,7 +4455,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: TAP recovery/040 and pg_basebackup/040 pass.
 
 ### P9-49 WAIT FOR LSN (TAP recovery/049, 51 left)
-- status: doing (p9-49)
+- status: done (p9-49: WAIT FOR LSN refuses with a snapshot-holding cursor or, on a standby, while holding locks; waiters register in standby recovery state (waitersHeap) and re-register after stale wakeups; walreceiver sets the receive position at the streaming request; replay pause confirmed while waiting for WAL; test_wait_lsn module (testpl feature). TAP 049 68/68. Gaps: injection-point primary_flush section untested (needs enable_injection_points); primary_flush waits poll every 100 ms)
 - deps: none
 - owns: crates/parser, crates/query, crates/storage (xlogwait)
 - do: from the TAP baseline: recovery/049_wait_for_lsn 17/18 then timeout; PG19 WAIT FOR LSN '...' [WITH (TIMEOUT ..., NO_THROW)] (xlogwait.c).
@@ -4520,6 +4520,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-14 P9-49: WAIT FOR LSN; TAP recovery/049 68/68.
 - 2026-12-13 P2-81d: standby buffer-pin and tablespace conflicts; tablespace DDL WAL-logged; TAP 031 18/18.
 - 2026-12-13 P9-52a: base backups verify checksums; SECURITY DEFINER event triggers; TAP 001_stream_rep, 039_end_of_wal pass.
 - 2026-12-13 P9-50: max_slot_wal_keep_size + slot invalidation; walsenders terminable; TAP 019 26/26.
