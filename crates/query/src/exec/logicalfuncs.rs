@@ -103,7 +103,11 @@ fn cb_error(
 /// A WAL reader over the server's timeline and those before it.
 pub(crate) fn reader(c: &storage::Cluster) -> Result<storage::xlogreader::Reader<'_>> {
     let mut r = storage::xlogreader::Reader::new(&c.smgr, &c.control);
-    let (_, tli, _, _) = c.wal_flush_info()?;
+    // (a standby: the timeline being replayed)
+    let tli = match c.in_recovery() {
+        true => c.standby_flush().1,
+        false => c.wal_flush_info()?.1,
+    };
     r.set_timelines(storage::standby::expected_tles(&c.smgr, tli));
     Ok(r)
 }
@@ -899,6 +903,24 @@ impl Drop for Acquired<'_> {
     }
 }
 
+/// `CreateDecodingContext`'s refusal of a slot synchronized from the
+/// primary while in recovery.
+pub fn check_decodable(c: &storage::Cluster, s: &storage::slot::Slot) -> Result<()> {
+    if c.in_recovery() && s.synced() {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot use replication slot \"%s\" for logical decoding",
+            s.name()
+        )
+        .detail(
+            "This replication slot is being synchronized from the primary server.",
+            vec![],
+        )
+        .hint("Specify another replication slot.", vec![]));
+    }
+    Ok(())
+}
+
 /// `pg_create_logical_replication_slot(name, plugin, temporary, twophase,
 /// failover)`.
 fn create_logical(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
@@ -933,6 +955,12 @@ pub fn create_logical_slot(
         )
     })?;
     storage::slot::validate_name(name)?;
+    if failover && env.xact.cluster().in_recovery() {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot enable failover for a replication slot created on the standby"
+        ));
+    }
     if failover && temporary {
         return Err(error!(
             sqlstate::INVALID_PARAMETER_VALUE,
@@ -1107,6 +1135,7 @@ fn get_changes(cx: &FnCx, a: &[Option<Datum>], confirm: bool, binary: bool) -> R
             slot_name.as_str()
         ));
     }
+    check_decodable(c, s)?;
     let mut d = Decoding::new(cx.io, s, Some(&opts))?;
     if !binary && d.options.binary {
         return Err(error!(
@@ -1117,6 +1146,25 @@ fn get_changes(cx: &FnCx, a: &[Option<Datum>], confirm: bool, binary: bool) -> R
         ));
     }
     let (end_of_wal, ..) = c.wal_flush_info()?;
+    // WaitForStandbyConfirmation: a failover slot's changes go no
+    // further than synchronized_standby_slots' standbys have
+    // ponytail: the WARNING is logged once, not sent each second
+    if s.failover() {
+        let upto = if upto_lsn == 0 { end_of_wal } else { upto_lsn.min(end_of_wal) };
+        let mut warned = false;
+        loop {
+            let list = c.slots.standby_slots.lock().unwrap().clone();
+            let Some((_, why)) = c.slots.standby_slots_behind(&list, upto) else {
+                break;
+            };
+            if let Some(e) = why.filter(|_| !warned) {
+                env.xact.log_now(e);
+                warned = true;
+            }
+            env.xact.check_cancel()?;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     let mut rows = Vec::new();
     let end = d.run(cx.io, end_of_wal, &mut |d, end| {
         (upto_lsn != 0 && upto_lsn <= end)
@@ -1195,6 +1243,9 @@ fn advance(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     } else {
         s.restart_lsn()
     };
+    if logical {
+        check_decodable(c, &s)?;
+    }
     let end = if moveto <= start {
         start
     } else if logical {
@@ -1211,6 +1262,29 @@ fn advance(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
         Some(Datum::from_bytes(types::name_padded(&name))),
         lsn(end),
     ]))))
+}
+
+/// logical.c `LogicalSlotAdvanceAndCheckSnapState` for slot `s` (held by
+/// the caller): decode up to `target` without output, confirm it; whether
+/// the snapshot builder is consistent there.
+pub(crate) fn advance_and_check_snap_state(
+    io: &IoCx,
+    s: &storage::slot::Slot,
+    target: Lsn,
+) -> Result<bool> {
+    let c = io.env.map(|e| e.xact.cluster().clone()).ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "function needs a session but has none"
+        )
+    })?;
+    let mut d = Decoding::new(io, s, None)?;
+    if d.next < target {
+        d.run(io, target, &mut |_, end| end >= target)?;
+    }
+    let consistent = d.dec.consistent();
+    d.confirm(&c, target, true)?;
+    Ok(consistent)
 }
 
 /// `binary_upgrade_check_logical_slot_pending_wal(slot_name, scan_cutoff_lsn)`
@@ -1328,19 +1402,29 @@ fn copy_slot(cx: &FnCx, a: &[Option<Datum>], logical: bool) -> Result<Rows> {
 }
 
 /// `pg_sync_replication_slots()`.
-// ponytail: slot synchronization from the primary isn't there yet.
 fn sync_slots(cx: &FnCx, _: &[Option<Datum>]) -> Result<Option<Datum>> {
     super::slotfuncs::check_permissions(cx)?;
-    if !cx.env()?.xact.cluster().in_recovery() {
+    let env = cx.env()?;
+    let c = env.xact.cluster();
+    if !c.in_recovery() {
         return Err(error!(
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "replication slots can only be synchronized to a standby server"
         ));
     }
-    Err(error!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "function %s is not implemented yet", "pg_sync_replication_slots"
-    ))
+    let g = env.guc.guc();
+    crate::slotsync::validate_params(&g, c.slots.logical_info_active())?;
+    let conninfo = g.str("primary_conninfo").to_string();
+    crate::slotsync::dbname_from_conninfo(&conninfo)?;
+    let app = match g.str("cluster_name") {
+        "" => "slotsync".to_string(),
+        n => format!("{n}_slotsync"),
+    };
+    let mut conn = crate::slotsync::connect(&conninfo, &app)?;
+    let slot = g.str("primary_slot_name").to_string();
+    drop(g);
+    crate::slotsync::sync_replication_slots(cx.io, &mut conn, &slot)?;
+    Ok(Some(Datum::ByVal(0)))
 }
 
 /// `pg_logical_emit_message(transactional, prefix, message[, flush])`.

@@ -344,6 +344,7 @@ impl Hooks for Startup {
     }
 
     fn recovery_end(&mut self) -> Result<(), PgError> {
+        crate::slotsync::shut_down(&self.shared);
         let cmd = self.shared.guc().str("recovery_end_command").to_string();
         if cmd.is_empty() {
             return Ok(());
@@ -943,6 +944,14 @@ fn stream(
                         Log,
                         sqlstate::SUCCESSFUL_COMPLETION,
                         "WAL receiver process shutdown requested"
+                    ),
+                );
+                shared.logger.log_as(
+                    "walreceiver",
+                    &report!(
+                        Fatal,
+                        sqlstate::ADMIN_SHUTDOWN,
+                        "terminating walreceiver process due to administrator command"
                     ),
                 );
                 return false;

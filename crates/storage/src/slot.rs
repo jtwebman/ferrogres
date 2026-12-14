@@ -157,6 +157,40 @@ pub struct Slot {
     /// ([`crate::snapbuild`]), kept beside `state` in [`SNAPBUILD_FILE`]
     /// (stock ignores the file; without it stock builds its snapshot again).
     pub snapbuild: std::sync::Arc<Vec<u8>>,
+    /// Why the last synchronization from the primary skipped it
+    /// (`SlotSyncSkipReason`: [`SS_SKIP_NONE`] ...).
+    pub slotsync_skip_reason: u8,
+}
+
+/// `SlotSyncSkipReason` (slot.h).
+pub const SS_SKIP_NONE: u8 = 0;
+pub const SS_SKIP_WAL_NOT_FLUSHED: u8 = 1;
+pub const SS_SKIP_WAL_OR_ROWS_REMOVED: u8 = 2;
+pub const SS_SKIP_NO_CONSISTENT_SNAPSHOT: u8 = 3;
+pub const SS_SKIP_INVALID: u8 = 4;
+
+/// slot.c `GetSlotSyncSkipReasonName` (`SlotSyncSkipReasonNames`).
+pub fn slotsync_skip_reason_name(r: u8) -> Option<&'static str> {
+    Some(match r {
+        SS_SKIP_WAL_NOT_FLUSHED => "wal_not_flushed",
+        SS_SKIP_WAL_OR_ROWS_REMOVED => "wal_or_rows_removed",
+        SS_SKIP_NO_CONSISTENT_SNAPSHOT => "no_consistent_snapshot",
+        SS_SKIP_INVALID => "slot_invalidated",
+        _ => return None,
+    })
+}
+
+/// slotsync.c `SlotSyncCtxStruct`: who synchronizes slots from the
+/// primary (the slotsync worker or a `pg_sync_replication_slots()` call).
+#[derive(Debug, Default)]
+pub struct SlotSyncCtx {
+    /// The syncing process (0: none).
+    pub pid: i32,
+    pub syncing: bool,
+    /// Promotion asked slot synchronization to stop (`ShutDownSlotSync`).
+    pub stop_signaled: bool,
+    /// When the worker last started (`SlotSyncWorkerCanRestart`).
+    pub last_start: Option<std::time::Instant>,
 }
 
 /// Where a logical slot's [`Slot::snapbuild`] is kept in its directory.
@@ -207,13 +241,45 @@ impl Slot {
     pub fn failover(&self) -> bool {
         self.data[178] != 0
     }
+    pub fn set_catalog_xmin(&mut self, x: u32) {
+        self.set_u32(76, x);
+    }
+    pub fn set_invalidated(&mut self, cause: u32) {
+        self.set_u32(88, cause);
+    }
+    pub fn set_confirmed_flush(&mut self, lsn: Lsn) {
+        if self.confirmed_flush() != lsn {
+            self.data[96..104].copy_from_slice(&lsn.to_le_bytes());
+            self.dirty = true;
+        }
+    }
+    /// slotsync.c's copy of a remote slot's definition: database, plugin,
+    /// two_phase (with two_phase_at) and failover.
+    pub fn set_config(&mut self, db: u32, plugin: &str, two_phase: (bool, Lsn), failover: bool) {
+        let mut d = self.data.clone();
+        d[64..68].copy_from_slice(&db.to_le_bytes());
+        d[113..177].fill(0);
+        let p = &plugin.as_bytes()[..plugin.len().min(63)];
+        d[113..113 + p.len()].copy_from_slice(p);
+        d[112] = two_phase.0 as u8;
+        d[104..112].copy_from_slice(&two_phase.1.to_le_bytes());
+        d[178] = failover as u8;
+        if d != self.data {
+            self.data = d;
+            self.dirty = true;
+        }
+    }
+    /// `ReplicationSlotPersist`: a temporary slot becomes persistent.
+    pub fn persist(&mut self) {
+        self.set_u32(68, RS_PERSISTENT);
+    }
     fn set_u32(&mut self, off: usize, v: u32) {
         if u32_at(&self.data, off) != v {
             self.data[off..off + 4].copy_from_slice(&v.to_le_bytes());
             self.dirty = true;
         }
     }
-    fn set_restart_lsn(&mut self, lsn: Lsn) {
+    pub fn set_restart_lsn(&mut self, lsn: Lsn) {
         if self.restart_lsn() != lsn {
             self.data[80..88].copy_from_slice(&lsn.to_le_bytes());
             self.dirty = true;
@@ -324,6 +390,11 @@ pub struct Slots {
     /// How many logical slots exist: with one, `wal_level` `replica`
     /// logs for logical decoding too (PG19's `effective_wal_level`).
     logical: std::sync::atomic::AtomicUsize,
+    /// Slot synchronization from the primary (slotsync.c `SlotSyncCtx`).
+    pub sync: Mutex<SlotSyncCtx>,
+    /// `synchronized_standby_slots` as last (re)loaded by the server, for
+    /// sessions waiting in the middle of a statement.
+    pub standby_slots: Mutex<String>,
 }
 
 /// The output plugin of REPACK (CONCURRENTLY)'s slots.
@@ -421,6 +492,7 @@ impl Slots {
                 inactive_since: now,
                 dirty: false,
                 snapbuild: Default::default(),
+                slotsync_skip_reason: SS_SKIP_NONE,
             };
             if u32_at(&slot.data, 68) != RS_PERSISTENT {
                 let _ = smgr.remove_dir(&dir);
@@ -557,6 +629,7 @@ impl Slots {
             inactive_since: 0,
             dirty: false,
             snapbuild: Default::default(),
+            slotsync_skip_reason: SS_SKIP_NONE,
         };
         // CreateSlotOnDisk: temporary slots too (their spill files go
         // there; a restart removes them)
@@ -797,9 +870,20 @@ impl Slots {
     /// `ReplicationSlotCleanup` at exit: `pid`'s temporary slots go, the
     /// others it holds are released.
     pub fn cleanup(&self, smgr: &Smgr, pid: i32) {
+        self.cleanup_with(smgr, pid, false)
+    }
+
+    /// `ReplicationSlotCleanup(synced_only = true)`: only `pid`'s
+    /// temporary synced slots go.
+    pub fn cleanup_synced(&self, smgr: &Smgr, pid: i32) {
+        self.cleanup_with(smgr, pid, true)
+    }
+
+    fn cleanup_with(&self, smgr: &Smgr, pid: i32, synced_only: bool) {
         let mut slots = lk(&self.slots);
         slots.retain(|s| {
-            let gone = s.temporary() && s.active_pid == Some(pid);
+            let gone =
+                s.temporary() && s.active_pid == Some(pid) && (!synced_only || s.synced());
             if gone && s.database() != 0 {
                 (self.logical).fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -808,7 +892,7 @@ impl Slots {
             }
             !gone
         });
-        for s in slots.iter_mut().filter(|s| s.active_pid == Some(pid)) {
+        for s in (slots.iter_mut()).filter(|s| s.active_pid == Some(pid) && !synced_only) {
             s.active_pid = None;
             s.inactive_since = crate::xlog::timestamp_now();
         }
@@ -867,6 +951,141 @@ impl Slots {
             s.dirty = false;
         }
         Ok(())
+    }
+
+    /// Change slot `name` with `f`; saved if it changed and is persistent
+    /// (`ReplicationSlotMarkDirty` + `ReplicationSlotSave`; a logical
+    /// slot's builder state too). `None`: no such slot.
+    pub fn modify<R>(
+        &self,
+        smgr: &Smgr,
+        name: &str,
+        f: impl FnOnce(&mut Slot) -> R,
+    ) -> Result<Option<R>> {
+        let mut slots = lk(&self.slots);
+        let Some(s) = slots.iter_mut().find(|s| s.name() == name) else {
+            return Ok(None);
+        };
+        let r = f(s);
+        if s.dirty && !s.temporary() {
+            let dir = format!("{DIR}/{}", s.name());
+            if s.database() != 0 {
+                smgr.replace_file(
+                    &format!("{dir}/{SNAPBUILD_FILE}.tmp"),
+                    &format!("{dir}/{SNAPBUILD_FILE}"),
+                    &s.snapbuild,
+                )?;
+            }
+            let path = (format!("{dir}/state.tmp"), format!("{dir}/state"));
+            smgr.replace_file(&path.0, &path.1, &s.on_disk())?;
+            s.dirty = false;
+        }
+        Ok(Some(r))
+    }
+
+    /// slotsync.c `synchronize_one_slot`'s new slot: temporary, `synced`,
+    /// owned by `pid`, reserving WAL from `restart` with `catalog_xmin`.
+    pub fn create_synced(
+        &self,
+        smgr: &Smgr,
+        name: &str,
+        max: usize,
+        pid: i32,
+        logical: (u32, &str, bool, bool),
+        (restart, catalog_xmin): (Lsn, u32),
+    ) -> Result<()> {
+        self.create_unchecked(smgr, (name, true), max, Some(restart), pid, Some(logical))?;
+        let mut slots = lk(&self.slots);
+        if let Some(s) = slots.iter_mut().find(|s| s.name() == name) {
+            s.data[177] = 1;
+            s.set_catalog_xmin(catalog_xmin);
+        }
+        Ok(())
+    }
+
+    /// slot.c `ReplicationSlotDrop` / `ReplicationSlotAlter` (`drop`
+    /// false) refusing a slot synchronized from the primary while in
+    /// recovery.
+    pub fn check_not_synced(&self, name: &str, in_recovery: bool, drop: bool) -> Result<()> {
+        let synced = lk(&self.slots).iter().any(|s| s.name() == name && s.synced());
+        if !(in_recovery && synced) {
+            return Ok(());
+        }
+        let e = match drop {
+            true => error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot drop replication slot \"%s\"", name
+            ),
+            false => error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot alter replication slot \"%s\"", name
+            ),
+        };
+        Err(e.detail(
+            "This replication slot is being synchronized from the primary server.",
+            vec![],
+        ))
+    }
+
+    /// slotsync.c `update_synced_slots_inactive_since`: the synced slots
+    /// were inactive since `now`.
+    pub fn touch_synced(&self, now: i64) {
+        for s in lk(&self.slots).iter_mut().filter(|s| s.synced()) {
+            s.inactive_since = now;
+        }
+    }
+
+    /// slot.c `StandbySlotsHaveCaughtup` for `synchronized_standby_slots`
+    /// value `list`: the first listed slot whose standby hasn't confirmed
+    /// `lsn` yet, with the WARNING to give about it (none: the standby is
+    /// connected, only behind). `None`: all have.
+    pub fn standby_slots_behind(&self, list: &str, lsn: Lsn) -> Option<(String, Option<PgError>)> {
+        if list.is_empty() {
+            return None;
+        }
+        let slots = lk(&self.slots);
+        const WAITING: &str =
+            "Logical replication is waiting on the standby associated with replication slot \"%s\".";
+        for name in list.split(',').map(|n| n.trim().trim_matches('"')) {
+            let sl = slots.iter().find(|x| x.name() == name);
+            let why = match sl {
+                None => Some((
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "replication slot \"%s\" specified in parameter \"%s\" does not exist",
+                    WAITING,
+                    "Create the replication slot \"%s\" or amend parameter \"%s\".",
+                )),
+                Some(sl) if sl.database() != 0 => Some((
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "cannot specify logical replication slot \"%s\" in parameter \"%s\"",
+                    "Logical replication is waiting for correction on replication slot \"%s\".",
+                    "Remove the logical replication slot \"%s\" from parameter \"%s\".",
+                )),
+                Some(sl) if sl.invalidated() != 0 => Some((
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "physical replication slot \"%s\" specified in parameter \"%s\" has been invalidated",
+                    WAITING,
+                    "Drop and recreate the replication slot \"%s\", or amend parameter \"%s\".",
+                )),
+                Some(sl) if sl.restart_lsn() == 0 || sl.restart_lsn() < lsn => {
+                    sl.active_pid.is_none().then_some((
+                        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        "replication slot \"%s\" specified in parameter \"%s\" does not have active_pid",
+                        WAITING,
+                        "Start the standby associated with the replication slot \"%s\", or amend parameter \"%s\".",
+                    ))
+                }
+                Some(_) => continue,
+            };
+            let e = why.map(|(code, m, d, h)| {
+                let a = || errors::args![name, "synchronized_standby_slots"];
+                PgError::new(errors::Severity::Warning, code, m, a())
+                    .detail(d, errors::args![name])
+                    .hint(h, a())
+            });
+            return Some((name.to_string(), e));
+        }
+        None
     }
 
     /// Two-phase decoding on from `at` (`two_phase`, `two_phase_at`:

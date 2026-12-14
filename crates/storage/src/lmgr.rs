@@ -993,6 +993,14 @@ impl Transaction {
         *self.lock_wait.borrow_mut() = w;
     }
 
+    /// `ereport(LOG, ...)` from inside a statement: to the server log at
+    /// once ([`LockWait::log`]; dropped if the session gave none).
+    pub fn log_now(&self, e: PgError) {
+        if let Some(log) = self.lock_wait.borrow().log.clone() {
+            log(e);
+        }
+    }
+
     /// `CHECK_FOR_INTERRUPTS` for a cancel (or terminate) request.
     pub fn check_cancel(&self) -> Result<()> {
         let cancel = self.lock_wait.borrow().cancel.clone();

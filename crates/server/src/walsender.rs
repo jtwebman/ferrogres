@@ -346,7 +346,7 @@ pub(crate) fn db_command<S: Read + Write>(
 
 /// `f` in a transaction of the session (started and committed here
 /// unless a transaction block is open).
-fn in_xact<R>(
+pub(crate) fn in_xact<R>(
     sess: &mut crate::session::Session,
     f: impl FnOnce(&query::exec::typeio::IoCx) -> Result<R, PgError>,
 ) -> Result<R, PgError> {
@@ -649,6 +649,7 @@ fn exec_command<S: Read + Write>(
         Command::DropSlot { name, wait } => {
             // ReplicationSlotDrop(name, !wait): WAIT waits for an active
             // slot to be released
+            (s.cluster.slots).check_not_synced(&name, s.cluster.in_recovery(), true)?;
             loop {
                 match s.cluster.slots.drop_slot(&s.cluster.smgr, &name, s.pid) {
                     Err(e) if wait && e.code == sqlstate::OBJECT_IN_USE => {
@@ -1028,6 +1029,15 @@ fn alter_slot(s: &Sender, name: &str, options: &[(String, OptVal)]) -> Result<()
                 "cannot use %s with a physical replication slot", "ALTER_REPLICATION_SLOT"
             ));
         }
+        if s.cluster.in_recovery() {
+            (s.cluster.slots).check_not_synced(name, true, false)?;
+            if failover == Some(true) {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot enable failover for a replication slot on the standby"
+                ));
+            }
+        }
         if failover == Some(true) && sl.temporary() {
             return Err(error!(
                 sqlstate::INVALID_PARAMETER_VALUE,
@@ -1087,6 +1097,7 @@ fn start_logical<S: Read + Write>(
             "replication slot \"%s\" was not created in this database", slot
         ));
     }
+    query::exec::logicalfuncs::check_decodable(&s.cluster, &sl)?;
     if s.cluster.in_recovery() {
         return Err(not_yet("logical decoding on a standby"));
     }
@@ -1270,61 +1281,17 @@ fn standby_slots_caught_up<S: Read + Write>(
     lsn: Lsn,
     warned: &mut bool,
 ) -> bool {
-    let v = s.guc.str("synchronized_standby_slots");
-    if v.is_empty() || s.cluster.in_recovery() {
+    if s.cluster.in_recovery() {
         return true;
     }
-    let slots = s.cluster.slots.list();
-    const WAITING: &str =
-        "Logical replication is waiting on the standby associated with replication slot \"%s\".";
-    // (message, detail, hint) of the first slot not there yet; no message:
-    // its standby is connected, only behind
-    let mut behind = None;
-    for name in v.split(',').map(|n| n.trim().trim_matches('"')) {
-        let sl = slots.iter().find(|x| x.name() == name);
-        let why = match sl {
-            None => Some((
-                sqlstate::INVALID_PARAMETER_VALUE,
-                "replication slot \"%s\" specified in parameter \"%s\" does not exist",
-                WAITING,
-                "Create the replication slot \"%s\" or amend parameter \"%s\".",
-            )),
-            Some(sl) if sl.database() != 0 => Some((
-                sqlstate::INVALID_PARAMETER_VALUE,
-                "cannot specify logical replication slot \"%s\" in parameter \"%s\"",
-                "Logical replication is waiting for correction on replication slot \"%s\".",
-                "Remove the logical replication slot \"%s\" from parameter \"%s\".",
-            )),
-            Some(sl) if sl.invalidated() != 0 => Some((
-                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                "physical replication slot \"%s\" specified in parameter \"%s\" has been invalidated",
-                WAITING,
-                "Drop and recreate the replication slot \"%s\", or amend parameter \"%s\".",
-            )),
-            Some(sl) if sl.restart_lsn() == 0 || sl.restart_lsn() < lsn => {
-                sl.active_pid.is_none().then_some((
-                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    "replication slot \"%s\" specified in parameter \"%s\" does not have active_pid",
-                    WAITING,
-                    "Start the standby associated with the replication slot \"%s\", or amend parameter \"%s\".",
-                ))
-            }
-            Some(_) => continue,
-        };
-        behind = Some((name, why));
-        break;
-    }
-    let Some((name, why)) = behind else {
+    let v = s.guc.str("synchronized_standby_slots");
+    let Some((_, why)) = s.cluster.slots.standby_slots_behind(v, lsn) else {
         *warned = false;
         return true;
     };
-    if let Some((code, m, d, h)) = why
+    if let Some(e) = why
         && !*warned
     {
-        let a = || errors::args![name, "synchronized_standby_slots"];
-        let e = PgError::new(Severity::Warning, code, m, a())
-            .detail(d, errors::args![name])
-            .hint(h, a());
         c.log.log(&e);
     }
     *warned = true;

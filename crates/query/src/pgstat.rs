@@ -872,6 +872,15 @@ impl StatsHub {
         e.stream_bytes += d.stream_bytes;
     }
 
+    /// `pgstat_report_replslotsync`: a synchronization of slot `name`
+    /// from the primary was skipped.
+    pub fn report_slotsync_skip(&self, name: &str) {
+        let mut s = self.store();
+        let e = &mut s.slots.entry(name.to_string()).or_default().0;
+        e.slotsync_skip_count += 1;
+        e.slotsync_last_skip = now();
+    }
+
     /// `pgstat_reset_replslot` (`reset`), or `pgstat_create_replslot`:
     /// slot `name`'s counts start again.
     pub fn reset_slot(&self, name: &str, reset: bool) {

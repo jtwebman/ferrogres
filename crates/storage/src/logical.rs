@@ -668,6 +668,10 @@ pub struct Stats {
     pub stream_txns: i64,
     pub stream_count: i64,
     pub stream_bytes: i64,
+    /// Slot synchronization skips (`pgstat_report_replslotsync`), and
+    /// when the last was.
+    pub slotsync_skip_count: i64,
+    pub slotsync_last_skip: i64,
 }
 
 /// What [`Decoder::process`] found.

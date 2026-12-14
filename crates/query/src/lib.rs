@@ -152,6 +152,7 @@ mod schemacmds;
 mod searchcycle;
 mod seqcmds;
 mod sessioncmds;
+pub mod slotsync;
 pub mod settingcmds;
 pub mod snapmgr;
 mod spgistutil;
