@@ -17626,6 +17626,74 @@ fn dummy_seclabel() {
     assert!(got.trim() == want.trim(), "{}", first_diff(&got, &want));
 }
 
+/// P8-21c: SECURITY LABEL on a sequence column is refused with stock's
+/// error, and dropping labelled objects leaves no pg_seclabel/pg_shseclabel rows.
+#[test]
+fn seclabel_drop_cleanup() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    let share = Path::new(env!("CARGO_MANIFEST_DIR")).join("../contrib/share");
+    let sql = "\
+create extension dummy_seclabel;
+create table t (a int); create view v as select 1 as x; create function f() returns int language sql as 'select 1';
+create sequence sq; create type ty as (a int); create role seclr; create index ti on t(a);
+security label on table t is 'classified'; security label on column t.a is 'secret';
+security label on view v is 'unclassified'; security label on function f() is 'unclassified';
+security label on column sq.last_value is 'secret';
+security label on type ty is 'unclassified'; security label on role seclr is 'classified';
+security label on index ti is 'unclassified';
+select count(*) from pg_seclabel; select count(*) from pg_shseclabel;
+drop table t cascade; drop view v; drop function f(); drop type ty; drop role seclr; drop sequence sq;
+select count(*) from pg_seclabel; select count(*) from pg_shseclabel;
+";
+    let out = Command::new(bin.join("psql"))
+        .args(["-X", "-A", "-t", "-h"])
+        .arg(&ours.dir)
+        .args([
+            "-p",
+            &ours.port.to_string(),
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+        ])
+        .args([
+            "-c",
+            &format!("set extension_control_path = '$system:{}'", share.display()),
+        ])
+        .args(["-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(sql.as_bytes())?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stop(&bin, &mut ours);
+    for want in [
+        "cannot set security label on relation \"sq\"",
+        "This operation is not supported for sequences.",
+    ] {
+        assert!(all.contains(want), "{want}\n{all}");
+    }
+    // table, column, view, function, type, index; the role label is shared
+    let counts: Vec<&str> = all
+        .lines()
+        .filter(|l| l.chars().all(|c| c.is_ascii_digit()) && !l.is_empty())
+        .collect();
+    assert_eq!(counts, ["6", "1", "0", "0"], "{all}");
+}
+
 #[test]
 fn wait_for_lsn() {
     difftest_file("wait_for_lsn.sql", include_str!("sql/wait_for_lsn.sql"), 20);

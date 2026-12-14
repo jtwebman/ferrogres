@@ -126,7 +126,20 @@ fn sec_label(sql: &str, ctx: &QueryCtx, s: &ast::SecLabelStmt) -> Result<()> {
         object: s.object.clone(),
         comment: None,
     };
-    let (class, obj, sub) = crate::comment::resolve(&cx, ctx, &c)?;
+    let (class, obj, sub) = crate::comment::resolve_as(&cx, ctx, &c, true)?;
+    // Labels only on columns of tables, views, matviews, composite types and
+    // foreign tables (the relkinds pg_dump dumps labels for).
+    if s.objtype == ast::ObjectType::Column
+        && let Some(r) = ctx.catalog.rel(obj)
+        && !matches!(r.relkind, b'r' | b'v' | b'm' | b'c' | b'f' | b'p')
+    {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot set security label on relation \"%s\"",
+            r.relname.as_str()
+        )
+        .detail(crate::tablecmds::relkind_detail(r.relkind), vec![]));
+    }
     let spi = crate::spi::Spi::from_ctx(ctx);
     let io = spi.io(ctx.catalog);
     let ecx = crate::funccmds::ExtCx::statement(ctx, &io, 0);

@@ -612,6 +612,11 @@ impl Cluster {
                 "new multixact has more than one updating member: %s", desc
             ));
         }
+        // DELAY_CHKPT_START: no checkpoint between the allocation and the
+        // pages holding the new multixact.
+        let _delay = (self.delay_checkpoint)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let mut g = self.multixact.lock();
         let (pages, c) = &mut *g;
         // matches src/backend/access/transam/multixact.c GetNewMultiXactId:
@@ -659,6 +664,15 @@ impl Cluster {
         }
         c.next = next;
         c.next_offset += members.len() as u64;
+        // GetNewMultiXactId returns without MultiXactGenLock: other backends
+        // create multixacts while this one waits at the injection point.
+        drop(g);
+        match x {
+            Some(x) => crate::injection_point!(x, "multixact-create-from-members")?,
+            None => crate::injection_point!(self, "multixact-create-from-members")?,
+        }
+        let mut g = self.multixact.lock();
+        let (pages, _) = &mut *g;
         let raw: Vec<(u32, u32)> = members.iter().map(|&(x, s)| (x, s as u32)).collect();
         // xl_multixact_create {mid, moff (8-aligned), nmembers,
         // members[] {xid, status}}
@@ -667,8 +681,8 @@ impl Cluster {
         for &(x, s) in &raw {
             r.main.u32(x).u32(s);
         }
-        // Holding the lock keeps a checkpoint from writing the pages
-        // between the record and the change (stock's DELAY_CHKPT_START).
+        // `_delay` keeps a checkpoint from writing the pages between the
+        // record and the change (stock's DELAY_CHKPT_START).
         self.log(&r, false)?;
         pages.record(&self.smgr, multi, offset, &raw);
         // mXactCachePut (MAX_CACHE_ENTRIES 256)

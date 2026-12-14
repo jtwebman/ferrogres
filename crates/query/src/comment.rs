@@ -167,6 +167,17 @@ fn op_signature(cx: &Cx, name: &str, left: Oid, right: Oid) -> String {
 /// `get_object_address` + `check_object_ownership` + the extra checks of
 /// `CommentObject`.
 pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<Addr> {
+    resolve_as(cx, ctx, c, false)
+}
+
+/// `resolve` for SECURITY LABEL (`seclabel`): the column relkind check is
+/// ExecSecLabelStmt's own, not CommentObject's.
+pub(crate) fn resolve_as(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    c: &ast::CommentStmt,
+    seclabel: bool,
+) -> Result<Addr> {
     use ObjectType as O;
     let cat = cx.cat;
     match c.objtype {
@@ -237,7 +248,7 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
                     )
                 })?;
             not_owner(ctx, r.relowner, O::Column, &r.relname)?;
-            if !matches!(r.relkind, b'r' | b'v' | b'm' | b'c' | b'f' | b'p') {
+            if !seclabel && !matches!(r.relkind, b'r' | b'v' | b'm' | b'c' | b'f' | b'p') {
                 let detail = match r.relkind {
                     b'i' => "This operation is not supported for indexes.",
                     b'I' => "This operation is not supported for partitioned indexes.",

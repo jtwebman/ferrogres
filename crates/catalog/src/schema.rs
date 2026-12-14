@@ -168,6 +168,27 @@ impl CatalogSnapshot {
         }
         Ok(())
     }
+    /// `DeleteSecurityLabel`: drop every label of the objects `f(class, oid,
+    /// subid)` accepts (a whole object when `subid` is 0 and columns too).
+    pub(crate) fn delete_seclabels(
+        &self,
+        x: &Transaction,
+        f: impl Fn(Oid, Oid, i32) -> bool,
+    ) -> Result<()> {
+        self.delete_where(x, PG_SECLABEL, 3, |v| {
+            f(o(v, 1), o(v, 0), v[2].as_ref().map_or(0, |d| d.as_i32()))
+        })?;
+        Ok(())
+    }
+
+    /// `DeleteSharedSecurityLabel` (and `DeleteSharedComments`).
+    pub(crate) fn delete_shared_labels(&self, x: &Transaction, class: Oid, obj: Oid) -> Result<()> {
+        for rel in [PG_SHDESCRIPTION, PG_SHSECLABEL] {
+            self.delete_where(x, rel, 2, |v| o(v, 0) == obj && o(v, 1) == class)?;
+        }
+        Ok(())
+    }
+
     /// `SetSecurityLabel` / `SetSharedSecurityLabel`: replace the object's
     /// label of `provider`; `None` deletes it. `shared` picks `pg_shseclabel`
     /// (databases, tablespaces, roles), which has no `objsubid`.

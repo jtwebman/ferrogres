@@ -185,6 +185,7 @@ impl CatalogSnapshot {
         self.delete_where(x, crate::ddl::PG_DESCRIPTION, 2, |v| {
             o_(v, 0) == loid && o_(v, 1) == PG_LARGEOBJECT
         })?;
+        self.delete_seclabels(x, |c, i, _| c == PG_LARGEOBJECT && i == loid)?;
         x.command_counter_increment()
     }
 
