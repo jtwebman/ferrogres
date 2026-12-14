@@ -108,3 +108,14 @@ CREATE FUNCTION removable_cutoff(rel regclass)
 RETURNS xid8
 AS 'MODULE_PATHNAME'
 LANGUAGE C CALLED ON NULL INPUT;
+
+--
+-- injection_points_kill_backend() (ferrogres only, see DEVIATIONS.md)
+--
+-- The backend dies as if sent this signal (3: SIGQUIT, 9: SIGKILL):
+-- sessions are threads, so TAP tests can't signal one.
+--
+CREATE FUNCTION injection_points_kill_backend(pid int, signo int)
+RETURNS bool
+AS 'MODULE_PATHNAME', 'injection_points_kill_backend'
+LANGUAGE C STRICT PARALLEL UNSAFE;

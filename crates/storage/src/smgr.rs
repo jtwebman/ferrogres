@@ -181,7 +181,7 @@ pub struct Smgr {
     /// Tests' disk full ([`Smgr::disk_full_while`]).
     full_switch: Arc<std::sync::OnceLock<PathBuf>>,
     /// [`Smgr::stop`] was called.
-    stopped: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Smgr {

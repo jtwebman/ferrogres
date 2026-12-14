@@ -2332,8 +2332,8 @@ impl Apply<'_> {
     /// Where spool files go.
     fn temp(&mut self) -> &Rc<storage::buffile::TempFiles> {
         self.temp.get_or_insert_with(|| {
-            let root = self.shared.cluster().smgr.root().to_path_buf();
-            storage::buffile::TempFiles::new(root, self.pid, Box::new(|_, _, _| {}))
+            let smgr = self.shared.cluster().smgr.clone();
+            storage::buffile::TempFiles::new(&smgr, self.pid, Box::new(|_, _, _| {}))
         })
     }
 

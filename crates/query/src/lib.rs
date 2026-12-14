@@ -509,6 +509,9 @@ pub enum Sig {
     Reload,
     /// `PMSIGNAL_ROTATE_LOGFILE` (`pg_rotate_logfile`; the pid is ignored).
     RotateLog,
+    /// Tests: the backend dies of this signal (SIGQUIT/SIGKILL), so the
+    /// server restarts into crash recovery ([`ext::Cx::kill_backend`]).
+    Kill(i32),
 }
 
 /// One row of `pg_stat_get_autovacuum_scores` (`AutoVacuumScores` + the decisions).

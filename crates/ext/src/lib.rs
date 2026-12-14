@@ -1464,6 +1464,13 @@ pub trait Cx {
     fn injection_point_list(&self) -> Result<Vec<[String; 3]>> {
         Err(needs_session())
     }
+    /// Tests: backend `pid` dies as if `kill -<signo>`ed (3 or 9), so the
+    /// server runs its crash restart. Sessions are threads, so TAP tests
+    /// can't signal one (DEVIATIONS.md). false: no such backend (or a
+    /// build without injection points).
+    fn kill_backend(&self, _pid: i32, _signo: i32) -> Result<bool> {
+        Err(needs_session())
+    }
 
     // Foreign-data wrappers ([`fdw`]).
 

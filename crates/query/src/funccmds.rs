@@ -1848,6 +1848,12 @@ impl ext::Cx for ExtCx<'_, '_> {
         ext::host::result(p.run(name, arg, env.session.backend_pid, &notice, &interrupts))
     }
 
+    fn kill_backend(&self, pid: i32, signo: i32) -> ext::Result<bool> {
+        let env = ext::host::result(self.env())?;
+        let sig = env.session.signal.clone();
+        Ok(sig.is_some_and(|f| f(pid, crate::Sig::Kill(signo))))
+    }
+
     fn injection_point_wakeup(&self, name: &str) -> ext::Result<()> {
         let env = ext::host::result(self.env())?;
         ext::host::result(env.xact.cluster().injection_points().wakeup(name))

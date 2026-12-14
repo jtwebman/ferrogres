@@ -1365,6 +1365,11 @@ fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
 /// `proc`/`pid`: who PANICked. Stock's PANIC abort()s the process, so the
 /// postmaster logs LogChildExit's "terminated by signal 6: Aborted" for it.
 pub fn crash(shared: &Shared, proc: &str, pid: i32) {
+    crash_by(shared, proc, pid, 6)
+}
+
+/// [`crash`] as if `proc`/`pid` died of signal `signo` (3, 6 or 9).
+pub fn crash_by(shared: &Shared, proc: &str, pid: i32, signo: i32) {
     let log = |e: &PgError| shared.logger.log_as("postmaster", e);
 
     // Nothing the crashed cluster holds reaches the disk from here on: no
@@ -1380,8 +1385,13 @@ pub fn crash(shared: &Shared, proc: &str, pid: i32) {
             "%s (PID %d) was terminated by signal %d: %s",
             proc,
             pid,
-            6,
-            "Aborted"
+            signo,
+            // glibc's strsignal
+            match signo {
+                3 => "Quit",
+                9 => "Killed",
+                _ => "Aborted",
+            }
         );
         if let Some(q) = running {
             e = e.detail("Failed process was running: %s", vec![q.into()]);

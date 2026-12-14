@@ -807,7 +807,7 @@ mod tests {
     fn batches(work_mem_kb: f64, dims: (f64, i32, u32), tuples: &[(u32, usize)]) -> (usize, usize) {
         let root = std::env::temp_dir().join(format!("phj-test-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let spill = Spill::for_test(TempFiles::new(&root, 1, Box::new(|_, _, _| {})));
+        let spill = Spill::for_test(TempFiles::new(&storage::Smgr::new(&root), 1, Box::new(|_, _, _| {})));
         let cp = Params {
             work_mem: work_mem_kb,
             hash_mem_multiplier: 1.0,
