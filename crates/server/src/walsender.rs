@@ -1170,7 +1170,6 @@ fn start_logical<S: Read + Write>(
         announce: true,
     };
     let mut acked = confirmed;
-    let mut standby_warned = false;
     let r = stream_loop(c, s, &mut st, &mut |c, s, st, stop| {
         if stop >= STOP_INIT {
             s.cluster.walsnds.update(s.pid, |w| w.state = "stopping");
@@ -1193,10 +1192,7 @@ fn start_logical<S: Read + Write>(
         let (flushed, ..) = s.cluster.wal_flush_info()?;
         // NeedToWaitForStandbys: a failover slot's changes wait until the
         // standbys of synchronized_standby_slots have the WAL
-        if d.next_lsn() < flushed
-            && sl.failover()
-            && !standby_slots_caught_up(c, s, flushed, &mut standby_warned)
-        {
+        if d.next_lsn() < flushed && sl.failover() && !standby_slots_caught_up(c, s, flushed) {
             // WAIT_FOR_STANDBY_CONFIRMATION: sleep till the next flush,
             // reply or timeout
             // ponytail: a standby's progress doesn't wake us (stock's
@@ -1272,30 +1268,21 @@ fn start_logical<S: Read + Write>(
 }
 
 /// `StandbySlotsHaveCaughtup(lsn, WARNING)`: every physical slot named in
-/// synchronized_standby_slots has `lsn`. Why not is logged when the wait
-/// starts (`warned`), not each round.
+/// synchronized_standby_slots has `lsn`. Why not is logged on each check,
+/// as stock does.
 // matches src/backend/replication/slot.c StandbySlotsHaveCaughtup
 // ponytail: no ss_oldest_flush_lsn cache, no ERROR once stopping
-fn standby_slots_caught_up<S: Read + Write>(
-    c: &Conn<S>,
-    s: &Sender,
-    lsn: Lsn,
-    warned: &mut bool,
-) -> bool {
+fn standby_slots_caught_up<S: Read + Write>(c: &Conn<S>, s: &Sender, lsn: Lsn) -> bool {
     if s.cluster.in_recovery() {
         return true;
     }
     let v = s.guc.str("synchronized_standby_slots");
     let Some((_, why)) = s.cluster.slots.standby_slots_behind(v, lsn) else {
-        *warned = false;
         return true;
     };
-    if let Some(e) = why
-        && !*warned
-    {
+    if let Some(e) = why {
         c.log.log(&e);
     }
-    *warned = true;
     false
 }
 
