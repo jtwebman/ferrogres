@@ -118,6 +118,8 @@ fn worker(shared: &Arc<Shared>) {
 
 fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Option<PgError> {
     let c = shared.cluster();
+    // before the GUCs are read, so a reload while starting is seen
+    let mut seen = shared.reloads.load(Ordering::SeqCst);
     let g = shared.guc();
     let conninfo = g.str("primary_conninfo").to_string();
     let started_with = (
@@ -192,7 +194,6 @@ fn run(shared: &Arc<Shared>, pid: i32, flags: &Arc<Flags>) -> Option<PgError> {
     if let Err(e) = query::slotsync::validate_remote_info(&mut conn, &started_with.1) {
         return Some(e);
     }
-    let mut seen = shared.reloads.load(Ordering::SeqCst);
     let mut nap = 200;
     loop {
         // ProcessSlotSyncMessage, slotsync_reread_config, die
