@@ -1,0 +1,36 @@
+-- P5-23: a disabled node under a Gather / Gather Merge counts in the plan's
+-- disabled_nodes, so an enabled index scan beats a disabled Parallel Seq Scan.
+create table dg (id bigint primary key, k int not null, pad text) with (autovacuum_enabled = off);
+insert into dg select g, g % 1000, repeat('x', 100) from generate_series(1, 100000) g;
+create index dg_k on dg (k);
+analyze dg;
+select pg_relation_size('dg') > 8 * 1024 * 1024 as big;
+set enable_seqscan = off;
+set min_parallel_index_scan_size = 1000;
+set enable_bitmapscan = off;
+explain (costs off) select count(*), coalesce(sum(id), 0) from dg where k >= 0;
+explain (costs off) select count(*) from dg where k >= 0;
+explain (costs off) select count(*) from dg where k >= 100;
+explain (costs off) select * from dg where k >= 0 order by k;
+explain (costs off) select * from dg where k >= 0 order by pad;
+explain (costs off) select k from dg where k >= 0 order by k limit 10;
+explain (costs off) select distinct k from dg where k >= 0;
+reset enable_bitmapscan;
+explain (costs off) select count(*) from dg where k >= 0;
+set enable_indexscan = off;
+set enable_indexonlyscan = off;
+explain (costs off) select count(*) from dg where k >= 0;
+explain (costs off) select * from dg where k >= 0 order by k;
+reset enable_indexscan;
+reset enable_indexonlyscan;
+set parallel_setup_cost = 0;
+set parallel_tuple_cost = 0;
+set min_parallel_table_scan_size = 0;
+set enable_bitmapscan = off;
+explain (costs off) select count(*), coalesce(sum(id), 0) from dg where k >= 0;
+explain (costs off) select * from dg where k >= 0 order by k;
+explain (costs off) select * from dg where k >= 0 order by pad;
+set enable_sort = off;
+explain (costs off) select * from dg where k >= 0 order by pad;
+set enable_gathermerge = off;
+explain (costs off) select * from dg where k >= 0 order by k;
