@@ -174,7 +174,11 @@ impl Transaction {
             }
             // The cancel flag isn't tied to the condition variable: wake
             // now and then to look at it.
-            let st = c.transam.lock();
+            let st = c
+                .transam
+                .ended_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let _ = c.transam.ended.wait_timeout(st, Duration::from_millis(10));
         }
     }

@@ -855,6 +855,77 @@ fn concurrent_commits_survive_a_crash() {
     assert_eq!(s.psql("select count(*) from t"), "1200\n");
 }
 
+/// P5-7: snapshots and horizons under the shared transaction state lock,
+/// xmins in lock-free slots. While writers assign xids and commit:
+/// an xid whose commit returned before a snapshot isn't running to it,
+/// one still running is, and no horizon passes a live snapshot's xmin.
+#[test]
+fn snapshots_and_horizons_race_commits() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use storage::xact::xid_precedes;
+    let Some(s) = Stock::init("snaprace") else {
+        return;
+    };
+    let c = Arc::new(Cluster::open(&s.dir).unwrap());
+    let (committed, running) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+    let live = Mutex::new(Vec::<(usize, u32)>::new());
+    let stop = AtomicBool::new(false);
+    let seen = |s: &storage::Snapshot, x: u32| !xid_precedes(x, s.xmax) || s.xip.contains(&x);
+    std::thread::scope(|sc| {
+        let (c, committed, running, live, stop) = (&c, &committed, &running, &live, &stop);
+        for _ in 0..4 {
+            sc.spawn(move || {
+                for _ in 0..1500 {
+                    let x = Transaction::start(c);
+                    let xid = x.top_xid().unwrap();
+                    running.lock().unwrap().push(xid);
+                    std::thread::yield_now();
+                    running.lock().unwrap().retain(|&r| r != xid);
+                    x.commit().unwrap();
+                    committed.lock().unwrap().push(xid);
+                }
+            });
+        }
+        let readers: Vec<_> = (0..4)
+            .map(|id| {
+                sc.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let x = Transaction::start(c);
+                        let before = committed.lock().unwrap().clone();
+                        let snap = x.snapshot();
+                        live.lock().unwrap().push((id, snap.xmin));
+                        for &w in &before {
+                            assert!(!seen(&snap, w), "committed {w} running to {snap:?}");
+                        }
+                        for &w in running.lock().unwrap().iter() {
+                            assert!(seen(&snap, w), "running {w} not in {snap:?}");
+                        }
+                        live.lock().unwrap().retain(|e| e.0 != id);
+                        x.commit().unwrap();
+                    }
+                })
+            })
+            .collect();
+        sc.spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let h = c.oldest_nonremovable(None, None);
+                for &(_, xmin) in live.lock().unwrap().iter() {
+                    assert!(!xid_precedes(xmin, h), "horizon {h} past live xmin {xmin}");
+                }
+            }
+        });
+        // the writers end first
+        while committed.lock().unwrap().len() < 4 * 1500 {
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+    });
+}
+
 /// P2-72: a failed write keeps what it was writing for the next checkpoint;
 /// a failed fsync is a PANIC: no later checkpoint (shutdown's included)
 /// succeeds, so crash recovery replays what the kernel may have dropped.
