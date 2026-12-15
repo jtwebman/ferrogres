@@ -175,6 +175,48 @@ fn wr<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     m.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// An FxHash-style hasher for the buffer tables: their keys are our own
+/// tags, so SipHash's flood resistance buys nothing, and it cost ~13% of
+/// an index scan's heap fetches.
+#[derive(Default, Clone, Copy)]
+struct TagHasher(u64);
+
+impl TagHasher {
+    fn add(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for TagHasher {
+    fn write(&mut self, b: &[u8]) {
+        for c in b.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            self.add(u64::from_le_bytes(w));
+        }
+    }
+    fn write_u8(&mut self, x: u8) {
+        self.add(x.into())
+    }
+    fn write_u16(&mut self, x: u16) {
+        self.add(x.into())
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.add(x.into())
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.add(x)
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.add(x as u64)
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type TagMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<TagHasher>>;
+
 /// `BufTableHashPartition`.
 fn partition(t: &Tag) -> usize {
     let h = (t.0.rel ^ t.0.db.rotate_left(11) ^ (t.1 as u32).rotate_left(29))
@@ -226,7 +268,7 @@ struct Shared {
     state: Vec<AtomicU32>,
     slots: Vec<RwLock<Slot>>,
     /// The buffer mapping table (buf_table.c), by partition.
-    parts: Vec<RwLock<HashMap<Tag, usize>>>,
+    parts: Vec<RwLock<TagMap<Tag, usize>>>,
     /// The clock hand (`nextVictimBuffer`).
     next_victim: AtomicUsize,
     /// Waiting for a held frame to come back (`WaitIO`).
@@ -256,9 +298,9 @@ struct Shared {
     /// (changed for a tag under the tag's partition lock, then read there).
     frameless_n: AtomicUsize,
     /// Each fork's size, counting blocks not yet written.
-    nblocks: RwLock<HashMap<(RelFileLocator, Fork), u32>>,
+    nblocks: RwLock<TagMap<(RelFileLocator, Fork), u32>>,
     /// `RelationNeedsWAL` by relation: not temp, no init fork (unlogged).
-    logged: RwLock<HashMap<RelFileLocator, bool>>,
+    logged: RwLock<TagMap<RelFileLocator, bool>>,
     /// Fork files written since the last checkpoint, which fsyncs them
     /// (md.c `register_dirty_segment`).
     unsynced: Mutex<HashSet<(RelFileLocator, Fork)>>,
@@ -394,7 +436,12 @@ pub struct BufferUsage {
 #[derive(Default, Debug)]
 pub struct SessionIo {
     ring: Mutex<Option<Ring>>,
+    /// `ring` is set: a read without one takes no lock (parallel workers
+    /// share this struct).
+    has_ring: AtomicBool,
     usage: Mutex<BufferUsage>,
+    /// Shared hits, counted apart from `usage` for the same reason.
+    hits: AtomicU64,
     wal: Mutex<xlog::WalUsage>,
     /// This session's `wal_compression` ([`xlog::wal_compression`]).
     pub wal_compression: std::sync::atomic::AtomicU8,
@@ -405,7 +452,9 @@ pub struct SessionIo {
     pub(crate) redo: std::sync::atomic::AtomicU64,
     /// The shared heap blocks a scan of ours holds pinned
     /// ([`crate::Cluster::pin`]: `PrivateRefCount`), once per pin.
-    pins: Mutex<Vec<Tag>>,
+    /// (Sharded by [`partition`]: a parallel scan's threads pin
+    /// different blocks at once.)
+    pins: [Mutex<Vec<Tag>>; 16],
     /// The running statement's `zero_damaged_pages` and
     /// `ignore_checksum_failure` (the session sets them as it starts one).
     pub zero_damaged_pages: AtomicBool,
@@ -422,11 +471,12 @@ impl SessionIo {
     /// `HoldingBufferPinThatDelaysRecovery` for block `blk` of `rel`'s
     /// `fork`.
     pub fn holds_pin(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
-        lk(&self.pins).contains(&(rel, fork, blk))
+        let tag = (rel, fork, blk);
+        lk(&self.pins[partition(&tag) % 16]).contains(&tag)
     }
 
     pub(crate) fn note_pin(&self, tag: Tag, pinned: bool) {
-        let mut v = lk(&self.pins);
+        let mut v = lk(&self.pins[partition(&tag) % 16]);
         if pinned {
             v.push(tag);
         } else if let Some(i) = v.iter().position(|t| *t == tag) {
@@ -507,7 +557,9 @@ impl SessionIo {
 
     /// This session's [`BufferUsage`] so far.
     pub fn buffer_usage(&self) -> BufferUsage {
-        *lk(&self.usage)
+        let mut u = *lk(&self.usage);
+        u.hits += self.hits.load(Ordering::Relaxed);
+        u
     }
 
     /// This session's [`xlog::WalUsage`] so far.
@@ -528,7 +580,16 @@ impl SessionIo {
     }
 
     fn ring_ctx(&self) -> Option<usize> {
+        if !self.has_ring.load(Ordering::Acquire) {
+            return None;
+        }
         lk(&self.ring).as_ref().map(|r| r.ctx)
+    }
+
+    fn set_ring(&self, ring: Option<Ring>) {
+        let mut r = lk(&self.ring);
+        self.has_ring.store(ring.is_some(), Ordering::Release);
+        *r = ring;
     }
 
     /// `GetAccessStrategy(BAS_VACUUM)` for this session's operation:
@@ -540,21 +601,21 @@ impl SessionIo {
             return None;
         }
         let n = (limit_kb as usize * 1024 / BLCKSZ).clamp(1, (nbuffers / 8).max(1));
-        *lk(&self.ring) = Some(Ring {
+        self.set_ring(Some(Ring {
             ctx: CTX_VACUUM,
             slots: vec![None; n],
             cur: 0,
-        });
+        }));
         Some(RingGuard(self.clone()))
     }
 
     /// `GetAccessStrategy(BAS_BULKREAD)`: a 256kB ring (verify_heapam, large scans).
     pub fn bulkread_ring(self: &Arc<Self>) -> RingGuard {
-        *lk(&self.ring) = Some(Ring {
+        self.set_ring(Some(Ring {
             ctx: 0,
             slots: vec![None; 256 * 1024 / BLCKSZ],
             cur: 0,
-        });
+        }));
         RingGuard(self.clone())
     }
 }
@@ -564,7 +625,7 @@ pub struct RingGuard(Arc<SessionIo>);
 
 impl Drop for RingGuard {
     fn drop(&mut self) {
-        *lk(&self.0.ring) = None;
+        self.0.set_ring(None);
     }
 }
 
@@ -765,7 +826,7 @@ impl Shared {
         let part = rd(&self.parts[partition(tag)]);
         let &i = part.get(tag)?;
         self.pin(i, ring);
-        io.count_usage(|u| u.hits += 1);
+        io.hits.fetch_add(1, Ordering::Relaxed);
         Some(i)
     }
 
@@ -1185,6 +1246,18 @@ impl Shared {
         tag: Tag,
         buf: &mut [u8; BLCKSZ],
     ) -> Result<(bool, bool)> {
+        self.read_with(io, smgr, tag, &mut |p| buf.copy_from_slice(p))
+    }
+
+    /// [`Self::read`] handing the page to `f` (once, under the frame's
+    /// share lock when it was in the pool) instead of copying it.
+    fn read_with(
+        &self,
+        io: &SessionIo,
+        smgr: &Smgr,
+        tag: Tag,
+        f: &mut dyn FnMut(&[u8; BLCKSZ]),
+    ) -> Result<(bool, bool)> {
         let ring = io.ring_ctx();
         loop {
             let i = match self.lookup_pin(io, &tag, ring.is_some()) {
@@ -1197,7 +1270,7 @@ impl Shared {
                 None => match self.load(io, smgr, tag, false)? {
                     Loaded::Mapped(j) => j,
                     Loaded::Fresh { idx, page, ok } => {
-                        buf.copy_from_slice(&page[..]);
+                        f(&page);
                         match idx {
                             Some(v) if ok => self.put_back(io, v, page, false),
                             Some(v) => self.put_back_invalid(v, tag, page),
@@ -1216,7 +1289,7 @@ impl Shared {
                     self.wait_io(i, &tag);
                     false
                 } else {
-                    buf.copy_from_slice(&s.page.as_ref().unwrap()[..]);
+                    f(s.page.as_ref().unwrap());
                     true
                 }
             };
@@ -2591,6 +2664,32 @@ impl Buffers {
         }
         match self.shared().read(io, smgr, tag, buf)? {
             (hit, true) => Ok((hit, None)),
+            (_, false) => Err(invalid_page(&rel, fork, blk)),
+        }
+    }
+
+    /// [`Self::read`] without copying a shared block: `f` sees the page
+    /// under the frame's share lock, so it must not touch the buffer pool
+    /// (or take locks that wait for it).
+    pub fn read_with<R>(
+        &self,
+        io: &Arc<SessionIo>,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R> {
+        if rel.backend.is_some() {
+            let mut p = Box::new([0u8; BLCKSZ]);
+            self.read(io, smgr, rel, fork, blk, &mut p)?;
+            return Ok(f(&p[..]));
+        }
+        let (mut f, mut r) = (Some(f), None);
+        let tag = (rel, fork, blk);
+        let mut g = |p: &[u8; BLCKSZ]| r = f.take().map(|f| f(&p[..]));
+        match self.shared().read_with(io, smgr, tag, &mut g)? {
+            (_, true) => Ok(r.expect("read_with calls f")),
             (_, false) => Err(invalid_page(&rel, fork, blk)),
         }
     }

@@ -2132,7 +2132,12 @@ pub(crate) fn compare(
 }
 
 fn project(tlist: &[ExprState], row: &[Option<Datum>], cx: &ExecCx) -> Result<Row> {
-    tlist.iter().map(|e| e.eval(row, cx, None)).collect()
+    // Not `collect`: through `Result` it can't presize and regrows per row.
+    let mut out = Vec::with_capacity(tlist.len());
+    for e in tlist {
+        out.push(e.eval(row, cx, None)?);
+    }
+    Ok(out)
 }
 
 impl<'a> Node {

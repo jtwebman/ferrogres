@@ -65,3 +65,103 @@ fn aggregates() {
     assert_eq!(o(s.variance(false)).unwrap(), "NaN");
     assert_eq!(o(s.variance(true)), None);
 }
+
+#[test]
+fn sum_accum_matches_add() {
+    // Mixed scales, signs, zeros and carries across digit buckets; the
+    // bucket sum must equal folding numeric_add, also when combined,
+    // serialized and with values discarded.
+    let mut x = 0x9e3779b97f4a7c15u64;
+    let mut vals = Vec::new();
+    for i in 0..3000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let s = match i % 7 {
+            0 => format!("{}.{:04}", x % 100000, x % 10000),
+            1 => format!("-{}", x % 1_000_000_000_000),
+            2 => "9999.9999".to_string(),
+            3 => format!("0.{:010}", x % 10_000_000_000),
+            4 => format!("-{}.{}", x % 99_999_999, x % 7),
+            5 => "0.000".to_string(),
+            _ => format!("{}e{}", x % 1000, (x % 40) as i64 - 20),
+        };
+        vals.push(n(&s));
+    }
+    let mut st = NumericAggState::new(false);
+    let (mut a, mut b) = (NumericAggState::new(false), NumericAggState::new(false));
+    let mut sum = n("0");
+    for (i, v) in vals.iter().enumerate() {
+        st.accum(v);
+        if i % 2 == 0 {
+            a.accum(v)
+        } else {
+            b.accum(v)
+        }
+        sum = numeric_add(&sum, v).unwrap();
+        if i % 500 == 499 {
+            assert_eq!(st.sum().unwrap().unwrap(), sum, "after {i}");
+        }
+    }
+    let ser = NumericAggState::deserialize(&b.serialize().unwrap());
+    a.combine(&ser);
+    assert_eq!(a.sum().unwrap().unwrap(), sum);
+    let cnt = make_result(&Var::from_i64(vals.len() as i64)).unwrap();
+    assert_eq!(st.avg().unwrap().unwrap(), numeric_div(&sum, &cnt).unwrap());
+    for v in &vals[..1000] {
+        st.discard(v);
+        sum = numeric_sub(&sum, v).unwrap();
+    }
+    assert_eq!(st.sum().unwrap().unwrap(), sum);
+    // all negative: the sum's sign comes from the buckets
+    let mut neg = NumericAggState::new(false);
+    for s in ["-0.5", "-9999.9999", "-1e8", "0.25"] {
+        neg.accum(&n(s));
+    }
+    assert_eq!(out(Ok(neg.sum().unwrap().unwrap())), "-100010000.2499");
+    let mut z = NumericAggState::new(false);
+    z.accum(&n("0.00"));
+    z.accum(&n("-0.000"));
+    assert_eq!(out(Ok(z.sum().unwrap().unwrap())), "0.000");
+}
+
+#[test]
+fn small_paths_match_var() {
+    // numeric_add/sub/mul's i128 path against the var routines.
+    let mut x = 0x2545f4914f6cdd1du64;
+    let mut vals = vec![
+        n("0"),
+        n("0.000"),
+        n("-0.5"),
+        n("1e30"),
+        n("99999999999999999999999999999999.9999"),
+    ];
+    for i in 0..400 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let digits = x.to_string();
+        let len = 1 + (x % 19) as usize;
+        let exp = (x >> 20) as i64 % 60 - 30;
+        let sign = if i % 3 == 0 { "-" } else { "" };
+        vals.push(n(&format!(
+            "{sign}{}e{exp}",
+            &digits[..len.min(digits.len())]
+        )));
+    }
+    for (i, a) in vals.iter().enumerate() {
+        for b in vals.iter().skip(i % 7).step_by(7) {
+            let (va, vb) = (num(a).var(), num(b).var());
+            assert_eq!(
+                numeric_add(a, b).unwrap(),
+                make_result(&add_var(&va, &vb)).unwrap()
+            );
+            assert_eq!(
+                numeric_sub(a, b).unwrap(),
+                make_result(&sub_var(&va, &vb)).unwrap()
+            );
+            let r = mul_var(&va, &vb, va.dscale + vb.dscale);
+            assert_eq!(numeric_mul(a, b).ok(), make_result(&r).ok());
+        }
+    }
+}

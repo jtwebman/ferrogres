@@ -33,6 +33,10 @@ pub struct HeapCols {
     loc: RelFileLocator,
     relid: Oid,
     desc: Vec<Attr>,
+    /// The columns `cols` reads: only those are deformed.
+    need: Vec<bool>,
+    /// The deform buffer, reused across rows.
+    vals: std::cell::RefCell<Row>,
     cols: Vec<i16>,
     missing: Vec<Option<Datum>>,
     /// The last block an index entry led to, and how to prune a new one
@@ -52,6 +56,8 @@ impl HeapCols {
             loc: cat.locator(cx.cluster, relid)?,
             relid,
             desc: attrs[..maxatt].iter().map(|a| a.attr()).collect(),
+            need: (1..=maxatt as i16).map(|a| cols.contains(&a)).collect(),
+            vals: Default::default(),
             cols: cols.to_vec(),
             missing: attrs[..maxatt].iter().map(|a| a.missing_value()).collect(),
             last_blk: Default::default(),
@@ -77,8 +83,13 @@ impl HeapCols {
     }
 
     fn fetch_with(&self, cx: &ExecCx, tid: Tid, hot: bool) -> Result<Option<(Row, Tid)>> {
-        let hit = cx.cluster.block_cached(self.loc, tid.0);
-        cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
+        // heapam_index_fetch_tuple reads (and counts) a block only when it
+        // changes; a TID fetch reads each time.
+        let new_blk = !hot || self.last_blk.replace(Some(tid.0)) != Some(tid.0);
+        if new_blk {
+            let hit = cx.cluster.block_cached(self.loc, tid.0);
+            cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
+        }
         let t = if hot {
             // nodeIndexonlyscan.c IndexOnlyNext: a block not all-visible
             // is a heap fetch (InstrCountTuples2). ponytail: we read the
@@ -89,7 +100,7 @@ impl HeapCols {
             {
                 cx.instr(|i| i.heap_fetches += 1.0);
             }
-            if self.last_blk.replace(Some(tid.0)) != Some(tid.0)
+            if new_blk
                 && let Some(n) =
                     storage::vacuumlazy::prune_opt(cx.cluster, self.loc, tid.0, &self.prune)?
                 && n > 0
@@ -113,7 +124,15 @@ impl HeapCols {
 
     /// The scan's columns of tuple `t`.
     pub fn row(&self, cx: &ExecCx, t: &storage::HeapTuple) -> Result<Row> {
-        let vals = t.deform(cx.cluster, cx.io.cat, &self.desc)?;
+        let vals = &mut *self.vals.borrow_mut();
+        t.deform_some(
+            cx.cluster,
+            cx.io.cat,
+            &self.desc,
+            Some(&self.need),
+            true,
+            vals,
+        )?;
         let natts = t.natts();
         Ok(self
             .cols

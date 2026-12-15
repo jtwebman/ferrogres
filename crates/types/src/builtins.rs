@@ -88,6 +88,11 @@ impl Ret for Vec<u8> {
         varlena_ret(self)
     }
 }
+impl Ret for std::sync::Arc<[u8]> {
+    fn ret(self) -> Result<Datum> {
+        Ok(Datum::ByRef(self))
+    }
+}
 impl Ret for &[u8] {
     fn ret(self) -> Result<Datum> {
         Ok(Datum::from_bytes(self))
@@ -944,8 +949,8 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "numeric_sign" => f1!(numeric_sign), "numeric_round" => f2!(numeric_round),
         "numeric_trunc" => f2!(numeric_trunc), "numeric_ceil" => f1!(numeric_ceil),
         "numeric_floor" => f1!(numeric_floor), "numeric_inc" => f1!(numeric_inc),
-        "numeric_add" => f2!(numeric_add), "numeric_sub" => f2!(numeric_sub),
-        "numeric_mul" => f2!(numeric_mul), "numeric_div" => f2!(numeric_div),
+        "numeric_add" => f2!(numeric_add_to::<Arc<[u8]>>), "numeric_sub" => f2!(numeric_sub_to::<Arc<[u8]>>),
+        "numeric_mul" => f2!(numeric_mul_to::<Arc<[u8]>>), "numeric_div" => f2!(numeric_div),
         "numeric_div_trunc" => f2!(numeric_div_trunc), "numeric_mod" => f2!(numeric_mod),
         "numeric_smaller" => f2!(numeric_smaller), "numeric_larger" => f2!(numeric_larger),
         "numeric_gcd" => f2!(numeric_gcd), "numeric_lcm" => f2!(numeric_lcm),

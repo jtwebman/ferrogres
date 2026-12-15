@@ -122,6 +122,10 @@ impl<'a> Num<'a> {
         }
         f(&buf[..b.len()])
     }
+    fn digit_iter(self) -> impl ExactSizeIterator<Item = i16> + 'a {
+        let b = self.digit_bytes().as_chunks::<2>().0;
+        b.iter().map(|c| i16::from_le_bytes(*c))
+    }
     fn digits(self) -> Vec<i16> {
         self.digit_bytes()
             .as_chunks::<2>()
@@ -158,40 +162,136 @@ fn make_result(var: &Var) -> Result<Vec<u8>> {
     }
     let lead = var.digits.iter().take_while(|&&d| d == 0).count();
     let mut digits = &var.digits[lead..];
-    let mut weight = var.weight - lead as i32;
     while let [rest @ .., 0] = digits {
         digits = rest;
     }
-    let mut sign = var.sign;
+    pack(var.sign, var.weight - lead as i32, var.dscale, digits)
+}
+
+/// The packed form of a finite value with stripped `digits`, built on
+/// the stack for the usual sizes (`T`: `Vec<u8>` or a datum's `Arc<[u8]>`).
+fn pack<T: for<'b> From<&'b [u8]>>(
+    mut sign: u16,
+    mut weight: i32,
+    dscale: i32,
+    digits: &[i16],
+) -> Result<T> {
     if digits.is_empty() {
         weight = 0;
         sign = NUMERIC_POS;
     }
-    let mut out = Vec::with_capacity(4 + 2 * digits.len());
-    if can_be_short(var.dscale, weight) {
+    let mut stack = [0u8; 4 + 2 * 12];
+    let mut heap = Vec::new();
+    let out: &mut [u8] = if digits.len() <= 12 {
+        &mut stack
+    } else {
+        heap.resize(4 + 2 * digits.len(), 0);
+        &mut heap
+    };
+    let mut len = if can_be_short(dscale, weight) {
         let h = if sign == NUMERIC_NEG {
             NUMERIC_SHORT | NUMERIC_SHORT_SIGN_MASK
         } else {
             NUMERIC_SHORT
-        } | ((var.dscale as u16) << NUMERIC_SHORT_DSCALE_SHIFT)
+        } | ((dscale as u16) << NUMERIC_SHORT_DSCALE_SHIFT)
             | if weight < 0 {
                 NUMERIC_SHORT_WEIGHT_SIGN_MASK
             } else {
                 0
             }
             | (weight as u16 & NUMERIC_SHORT_WEIGHT_MASK);
-        out.extend(h.to_le_bytes());
+        out[..2].copy_from_slice(&h.to_le_bytes());
+        2
     } else {
-        if weight as i16 as i32 != weight || var.dscale & NUMERIC_DSCALE_MASK as i32 != var.dscale {
+        if weight as i16 as i32 != weight || dscale & NUMERIC_DSCALE_MASK as i32 != dscale {
             return Err(overflow());
         }
-        out.extend((sign | (var.dscale as u16 & NUMERIC_DSCALE_MASK)).to_le_bytes());
-        out.extend((weight as i16).to_le_bytes());
-    }
+        out[..2].copy_from_slice(&(sign | (dscale as u16 & NUMERIC_DSCALE_MASK)).to_le_bytes());
+        out[2..4].copy_from_slice(&(weight as i16).to_le_bytes());
+        4
+    };
     for d in digits {
-        out.extend(d.to_le_bytes());
+        out[len..len + 2].copy_from_slice(&d.to_le_bytes());
+        len += 2;
     }
-    Ok(out)
+    Ok(T::from(&out[..len]))
+}
+
+/// A finite value as `m * NBASE^e` when its digits fit an i128: the fast
+/// path of add/sub/mul, whose exact results equal the var routines'.
+fn small(n: Num) -> Option<(i128, i32)> {
+    // (one header read: this runs for every operand)
+    let h = n.header();
+    let (weight, neg, d) = if h & 0x8000 != 0 {
+        let w = (h & NUMERIC_SHORT_WEIGHT_MASK) as i32;
+        let w = if h & NUMERIC_SHORT_WEIGHT_SIGN_MASK != 0 {
+            w | !(NUMERIC_SHORT_WEIGHT_MASK as i32)
+        } else {
+            w
+        };
+        (w, h & NUMERIC_SHORT_SIGN_MASK != 0, &n.0[2..])
+    } else {
+        let w = i16::from_le_bytes([n.0[2], n.0[3]]) as i32;
+        (w, h & 0xC000 == NUMERIC_NEG, &n.0[4..])
+    };
+    let ch = d.as_chunks::<2>().0;
+    let m = if ch.len() <= 4 {
+        (ch.iter()).fold(0u64, |m, c| {
+            m * NBASE as u64 + u16::from_le_bytes(*c) as u64
+        }) as i128
+    } else if ch.len() <= 9 {
+        (ch.iter()).fold(0i128, |m, c| {
+            m * NBASE as i128 + i16::from_le_bytes(*c) as i128
+        })
+    } else {
+        return None;
+    };
+    Some((if neg { -m } else { m }, weight + 1 - ch.len() as i32))
+}
+
+/// `x + y` of two [`small`] values, None on overflow.
+fn small_add((m1, e1): (i128, i32), (m2, e2): (i128, i32)) -> Option<(i128, i32)> {
+    let scale = |m: i128, by: i32| m.checked_mul((NBASE as i128).checked_pow(by as u32)?);
+    if m1 == 0 {
+        return Some((m2, e2));
+    }
+    if m2 == 0 {
+        return Some((m1, e1));
+    }
+    if e1 == e2 {
+        return Some((m1.checked_add(m2)?, e1));
+    }
+    let e = e1.min(e2);
+    Some((scale(m1, e1 - e)?.checked_add(scale(m2, e2 - e)?)?, e))
+}
+
+/// Pack `m * NBASE^e` (see [`small`]).
+fn pack_small<T: for<'b> From<&'b [u8]>>(m: i128, mut e: i32, dscale: i32) -> Result<T> {
+    let sign = if m < 0 { NUMERIC_NEG } else { NUMERIC_POS };
+    let u = m.unsigned_abs();
+    let mut buf = [0i16; 10];
+    let mut i = buf.len();
+    // u64 division is much cheaper than u128's: use it when the value fits.
+    if let Ok(mut u) = u64::try_from(u) {
+        while u != 0 {
+            i -= 1;
+            buf[i] = (u % NBASE as u64) as i16;
+            u /= NBASE as u64;
+        }
+    } else {
+        let mut u = u;
+        while u != 0 {
+            i -= 1;
+            buf[i] = (u % NBASE as u128) as i16;
+            u /= NBASE as u128;
+        }
+    }
+    let mut digits = &buf[i..];
+    while let [rest @ .., 0] = digits {
+        digits = rest;
+        e += 1;
+    }
+    pack(sign, e + digits.len() as i32 - 1, dscale, digits)
 }
 
 fn special(sign: u16) -> Vec<u8> {
@@ -997,9 +1097,14 @@ pub fn in_range_numeric_numeric(
 
 /// `numeric_add`
 pub fn numeric_add(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
+    numeric_add_to(a, b)
+}
+
+/// [`numeric_add`] into a `Vec<u8>` or a datum's `Arc<[u8]>`.
+pub fn numeric_add_to<T: for<'b> From<&'b [u8]> + From<Vec<u8>>>(a: &[u8], b: &[u8]) -> Result<T> {
     let (x, y) = (num(a), num(b));
     if x.is_special() || y.is_special() {
-        return Ok(if x.is_nan() || y.is_nan() {
+        return Ok(T::from(if x.is_nan() || y.is_nan() {
             nan()
         } else if x.is_pinf() {
             if y.is_ninf() { nan() } else { pinf() }
@@ -1009,16 +1114,27 @@ pub fn numeric_add(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
             pinf()
         } else {
             ninf()
-        });
+        }));
     }
-    make_result(&add_var(&x.var(), &y.var()))
+    let dscale = x.dscale().max(y.dscale());
+    if let (Some(a), Some(b)) = (small(x), small(y))
+        && let Some((m, e)) = small_add(a, b)
+    {
+        return pack_small(m, e, dscale);
+    }
+    make_result(&add_var(&x.var(), &y.var())).map(T::from)
 }
 
 /// `numeric_sub`
 pub fn numeric_sub(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
+    numeric_sub_to(a, b)
+}
+
+/// [`numeric_sub`] into a `Vec<u8>` or a datum's `Arc<[u8]>`.
+pub fn numeric_sub_to<T: for<'b> From<&'b [u8]> + From<Vec<u8>>>(a: &[u8], b: &[u8]) -> Result<T> {
     let (x, y) = (num(a), num(b));
     if x.is_special() || y.is_special() {
-        return Ok(if x.is_nan() || y.is_nan() {
+        return Ok(T::from(if x.is_nan() || y.is_nan() {
             nan()
         } else if x.is_pinf() {
             if y.is_pinf() { nan() } else { pinf() }
@@ -1028,9 +1144,15 @@ pub fn numeric_sub(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
             ninf()
         } else {
             pinf()
-        });
+        }));
     }
-    make_result(&sub_var(&x.var(), &y.var()))
+    let dscale = x.dscale().max(y.dscale());
+    if let (Some(a), Some((m2, e2))) = (small(x), small(y))
+        && let Some((m, e)) = small_add(a, (-m2, e2))
+    {
+        return pack_small(m, e, dscale);
+    }
+    make_result(&sub_var(&x.var(), &y.var())).map(T::from)
 }
 
 /// The result of Inf * y or Inf / y by the sign of finite y (0 -> `zero`).
@@ -1045,22 +1167,34 @@ fn inf_times(pos: bool, s: i32, zero: Vec<u8>) -> Vec<u8> {
 
 /// `numeric_mul`
 pub fn numeric_mul(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
+    numeric_mul_to(a, b)
+}
+
+/// [`numeric_mul`] into a `Vec<u8>` or a datum's `Arc<[u8]>`.
+pub fn numeric_mul_to<T: for<'b> From<&'b [u8]> + From<Vec<u8>>>(a: &[u8], b: &[u8]) -> Result<T> {
     let (x, y) = (num(a), num(b));
     if x.is_special() || y.is_special() {
-        return Ok(if x.is_nan() || y.is_nan() {
+        return Ok(T::from(if x.is_nan() || y.is_nan() {
             nan()
         } else if x.is_special() {
             inf_times(x.is_pinf(), sign_internal(y), nan())
         } else {
             inf_times(y.is_pinf(), sign_internal(x), nan())
-        });
+        }));
+    }
+    let dscale = x.dscale() + y.dscale();
+    if let (Some((m1, e1)), Some((m2, e2))) = (small(x), small(y))
+        && let Some(m) = m1.checked_mul(m2)
+        && dscale <= NUMERIC_DSCALE_MASK as i32
+    {
+        return pack_small(m, e1 + e2, dscale);
     }
     let (v1, v2) = (x.var(), y.var());
     let mut r = mul_var(&v1, &v2, v1.dscale + v2.dscale);
     if r.dscale > NUMERIC_DSCALE_MASK as i32 {
         round_var(&mut r, NUMERIC_DSCALE_MASK as i32);
     }
-    make_result(&r)
+    make_result(&r).map(T::from)
 }
 
 /// Special-value handling shared by `numeric_div` and `numeric_div_trunc`.

@@ -14,8 +14,8 @@ use crate::Result;
 pub struct NumericAggState {
     calc_sum_x2: bool,
     n: i64,
-    sum_x: Var,
-    sum_x2: Var,
+    sum_x: SumAccum,
+    sum_x2: SumAccum,
     max_scale: i32,
     max_scale_count: i64,
     nan_count: i64,
@@ -48,7 +48,13 @@ impl NumericAggState {
             }
             return;
         }
-        self.accum_var(&v.var());
+        if self.calc_sum_x2 {
+            return self.accum_var(&v.var());
+        }
+        self.note_scale(v.dscale());
+        self.n += 1;
+        let neg = v.sign() == NUMERIC_NEG;
+        self.sum_x.add(neg, v.weight(), v.dscale(), v.digit_iter());
     }
 
     /// Integer inputs (`int2_accum`, `int8_avg_accum`, ...).
@@ -56,18 +62,22 @@ impl NumericAggState {
         self.accum_var(&Var::from_i64(value));
     }
 
-    fn accum_var(&mut self, x: &Var) {
-        if x.dscale > self.max_scale {
-            self.max_scale = x.dscale;
+    fn note_scale(&mut self, dscale: i32) {
+        if dscale > self.max_scale {
+            self.max_scale = dscale;
             self.max_scale_count = 1;
-        } else if x.dscale == self.max_scale {
+        } else if dscale == self.max_scale {
             self.max_scale_count += 1;
         }
+    }
+
+    fn accum_var(&mut self, x: &Var) {
+        self.note_scale(x.dscale);
         if self.calc_sum_x2 {
-            self.sum_x2 = add_var(&self.sum_x2, &mul_var(x, x, x.dscale * 2));
+            self.sum_x2.add_var(&mul_var(x, x, x.dscale * 2));
         }
         self.n += 1;
-        self.sum_x = add_var(&self.sum_x, x);
+        self.sum_x.add_var(x);
     }
 
     /// `do_numeric_discard` (`numeric_accum_inv`). False when the value
@@ -112,14 +122,14 @@ impl NumericAggState {
             } else {
                 NUMERIC_POS
             };
-            self.sum_x = add_var(&self.sum_x, &x);
+            self.sum_x.add_var(&x);
             if let Some(mut x2) = x2 {
                 x2.sign = NUMERIC_NEG;
-                self.sum_x2 = add_var(&self.sum_x2, &x2);
+                self.sum_x2.add_var(&x2);
             }
         } else {
-            self.sum_x = Var::zero();
-            self.sum_x2 = Var::zero();
+            self.sum_x = SumAccum::default();
+            self.sum_x2 = SumAccum::default();
         }
         true
     }
@@ -137,8 +147,8 @@ impl NumericAggState {
             } else if other.max_scale == self.max_scale {
                 self.max_scale_count += other.max_scale_count;
             }
-            self.sum_x = add_var(&self.sum_x, &other.sum_x);
-            self.sum_x2 = add_var(&self.sum_x2, &other.sum_x2);
+            self.sum_x.add_var(&other.sum_x.var());
+            self.sum_x2.add_var(&other.sum_x2.var());
         }
     }
 
@@ -148,9 +158,9 @@ impl NumericAggState {
     /// for the variance states. Big-endian like pq_sendint.
     pub fn serialize(&self) -> Result<Vec<u8>> {
         let mut b = self.n.to_be_bytes().to_vec();
-        var_serialize(&mut b, &self.sum_x);
+        var_serialize(&mut b, &self.sum_x.var());
         if self.calc_sum_x2 {
-            var_serialize(&mut b, &self.sum_x2);
+            var_serialize(&mut b, &self.sum_x2.var());
         }
         b.extend_from_slice(&self.max_scale.to_be_bytes());
         for v in [
@@ -169,12 +179,12 @@ impl NumericAggState {
     pub fn deserialize(b: &[u8]) -> Self {
         let mut p = b;
         let n = take_i64(&mut p);
-        let sum_x = var_deserialize(&mut p);
+        let sum_x = SumAccum::from_var(&var_deserialize(&mut p));
         let calc_sum_x2 = p.len() > 36;
         let sum_x2 = if calc_sum_x2 {
-            var_deserialize(&mut p)
+            SumAccum::from_var(&var_deserialize(&mut p))
         } else {
-            Var::zero()
+            SumAccum::default()
         };
         let max_scale = i32::from_be_bytes(p[..4].try_into().unwrap());
         p = &p[4..];
@@ -212,7 +222,7 @@ impl NumericAggState {
         if let Some(s) = self.special_sum() {
             return Ok(Some(s));
         }
-        make_result(&self.sum_x).map(Some)
+        make_result(&self.sum_x.var()).map(Some)
     }
 
     /// `numeric_avg` / `numeric_poly_avg`: sum / N with `numeric_div`.
@@ -223,7 +233,7 @@ impl NumericAggState {
         if let Some(s) = self.special_sum() {
             return Ok(Some(s));
         }
-        let sum = make_result(&self.sum_x)?;
+        let sum = make_result(&self.sum_x.var())?;
         let n = make_result(&Var::from_i64(self.n))?;
         numeric_div(&sum, &n).map(Some)
     }
@@ -247,9 +257,10 @@ impl NumericAggState {
         }
         let v_n = Var::from_i64(self.n);
         let v_nm1 = sub_var(&v_n, &Var::one());
-        let rscale = self.sum_x.dscale * 2;
-        let sum_sq = mul_var(&self.sum_x, &self.sum_x, rscale);
-        let numer = sub_var(&mul_var(&v_n, &self.sum_x2, rscale), &sum_sq);
+        let (sum_x, sum_x2) = (self.sum_x.var(), self.sum_x2.var());
+        let rscale = sum_x.dscale * 2;
+        let sum_sq = mul_var(&sum_x, &sum_x, rscale);
+        let numer = sub_var(&mul_var(&v_n, &sum_x2, rscale), &sum_sq);
         if cmp_var(&numer, &Var::zero()) <= 0 {
             return make_result(&Var::zero()).map(Some);
         }
@@ -264,6 +275,126 @@ impl NumericAggState {
             r = sqrt_var(&r, rscale)?;
         }
         make_result(&r).map(Some)
+    }
+}
+
+/// `NumericSumAccum` (numeric.c `accum_sum_*`): a sum kept as base-NBASE
+/// digit buckets that take each input's digits without carrying; one
+/// signed i64 per digit where stock keeps positive and negative int32
+/// arrays. Bucket `i` has weight `weight - i`. The value is exact, so
+/// [`var`](Self::var) equals stock's `accum_sum_final`.
+#[derive(Clone, Debug, Default)]
+struct SumAccum {
+    weight: i32,
+    dscale: i32,
+    digits: Vec<i64>,
+    uncarried: u64,
+}
+
+impl SumAccum {
+    fn from_var(v: &Var) -> SumAccum {
+        let mut a = SumAccum::default();
+        a.add_var(v);
+        a
+    }
+
+    fn add_var(&mut self, v: &Var) {
+        let neg = v.sign == NUMERIC_NEG;
+        self.add(neg, v.weight, v.dscale, v.digits.iter().copied());
+    }
+
+    /// `accum_sum_add` of a finite value given by sign, weight, dscale and
+    /// its base-NBASE digits.
+    fn add(
+        &mut self,
+        neg: bool,
+        weight: i32,
+        dscale: i32,
+        digits: impl ExactSizeIterator<Item = i16>,
+    ) {
+        self.dscale = self.dscale.max(dscale);
+        let n = digits.len();
+        if n == 0 {
+            return;
+        }
+        // Each add moves a bucket by less than NBASE: carry long before i64 overflows.
+        self.uncarried += 1;
+        if self.uncarried == 1 << 40 {
+            self.carry();
+        }
+        if self.digits.is_empty() {
+            self.weight = weight;
+        } else if weight > self.weight {
+            let k = (weight - self.weight) as usize;
+            self.digits.splice(0..0, std::iter::repeat_n(0, k));
+            self.weight = weight;
+        }
+        let start = (self.weight - weight) as usize;
+        if start + n > self.digits.len() {
+            self.digits.resize(start + n, 0);
+        }
+        let b = &mut self.digits[start..start + n];
+        if neg {
+            b.iter_mut().zip(digits).for_each(|(b, d)| *b -= d as i64);
+        } else {
+            b.iter_mut().zip(digits).for_each(|(b, d)| *b += d as i64);
+        }
+    }
+
+    /// `accum_sum_carry`: buckets back into (-NBASE, NBASE).
+    fn carry(&mut self) {
+        let nb = NBASE as i64;
+        let mut c = 0;
+        for b in self.digits.iter_mut().rev() {
+            let t = *b + c;
+            *b = t % nb;
+            c = t / nb;
+        }
+        while c != 0 {
+            self.digits.insert(0, c % nb);
+            c /= nb;
+            self.weight += 1;
+        }
+        self.uncarried = 0;
+    }
+
+    /// `accum_sum_final`: the sum, stripped.
+    fn var(&self) -> Var {
+        let nb = NBASE as i64;
+        let norm = |d: &mut [i64]| {
+            let mut c = 0;
+            for b in d.iter_mut().rev() {
+                let t = *b + c;
+                *b = t.rem_euclid(nb);
+                c = t.div_euclid(nb);
+            }
+            c
+        };
+        let mut d = self.digits.clone();
+        let mut c = norm(&mut d);
+        let mut sign = NUMERIC_POS;
+        if c < 0 {
+            d = self.digits.iter().map(|b| -b).collect();
+            c = norm(&mut d);
+            sign = NUMERIC_NEG;
+        }
+        let mut weight = self.weight;
+        let mut digits = Vec::with_capacity(d.len() + 2);
+        while c > 0 {
+            digits.push((c % nb) as i16);
+            c /= nb;
+            weight += 1;
+        }
+        digits.reverse();
+        digits.extend(d.iter().map(|&b| b as i16));
+        let mut v = Var {
+            weight,
+            sign,
+            dscale: self.dscale,
+            digits,
+        };
+        strip_var(&mut v);
+        v
     }
 }
 
