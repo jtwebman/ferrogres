@@ -2,7 +2,7 @@
 # TPC-H baseline against a running server: load at scale factor SF, run the 22 queries
 # with default substitutions, print each query's time.
 # Usage: scripts/bench-tpch.sh [port] [host] [sf]   (defaults 54320, build/sock, 1)
-# Env: TPCH_TIMEOUT=secs per-query statement_timeout (prints "timeout"); TPCH_SKIP_LOAD=1 reuses the loaded db.
+# Env: TPCH_TIMEOUT=secs per-query statement_timeout (prints "timeout"; a failed query prints its error); TPCH_SKIP_LOAD=1 reuses the loaded db.
 # dbgen/qgen are the official TPC-H kit, under the TPC EULA: kept in build/tpch, never committed.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -43,10 +43,10 @@ for q in $(seq 1 22); do
   sql=$(cd "$kit" && DSS_QUERY=queries ./qgen -d "$q" \
     | sed -e 's/day (3)/day/' | perl -0pe 's/;\s*where rownum <= -1;/;/; s/;\s*where rownum <= (\d+);/\nlimit $1;/')
   t0=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
-  if echo "$sql" | PGOPTIONS="-c statement_timeout=${TPCH_TIMEOUT:-0}s" psql -d tpch -o /dev/null 2>/dev/null; then
+  if err=$(echo "$sql" | PGOPTIONS="-c statement_timeout=${TPCH_TIMEOUT:-0}s" psql -d tpch -o /dev/null 2>&1); then
     t1=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
     s=$(echo "$t1 - $t0" | bc); total=$(echo "$total + $s" | bc)
-  else s=timeout; fi
+  else case $err in *"statement timeout"*) s=timeout ;; *) s="error: $(echo "$err" | sed -n 's/.*ERROR: *//p' | head -1)" ;; esac; fi
   echo "| Q$q | $s |"
 done
 echo "| total | $total |"
