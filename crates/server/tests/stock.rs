@@ -6988,6 +6988,13 @@ fn indexscan() {
     assert!(sum.statements > 120, "{sum:?}");
 }
 
+/// `sql/btree_height.sql` (P5-21): the planner's cached btree heights
+/// follow root splits, VACUUM, REINDEX and TRUNCATE (EXPLAIN costs).
+#[test]
+fn btree_height() {
+    difftest_file("btree_height.sql", include_str!("sql/btree_height.sql"), 20);
+}
+
 /// `sql/catalog_indexscan.sql` (P1-205: index scans on system catalogs:
 /// plans, LIKE/regex prefixes on name columns, and results equal to a seq
 /// scan's through HOT chains, DDL, rollback, shared catalogs, catalog DML,

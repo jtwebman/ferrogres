@@ -1416,18 +1416,21 @@ pub(crate) fn prepare_full(
         aclchk::collect_funcs(&query, &mut perms);
         perms.rels.extend(std::mem::take(&mut query.rls_perms));
         rls_used |= query.has_row_security;
-        let mut folded = query.clone();
+        // (a deferred error plans the unfolded query: fold a copy then)
+        let mut spare = defer.then(|| query.clone());
+        let folded = spare.as_mut().unwrap_or(&mut query);
         // (before folding makes a zero-column whole row a constant)
-        plan::null_whole_rows(ctx.catalog, &mut folded);
-        plan::prune_subquery_outputs(ctx.catalog, &mut folded);
+        plan::null_whole_rows(ctx.catalog, folded);
+        plan::prune_subquery_outputs(ctx.catalog, folded);
         let folded_ok = match bound {
-            Some(b) => plan::clauses::fold_query_bound(&copy::bare_cx(ctx), &mut folded, b),
-            None => plan::clauses::fold_query(&copy::bare_cx(ctx), &mut folded),
+            Some(b) => plan::clauses::fold_query_bound(&copy::bare_cx(ctx), folded, b),
+            None => plan::clauses::fold_query(&copy::bare_cx(ctx), folded),
         };
-        match folded_ok {
-            Ok(()) => query = folded,
-            Err(e) if defer => plan_error = plan_error.take().or(Some(e)),
-            Err(e) => return Err(e),
+        match (folded_ok, spare) {
+            (Ok(()), Some(c)) => query = c,
+            (Ok(()), None) => {}
+            (Err(e), _) if defer => plan_error = plan_error.take().or(Some(e)),
+            (Err(e), _) => return Err(e),
         }
         let planned = plan::plan_with(ctx.catalog, &query, Some(&env));
         // (a remote estimate's error: stock raises it while planning)

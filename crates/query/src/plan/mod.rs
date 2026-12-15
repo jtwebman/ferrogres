@@ -879,7 +879,12 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     });
     let level = g.done_levels.len() - 1;
     let mut plan = plan;
-    if let Some(est) = glob_estimator(g) {
+    // (only SubPlans have alternatives; a foreign scan's estimate asks its
+    // wrapper, whose errors, e.g. a missing user mapping, are planning's)
+    if (g.nsubplans > 0
+        || (rtable.iter()).any(|r| matches!(r.kind, RteKind::Relation { relkind: b'f', .. })))
+        && let Some(est) = glob_estimator(g)
+    {
         choose_alternatives(&est, &mut plan, level);
     }
     if g.env.is_none_or(|e| e.enable.async_append) {
@@ -2082,8 +2087,10 @@ fn simple_values(sq: &Query) -> Option<RangeTblEntry> {
 /// the pull-ups), noted in `nulled_lateral`; before the pull-ups they stay
 /// (is_simple_subquery and friends see them in stock).
 fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query, lateral: bool) {
-    // (the arms of a set operation are read whole)
-    if q.set_operations.is_some() {
+    // (the arms of a set operation are read whole; no FROM subquery: nothing to do)
+    if q.set_operations.is_some()
+        || !(q.rtable.iter()).any(|r| matches!(r.kind, RteKind::Subquery(_)))
+    {
         return;
     }
     let mut used: Vec<Option<BTreeSet<i16>>> = vec![Some(BTreeSet::new()); q.rtable.len()];
@@ -2307,7 +2314,15 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     // (the sublinks pulled up are folded again below, like stock's
     // preprocess_expression after pull_up_sublinks)
     let fold = g.env.and_then(|e| e.fold);
-    let before = fold.map(|_| (q.rtable.clone(), q.jointree.clone()));
+    // (plain tables only, no sublinks in the quals: nothing below pulls
+    // anything up, so skip the copy)
+    let plain = q.set_operations.is_none()
+        && (q.jointree.fromlist.iter()).all(|n| matches!(n, JoinNode::Rel(_)))
+        && (q.rtable.iter()).all(|r| matches!(r.kind, RteKind::Relation { .. }))
+        && !q.jointree.quals.as_ref().is_some_and(has_sublink);
+    let before = fold
+        .filter(|_| !plain)
+        .map(|_| (q.rtable.clone(), q.jointree.clone()));
     if g.env.is_some() {
         sublinks::pull_up_sublinks(g.cat, &mut q);
     }
@@ -9696,14 +9711,15 @@ impl Planner<'_, '_> {
                             w.partial_workers = workers;
                             w.parallel = consider;
                             w.advice_deny = deny;
-                            if consider
-                                && matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti)
-                            {
-                                self.partial = indxpath::cheapest_partial(self.cat, env, &w, &sr)?;
-                            }
+                            let single = consider
+                                && matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti);
                             if let Some(jw) = self.join_wants.get(&rti)
                                 && want.is_none()
                             {
+                                if single {
+                                    self.partial =
+                                        indxpath::cheapest_partial(self.cat, env, &w, &sr)?;
+                                }
                                 let mut jw = jw.clone();
                                 jw.partial_workers = workers;
                                 jw.parallel = consider;
@@ -9715,8 +9731,13 @@ impl Planner<'_, '_> {
                                 self.scan_paths.insert(rti, paths);
                                 plan
                             } else {
-                                let (plan, sorted, keys) =
-                                    indxpath::best_scan(self.cat, env, &w, &sr)?;
+                                let (plan, sorted, keys, partial) =
+                                    indxpath::best_scan_and_partial(
+                                        self.cat, env, &w, &sr, single,
+                                    )?;
+                                if single {
+                                    self.partial = partial;
+                                }
                                 self.presorted = want.is_some() && sorted;
                                 if want.is_some() {
                                     self.scan_order = self.clauses_of(&keys);
