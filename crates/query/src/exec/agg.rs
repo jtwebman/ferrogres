@@ -765,10 +765,18 @@ impl AggRun {
                 let nulls = v.is_none() || a.iter().any(Option::is_none);
                 match (f, call) {
                     (Some(f), _) if !nulls => {
-                        let mut vals = Vec::with_capacity(a.len() + 1);
-                        vals.push(v.clone().unwrap());
-                        vals.extend(a.iter().map(|x| x.clone().unwrap()));
-                        *v = Some(f.call(&vals)?);
+                        // No Vec per row for the usual zero/one-argument case.
+                        let s = v.take().unwrap();
+                        *v = Some(match a {
+                            [] => f.call(std::slice::from_ref(&s))?,
+                            [x] => f.call(&[s, x.clone().unwrap()])?,
+                            _ => {
+                                let mut vals = Vec::with_capacity(a.len() + 1);
+                                vals.push(s);
+                                vals.extend(a.iter().map(|x| x.clone().unwrap()));
+                                f.call(&vals)?
+                            }
+                        });
                     }
                     (_, Some(c)) => {
                         let mut row = Vec::with_capacity(a.len() + 1);

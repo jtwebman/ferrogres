@@ -224,10 +224,23 @@ fn small(n: Num) -> Option<(i128, i32)> {
     if d.len() > 2 * 9 {
         return None;
     }
-    let mut m = 0i128;
-    for c in d.as_chunks::<2>().0 {
-        m = m * NBASE as i128 + i16::from_le_bytes(*c) as i128;
+    let mut m = 0i64;
+    let (hi, lo) = d
+        .as_chunks::<2>()
+        .0
+        .split_at((d.len() / 2).saturating_sub(4));
+    let mut big = 0i128;
+    for c in hi {
+        big = big * NBASE as i128 + i16::from_le_bytes(*c) as i128;
     }
+    for c in lo {
+        m = m * NBASE as i64 + i16::from_le_bytes(*c) as i64;
+    }
+    let m = if hi.is_empty() {
+        m as i128
+    } else {
+        big * (NBASE as i128).pow(lo.len() as u32) + m as i128
+    };
     let e = n.weight() + 1 - (d.len() / 2) as i32;
     Some((if n.sign() == NUMERIC_NEG { -m } else { m }, e))
 }
@@ -241,6 +254,9 @@ fn small_add((m1, e1): (i128, i32), (m2, e2): (i128, i32)) -> Option<(i128, i32)
     if m2 == 0 {
         return Some((m1, e1));
     }
+    if e1 == e2 {
+        return Some((m1.checked_add(m2)?, e1));
+    }
     let e = e1.min(e2);
     Some((scale(m1, e1 - e)?.checked_add(scale(m2, e2 - e)?)?, e))
 }
@@ -248,14 +264,10 @@ fn small_add((m1, e1): (i128, i32), (m2, e2): (i128, i32)) -> Option<(i128, i32)
 /// Pack `m * NBASE^e` (see [`small`]).
 fn pack_small<T: for<'b> From<&'b [u8]>>(m: i128, mut e: i32, dscale: i32) -> Result<T> {
     let sign = if m < 0 { NUMERIC_NEG } else { NUMERIC_POS };
-    let mut u = m.unsigned_abs();
+    let u = m.unsigned_abs();
     let mut buf = [0i16; 10];
     let mut i = buf.len();
-    let nb = NBASE as u128;
-    while u != 0 && u % nb == 0 {
-        u /= nb;
-        e += 1;
-    }
+    // u64 division is much cheaper than u128's: use it when the value fits.
     if let Ok(mut u) = u64::try_from(u) {
         while u != 0 {
             i -= 1;
@@ -263,13 +275,18 @@ fn pack_small<T: for<'b> From<&'b [u8]>>(m: i128, mut e: i32, dscale: i32) -> Re
             u /= NBASE as u64;
         }
     } else {
+        let mut u = u;
         while u != 0 {
             i -= 1;
-            buf[i] = (u % nb) as i16;
-            u /= nb;
+            buf[i] = (u % NBASE as u128) as i16;
+            u /= NBASE as u128;
         }
     }
-    let digits = &buf[i..];
+    let mut digits = &buf[i..];
+    while let [rest @ .., 0] = digits {
+        digits = rest;
+        e += 1;
+    }
     pack(sign, e + digits.len() as i32 - 1, dscale, digits)
 }
 
