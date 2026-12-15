@@ -151,28 +151,28 @@ pub fn hot_search(
     if blk >= c.buffers.nblocks(&c.smgr, rel, Fork::Main)? {
         return Ok(None);
     }
-    let mut p = Box::new([0u8; BLCKSZ]);
-    c.buffers
-        .read(&c.io, &c.smgr, rel, Fork::Main, blk, &mut p)?;
-    hot_search_page(c, rel, &p[..], (blk, off), visible)
+    // Copy out only the chain's tuples, not the page.
+    let chain = c
+        .buffers
+        .read_with(&c.io, &c.smgr, rel, Fork::Main, blk, |p| {
+            hot_chain(p, (blk, off))
+        })?;
+    hot_search_chain(c, rel, chain, visible)
 }
 
-/// [`hot_search`] on a copy `p` of block `blk`.
-pub(crate) fn hot_search_page(
-    c: &Cluster,
-    rel: RelFileLocator,
-    p: &[u8],
-    (blk, off): Tid,
-    mut visible: impl FnMut(&HeapTuple) -> Result<bool>,
-) -> Result<Option<HeapTuple>> {
+/// The tuples of the HOT chain starting at `(blk, off)` on page `p`, as
+/// far as the page links them (visibility decides how far
+/// [`hot_search_chain`] goes).
+/// (A tuple that doesn't parse ends it, its error raised only if reached.)
+fn hot_chain(p: &[u8], (blk, off): Tid) -> Vec<Result<HeapTuple>> {
     let max = if page::is_new(p) {
         0
     } else {
         page::max_offset(p)
     };
+    let mut out = Vec::new();
     let mut off = off;
     let mut at_chain_start = true;
-    let mut prev_xmax: Option<TransactionId> = None;
     // (a chain can't be longer than the page's line pointers)
     for _ in 0..=max {
         if off == 0 || off > max {
@@ -188,25 +188,60 @@ pub(crate) fn hot_search_page(
         if lp.flags != LP_NORMAL || s + l > BLCKSZ || l < heap::HEADER_LEN {
             break;
         }
-        let mut t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
-        t.rel = Some(rel);
+        let t = match HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off) {
+            Ok(t) => t,
+            Err(e) => {
+                out.push(Err(e));
+                break;
+            }
+        };
         if at_chain_start && t.infomask2 & heap::HEAP_ONLY_TUPLE != 0 {
             break;
         }
+        let next = (t.infomask2 & HEAP_HOT_UPDATED != 0 && t.ctid.0 == blk).then_some(t.ctid.1);
+        out.push(Ok(t));
+        let Some(n) = next else { break };
+        off = n;
+        at_chain_start = false;
+    }
+    out
+}
+
+/// `heap_hot_search_buffer`'s walk over [`hot_chain`]'s tuples: the first
+/// visible one whose xmin matches its predecessor's updater.
+fn hot_search_chain(
+    c: &Cluster,
+    rel: RelFileLocator,
+    chain: Vec<Result<HeapTuple>>,
+    mut visible: impl FnMut(&HeapTuple) -> Result<bool>,
+) -> Result<Option<HeapTuple>> {
+    let mut prev_xmax: Option<TransactionId> = None;
+    let n = chain.len();
+    for (i, t) in chain.into_iter().enumerate() {
+        let mut t = t?;
+        t.rel = Some(rel);
         if prev_xmax.is_some_and(|x| x != t.xmin) {
             break;
         }
         if visible(&t)? {
             return Ok(Some(t));
         }
-        if t.infomask2 & HEAP_HOT_UPDATED == 0 || t.ctid.0 != blk {
-            break;
+        if i + 1 < n {
+            prev_xmax = Some(heap::update_xid(&t, c)?);
         }
-        off = t.ctid.1;
-        at_chain_start = false;
-        prev_xmax = Some(heap::update_xid(&t, c)?);
     }
     Ok(None)
+}
+
+/// [`hot_search`] on a copy `p` of block `blk`.
+pub(crate) fn hot_search_page(
+    c: &Cluster,
+    rel: RelFileLocator,
+    p: &[u8],
+    tid: Tid,
+    visible: impl FnMut(&HeapTuple) -> Result<bool>,
+) -> Result<Option<HeapTuple>> {
+    hot_search_chain(c, rel, hot_chain(p, tid), visible)
 }
 
 /// Write back the header fields a delete/update changes.

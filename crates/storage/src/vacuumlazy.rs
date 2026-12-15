@@ -1243,15 +1243,20 @@ pub struct PruneOpt {
 /// `heap_page_prune_opt`'s quick test on a copy of the page: it has a
 /// prune hint older than the horizon and is full or short of free space.
 pub fn prune_wanted(c: &Cluster, rel: RelFileLocator, p: &[u8], o: &PruneOpt) -> bool {
+    // (the horizon, which takes a lock, last)
+    prune_wanted_page(p, o).is_some_and(|x| xid_precedes(x, c.removable_horizon(rel, o.top_xid)))
+}
+
+/// [`prune_wanted`]'s test of the page alone: its `pd_prune_xid` if the
+/// page is worth pruning once that is older than the horizon.
+fn prune_wanted_page(p: &[u8], o: &PruneOpt) -> Option<TransactionId> {
     if page::is_new(p) {
-        return false;
+        return None;
     }
     let h = page::header(p);
     let minfree = o.target_free.max(BLCKSZ / 10);
-    // (the horizon, which takes a lock, last)
-    h.prune_xid != 0
-        && (h.flags & PD_PAGE_FULL != 0 || page::heap_free_space(p) < minfree)
-        && xid_precedes(h.prune_xid, c.removable_horizon(rel, o.top_xid))
+    (h.prune_xid != 0 && (h.flags & PD_PAGE_FULL != 0 || page::heap_free_space(p) < minfree))
+        .then_some(h.prune_xid)
 }
 
 /// `heap_page_prune_opt` (pruneheap.c) of block `blk`, as a scan calls it
@@ -1263,18 +1268,21 @@ pub fn prune_wanted(c: &Cluster, rel: RelFileLocator, p: &[u8], o: &PruneOpt) ->
 /// of dead tuples removed for good (for `n_dead_tup`).
 pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Result<Option<u64>> {
     const XLOG_HEAP2_PRUNE_ON_ACCESS: u8 = 0x10;
-    let mut copy = Box::new([0u8; BLCKSZ]);
     // a hot standby doesn't prune (RecoveryInProgress)
     if c.in_recovery() || blk >= c.buffers.nblocks(&c.smgr, rel, Fork::Main)? {
         return Ok(None);
     }
-    // The quick test without the writer lock, again under it.
-    c.buffers
-        .share(&c.io)
-        .get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut copy)?;
-    if !prune_wanted(c, rel, &copy[..], o) {
+    // The quick test without the writer lock or a page copy (the horizon,
+    // which takes a lock, outside the frame's), again under the lock.
+    let prune_xid = c
+        .buffers
+        .read_with(&c.io, &c.smgr, rel, Fork::Main, blk, |p| {
+            prune_wanted_page(p, o)
+        })?;
+    if !prune_xid.is_some_and(|x| xid_precedes(x, c.removable_horizon(rel, o.top_xid))) {
         return Ok(None);
     }
+    let mut copy = Box::new([0u8; BLCKSZ]);
     let mut pool = c.buffers.write(&c.io);
     pool.get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut copy)?;
     if !prune_wanted(c, rel, &copy[..], o) {
