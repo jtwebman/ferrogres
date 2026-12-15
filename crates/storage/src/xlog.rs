@@ -7,9 +7,11 @@
 //!
 //! WAL continues stock's: [`Wal::open`] finds the end of WAL after stock's
 //! (or our) clean shutdown, the last record being that shutdown checkpoint.
-//! Records are appended to an in-memory tail; complete pages go to the
-//! segment files (`pg_wal/<tli><log><seg>`, `wal_segment_size` from
-//! `pg_control`) when the tail grows, everything at [`Wal::flush`]. File
+//! Records are appended to an in-memory tail under the WAL lock; complete
+//! pages go to the segment files (`pg_wal/<tli><log><seg>`,
+//! `wal_segment_size` from `pg_control`) when the tail grows, everything
+//! at a flush, written under a separate write lock ([`WalIo`]) so inserts
+//! go on during a commit's write and fsync. File
 //! I/O goes through [`Smgr`]'s path-based calls, like `pg_control`.
 //!
 //! Reading it back and replaying it is [`crate::xlogreader`] and
@@ -796,7 +798,8 @@ impl WalIo {
                 st.unsynced.push(path.clone());
             }
             pos += n;
-            if !pos.is_multiple_of(c.seg_size) {
+            // (a zero-padded last page doesn't finish its segment)
+            if !pos.is_multiple_of(c.seg_size) || c.end < pos {
                 continue;
             }
             // matches xlog.c XLogWrite: a finished segment is fsynced at
