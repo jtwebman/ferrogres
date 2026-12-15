@@ -24,6 +24,11 @@ const BOOTSTRAP_SUPERUSERID: Oid = 10;
 pub type SpcCosts = (Oid, Option<f64>, Option<f64>);
 
 impl CatalogSnapshot {
+    /// Before writing pg_tablespace: stop serving the cached costs.
+    fn note_spc_write(&self) {
+        self.spc_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// `get_tablespace_oid` / TABLESPACEOID lookups by name.
     pub fn tablespace_by_name(&self, x: &Transaction, spc: &str) -> Result<Option<PgTablespace>> {
         Ok(self
@@ -116,6 +121,7 @@ impl CatalogSnapshot {
         location: &str,
         options: impl FnOnce() -> Result<Vec<String>>,
     ) -> Result<Oid> {
+        self.note_spc_write();
         if self.tablespace_by_name(x, spcname)?.is_some() {
             return Err(error!(
                 sqlstate::DUPLICATE_OBJECT,
@@ -263,6 +269,22 @@ impl CatalogSnapshot {
     /// `get_tablespace_page_costs`' source: every tablespace's
     /// `(oid, seq_page_cost, random_page_cost)` that sets one of them.
     pub fn tablespace_page_costs(&self, x: &Transaction) -> Result<Vec<SpcCosts>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.spc_dirty.load(SeqCst) {
+            return self.scan_tablespace_costs(x);
+        }
+        if let Some(c) = self.spc_costs.get() {
+            return Ok(c.clone());
+        }
+        let c = self.scan_tablespace_costs(x)?;
+        // not cached if a writer got in meanwhile
+        if !self.spc_dirty.load(SeqCst) {
+            let _ = self.spc_costs.set(c.clone());
+        }
+        Ok(c)
+    }
+
+    fn scan_tablespace_costs(&self, x: &Transaction) -> Result<Vec<SpcCosts>> {
         use crate::rows::FromDatum;
         let mut out = Vec::new();
         for v in self.scan_raw(x, PG_TABLESPACE, 5)? {
@@ -290,6 +312,7 @@ impl CatalogSnapshot {
         spc: Oid,
         items: &[String],
     ) -> Result<()> {
+        self.note_spc_write();
         self.update_cols(
             x,
             PG_TABLESPACE,
@@ -301,6 +324,7 @@ impl CatalogSnapshot {
 
     /// DROP TABLESPACE after the caller's existence and owner checks.
     pub fn drop_tablespace(&self, x: &Transaction, spc: &PgTablespace) -> Result<()> {
+        self.note_spc_write();
         self.delete_where(x, PG_TABLESPACE, 1, |v| {
             v[0].as_ref().map(|d| d.as_oid()) == Some(spc.oid)
         })?;
