@@ -988,7 +988,7 @@ struct Snap {
 pub struct Local {
     /// `MyDatabaseId`.
     pub db: Oid,
-    tabs: HashMap<Oid, TabStatus>,
+    tabs: HashMap<Oid, TabStatus, catalog::FastHash>,
     funcs: HashMap<Oid, FuncEntry>,
     /// The time spent in tracked functions called by each running one.
     fn_stack: Vec<Counter>,
@@ -1143,6 +1143,14 @@ impl Local {
     /// `pgstat_count_heap_getnext` / `pgstat_count_index_tuples`.
     pub fn count_returned(&mut self, rel: Oid, n: Counter) {
         self.tab(rel).counts.tuples_returned += n;
+    }
+
+    /// An index entry returned and, if `fetched`, its heap row fetched
+    /// ([`Self::count_returned`] + [`Self::count_fetched`], one lookup).
+    pub fn count_index_tuple(&mut self, rel: Oid, fetched: bool) {
+        let c = &mut self.tab(rel).counts;
+        c.tuples_returned += 1;
+        c.tuples_fetched += fetched as Counter;
     }
 
     /// `pgstat_count_heap_fetch`.

@@ -39,12 +39,17 @@ pub struct HeapCols {
     vals: std::cell::RefCell<Row>,
     cols: Vec<i16>,
     missing: Vec<Option<Datum>>,
-    /// The last block an index entry led to, and how to prune a new one
-    /// (`heapam_index_fetch_tuple`'s `heap_page_prune_opt`).
+    /// The block the last index entry led to, kept pinned, and how to
+    /// prune a new one (`heapam_index_fetch_tuple`'s `xs_cbuf` and
+    /// `heap_page_prune_opt`).
+    fetch: std::cell::RefCell<storage::heapam::IndexFetch>,
     last_blk: std::cell::Cell<Option<u32>>,
     prune: storage::vacuumlazy::PruneOpt,
     /// An index-only scan's heap: count `Heap Fetches`.
     ios: bool,
+    /// The database stores text in another encoding than UTF8
+    /// ([`storage::dbenc::converts`], asked once).
+    convert: bool,
 }
 
 impl HeapCols {
@@ -52,17 +57,20 @@ impl HeapCols {
         let cat = cx.io.cat;
         let maxatt = cols.iter().copied().max().unwrap_or(0).max(0) as usize;
         let attrs = cat.columns(relid);
+        let loc = cat.locator(cx.cluster, relid)?;
         Ok(HeapCols {
-            loc: cat.locator(cx.cluster, relid)?,
+            loc,
             relid,
             desc: attrs[..maxatt].iter().map(|a| a.attr()).collect(),
             need: (1..=maxatt as i16).map(|a| cols.contains(&a)).collect(),
             vals: Default::default(),
             cols: cols.to_vec(),
             missing: attrs[..maxatt].iter().map(|a| a.missing_value()).collect(),
+            fetch: storage::heapam::IndexFetch::new(cx.xact.cluster().clone(), loc).into(),
             last_blk: Default::default(),
             prune: cx.prune_opt(relid),
             ios: false,
+            convert: storage::dbenc::converts(cx.cluster, loc.db),
         })
     }
 
@@ -76,6 +84,13 @@ impl HeapCols {
         self.fetch_with(cx, tid, true)
     }
 
+    /// The scan ran out of index entries: let go of the block pinned
+    /// (`index_getnext_tid`'s `table_index_fetch_reset`).
+    pub(super) fn done(&self) {
+        self.fetch.borrow_mut().release();
+        self.last_blk.set(None);
+    }
+
     /// The row at exactly `tid`, if visible to the statement's snapshot
     /// (`heap_fetch`, as TID scans read).
     pub(super) fn fetch_tid(&self, cx: &ExecCx, tid: Tid) -> Result<Option<Row>> {
@@ -86,7 +101,7 @@ impl HeapCols {
         // heapam_index_fetch_tuple reads (and counts) a block only when it
         // changes; a TID fetch reads each time.
         let new_blk = !hot || self.last_blk.replace(Some(tid.0)) != Some(tid.0);
-        if new_blk {
+        if !hot {
             let hit = cx.cluster.block_cached(self.loc, tid.0);
             cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
         }
@@ -100,14 +115,17 @@ impl HeapCols {
             {
                 cx.instr(|i| i.heap_fetches += 1.0);
             }
-            if new_blk
-                && let Some(n) =
-                    storage::vacuumlazy::prune_opt(cx.cluster, self.loc, tid.0, &self.prune)?
-                && n > 0
-            {
-                cx.stat(|s, _| s.count_pruned(self.relid, n));
+            let mut fetch = self.fetch.borrow_mut();
+            if new_blk {
+                let (hit, pruned) = fetch.move_to(tid.0, &self.prune)?;
+                cx.stat(|s, _| {
+                    s.count_blocks(self.relid, hit as u32, !hit as u32);
+                    if let Some(n) = pruned.filter(|&n| n > 0) {
+                        s.count_pruned(self.relid, n);
+                    }
+                });
             }
-            cx.xact.fetch_hot(self.loc, tid, cx.snapshot)?
+            cx.xact.fetch_hot(&fetch, tid, cx.snapshot)?
         } else {
             cx.xact.fetch(self.loc, tid, cx.snapshot)?
         };
@@ -130,7 +148,7 @@ impl HeapCols {
             cx.io.cat,
             &self.desc,
             Some(&self.need),
-            true,
+            self.convert,
             vals,
         )?;
         let natts = t.natts();
@@ -509,7 +527,8 @@ impl IndexKeys {
         let (sets, _) = self.key_sets(cx, false)?;
         let n = self.searches(cx, sets.len());
         for keys in sets {
-            for r in BtScan::new(cx.cluster, &self.bt, keys, false).predicate(cx.xact) {
+            for r in (BtScan::new(cx.cluster, &self.bt, keys, false).tids_only()).predicate(cx.xact)
+            {
                 cx.check_cancel()?;
                 out.insert(r?.0);
             }
@@ -602,6 +621,7 @@ impl GistNode {
                     return Ok(Some((row, tid)));
                 }
             } else if self.reached_end {
+                heap.done();
                 return Ok(None);
             }
             let Some(mut hit) = self.hits.as_mut().unwrap().next() else {
@@ -788,6 +808,7 @@ impl<'a> IndexScanNode {
             loop {
                 cx.check_cancel()?;
                 let Some(tid) = h.tids.as_mut().unwrap().next() else {
+                    self.heap.done();
                     return Ok(None);
                 };
                 cx.stat(|s, _| s.count_returned(id, 1));
@@ -829,6 +850,7 @@ impl<'a> IndexScanNode {
                     }
                 };
                 let Some(keys) = keys else {
+                    self.heap.done();
                     return Ok(None);
                 };
                 let scan = BtScan::shared(
@@ -837,6 +859,7 @@ impl<'a> IndexScanNode {
                     keys,
                     self.backward,
                 )
+                .tids_only()
                 .predicate(cx.xact);
                 self.cur = Some(match &self.par {
                     Some(p) => scan.parallel(p.clone(), self.par_set, self.par_sets.len()),
@@ -859,15 +882,15 @@ impl<'a> IndexScanNode {
                 continue;
             };
             let (tid, _) = r?;
-            cx.stat(|s, _| s.count_returned(id, 1));
-            let Some((row, tid)) = self.heap.fetch(cx, tid)? else {
+            let fetched = self.heap.fetch(cx, tid);
+            cx.stat(|s, _| s.count_index_tuple(id, matches!(fetched, Ok(Some(_)))));
+            let Some((row, tid)) = fetched? else {
                 // kill_prior_tuple (index_fetch_heap's all_dead)
                 if cx.xact.surely_dead(self.heap.loc, tid)? {
                     self.cur.as_mut().unwrap().kill_prior();
                 }
                 continue;
             };
-            cx.stat(|s, _| s.count_fetched(id, 1));
             let mut ok = true;
             for &i in &self.recheck {
                 let q = &self.keys.as_ref().unwrap().quals[i];
@@ -1211,6 +1234,7 @@ impl BitmapHeapNode {
                 // (SIREAD-lock, conflict-out check) every visible tuple of
                 // it before returning any row
                 let Some((blk, mut offs)) = self.next_page(cx)? else {
+                    self.heap.done();
                     return Ok(None);
                 };
                 if offs.contains(&0) {

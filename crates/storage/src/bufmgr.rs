@@ -1259,16 +1259,33 @@ impl Shared {
         f: &mut dyn FnMut(&[u8; BLCKSZ]),
     ) -> Result<(bool, bool)> {
         let ring = io.ring_ctx();
+        /// Unpins when dropped: a panic in `f` leaves no pin behind.
+        struct Pinned<'a>(&'a Shared, usize);
+        impl Drop for Pinned<'_> {
+            fn drop(&mut self) {
+                self.0.unpin(self.1);
+            }
+        }
         loop {
-            let i = match self.lookup_pin(io, &tag, ring.is_some()) {
+            let (i, hit) = match self.lookup_pin(io, &tag, ring.is_some()) {
                 Some(i) => {
                     if let Some(c) = ring {
                         lk(&self.counters).ctx[c].hits += 1;
                     }
-                    i
+                    (i, true)
                 }
                 None => match self.load(io, smgr, tag, false)? {
-                    Loaded::Mapped(j) => j,
+                    Loaded::Mapped(j) => (j, true),
+                    // back in its frame first, so `f` reads it there
+                    Loaded::Fresh {
+                        idx: Some(v),
+                        page,
+                        ok: true,
+                    } => {
+                        self.pin_raw(v);
+                        self.put_back(io, v, page, false);
+                        (v, false)
+                    }
                     Loaded::Fresh { idx, page, ok } => {
                         f(&page);
                         match idx {
@@ -1280,6 +1297,7 @@ impl Shared {
                     }
                 },
             };
+            let pin = Pinned(self, i);
             let done = {
                 let s = rd(&self.slots[i]);
                 if s.tag != Some(tag) {
@@ -1293,10 +1311,10 @@ impl Shared {
                     true
                 }
             };
-            self.unpin(i);
+            drop(pin);
             if done {
                 self.jitter();
-                return Ok((true, true));
+                return Ok((hit, true));
             }
         }
     }
@@ -2725,13 +2743,25 @@ impl Buffers {
         fork: Fork,
         blk: u32,
     ) -> Option<usize> {
+        Some(self.pin_frame_hit(io, smgr, rel, fork, blk)?.0)
+    }
+
+    /// [`Self::pin_frame`], and whether the block was in the pool.
+    pub(crate) fn pin_frame_hit(
+        &self,
+        io: &SessionIo,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+    ) -> Option<(usize, bool)> {
         let sh = self.shared();
         let tag = (rel, fork, blk);
         if let Some(i) = sh.lookup_pin(io, &tag, false) {
-            return Some(i);
+            return Some((i, true));
         }
         match sh.load(io, smgr, tag, false).ok()? {
-            Loaded::Mapped(j) => Some(j),
+            Loaded::Mapped(j) => Some((j, true)),
             Loaded::Fresh {
                 idx: Some(v),
                 page,
@@ -2739,7 +2769,7 @@ impl Buffers {
             } => {
                 sh.pin_raw(v);
                 sh.put_back(io, v, page, false);
-                Some(v)
+                Some((v, false))
             }
             Loaded::Fresh {
                 idx: Some(v), page, ..
@@ -2753,6 +2783,38 @@ impl Buffers {
 
     pub fn unpin_frame(&self, i: usize) {
         self.shared().unpin(i);
+    }
+
+    /// [`Self::read_with`] on frame `i`, which we hold pinned
+    /// ([`Self::pin_frame`]) for block `blk`: no lookup, pin or size
+    /// check (`heapam_index_fetch_tuple` on its `xs_cbuf`). `f` runs
+    /// under the frame's share lock, as for `read_with`. `None` if the
+    /// frame no longer holds the block.
+    pub(crate) fn read_frame<R>(
+        &self,
+        i: usize,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        let sh = self.shared();
+        let tag = (rel, fork, blk);
+        loop {
+            let s = rd(&sh.slots[i]);
+            if s.tag != Some(tag) {
+                return None;
+            }
+            if s.held {
+                drop(s);
+                sh.wait_io(i, &tag);
+                continue;
+            }
+            let r = f(&s.page.as_ref().unwrap()[..]);
+            drop(s);
+            sh.jitter();
+            return Some(r);
+        }
     }
 
     /// `LockPage(rel, blk, ExclusiveLock)` (`wait`) or
@@ -2827,9 +2889,14 @@ impl Buffers {
     /// Whether a shared block's frame is pinned by anyone
     /// (`ConditionalLockBufferForCleanup` failing).
     pub fn pinned(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
+        self.pins(rel, fork, blk) > 0
+    }
+
+    /// The pins on a shared block's frame (0 if it isn't in the pool).
+    pub(crate) fn pins(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> u32 {
         let sh = self.shared();
         sh.mapped(&(rel, fork, blk))
-            .is_some_and(|i| refcount(sh.state[i].load(Ordering::Acquire)) > 0)
+            .map_or(0, |i| refcount(sh.state[i].load(Ordering::Acquire)))
     }
 
     /// `NBuffers`.

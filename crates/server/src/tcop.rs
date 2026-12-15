@@ -976,8 +976,15 @@ impl Session {
             self.ddl_done(c)?;
         }
         if self.xact_started {
+            let generation = self.xact.generation;
             self.xact.commit_command(&mut self.guc)?;
             self.xact_started = false;
+            if self.xact.generation != generation {
+                // AtCommit_Portals: the ended transaction's cursors let
+                // go of their executors (buffer pins) now, not at the
+                // next statement
+                query::portalcmds::drop_failed_cursors(&self.query, None);
+            }
             // snapmgr.c SnapshotResetXmin: an idle READ COMMITTED
             // transaction block keeps no snapshot (unless a cursor or a
             // protocol portal still reads with one)
@@ -999,20 +1006,23 @@ impl Session {
     }
 
     pub(crate) fn lexer_options(&self) -> LexerOptions {
+        self.guc.memo(Self::read_lexer_options)
+    }
+
+    fn read_lexer_options(g: &guc::Guc) -> LexerOptions {
         LexerOptions {
-            backslash_quote: match self.guc.enum_str("backslash_quote") {
+            backslash_quote: match g.enum_str("backslash_quote") {
                 "on" => BackslashQuote::On,
                 "off" => BackslashQuote::Off,
                 _ => BackslashQuote::SafeEncoding,
             },
             client_only_encoding: matches!(
-                self.guc.str("client_encoding"),
+                g.str("client_encoding"),
                 "SJIS" | "BIG5" | "GBK" | "UHC" | "GB18030"
             ),
             server_encoding: {
-                let name = catalog::encoding_name(catalog::encoding_by_name(
-                    self.guc.str("server_encoding"),
-                ));
+                let name =
+                    catalog::encoding_name(catalog::encoding_by_name(g.str("server_encoding")));
                 // pg_unicode_to_server: no UTF8 to SQL_ASCII conversion
                 fn none(enc: &str, _: &[u8]) -> Result<Vec<u8>, PgError> {
                     Err(error!(
@@ -1375,12 +1385,32 @@ impl Session {
         });
         let io = self.xact.tx()?.cluster().io.clone();
         let flags = self.flags.clone();
+        #[derive(Clone, Copy)]
+        struct Waits {
+            lock_timeout: u32,
+            deadlock_timeout: u32,
+            log_lock_waits: bool,
+            cost_delay: f64,
+            cost: [u32; 4],
+        }
+        let w = self.guc.memo(|g| Waits {
+            lock_timeout: g.int("lock_timeout").max(0) as u32,
+            deadlock_timeout: g.int("deadlock_timeout").max(0) as u32,
+            log_lock_waits: g.bool("log_lock_waits"),
+            cost_delay: g.real("vacuum_cost_delay"),
+            cost: [
+                g.int("vacuum_cost_limit").max(1) as u32,
+                g.int("vacuum_cost_page_hit").max(0) as u32,
+                g.int("vacuum_cost_page_miss").max(0) as u32,
+                g.int("vacuum_cost_page_dirty").max(0) as u32,
+            ],
+        });
         self.xact.tx()?.set_lock_wait(storage::lmgr::LockWait {
             cancel: Some(Rc::new(move || {
                 flags.cancel.load(Ordering::Relaxed) || flags.terminate.load(Ordering::Relaxed)
             })),
-            lock_timeout: self.guc.int("lock_timeout").max(0) as u32,
-            deadlock_timeout: self.guc.int("deadlock_timeout").max(0) as u32,
+            lock_timeout: w.lock_timeout,
+            deadlock_timeout: w.deadlock_timeout,
             before_wait: self.sock.clone().map(|sock| {
                 let (shadow, notices, min, cat, conv, log) = (
                     self.shadow.clone(),
@@ -1414,11 +1444,11 @@ impl Session {
             // vacuum.c VacuumUpdateCosts (an autovacuum worker sets these
             // GUCs per table)
             vacuum_cost: Some(storage::lmgr::VacuumCost {
-                delay_ms: self.guc.real("vacuum_cost_delay"),
-                limit: self.guc.int("vacuum_cost_limit").max(1) as u32,
-                page_hit: self.guc.int("vacuum_cost_page_hit").max(0) as u32,
-                page_miss: self.guc.int("vacuum_cost_page_miss").max(0) as u32,
-                page_dirty: self.guc.int("vacuum_cost_page_dirty").max(0) as u32,
+                delay_ms: w.cost_delay,
+                limit: w.cost[0],
+                page_hit: w.cost[1],
+                page_miss: w.cost[2],
+                page_dirty: w.cost[3],
                 balance: Rc::new(std::cell::Cell::new((0, io.buffer_usage()))),
                 io,
             }),
@@ -1436,7 +1466,7 @@ impl Session {
                 let notices = self.query.notices.clone();
                 Some(Rc::new(move |e| notices.borrow_mut().push(e)))
             },
-            log_lock_waits: self.guc.bool("log_lock_waits"),
+            log_lock_waits: w.log_lock_waits,
             log: {
                 let log = self.log.clone();
                 Some(Rc::new(move |e| log.log(&e)))

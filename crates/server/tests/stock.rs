@@ -2214,6 +2214,68 @@ fn prune_on_access() {
     assert!(sum.statements > 60, "{sum:?}");
 }
 
+/// P5-22: an index scan keeps its heap page pinned between fetches
+/// (`xs_cbuf`, a cursor's too): another scan reaching the page doesn't
+/// prune it (`ConditionalLockBufferForCleanup` fails) until the cursor
+/// lets go, and a scan holding the only pin prunes. Rows land where
+/// stock's do.
+#[test]
+fn index_fetch_keeps_pin() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let steps: &[(usize, &str)] = &[
+        (
+            0,
+            "create table ip (id int4 primary key, pad text) with (autovacuum_enabled = off); \
+             insert into ip select g, repeat('a', 200) from generate_series(1, 30) g",
+        ),
+        (1, "delete from ip where id % 2 = 0"),
+        (
+            0,
+            "begin; set local enable_seqscan = off; set local enable_bitmapscan = off; \
+             declare c cursor for select id from ip where id > 0 order by id; fetch 1 from c",
+        ),
+        (
+            1,
+            "insert into ip values (101, repeat('b', 200)), (102, repeat('b', 200)) returning ctid",
+        ),
+        (
+            1,
+            "set enable_seqscan = off; set enable_bitmapscan = off; select id from ip where id = 3",
+        ),
+        (
+            1,
+            "insert into ip select g, repeat('c', 200) from generate_series(103, 106) g returning ctid",
+        ),
+        (0, "fetch 1 from c; commit"),
+        (1, "select id from ip where id = 3"),
+        (
+            1,
+            "update ip set pad = repeat('e', 200) where id = 5 returning ctid",
+        ),
+        (1, "select ctid, id from ip order by ctid"),
+    ];
+    let run = |srv: &Server| {
+        let mut ss = [0, 1].map(|_| difftest::Session::connect(config(srv)).unwrap());
+        let out: Vec<String> = (steps.iter())
+            .map(|&(i, sql)| {
+                let o = ss[i].run(sql, None, false, false);
+                difftest::diff::render(&o, false, &Default::default()).join("\n")
+            })
+            .collect();
+        out.join("\n")
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = (run(&stock), run(&ours));
+    assert!(a == b, "{}", first_diff(&a, &b));
+    // the scenario holds: unpruned while the cursor pinned the page (the
+    // inserts spill to block 1), pruned after (the update stays on it)
+    assert!(a.contains("row: \"(0,34)\"\nrow: \"(1,1)\""), "{a}");
+    assert!(a.contains("row: \"(0,35)\"\ntag: \"UPDATE 1\""), "{a}");
+}
+
 /// P2-4g: `sql/storage_near_pass_167.sql` (oversized btree pivots after
 /// VACUUM FULL, the vacuum_truncate GUC, PROCESS_MAIN FALSE with FULL,
 /// TOAST value IDs kept by a rewrite, FOR UPDATE of inheritance parents

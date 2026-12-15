@@ -131,11 +131,11 @@ pub struct Db {
 /// A pin on a heap page, from [`Cluster::pin`].
 #[derive(Debug)]
 pub struct BufPin {
-    rel: RelFileLocator,
-    blk: u32,
+    pub(crate) rel: RelFileLocator,
+    pub(crate) blk: u32,
     /// The shared buffer pinned (`None` for a temporary relation's page,
     /// or one that couldn't be read).
-    frame: Option<usize>,
+    pub(crate) frame: Option<usize>,
 }
 
 /// An opened data folder and the state shared by everyone using it
@@ -562,22 +562,31 @@ impl Cluster {
     /// [`Self::unpin`], on-access pruning leaves it alone. A shared block
     /// is pinned in its buffer descriptor; a temporary one in a table.
     pub fn pin(&self, rel: RelFileLocator, blk: u32) -> BufPin {
+        self.pin_hit(rel, blk).0
+    }
+
+    /// [`Self::pin`], and whether a shared block was in the pool (a
+    /// buffer hit; a temporary relation's block counts as read).
+    pub(crate) fn pin_hit(&self, rel: RelFileLocator, blk: u32) -> (BufPin, bool) {
         if rel.backend.is_none() {
             let frame = self
                 .buffers
-                .pin_frame(&self.io, &self.smgr, rel, Fork::Main, blk);
+                .pin_frame_hit(&self.io, &self.smgr, rel, Fork::Main, blk);
             if frame.is_some() {
                 self.io.note_pin((rel, Fork::Main, blk), true);
             }
-            return BufPin { rel, blk, frame };
+            let hit = frame.is_some_and(|f| f.1);
+            let frame = frame.map(|f| f.0);
+            return (BufPin { rel, blk, frame }, hit);
         }
         let mut m = self.pins.lock().unwrap_or_else(|e| e.into_inner());
         *m.entry((rel, blk)).or_default() += 1;
-        BufPin {
+        let pin = BufPin {
             rel,
             blk,
             frame: None,
-        }
+        };
+        (pin, false)
     }
 
     pub fn unpin(&self, pin: BufPin) {
@@ -597,12 +606,14 @@ impl Cluster {
         }
     }
 
-    pub(crate) fn pinned(&self, rel: RelFileLocator, blk: u32) -> bool {
+    /// Whether anyone but our `ours` pins holds heap block `blk` pinned
+    /// (`ConditionalLockBufferForCleanup` failing).
+    pub(crate) fn pinned(&self, rel: RelFileLocator, blk: u32, ours: u32) -> bool {
         if rel.backend.is_none() {
-            return self.buffers.pinned(rel, Fork::Main, blk);
+            return self.buffers.pins(rel, Fork::Main, blk) > ours;
         }
         let m = self.pins.lock().unwrap_or_else(|e| e.into_inner());
-        m.contains_key(&(rel, blk))
+        m.get(&(rel, blk)).is_some_and(|&n| n > ours)
     }
 
     pub fn checksums(&self) -> bool {
