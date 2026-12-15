@@ -77,7 +77,7 @@ read the ratios, not the tps.
 | tpcb | 8 | 6544 | 3186 | 0.49 |
 | select-only | 8 | 257220 | 75813 | 0.29 |
 
-Compared with the macOS ratios above (tpcb c=1 0.40, c=8 0.22, select-only c=8 0.24, a busy
-machine, ±2x): the commit path is relatively cheaper on Linux (tpcb c=1 0.80: no `open()` of
-the WAL segment on every commit, `fdatasync` instead of F_FULLFSYNC-class costs), select-only is
-about the same (0.29), and tpcb c=8 is still limited by the writer serialization (P5-6/P5-7).
+Compared with the macOS ratios above (tpcb c=1 0.40, c=8 0.22, select-only c=8 0.24, from a busy
+machine, ±2x): tpcb c=1 is closer on Linux (0.80), tpcb c=8 about 2x better (0.49), select-only
+about the same (0.29). Not profiled on Linux; the macOS profiles (WAL and transaction-state
+mutexes) are the likely limits.
