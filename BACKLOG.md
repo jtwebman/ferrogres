@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P5-18 (checkpoint storms), P5-9 (relmap/tablespace per query). Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P5-18 (checkpoint storms), P1-405 (RI regression). Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2969,7 +2969,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a select-only c=1 profile shows < 2% in `Guc::lookup` and `encoding_by_name`; pgbench select-only c=1 +15% or better vs before on the same machine.
 
 ### P5-9 per-query catalog reads: relmap file, tablespace costs
-- status: doing (p5-9)
+- status: done (p5-9: Smgr relmaps cache (RelMap::cached, Arc<RelMap>), cleared on replace_file of pg_filenode.map / copy_dir / remove_dir, miss reads under the write lock; CatalogSnapshot spc_costs OnceLock + spc_dirty for own uncommitted tablespace DDL. Profile: RelMap::read and pg_tablespace scan gone. select-only c=1 ~+17-20% at load 33-92 (not firmly measured). Gaps: aborted tablespace DDL leaves the snapshot dirty (scan per plan until next DDL); found a planner gap: Seq Scan vs stock Bitmap Heap Scan for a 20k-row table in a tablespace with a < 200 (-> P5-12))
 - deps: none
 - owns: crates/storage (relmap.rs, Cluster::relmap/locator), crates/catalog (tablespace.rs tablespace_page_costs), query plan relation_info
 - do: found by P5-3. select-only c=1: `Cluster::locator` → `Cluster::relmap` → `RelMap::read` reads and parses `pg_filenode.map` from disk for each mapped catalog's locator (4.6%, incl. `__open`); `CatalogSnapshot::tablespace_page_costs` scans `pg_tablespace` (`scan_raw`) on every plan (6.2%); `indxpath::Rel::relation_info` 3%. Stock: relmapper keeps the maps in memory (reloaded on invalidation), `get_tablespace_page_costs` uses a syscache-backed spccache. Cache both (invalidate on relmap write / pg_tablespace change).
@@ -2993,6 +2993,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - status: todo
 - deps: P5-4
 - owns: crates/query/src/plan/ (costing, parallel paths, incremental sort)
+- also (P5-9): for a 20k-row table in a non-default tablespace, `a < 200`, identical relpages/reltuples after ANALYZE, ours plans Seq Scan where stock plans Bitmap Heap Scan.
 - do: found by P5-3: `EXPLAIN (COSTS OFF)` ours vs stock at SF1 after `VACUUM ANALYZE`. Q7 (7.5x): ours a serial chain of nested loops from nation, stock a parallel plan with Partial GroupAggregate and hash joins. Q21 (9.9x): different join order (ours Gather Merge + Sort on s_name under the anti/semi joins). Q18 (6.3x): stock Incremental Sort + Merge Join on customer, ours Parallel Hash Join + full Sort on o_custkey. Q1 and Q12: ours Sort above Gather, stock Gather Merge over per-worker Sort + Partial GroupAggregate. Compare costs path by path (upstream OPTIMIZER_DEBUG style) and fix the cost/path differences.
 - done when: EXPLAIN (COSTS OFF) of Q1, Q7, Q12, Q18, Q21 matches stock at SF1, or the remaining difference is in DEVIATIONS.md with a benchmark reason.
 
@@ -3018,7 +3019,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock test comparing function-level SET datestyle / timezone / extra_float_digits output with stock.
 
 ### P1-405 regress foreign_key + alter_table fail since RI queries use the costed planner (P5-5/P5-14)
-- status: todo (first: regression on main)
+- status: doing (p1-405)
 - deps: none
 - owns: crates/query (ri_triggers.rs, ALTER TABLE phase 3 ordering in tablecmds/alter code)
 - do: batch check 2026-12-15 on e2a25078: regress 241/243. (1) alter_table ~1407: `alter table atacc1 validate constraint atacc1_fkey, alter a type bigint` -> ERROR could not read blocks 0..0 in file ... from the RI check query: the costed planner now picks an index scan, and our FK validation runs before the rewrite rebuilds the indexes (stock ATRewriteTables then validate: phase 3 after rewrite). Fix the ordering (stock tablecmds.c ATRewriteTables / validateForeignKeyConstraint), not by forcing seq scans. (2) foreign_key ~4339 (PG19 test fp_pk_cid): equality function that UPDATEs the referenced row during the index scan; stock reports the violation (row lock uses the check snapshot's command ID: tuple updated by own later command = not present); ours passes. Check the RI row-lock path's command ID / TM_SelfModified handling with index scans (ri_triggers.c ri_PerformCheck / RI_FKey_check, and the PG19 fast-path ri_FastPathCheck if present).
@@ -4725,6 +4726,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-15 P5-9: relmap and tablespace costs cached; no per-query file read / catalog scan.
 - 2026-12-14 P5-1: structurally shared catalog snapshot; create/drop table 10.6x -> 2.9x of stock.
 - 2026-12-14 P5-7: Transam RwLock + per-owner xmin slots + XidGen/OidGen locks; tpcb c=32 0.60x of stock; P5-18/19/20 filed.
 - 2026-12-14 P5-10: lazy deform + fewer per-row allocations; TPC-H Q6 3.1x, Q14 2.8x of stock (targets -> P5-17).
