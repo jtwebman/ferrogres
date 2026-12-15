@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-52c (crash restart TAP), P5-3 (perf baseline). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P5-4 (parallel query errors), P5-5 (FK validation plan). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2878,21 +2878,21 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - P5-3 (2026-12-14): tpcb c=1 846 vs stock 2137 tps (0.40x); 49% of session time in the commit flush: `open()` of the segment 26%, `pwrite` 19%, `fdatasync` 3.5%. Lock contention at c=8/32 is P5-6/P5-7.
 
 ### P5-3 performance baseline and profile (before the soak run, owner 2026-12-14)
-- status: doing (p5-3)
+- status: done (p5-3: baseline/pgbench.md + tpch.md 'ours vs stock (2026-12-14)' on a loaded machine (load 7-43, ratios +-2x): pgbench 0.09-0.40x of stock, TPC-H 5.1x slower on 18 queries, 4 fail under parallel query, FK validation can't load SF1. Filed P5-4..P5-13; scripts/ferro-server.sh. Rerun the headline numbers on an idle machine after P5-4/P5-5)
 - deps: none
 - owns: baseline/, scripts (bench)
 - do: rerun pgbench (tpcb c=1/8/32, select-only) and TPC-H (baseline/pgbench.md, baseline/tpch.md) against stock on the same machine; profile the worst gaps; file one P5 task per hot spot (with numbers), ranked by gap. P5-1/P5-2 already known.
 - done when: baseline/*.md updated with current numbers vs stock and the P5 tasks filed.
 
 ### P5-4 TPC-H: four queries fail under parallel query (Q3, Q9, Q16, Q22)
-- status: todo
+- status: doing (p5-4)
 - deps: none
 - owns: crates/query/src/plan/ (parallel paths, setrefs), executor Gather Merge / Sort
 - do: found by P5-3 (baseline/tpch.md). With the default `max_parallel_workers_per_gather` 2 on SF1 (`scripts/bench-tpch.sh`, data under build/tpch): Q3 `variable not found in subplan target list` (Gather over a nested loop under a partial GroupAggregate); Q9 `index out of bounds: the len is 17 but the index is 17` and Q22 `... the len is 3 but the index is 3` (Gather Merge whose sort key is an expression: `EXTRACT(year FROM o_orderdate)`, `SUBSTRING(c_phone FROM 1 FOR 2)`); Q16 `missing support function 1(1043,1043) in opfamily 1994` (Gather Merge sorting a varchar column, EXPLAIN shows `p_type USING <`: the sort support lookup uses the column type, not the opclass input type text). All four give stock's results with parallel off. Reduce each to a small table in a stock test.
 - done when: all 22 TPC-H queries run with default settings and match stock's output; one stock test per cause.
 
 ### P5-5 RI initial check runs a nested loop inside ALTER TABLE ADD FOREIGN KEY (TPC-H load never finishes)
-- status: todo
+- status: doing (p5-5)
 - deps: none
 - owns: crates/query/src/ri_triggers.rs, whatever planner input differs inside ALTER TABLE phase 3
 - do: found by P5-3. `ALTER TABLE partsupp ADD FOREIGN KEY (ps_suppkey) REFERENCES supplier` (800k × 10k rows) ran > 6 min before it was cancelled; profile: `ri_triggers::initial_check` → `run` → `NestLoop::next` over a Tuplestore (materialized supplier), per-row `Vec<Option<Datum>>` clones. The same SQL run on its own (`SELECT fk.ps_suppkey FROM ONLY partsupp fk LEFT JOIN ONLY supplier pk ON ... WHERE pk.s_suppkey IS NULL ...`) plans a Hash Anti Join. Find what the planner sees differently inside ALTER TABLE (stale relpages/reltuples in the catalog snapshot, hash join disabled, missing index info...). The lineitem FKs (6M × 1.5M) would never finish.
@@ -4576,11 +4576,18 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: each file passes or has a DEVIATIONS entry.
 
 ### P9-52c TAP recovery/013 + 022: crash restart after a backend is killed (SIGQUIT/KILL)
-- status: doing (p9-52c)
+- status: done (p9-52c: option (b): injection_points_kill_backend(pid, signo) crashes one session like kill -QUIT/-KILL (crash_by in main.rs, Sig::Kill, ext Cx::kill_backend); overrides tests/overrides/recovery/t/013,022 replace pg_ctl kill (fall back to it on stock) + DEVIATIONS; crashed sessions keep temp files; guc define_custom: preloaded postmaster GUC no longer warns per session after reload (-> P9-52d); logrep launcher in pg_stat_activity; crash DETAIL shows last query. TAP 013 20/20, 022 11/11. Gaps: killed client gets the 'crash of another server process' message; old walwriter logs one I/O error after the crash)
 - deps: none
 - owns: crates/server (postmaster/crash restart), crates/storage (recovery)
 - do: split from P9-52: recovery/013_crash_restart and 022_crash_temp_files kill one backend (pg_ctl kill / kill -9 of a backend pid) and expect the postmaster to reinitialize (all sessions terminated, crash recovery, restart_after_crash, remove_temp_files_after_crash). Sessions are threads here: find what pid the tests see (pg_backend_pid) and what killing it can mean; implement the closest stock-observable behaviour or record a DEVIATIONS entry with a patched .pl override (as P9-50 did for 019).
 - done when: both files pass or have a DEVIATIONS entry with an override that passes.
+
+### P9-52d postmaster-context GUCs of preloaded libraries keep their startup value after a reload
+- status: todo
+- deps: none
+- owns: crates/guc, crates/server (preload)
+- do: from P9-52c: shared_preload_libraries define their GUCs per session (define_custom), so a PGC_POSTMASTER custom parameter (e.g. pg_stat_statements.max) changed in postgresql.conf + reload reaches new sessions; stock keeps the startup value and logs 'cannot be changed without restarting the server' once. Keep the startup values of postmaster-context placeholders in shared state and apply those (ponytail comment in guc/src/lib.rs define_custom).
+- done when: after a reload, SHOW pg_stat_statements.max in a new session still shows the startup value; stock test.
 
 ### P9-52b TAP bugs: psql/001 \errverbose, test_misc/001 constraint-validation DEBUG, test_misc/013 temp objects
 - status: done (p9-52b: weak implication prover (indxpath.rs implied_by_list_w, BT_NE), DEBUG1 scan-skip messages for SET NOT NULL / ATTACH / PARTITION OF, verifying/rewriting table; PgError carries Rust file/line -> fields F/L (no R); COPY FROM STDIN lost_sync FATAL; check_other_temp in executor. TAP psql/001 134/134, test_misc/001 42/42, test_misc/013 19/19. Gaps: no const-folding in weak prover; no 'skipped scanning foreign table' WARNING; verbose-verbosity stock tests must ignore LOCATION lines)
@@ -4648,6 +4655,8 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-14 P5-3: perf baseline vs stock (pgbench 0.09-0.40x, TPC-H 5x slower); P5-4..13 filed.
+- 2026-12-14 P9-52c: crash restart of a killed backend (injection point + TAP overrides); TAP recovery/013, 022 pass.
 - 2026-12-14 P8-21d: zero_damaged_pages / ignore_checksum_failure in the buffer manager; TAP test_aio/001 479/485.
 - 2026-12-14 P8-21c: security labels deleted on drop, relkind check; TAP test_slru/001 2/2.
 - 2026-12-14 batch check green (aca97687): regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66.
