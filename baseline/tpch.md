@@ -49,27 +49,27 @@ the ratios below are far outside the noise. Results of all 22 queries are identi
 
 | query | stock s | ours s | ours/stock | note |
 |---|---|---|---|---|
-| Q1 | 0.756 | 4.201 | 5.6x | numeric agg (P5-8) |
+| Q1 | 0.756 | 4.201 | 5.6x | numeric agg (P5-11) |
 | Q2 | 0.398 | 0.299 | 0.75x | |
 | Q3 | 0.297 | error | | `variable not found in subplan target list`; 2.49 s with parallel off (8x) (P5-4) |
 | Q4 | 0.160 | 0.759 | 4.7x | |
 | Q5 | 0.426 | 0.852 | 2.0x | |
-| Q6 | 0.179 | 1.130 | 6.3x | same plan; scan/deform/qual (P5-7) |
-| Q7 | 0.452 | 3.396 | 7.5x | serial nested loops vs stock's parallel hash joins (P5-10) |
+| Q6 | 0.179 | 1.130 | 6.3x | same plan; scan/deform/qual (P5-10) |
+| Q7 | 0.452 | 3.396 | 7.5x | serial nested loops vs stock's parallel hash joins (P5-12) |
 | Q8 | 0.184 | 0.467 | 2.5x | |
 | Q9 | 0.774 | error | | `index out of bounds: the len is 17 but the index is 17`; 5.25 s parallel off (6.8x) (P5-4) |
 | Q10 | 0.265 | 0.839 | 3.2x | |
 | Q11 | 0.103 | 0.223 | 2.2x | |
-| Q12 | 0.274 | 1.676 | 6.1x | Sort over Gather vs stock's Gather Merge (P5-10) |
+| Q12 | 0.274 | 1.676 | 6.1x | Sort over Gather vs stock's Gather Merge (P5-12) |
 | Q13 | 0.325 | 1.173 | 3.6x | |
-| Q14 | 0.177 | 1.217 | 6.9x | same plan (P5-7) |
+| Q14 | 0.177 | 1.217 | 6.9x | same plan (P5-10) |
 | Q15 | 0.345 | 2.348 | 6.8x | |
 | Q16 | 0.160 | error | | `missing support function 1(1043,1043) in opfamily 1994`; 0.90 s parallel off (5.6x) (P5-4) |
 | Q17 | 0.508 | 2.254 | 4.4x | |
-| Q18 | 1.216 | 7.672 | 6.3x | no Incremental Sort / Merge Join, different join order (P5-10) |
+| Q18 | 1.216 | 7.672 | 6.3x | no Incremental Sort / Merge Join, different join order (P5-12) |
 | Q19 | 0.075 | 0.104 | 1.4x | |
 | Q20 | 0.173 | 0.406 | 2.3x | |
-| Q21 | 0.284 | 2.814 | 9.9x | different join order (P5-10) |
+| Q21 | 0.284 | 2.814 | 9.9x | different join order (P5-12) |
 | Q22 | 0.080 | error | | `index out of bounds: the len is 3 but the index is 3`; 1.01 s parallel off (13x) (P5-4) |
 | total (18 that ran) | 6.30 | 31.83 | 5.1x | |
 

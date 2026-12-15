@@ -2874,6 +2874,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/storage (xlog write/flush)
 - do: (audit 2026-12-13: commit_delay/commit_siblings group-commit sleep exists, storage/xact.rs) left: Smgr::sync_by still does File::open + fsync per flush (smgr.rs:471); keep WAL segment fds open between flushes.
 - done when: WAL segments stay open between flushes and commits batch their fsyncs (xlog.c XLogFlush / XLogWrite with an open segment fd, commit_delay/group flush as stock); pgbench tpcb c=1 within ~2x of stock (P2-1b measured ~1.1k vs stock ~4.9k tps, profile dominated by open+fsync).
+- P5-3 (2026-12-14): tpcb c=1 846 vs stock 2137 tps (0.40x); 49% of session time in the commit flush: `open()` of the segment 26%, `pwrite` 19%, `fdatasync` 3.5%. Lock contention at c=8/32 is P5-6/P5-7.
 
 ### P5-3 performance baseline and profile (before the soak run, owner 2026-12-14)
 - status: doing (p5-3)
@@ -2881,6 +2882,76 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: baseline/, scripts (bench)
 - do: rerun pgbench (tpcb c=1/8/32, select-only) and TPC-H (baseline/pgbench.md, baseline/tpch.md) against stock on the same machine; profile the worst gaps; file one P5 task per hot spot (with numbers), ranked by gap. P5-1/P5-2 already known.
 - done when: baseline/*.md updated with current numbers vs stock and the P5 tasks filed.
+
+### P5-4 TPC-H: four queries fail under parallel query (Q3, Q9, Q16, Q22)
+- status: todo
+- deps: none
+- owns: crates/query/src/plan/ (parallel paths, setrefs), executor Gather Merge / Sort
+- do: found by P5-3 (baseline/tpch.md). With the default `max_parallel_workers_per_gather` 2 on SF1 (`scripts/bench-tpch.sh`, data under build/tpch): Q3 `variable not found in subplan target list` (Gather over a nested loop under a partial GroupAggregate); Q9 `index out of bounds: the len is 17 but the index is 17` and Q22 `... the len is 3 but the index is 3` (Gather Merge whose sort key is an expression: `EXTRACT(year FROM o_orderdate)`, `SUBSTRING(c_phone FROM 1 FOR 2)`); Q16 `missing support function 1(1043,1043) in opfamily 1994` (Gather Merge sorting a varchar column, EXPLAIN shows `p_type USING <`: the sort support lookup uses the column type, not the opclass input type text). All four give stock's results with parallel off. Reduce each to a small table in a stock test.
+- done when: all 22 TPC-H queries run with default settings and match stock's output; one stock test per cause.
+
+### P5-5 RI initial check runs a nested loop inside ALTER TABLE ADD FOREIGN KEY (TPC-H load never finishes)
+- status: todo
+- deps: none
+- owns: crates/query/src/ri_triggers.rs, whatever planner input differs inside ALTER TABLE phase 3
+- do: found by P5-3. `ALTER TABLE partsupp ADD FOREIGN KEY (ps_suppkey) REFERENCES supplier` (800k × 10k rows) ran > 6 min before it was cancelled; profile: `ri_triggers::initial_check` → `run` → `NestLoop::next` over a Tuplestore (materialized supplier), per-row `Vec<Option<Datum>>` clones. The same SQL run on its own (`SELECT fk.ps_suppkey FROM ONLY partsupp fk LEFT JOIN ONLY supplier pk ON ... WHERE pk.s_suppkey IS NULL ...`) plans a Hash Anti Join. Find what the planner sees differently inside ALTER TABLE (stale relpages/reltuples in the catalog snapshot, hash join disabled, missing index info...). The lineitem FKs (6M × 1.5M) would never finish.
+- done when: `scripts/bench-tpch.sh` loads SF1 on ours with all FKs validated, load time within 2x of stock (stock 40 s on 2026-12-14); a stock test checks the check query's plan (e.g. via a large-ish FK add finishing under a timeout).
+
+### P5-6 WAL mutex: split insert from write/flush; read-only commits don't wait on WAL
+- status: todo
+- deps: P5-2 (same code; do P5-2 first or together)
+- owns: crates/storage (xlog.rs, bufmgr.rs with_wal/flush_wal/save_for_hint, xact.rs finish_xact/log_commit)
+- do: found by P5-3 (baseline/pgbench.md profiles). One `Mutex<Option<Wal>>` guards inserting, writing and fsyncing, and `flush` runs the pwrite + fdatasync while holding it, so every WAL insert in the cluster waits for each commit's fsync. tpcb c=32: 26% of session time waiting on it (`Buffers::log`, `flush_wal`, `Cluster::log`); select-only c=32: 39% (eviction `flush_wal`, hint-bit FPIs `save_for_hint`, read-only commit flush). tpcb tps is flat from c=8 to c=32 (2.4k → 2.6k; stock 11k → 23k). Stock: WALInsertLocks for inserting, WALWriteLock for write/flush, `LogwrtResult` read without the lock (XLogFlush returns early when already flushed; the flusher takes everything inserted so far = group commit). Also: `finish_xact` flushes WAL on every commit without an xid (`wal_open()` + `flush`, both under the mutex); stock (`RecordTransactionCommit`, no xid) only sets the async LSN for the WAL writer, so a read-only transaction that pruned or logged a hint FPI doesn't fsync (ours select-only c=1 cold: 687 tps vs 3.7k warm).
+- done when: pgbench tpcb c=8 ≥ 0.6x and c=32 ≥ 0.5x stock on the same machine (2026-12-14: 0.22x, 0.12x); tpcb c=32 > 1.5x ours c=8; select-only c=32 profile shows < 5% on the WAL lock; crashtest and the WAL TAP suites (recovery) still pass.
+
+### P5-7 transaction-state mutex (Transam): no WAL lock inside it, shorter/shared critical sections
+- status: todo
+- deps: none (pairs with P5-6)
+- owns: crates/storage/src/xact.rs (Transam, snapshot_for, assign_xid, forget_xmin, set_in_commit)
+- do: found by P5-3. All of GetSnapshotData, xid assignment, xmin registration/reset and commit bookkeeping go through one `Mutex<TransamState>`. tpcb c=32: 39% of session time waiting on it (`snapshot_for` 20%, `reset_xmin` 11%, `set_in_commit` 5%, `assign_xid` 3%); select-only c=32: 52% (`finish_xact` → `forget_xmin`). `assign_xid` holds it while calling `begin_writing()` (takes the WAL mutex, which P5-6 found held across fsyncs) and logging CLOG/commit-ts zero-page records, so snapshots queue behind commit fsyncs. Steps: take `begin_writing` and the zero-page records out of the critical section (stock's GetNewTransactionId does ExtendCLOG under XidGenLock, not ProcArrayLock); then make snapshots cheap (stock: ProcArrayLock shared for GetSnapshotData, xmin in per-backend slots, snapshot reuse via `xactCompletionCount`) — e.g. a RwLock or per-session slots read with atomics.
+- done when: pgbench select-only c=32 ≥ 0.7x stock (2026-12-14: 0.36x) and tpcb c=32 shows < 10% waiting on Transam in a profile; isolation suite unchanged.
+
+### P5-8 per-statement GUC lookups by name and client-encoding setup
+- status: todo
+- deps: none
+- owns: crates/guc, crates/server/src (session.rs datetime_config/send_notices/stream_rows, clientenc.rs), query plan's `Env::from_guc` / `cost::Params::from_guc`
+- do: found by P5-3. select-only c=1 (one-row PK lookup per transaction): `Guc::lookup` (binary search over DEFS with case-insensitive `memcmp`) 12% of busy time, from `Guc::str/int/bool/real/enum_str` called per statement by `datetime_config`, `indxpath::Env::from_guc`, `cost::Params::from_guc`, `send_notices`, `stream_rows`, `simple_query`; `clientenc::Conv::new` → `types::mb::encoding_by_name` (normalizing names char by char) 6% per query. Fix: typed accessors by index/handle (resolved once), or a per-session settings struct rebuilt only when a GUC changes (generation counter); build `Conv` when client_encoding changes, not per query.
+- done when: a select-only c=1 profile shows < 2% in `Guc::lookup` and `encoding_by_name`; pgbench select-only c=1 +15% or better vs before on the same machine.
+
+### P5-9 per-query catalog reads: relmap file, tablespace costs
+- status: todo
+- deps: none
+- owns: crates/storage (relmap.rs, Cluster::relmap/locator), crates/catalog (tablespace.rs tablespace_page_costs), query plan relation_info
+- do: found by P5-3. select-only c=1: `Cluster::locator` → `Cluster::relmap` → `RelMap::read` reads and parses `pg_filenode.map` from disk for each mapped catalog's locator (4.6%, incl. `__open`); `CatalogSnapshot::tablespace_page_costs` scans `pg_tablespace` (`scan_raw`) on every plan (6.2%); `indxpath::Rel::relation_info` 3%. Stock: relmapper keeps the maps in memory (reloaded on invalidation), `get_tablespace_page_costs` uses a syscache-backed spccache. Cache both (invalidate on relmap write / pg_tablespace change).
+- done when: a select-only c=1 profile shows no `RelMap::read` or `tablespace_page_costs` scan per query; pgbench select-only c=1 +10% or better vs before.
+
+### P5-10 heap scan: deform only needed columns, no per-row allocations
+- status: todo
+- deps: none
+- owns: crates/storage/src/heap.rs (HeapTuple::deform/deform_with, HeapScan), query executor scan/qual row handling
+- do: found by P5-3 (baseline/tpch.md). TPC-H Q6 has stock's plan and runs 6.3x slower (Q14 6.9x, Q12 6.1x). Q6 profile: `HeapTuple::deform` 31% of executor time (all 16 lineitem columns deformed; each varlena goes through `dbenc::from_disk` and `varlena::parse` and gets its own allocation; stock's `slot_getsomeattrs` stops at the last needed attribute and points into the page), qual evaluation 25%, a `Vec<Option<Datum>>` built and dropped per row (drop alone 8%), malloc/free about a quarter of busy samples, per-tuple `Arc<[u8]>` copies. Deform lazily up to the highest referenced attno, skip the encoding check for columns not needed (or once per relation), reuse the row buffer across tuples.
+- done when: TPC-H Q6 ≤ 2x stock and Q14 ≤ 2.5x stock at SF1 on the same machine (2026-12-14: 6.3x, 6.9x), results unchanged.
+
+### P5-11 numeric arithmetic and aggregate transitions
+- status: todo
+- deps: none
+- owns: crates/types/src/numeric, crates/query/src/exec/agg.rs (advance)
+- do: found by P5-3. TPC-H Q1 5.6x stock (4.2 s vs 0.76 s). Profile: numeric arithmetic ~30% (`numeric_sub`, `numeric_mul` ~10% each, `Num::var` converting between the stored and the var form for each operation, `add_abs`, `make_result`), `NumericAggState::accum` 10%, `AggNode::advance` collecting each row's arguments into a new `Vec` (44% inclusive with evaluation), malloc/free 10%+. Stock keeps sum/avg state as `NumericSumAccum` (int64 buckets) and evaluates aggregate arguments into a reused slot.
+- done when: TPC-H Q1 ≤ 2x stock and Q18 ≤ 3x stock at SF1 (2026-12-14: 5.6x, 6.3x), results unchanged.
+
+### P5-12 planner picks different (slower) plans on TPC-H Q7, Q18, Q21, Q1/Q12
+- status: todo
+- deps: P5-4
+- owns: crates/query/src/plan/ (costing, parallel paths, incremental sort)
+- do: found by P5-3: `EXPLAIN (COSTS OFF)` ours vs stock at SF1 after `VACUUM ANALYZE`. Q7 (7.5x): ours a serial chain of nested loops from nation, stock a parallel plan with Partial GroupAggregate and hash joins. Q21 (9.9x): different join order (ours Gather Merge + Sort on s_name under the anti/semi joins). Q18 (6.3x): stock Incremental Sort + Merge Join on customer, ours Parallel Hash Join + full Sort on o_custkey. Q1 and Q12: ours Sort above Gather, stock Gather Merge over per-worker Sort + Partial GroupAggregate. Compare costs path by path (upstream OPTIMIZER_DEBUG style) and fix the cost/path differences.
+- done when: EXPLAIN (COSTS OFF) of Q1, Q7, Q12, Q18, Q21 matches stock at SF1, or the remaining difference is in DEVIATIONS.md with a benchmark reason.
+
+### P5-13 heap fetch: prune check copies the page per fetched row
+- status: todo
+- deps: none
+- owns: crates/storage/src/vacuumlazy.rs (prune_opt), query exec indexscan HeapCols::fetch_with
+- do: found by P5-3. select-only c=1: `vacuumlazy::prune_opt` 4.5% — called on every index-scan heap fetch, it allocates a fresh 8 KB `Box`, looks the page up in the pool again and copies it, only to test `prune_wanted`. Stock's `heap_page_prune_opt` reads `PageGetPruneXid` / free space on the already pinned buffer and returns at once in the common case. Check the hint on the pinned page (or the fetch's own copy) before any copy.
+- done when: no allocation or second pool lookup in `prune_opt` when no prune is wanted; select-only c=1 profile shows `prune_opt` < 0.5%.
 
 ### P1-403 catalog test ddl create_and_drop_like_stock fails on main
 - status: done (lead: stale test since P0-13c moved the allow_system_table_mods check to the caller; assertion now expects the pinned-catalog error)
