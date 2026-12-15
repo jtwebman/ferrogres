@@ -1167,7 +1167,7 @@ pub(crate) fn validate_constraint(
     relid: Oid,
     name: &str,
     (recurse, recursing): (bool, bool),
-    verify: &mut Vec<(Oid, String, Expr)>,
+    (verify, verify_fks): (&mut Vec<(Oid, String, Expr)>, &mut Vec<Oid>),
 ) -> Result<CatalogSnapshot> {
     let mut cat = CatalogSnapshot::new(cat.db, cat.rows.clone());
     let relname = cat
@@ -1205,10 +1205,17 @@ pub(crate) fn validate_constraint(
     }
     if con.contype == b'f' {
         let pk = con.confrelid;
-        return crate::fkeys::validate_rec(ctx, cat, &con, pk);
+        return crate::fkeys::validate_rec(ctx, cat, &con, pk, verify_fks);
     }
     if con.contype == b'n' {
-        return validate_not_null(ctx, cat, relid, &con, (recurse, recursing), verify);
+        return validate_not_null(
+            ctx,
+            cat,
+            relid,
+            &con,
+            (recurse, recursing),
+            (verify, verify_fks),
+        );
     }
     if con.contype != b'c' {
         return Err(not_supported(
@@ -1236,7 +1243,7 @@ pub(crate) fn validate_constraint(
             }
             // find_all_inheritors(..., lockmode)
             crate::lockcmds::lock_rel(ctx, child, storage::lmgr::SHARE_UPDATE_EXCLUSIVE)?;
-            cat = validate_constraint(ctx, &cat, child, name, (false, true), verify)?;
+            cat = validate_constraint(ctx, &cat, child, name, (false, true), (verify, verify_fks))?;
         }
     }
     let next = cat.validate_constraint(ctx.xact, con.oid)?;
@@ -1253,7 +1260,7 @@ fn validate_not_null(
     relid: Oid,
     con: &catalog::PgConstraint,
     (recurse, recursing): (bool, bool),
-    verify: &mut Vec<(Oid, String, Expr)>,
+    (verify, verify_fks): (&mut Vec<(Oid, String, Expr)>, &mut Vec<Oid>),
 ) -> Result<CatalogSnapshot> {
     let attnum = (con.conkey.as_deref())
         .and_then(|k| k.first())
@@ -1279,7 +1286,8 @@ fn validate_not_null(
                 .filter(|c| !c.convalidated)
                 .map(|c| c.conname.clone());
             if let Some(n) = cc {
-                cat = validate_constraint(ctx, &cat, child, &n, (false, true), verify)?;
+                cat =
+                    validate_constraint(ctx, &cat, child, &n, (false, true), (verify, verify_fks))?;
             }
         }
     }

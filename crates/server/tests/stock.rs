@@ -10703,6 +10703,91 @@ fn seqscan_lazy_deform() {
     assert_eq!(sum.unwrap().differ, 0, "{}", String::from_utf8_lossy(&out));
 }
 
+/// P1-405: VALIDATE CONSTRAINT of a self-referencing FK in the same ALTER
+/// TABLE as a column type change runs after the rewrite rebuilt the indexes
+/// (the RI check's index scan must not read the not yet rebuilt index).
+#[test]
+fn fk_validate_after_rewrite() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(
+        "create table fvr (a int primary key);\n\
+         alter table fvr add constraint fvr_fkey foreign key (a) references fvr (a) not valid;\n\
+         alter table fvr validate constraint fvr_fkey, alter a type bigint;\n\
+         insert into fvr select g from generate_series(1, 2000) g;\n\
+         alter table fvr drop constraint fvr_fkey;\n\
+         alter table fvr add constraint fvr_fkey foreign key (a) references fvr (a) not valid;\n\
+         alter table fvr validate constraint fvr_fkey, alter a type int;\n\
+         create table fvr2 (b int);\n\
+         insert into fvr2 values (5), (7);\n\
+         alter table fvr2 add foreign key (b) references fvr, alter b type bigint;\n\
+         insert into fvr2 values (5000);\n\
+         alter table fvr2 add foreign key (b) references fvr, alter b type int;\n\
+         select conname, convalidated from pg_constraint where conrelid in ('fvr'::regclass, 'fvr2'::regclass) order by 1;\n",
+    );
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "fk_validate_after_rewrite",
+        &opts,
+        &mut out,
+    );
+    assert_eq!(sum.unwrap().differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
+/// P1-405: the RI check locks the referenced row as of the check's own
+/// command ID: an equality operator whose function updates that row during
+/// the index scan makes it count as updated by the check itself, so the
+/// check reports a violation (foreign_key.sql fp_pk_cid).
+#[test]
+fn fk_check_lock_cid() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(
+        "create table fpc (id int, v int default 0);\n\
+         create function fpc_eq(int, int) returns bool language plpgsql as $$\n\
+         begin\n\
+             update fpc set v = v + 1 where id operator(pg_catalog.=) $1;\n\
+             return $1 operator(pg_catalog.=) $2;\n\
+         end$$;\n\
+         create operator =~= (leftarg = int, rightarg = int, function = fpc_eq);\n\
+         create operator class fpc_ops for type int using btree as\n\
+             operator 1 pg_catalog.<, operator 2 pg_catalog.<=, operator 3 =~=,\n\
+             operator 4 pg_catalog.>=, operator 5 pg_catalog.>,\n\
+             function 1 btint4cmp(int, int);\n\
+         create unique index fpc_id on fpc (id fpc_ops);\n\
+         insert into fpc values (1);\n\
+         create table fpc_fk (a int references fpc (id));\n\
+         insert into fpc_fk values (1);\n\
+         select * from fpc;\n\
+         select count(*) from fpc_fk;\n",
+    );
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "fk_check_lock_cid",
+        &opts,
+        &mut out,
+    );
+    assert_eq!(sum.unwrap().differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// RI initial check is planned with costs like stock's SPI query (a hash
 /// anti join), not as a nested loop, which ran for hours on TPC-H.
 #[test]
