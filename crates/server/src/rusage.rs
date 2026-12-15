@@ -83,6 +83,7 @@ impl Usage {
         let (r, cpu) = {
             // RUSAGE_THREAD
             let r = rusage(1);
+            #[allow(clippy::useless_conversion)] // usec is i64 here
             let us = |t: Timeval| t.sec * 1_000_000 + i64::from(t.usec);
             (r, (us(r.utime), us(r.stime)))
         };
