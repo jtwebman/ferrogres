@@ -1272,7 +1272,7 @@ pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Re
 
 /// [`prune_opt`]; `ours`: the pins of ours on the block, which don't
 /// count against the cleanup lock.
-fn prune_opt_ours(
+pub(crate) fn prune_opt_ours(
     c: &Cluster,
     rel: RelFileLocator,
     blk: u32,

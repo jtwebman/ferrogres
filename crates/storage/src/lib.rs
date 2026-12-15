@@ -589,6 +589,31 @@ impl Cluster {
         (pin, false)
     }
 
+    /// [`Self::pin`]s of `blk` and the blocks after it that a scan reads
+    /// next ([`bufmgr::Buffers::pin_run`]), into `pins` in block order
+    /// (none if every frame is pinned); whether `blk` was in the pool.
+    pub(crate) fn pin_run(
+        &self,
+        rel: RelFileLocator,
+        blk: u32,
+        ahead: u32,
+        st: Option<&bufmgr::Strategy>,
+        pins: &mut std::collections::VecDeque<BufPin>,
+    ) -> Result<bool> {
+        let mut frames = Vec::new();
+        let (io, smgr) = (&self.io, &self.smgr);
+        let hit = (self.buffers).pin_run(io, smgr, rel, Fork::Main, blk, ahead, st, &mut frames)?;
+        for (b, i) in (blk..).zip(frames) {
+            io.note_pin((rel, Fork::Main, b), true);
+            pins.push_back(BufPin {
+                rel,
+                blk: b,
+                frame: Some(i),
+            });
+        }
+        Ok(hit)
+    }
+
     pub fn unpin(&self, pin: BufPin) {
         if pin.rel.backend.is_none() {
             if let Some(i) = pin.frame {

@@ -1082,6 +1082,34 @@ impl Smgr {
 
     /// Read one block into `buf` (`mdreadv`). Reading past the end is an
     /// error, as upstream (callers check `nblocks` first).
+    /// [`Self::read_block`] of consecutive blocks from `blkno` on (one
+    /// segment's, `bufs.len()` at most `RELSEG_SIZE`) in one vectored read
+    /// (md.c `mdreadv`): how many came in whole (short at end of file). An
+    /// error, or none at all, is reported as `read_block` reports it.
+    pub fn read_blocks(
+        &self,
+        rel: &RelFileLocator,
+        fork: Fork,
+        blkno: u32,
+        bufs: &mut [&mut [u8; BLCKSZ]],
+    ) -> Result<usize> {
+        let path = Self::seg_path(rel, fork, blkno / RELSEG_SIZE);
+        let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
+        let mut v: Vec<&mut [u8]> = bufs.iter_mut().map(|b| &mut b[..]).collect();
+        let n = loop {
+            let r = self.file(&path, false);
+            match r.and_then(|f| crate::fsync::preadv_file(&f, &mut v, offset)) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                r => break r.unwrap_or(0) / BLCKSZ,
+            }
+        };
+        if n == 0 {
+            self.read_block(rel, fork, blkno, bufs[0])?;
+            return Ok(1);
+        }
+        Ok(n)
+    }
+
     pub fn read_block(
         &self,
         rel: &RelFileLocator,

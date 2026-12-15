@@ -435,10 +435,7 @@ pub struct BufferUsage {
 // ponytail: one strategy at a time; local buffers aren't counted.
 #[derive(Default, Debug)]
 pub struct SessionIo {
-    ring: Mutex<Option<Ring>>,
-    /// `ring` is set: a read without one takes no lock (parallel workers
-    /// share this struct).
-    has_ring: AtomicBool,
+    ring: Strategy,
     usage: Mutex<BufferUsage>,
     /// Shared hits, counted apart from `usage` for the same reason.
     hits: AtomicU64,
@@ -580,16 +577,11 @@ impl SessionIo {
     }
 
     fn ring_ctx(&self) -> Option<usize> {
-        if !self.has_ring.load(Ordering::Acquire) {
-            return None;
-        }
-        lk(&self.ring).as_ref().map(|r| r.ctx)
+        self.ring.ctx()
     }
 
     fn set_ring(&self, ring: Option<Ring>) {
-        let mut r = lk(&self.ring);
-        self.has_ring.store(ring.is_some(), Ordering::Release);
-        *r = ring;
+        self.ring.set(ring)
     }
 
     /// `GetAccessStrategy(BAS_VACUUM)` for this session's operation:
@@ -617,6 +609,32 @@ impl SessionIo {
             cur: 0,
         }));
         RingGuard(self.clone())
+    }
+}
+
+/// A buffer access strategy (`BufferAccessStrategy`): the ring the
+/// session's operation ([`SessionIo`]) or a big scan
+/// ([`Buffers::scan_strategy`]) cycles its blocks through, if any.
+#[derive(Debug, Default)]
+pub struct Strategy {
+    ring: Mutex<Option<Ring>>,
+    /// `ring` is set: a read without one takes no lock (parallel workers
+    /// share a session's).
+    has: AtomicBool,
+}
+
+impl Strategy {
+    fn ctx(&self) -> Option<usize> {
+        if !self.has.load(Ordering::Acquire) {
+            return None;
+        }
+        lk(&self.ring).as_ref().map(|r| r.ctx)
+    }
+
+    fn set(&self, ring: Option<Ring>) {
+        let mut r = lk(&self.ring);
+        self.has.store(ring.is_some(), Ordering::Release);
+        *r = ring;
     }
 }
 
@@ -1084,17 +1102,24 @@ impl Shared {
     /// running strategy's ring if it can be reused (usage count 1 at
     /// most), else the clock sweep's. `None`: every frame is pinned.
     // matches src/backend/storage/buffer/bufmgr.c GetVictimBuffer
-    fn victim(&self, io: &SessionIo, smgr: &Smgr) -> Result<Option<usize>> {
-        let ring = lk(&io.ring).as_mut().map(|r| {
-            r.cur = (r.cur + 1) % r.slots.len();
-            (r.ctx, r.cur, r.slots[r.cur])
-        });
+    fn victim(&self, io: &SessionIo, smgr: &Smgr, st: &Strategy) -> Result<Option<usize>> {
+        let ring = match st.has.load(Ordering::Acquire) {
+            false => None,
+            true => lk(&st.ring).as_mut().map(|r| {
+                r.cur = (r.cur + 1) % r.slots.len();
+                (r.ctx, r.cur, r.slots[r.cur])
+            }),
+        };
         // GetBufferFromRing
         if let Some((ctx, _, Some(b))) = ring {
             let a = &self.state[b];
             let s = a.load(Ordering::Relaxed);
+            // (StrategyRejectBuffer: a bulk read leaves a dirty frame to
+            // the sweep rather than write it)
+            // ponytail: stock rejects only when writing it needs a WAL flush
             if refcount(s) == 0
                 && usage(s) <= 1
+                && !(ctx == 0 && s & BM_DIRTY != 0)
                 && a.compare_exchange(s, s + REFCOUNT_ONE, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
             {
@@ -1129,7 +1154,7 @@ impl Shared {
                     let c = &mut lk(&self.counters).ctx[ctx];
                     c.evictions += ev.is_some() as u64;
                     c.writes += (ev == Some(true)) as u64;
-                    if let Some(r) = lk(&io.ring).as_mut() {
+                    if let Some(r) = lk(&st.ring).as_mut() {
                         r.slots[slot] = Some(i);
                     }
                 }
@@ -1159,12 +1184,13 @@ impl Shared {
         smgr: &Smgr,
         tag: Tag,
         register: bool,
+        st: &Strategy,
     ) -> Result<std::result::Result<Option<(usize, Page)>, usize>> {
         let (v, mut part) = loop {
-            let v = self.victim(io, smgr)?;
+            let v = self.victim(io, smgr, st)?;
             let part = wr(&self.parts[partition(&tag)]);
             if let Some(&j) = part.get(&tag) {
-                self.pin(j, io.ring_ctx().is_some());
+                self.pin(j, st.ctx().is_some());
                 drop(part);
                 if let Some(v) = v {
                     self.unpin(v);
@@ -1212,7 +1238,7 @@ impl Shared {
     /// Read `tag` in (`ReadBuffer`'s miss path): see [`Loaded`].
     /// `register`: see [`Self::alloc`].
     fn load(&self, io: &SessionIo, smgr: &Smgr, tag: Tag, register: bool) -> Result<Loaded> {
-        let (idx, mut page) = match self.alloc(io, smgr, tag, register)? {
+        let (idx, mut page) = match self.alloc(io, smgr, tag, register, &io.ring)? {
             Err(j) => return Ok(Loaded::Mapped(j)),
             Ok(Some((v, p))) => (Some(v), p),
             Ok(None) => (None, new_page()),
@@ -1234,6 +1260,91 @@ impl Shared {
         }
         let ok = io.verify_read(&mut page, tag, self.checksums);
         Ok(Loaded::Fresh { idx, page, ok })
+    }
+
+    /// `StartReadBuffers` + `WaitReadBuffers` of a read stream: block
+    /// `tag` and up to `ahead` blocks after it that aren't in the pool,
+    /// read in with one vectored read, through `st`'s ring. Their frames
+    /// come back pinned in block order, `tag`'s first; a read-ahead block
+    /// that fails its check is dropped silently (read again when reached,
+    /// which reports it). `None`: every frame is pinned, or someone else
+    /// read `tag` in meanwhile (its frame pinned in `.1`, a hit).
+    // matches src/backend/storage/buffer/bufmgr.c StartReadBuffersImpl
+    fn load_run(
+        &self,
+        io: &SessionIo,
+        smgr: &Smgr,
+        tag: Tag,
+        ahead: u32,
+        st: &Strategy,
+    ) -> Result<std::result::Result<Vec<usize>, Option<usize>>> {
+        let (rel, fork, blk) = tag;
+        let mut run = match self.alloc(io, smgr, tag, false, st)? {
+            Err(j) => return Ok(Err(Some(j))),
+            Ok(None) => return Ok(Err(None)),
+            Ok(Some(f)) => vec![f],
+        };
+        // (one segment's blocks; a block someone holds without a frame
+        // ends the run, as it may wait for ours)
+        let ahead = ahead.min(crate::RELSEG_SIZE - 1 - blk % crate::RELSEG_SIZE);
+        for b in blk + 1..=blk + ahead {
+            let t = (rel, fork, b);
+            if self.frameless_n.load(Ordering::SeqCst) != 0 || self.mapped(&t).is_some() {
+                break;
+            }
+            match self.alloc(io, smgr, t, false, st)? {
+                Ok(Some(f)) => run.push(f),
+                Ok(None) => break,
+                Err(j) => {
+                    self.unpin(j);
+                    break;
+                }
+            }
+        }
+        let w = io.wait.start(crate::wait_event::DATA_FILE_READ);
+        let r = {
+            let mut bufs: Vec<&mut [u8; BLCKSZ]> = run.iter_mut().map(|(_, p)| &mut **p).collect();
+            smgr.read_blocks(&rel, fork, blk, &mut bufs)
+        };
+        drop(w);
+        let got = match r {
+            Ok(n) => n,
+            Err(e) => {
+                for (k, (v, page)) in run.into_iter().enumerate() {
+                    self.put_back_invalid(v, (rel, fork, blk + k as u32), page);
+                }
+                return Err(e);
+            }
+        };
+        let ctx = st.ctx();
+        let mut frames = Vec::with_capacity(got);
+        for (k, (v, mut page)) in run.into_iter().enumerate() {
+            let t = (rel, fork, blk + k as u32);
+            let ok = k < got
+                && match k {
+                    0 => io.verify_read(&mut page, t, self.checksums),
+                    _ => !frames.is_empty() && page::verify(&page[..], t.2, self.checksums).is_ok(),
+                };
+            if !ok {
+                self.put_back_invalid(v, t, page);
+                continue;
+            }
+            if let Some(c) = ctx {
+                lk(&self.counters).ctx[c].reads += 1;
+            }
+            io.count_usage(|u| u.reads += 1);
+            self.pin_raw(v);
+            self.put_back(io, v, page, false);
+            if frames.len() == k {
+                frames.push(v);
+            } else {
+                self.unpin(v); // after a gap: not consecutive
+            }
+        }
+        if frames.is_empty() {
+            return Err(invalid_page(&rel, fork, blk));
+        }
+        Ok(Ok(frames))
     }
 
     /// `ReadBuffer` + share lock of a shared block, copied into `buf`:
@@ -1777,7 +1888,7 @@ impl Pool {
         loop {
             let i = match sh.lookup_pin(&self.io, &tag, ring) {
                 Some(i) => i,
-                None if new => match sh.alloc(&self.io, smgr, tag, true)? {
+                None if new => match sh.alloc(&self.io, smgr, tag, true, &self.io.ring)? {
                     Err(j) => j,
                     Ok(Some((v, page))) => {
                         return Ok(Some(Held {
@@ -2779,6 +2890,78 @@ impl Buffers {
             }
             Loaded::Fresh { idx: None, .. } => None,
         }
+    }
+
+    /// `GetAccessStrategy(BAS_BULKREAD)` for a heap scan of `nblocks`
+    /// blocks, if it is big enough to want one (heapam.c `initscan`: over
+    /// a quarter of the pool): its blocks then cycle through a ring of
+    /// their own instead of pushing the rest out of the pool.
+    // matches src/backend/storage/buffer/freelist.c GetAccessStrategy
+    pub fn scan_strategy(&self, nblocks: u32) -> Option<Strategy> {
+        let n = self.nbuffers();
+        // 256kB plus room for io_combine_limit-sized reads in flight,
+        // within the pins a backend gets (GetPinLimit) and an eighth of
+        // the pool (GetAccessStrategyWithSize)
+        let ring = (n / 128).clamp(32, 288).min(n / 8).max(1);
+        (nblocks as usize > n / 4).then(|| Strategy {
+            ring: Mutex::new(Some(Ring {
+                ctx: 0,
+                slots: vec![None; ring],
+                cur: 0,
+            })),
+            has: AtomicBool::new(true),
+        })
+    }
+
+    /// How many blocks after one a scan may read ahead into pinned
+    /// frames ([`Self::pin_run`]): `io_combine_limit` (128kB) less the one,
+    /// within a backend's share of the pool's pins (`GetPinLimit`).
+    pub fn read_ahead_limit(&self) -> u32 {
+        (self.nbuffers() / 128).min(15) as u32
+    }
+
+    /// Pin block `blk` of a shared relation's `fork` for a scan reading
+    /// forward (a read stream): if it isn't in the pool, it comes in with
+    /// up to `ahead` blocks after it that aren't either, in one vectored
+    /// read. `frames` gets their frames, pinned, in block order (`blk`'s
+    /// first; [`Self::read_frame`] reads them, [`Self::unpin_frame`] lets
+    /// go). Returns whether `blk` was in the pool; `frames` stays empty if
+    /// every frame is pinned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pin_run(
+        &self,
+        io: &SessionIo,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+        ahead: u32,
+        st: Option<&Strategy>,
+        frames: &mut Vec<usize>,
+    ) -> Result<bool> {
+        let sh = self.shared();
+        let tag = (rel, fork, blk);
+        let st = st.unwrap_or(&io.ring);
+        let ctx = st.ctx();
+        let i = match sh.lookup_pin(io, &tag, ctx.is_some()) {
+            Some(i) => i,
+            None => match sh.load_run(io, smgr, tag, ahead, st)? {
+                Ok(run) => {
+                    frames.extend(run);
+                    return Ok(false);
+                }
+                Err(None) => return Ok(false),
+                Err(Some(j)) => {
+                    io.hits.fetch_add(1, Ordering::Relaxed);
+                    j
+                }
+            },
+        };
+        if let Some(c) = ctx {
+            lk(&sh.counters).ctx[c].hits += 1;
+        }
+        frames.push(i);
+        Ok(true)
     }
 
     pub fn unpin_frame(&self, i: usize) {

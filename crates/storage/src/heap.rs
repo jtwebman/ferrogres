@@ -1185,6 +1185,10 @@ pub struct HeapScan<'a> {
     pin: Option<crate::bufmgr::LocalPin>,
     /// The block we hold a pin on (the page being read).
     pinned: Option<crate::BufPin>,
+    /// The blocks after it, read ahead and pinned (a read stream's).
+    ahead: std::collections::VecDeque<crate::BufPin>,
+    /// `BAS_BULKREAD` for a big table ([`crate::bufmgr::Buffers::scan_strategy`]).
+    strategy: Option<crate::bufmgr::Strategy>,
     /// A parallel scan's share of the blocks ([`Self::set_parallel`]).
     parallel: Option<ParallelChunk>,
     /// [`Vis::Latest`]'s snapshot and the lock owner it is registered
@@ -1264,6 +1268,10 @@ impl<'a> HeapScan<'a> {
         let nblocks = (cluster.buffers)
             .nblocks(&cluster.smgr, rel, Fork::Main)
             .inspect_err(|_| latest.iter().for_each(|l| forget(l.1)))?;
+        let strategy = match rel.backend {
+            None => cluster.buffers.scan_strategy(nblocks),
+            Some(_) => None,
+        };
         Ok(HeapScan {
             cluster,
             vis,
@@ -1280,6 +1288,8 @@ impl<'a> HeapScan<'a> {
             pruned: 0,
             pin: None,
             pinned: None,
+            ahead: Default::default(),
+            strategy,
             parallel: None,
             latest,
             cur: None,
@@ -1339,34 +1349,82 @@ impl<'a> HeapScan<'a> {
         }
     }
 
-    fn load(&mut self, blkno: u32) -> Result<()> {
+    /// Let go of the blocks read ahead.
+    fn unpin_ahead(&mut self) {
+        while let Some(p) = self.ahead.pop_front() {
+            self.cluster.unpin(p);
+        }
+    }
+
+    /// Copy block `blk` of the frame `pin` holds into our page; `false`
+    /// if the frame no longer holds it.
+    fn copy_pinned(&mut self, pin: &crate::BufPin) -> bool {
+        let (c, page) = (&*self.cluster, &mut self.page);
+        let i = pin.frame.expect("pinned frame");
+        let copy = |p: &[u8]| page.copy_from_slice(p);
+        (c.buffers).read_frame(i, pin.rel, Fork::Main, pin.blk, copy).is_some()
+    }
+
+    /// Make block `blkno` the current page, pinned; a shared relation's
+    /// scan reads up to `ahead` blocks after it along with it when it
+    /// isn't in the pool (`read_stream_next_buffer`).
+    fn load(&mut self, blkno: u32, ahead: u32) -> Result<()> {
         self.release();
         self.unpin();
+        let mut pin = None;
+        if self.rel.backend.is_none() {
+            if self.ahead.front().is_some_and(|p| p.blk == blkno) {
+                pin = self.ahead.pop_front();
+                self.reads += 1;
+            } else {
+                self.unpin_ahead();
+                let c = &*self.cluster;
+                let st = self.strategy.as_ref();
+                let hit = c.pin_run(self.rel, blkno, ahead, st, &mut self.ahead)?;
+                pin = self.ahead.pop_front();
+                if pin.is_some() {
+                    *if hit { &mut self.hits } else { &mut self.reads } += 1;
+                }
+            }
+        }
+        if let Some(p) = pin {
+            if self.copy_pinned(&p) {
+                self.pinned = Some(p);
+            } else {
+                self.cluster.unpin(p);
+            }
+        }
         let c = &*self.cluster;
-        let (ours, pin) = (c.buffers).read_pinned(
-            &c.io,
-            &c.smgr,
-            self.rel,
-            Fork::Main,
-            blkno,
-            &mut self.page,
-            true,
-        )?;
-        self.pin = pin;
-        if ours {
-            self.hits += 1;
-        } else {
-            self.reads += 1;
+        if self.pinned.is_none() {
+            let (ours, pin) = (c.buffers).read_pinned(
+                &c.io,
+                &c.smgr,
+                self.rel,
+                Fork::Main,
+                blkno,
+                &mut self.page,
+                true,
+            )?;
+            self.pin = pin;
+            if ours {
+                self.hits += 1;
+            } else {
+                self.reads += 1;
+            }
         }
         if let Some(o) = &self.prune
             && crate::vacuumlazy::prune_wanted(c, self.rel, &self.page[..], o)
-            && let Some(n) = crate::vacuumlazy::prune_opt(c, self.rel, blkno, o)?
         {
-            self.pruned += n;
-            c.buffers
-                .read(&c.io, &c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
+            let ours = self.pinned.is_some() as u32;
+            if let Some(n) = crate::vacuumlazy::prune_opt_ours(c, self.rel, blkno, o, ours)? {
+                self.pruned += n;
+                c.buffers
+                    .read(&c.io, &c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
+            }
         }
-        self.pinned = Some(c.pin(self.rel, blkno));
+        if self.pinned.is_none() {
+            self.pinned = Some(c.pin(self.rel, blkno));
+        }
         self.max_off = if page::is_new(&self.page[..]) {
             0
         } else {
@@ -1400,7 +1458,7 @@ impl<'a> HeapScan<'a> {
     /// its tuples.
     pub fn goto_block(&mut self, blk: u32) -> Result<()> {
         self.next_block = blk + 1;
-        self.load(blk)
+        self.load(blk, 0)
     }
 
     /// The highest line pointer of the current page.
@@ -1453,17 +1511,21 @@ impl<'a> HeapScan<'a> {
     fn step(&mut self) -> Result<bool> {
         loop {
             if self.off >= self.max_off {
+                // (the blocks to read ahead: the rest of a parallel
+                // scan's chunk, which are consecutive)
                 let next = match &mut self.parallel {
-                    Some(p) => p.next(self.nblocks - p.start).map(|b| p.start + b),
-                    None => (self.next_block < self.nblocks).then_some(self.next_block),
+                    Some(p) => (p.next(self.nblocks - p.start)).map(|b| (p.start + b, p.remaining)),
+                    None => (self.next_block < self.nblocks).then_some((self.next_block, u32::MAX)),
                 };
-                let Some(blk) = next else {
+                let Some((blk, left)) = next else {
                     self.release();
                     self.unpin();
+                    self.unpin_ahead();
                     return Ok(false);
                 };
                 self.next_block = blk + 1;
-                self.load(blk)?;
+                let limit = self.cluster.buffers.read_ahead_limit();
+                self.load(blk, limit.min(left).min(self.nblocks - blk - 1))?;
                 continue;
             }
             self.off += 1;
@@ -1502,6 +1564,7 @@ impl Drop for HeapScan<'_> {
     fn drop(&mut self) {
         self.release();
         self.unpin();
+        self.unpin_ahead();
         if let Some((_, owner)) = self.latest.take() {
             self.cluster.forget_scan_snapshot(owner);
         }
