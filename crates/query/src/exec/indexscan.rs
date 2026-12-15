@@ -149,6 +149,10 @@ struct KeyQual {
     /// `arg` is a composite datum (checked against its row type as it is
     /// when the scan starts).
     row_arg: bool,
+    /// The operator's function is written in SQL or a PL: `_bt_checkkeys`
+    /// calls it (`sk_func`), not the opfamily's comparison, so it runs, on
+    /// the fetched row, for its side effects too.
+    call_op: bool,
 }
 
 enum KeyKind {
@@ -280,12 +284,25 @@ impl IndexKeys {
                 }
                 _ => false,
             };
+            // ponytail: run per row returned, not per index tuple checked
+            // (nor with the leaf page locked); a builtin's result is the
+            // comparison's, so builtins aren't called.
+            let call_op = match e {
+                Expr::Op(o) => cat.proc(o.opfuncid).is_some_and(|p| {
+                    !matches!(
+                        p.prolang,
+                        catalog::INTERNAL_LANGUAGE_ID | catalog::C_LANGUAGE_ID
+                    )
+                }),
+                _ => false,
+            };
             quals.push(KeyQual {
                 col: *col,
                 kind,
                 arg,
                 recheck,
                 row_arg,
+                call_op,
             });
         }
         Ok(IndexKeys { bt, quals })
@@ -336,6 +353,9 @@ impl IndexKeys {
                         arg: Some(v),
                         cmp: cmp.clone(),
                     });
+                    if q.call_op {
+                        recheck.push(qi);
+                    }
                 }
                 KeyKind::IsNull => {
                     if keys
@@ -833,8 +853,8 @@ impl<'a> IndexScanNode {
             for &i in &self.recheck {
                 let q = &self.keys.as_ref().unwrap().quals[i];
                 if !q.recheck.eval(&row, cx, None)?.is_some_and(|d| d.as_bool()) {
-                    // nbtree checks row comparisons itself: not counted
-                    if !matches!(q.kind, KeyKind::Row { .. }) {
+                    // nbtree checks row comparisons and keys itself: not counted
+                    if !matches!(q.kind, KeyKind::Row { .. }) && !q.call_op {
                         cx.filtered(2);
                     }
                     ok = false;
