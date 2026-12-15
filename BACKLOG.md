@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P5-1 (DDL catalog snapshot, finished, merging). P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P5-18 (checkpoint storms), P5-9 (relmap/tablespace per query). Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2863,7 +2863,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: hunks grouped by cause; wrong results first; Parallel Hash / Parallel Hash Join paths, batch counts and EXPLAIN ANALYZE hash stats, select_parallel plan shapes match stock for the largest groups.
 
 ### P5-1 DDL latency: ~23 ms per CREATE/DROP TABLE, mostly CatalogSnapshot::new rebuilding
-- status: doing (p5-1)
+- status: done, target met (p5-1: crates/catalog/src/cat.rs Cat<R> (Arc rows + index cache, copy on first write, pointer-eq); Rows fields are Cats (clone = ~50 refcount bumps); CatalogSnapshot::new reindexes only changed catalogs; builtin fn table cached with pg_proc, type I/O with pg_type; full reload kept for COMMIT PREPARED of DDL xacts and hot-standby catalog replay. Profile before: ~78% snapshot build/clone/drop, DROP TABLE >11 snapshots. 100x create/drop 4.21 s -> 1.17 s (stock 0.41 s, 2.9x; load ~27-30). prepared-transactions spec 52 s, ISOLATION_TIMEOUT=300 no longer needed. Rest -> P5-20 (smgr create/unlink ~35%, catalog seq scans ~20%))
 - deps: none
 - owns: crates/catalog
 - done when: DDL statements no longer rebuild the whole catalog snapshot (incremental update of only the changed catalogs/rows). Found by P2-54: isolation spec prepared-transactions needs 180-215 s (stock 10 s) because every permutation runs CREATE/DROP TABLE; it needs ISOLATION_TIMEOUT=300 until then. Speed work (Phase 5), but it blocks that spec under the default 90 s watchdog.
@@ -2941,7 +2941,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pgbench select-only c=32 ≥ 0.7x stock (2026-12-14: 0.36x) and tpcb c=32 shows < 10% waiting on Transam in a profile; isolation suite unchanged.
 
 ### P5-18 checkpoints every ~3 s under load ('distance=0 kB') and checkpoint holding the buffer pool's global writer
-- status: todo
+- status: doing (p5-18)
 - deps: none
 - owns: crates/storage (checkpoint trigger/stats, bufmgr checkpoint write path, heap.rs nblocks)
 - do: from P5-7: under tpcb c=32 WAL-triggered checkpoints start about every 3 s (WAL grows ~700 MB/3 s) and log 'distance=0 kB, estimate=0 kB' (stock: checkpoint distance/estimate and CheckPointSegments from max_wal_size, checkpoint_completion_target spreading). Each checkpoint holds the buffer pool's global writer ~0.7 s; HeapScan::with takes that writer just to read nblocks (heap.rs ~1187), and the planner's tablespace_page_costs scans pg_tablespace per query, so every query stalls behind a checkpoint (40% of session time in one window). The global writer is also the top select-only wait (5.8-7.2%). Fix the trigger/stats first (likely a real bug), then make nblocks a lock-free read and spread the checkpoint's buffer writes (BufferSync without a global lock).
@@ -2969,7 +2969,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a select-only c=1 profile shows < 2% in `Guc::lookup` and `encoding_by_name`; pgbench select-only c=1 +15% or better vs before on the same machine.
 
 ### P5-9 per-query catalog reads: relmap file, tablespace costs
-- status: todo
+- status: doing (p5-9)
 - deps: none
 - owns: crates/storage (relmap.rs, Cluster::relmap/locator), crates/catalog (tablespace.rs tablespace_page_costs), query plan relation_info
 - do: found by P5-3. select-only c=1: `Cluster::locator` → `Cluster::relmap` → `RelMap::read` reads and parses `pg_filenode.map` from disk for each mapped catalog's locator (4.6%, incl. `__open`); `CatalogSnapshot::tablespace_page_costs` scans `pg_tablespace` (`scan_raw`) on every plan (6.2%); `indxpath::Rel::relation_info` 3%. Stock: relmapper keeps the maps in memory (reloaded on invalidation), `get_tablespace_page_costs` uses a syscache-backed spccache. Cache both (invalidate on relmap write / pg_tablespace change).
@@ -4711,6 +4711,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-14 P5-1: structurally shared catalog snapshot; create/drop table 10.6x -> 2.9x of stock.
 - 2026-12-14 P5-7: Transam RwLock + per-owner xmin slots + XidGen/OidGen locks; tpcb c=32 0.60x of stock; P5-18/19/20 filed.
 - 2026-12-14 P5-10: lazy deform + fewer per-row allocations; TPC-H Q6 3.1x, Q14 2.8x of stock (targets -> P5-17).
 - 2026-12-14 P5-6: WAL insert/write lock split, group commit; tpcb c=32 0.45x, select-only c=32 0.35x of stock.
