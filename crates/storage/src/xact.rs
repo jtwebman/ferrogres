@@ -2711,13 +2711,10 @@ impl Transaction {
             }
             ending.xids = Some((top, xids));
             ending.r = r;
-        } else if commit && c.buffers.wal_open() && self.commit_wait.get().sync {
-            // A commit without an xid flushes what was logged (VACUUM's
-            // records, in-place updates) when synchronous_commit is on,
-            // where stock leaves it to the WAL writer; costs an fsync only
-            // when something is unflushed.
-            ending.r = c.buffers.with_wal(false, |w, s| w.flush(s));
         }
+        // matches xact.c RecordTransactionCommit: a commit without an xid
+        // flushes nothing; what it logged (pruning, hint FPIs, in-place
+        // updates) is the WAL writer's within wal_writer_delay
         ending
     }
 
