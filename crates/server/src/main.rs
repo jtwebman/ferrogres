@@ -1827,7 +1827,7 @@ fn checkpointer(shared: &Shared) {
         if !requested && last.elapsed() < every {
             continue;
         }
-        let elapsed = last.elapsed().as_secs() as u64;
+        let elapsed = last.elapsed().as_secs();
         last = Instant::now();
         let stopped = shared.checkpointing.lock().unwrap();
         if *stopped {
