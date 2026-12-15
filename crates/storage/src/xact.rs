@@ -37,7 +37,8 @@ use crate::{Cluster, Db, Oid, RelFileLocator, Result, TransactionId};
 use errors::{PgError, args, error, report, sqlstate};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub type CommandId = u32;
 /// `SubTransactionId`: numbers a transaction's subtransactions (1 = top).
@@ -66,9 +67,40 @@ pub fn xid_precedes(a: TransactionId, b: TransactionId) -> bool {
 }
 
 /// Shared transaction state of a cluster (`TransamVariables` + ProcArray).
+///
+/// `inner` is stock's `ProcArrayLock`: snapshots, `TransactionIdIsInProgress`
+/// and the horizons take it shared; only changes to the running set
+/// (publishing a new xid, a transaction leaving, hot standby's known-assigned
+/// xids, PREPARE) take it exclusively. Snapshot xmins live in per-holder
+/// [`XminSlot`]s (`PGPROC.xmin`), stored by their owner under the shared lock
+/// and cleared without it.
+///
+/// Why a horizon never passes an xmin a live snapshot needs (transam/README,
+/// procarray.c GetSnapshotData "sufficient to get shared lock"): a snapshot
+/// computes its xmin from the running set and `nextXid` and stores it in its
+/// slot while still holding `inner` shared. A horizon reader
+/// ([`Cluster::horizon`]) holds `inner` shared while it reads
+/// `latestCompletedXid`, the running set and then the slots. If an exclusive
+/// holder came between the snapshot's hold and the reader's, the store
+/// happens-before the reader's load (both synchronize with that writer's
+/// lock), so the reader sees the xmin. If none did, both saw the same running
+/// set, so the reader's horizon (the oldest of those xids and
+/// `latestCompletedXid + 1 <= nextXid`) is no newer than the snapshot's xmin
+/// whether or not the slot was seen in time. Running xids only leave under
+/// the exclusive lock, and new ones are past `latestCompletedXid`. Clearing a
+/// slot can only make horizons newer, for a snapshot no longer used.
+/// `OldestVisibleMXactId` is read with `nextMXact` under the same shared hold;
+/// [`Cluster::oldest_multixact`] takes `inner` exclusively instead, since
+/// multixacts are created without it.
 #[derive(Debug)]
 pub(crate) struct Transam {
-    inner: Mutex<TransamState>,
+    inner: RwLock<TransamState>,
+    /// The xmin slots, claimed by lock owners ([`Transam::claim`]); never
+    /// shrinks (as many as were ever in use at once).
+    slots: RwLock<Vec<Arc<XminSlot>>>,
+    /// The last serial given to an xmin (`(owner, serial)` names one
+    /// transaction of the owner, a `VirtualTransactionId`).
+    xmin_serial: AtomicU64,
     /// `XidGenLock`: held while a new xid's `pg_xact`, `pg_commit_ts` and
     /// `pg_subtrans` pages are made (maybe logging their zero-page
     /// records), so the transaction state lock never waits for the WAL;
@@ -77,8 +109,78 @@ pub(crate) struct Transam {
     /// `OidGenLock`: OID assignment (its `XLOG_NEXTOID` records).
     oids: Mutex<OidGen>,
     /// Notified when transactions or subtransactions leave the running
-    /// set: what `XactLockTableWait` blocks on.
+    /// set: what `XactLockTableWait` blocks on (with `ended_lock`).
     pub(crate) ended: Condvar,
+    pub(crate) ended_lock: Mutex<()>,
+}
+
+/// A snapshot holder's `PGPROC.xmin`, with its serial, `databaseId`,
+/// `OldestVisibleMXactId` and `PROC_IN_VACUUM` flags. Only its owner
+/// stores into it (see [`Transam`] for the locking).
+#[derive(Debug, Default)]
+#[repr(align(128))] // a cache line each (Apple silicon's are 128 bytes)
+pub(crate) struct XminSlot {
+    /// The lock owner using the slot (0: free). Owners are never reused.
+    owner: AtomicU64,
+    /// The xmin of its first snapshot (0: none, holds nothing back).
+    xmin: AtomicU32,
+    serial: AtomicU64,
+    /// Database (0: unknown, holds back every horizon).
+    db: AtomicU32,
+    /// The next multixact when the xmin was taken: the multixacts it may
+    /// read are no older.
+    mxact: AtomicU32,
+    /// 1: lazy VACUUM (`PROC_IN_VACUUM`), 2: for wraparound too
+    /// (`PROC_VACUUM_FOR_WRAPAROUND`), until the snapshot goes: its xmin
+    /// holds back no other's horizon.
+    vacuum: AtomicU8,
+}
+
+/// What an [`XminSlot`] held when read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Held {
+    pub owner: u64,
+    pub xmin: TransactionId,
+    pub serial: u64,
+    pub db: Oid,
+    mxact: u32,
+    vacuum: u8,
+}
+
+impl XminSlot {
+    /// The slot's xmin with the rest, if it holds one. Read twice: if the
+    /// owner or xmin changed meanwhile, the xmin read was let go (and a new
+    /// one is no older than any horizon computed now, see [`Transam`]).
+    fn held(&self) -> Option<Held> {
+        let (owner, xmin) = (self.owner.load(SeqCst), self.xmin.load(SeqCst));
+        if owner == 0 || xmin == 0 {
+            return None;
+        }
+        let h = Held {
+            owner,
+            xmin,
+            serial: self.serial.load(SeqCst),
+            db: self.db.load(SeqCst),
+            mxact: self.mxact.load(SeqCst),
+            vacuum: self.vacuum.load(SeqCst),
+        };
+        (self.owner.load(SeqCst) == owner && self.xmin.load(SeqCst) == xmin).then_some(h)
+    }
+
+    /// Hold `xmin` (the xmin last: readers see the rest with it).
+    fn publish(&self, xmin: TransactionId, serial: u64, db: Oid, mxact: u32) {
+        self.serial.store(serial, SeqCst);
+        self.db.store(db, SeqCst);
+        self.mxact.store(mxact, SeqCst);
+        self.xmin.store(xmin, SeqCst);
+    }
+
+    /// Hold nothing back any more.
+    fn clear(&self) {
+        self.xmin.store(0, SeqCst);
+        self.mxact.store(0, SeqCst);
+        self.vacuum.store(0, SeqCst);
+    }
 }
 
 #[derive(Debug)]
@@ -87,24 +189,11 @@ pub(crate) struct TransamState {
     pub next_xid: u64,
     /// `latestCompletedXid`.
     latest_completed: TransactionId,
-    /// Running transactions (the proc array).
+    /// Running transactions (the proc array). Their snapshots' xmins are
+    /// in [`Transam`]'s slots.
+    // ponytail: an xmin never advances within a transaction (stock's does
+    // as snapshots are released); READ COMMITTED blocks keep more dead rows.
     running: Vec<Proc>,
-    /// `PGPROC.xmin` by transaction (lock owner): the xmin of the first
-    /// snapshot it took, until it ends; with its serial and its database
-    /// (`PGPROC.databaseId`, 0: unknown, holds back every horizon).
-    // ponytail: never advances within a transaction (stock's does as
-    // snapshots are released); READ COMMITTED blocks keep more dead rows.
-    pub(crate) xmins: Vec<(u64, TransactionId, u64, Oid)>,
-    /// The last serial given to an `xmins` entry: `(owner, serial)` names
-    /// one transaction of the owner (a virtual xid, `VirtualTransactionId`).
-    xmin_serial: u64,
-    /// `OldestVisibleMXactId` by lock owner: the next multixact when it
-    /// took its first snapshot; the multixacts it may read are no older.
-    visible_mxacts: Vec<(u64, u32)>,
-    /// Lock owners running lazy VACUUM (`PROC_IN_VACUUM`), with whether
-    /// for wraparound (`PROC_VACUUM_FOR_WRAPAROUND`), until their snapshot
-    /// goes: their xmin holds back no other's horizon.
-    in_vacuum: Vec<(u64, bool)>,
     /// `oldestXid` and the limits derived from it.
     pub limits: XidLimits,
 }
@@ -243,17 +332,8 @@ struct Proc {
     /// `PGPROC.databaseId` (0: unknown, holds back every horizon).
     db: Oid,
     /// `DELAY_CHKPT_IN_COMMIT`: committing, its commit timestamp taken or
-    /// about to be, the record not yet in WAL.
-    in_commit: bool,
-}
-
-impl TransamState {
-    /// The owner's snapshot no longer holds back the horizons.
-    fn forget_xmin(&mut self, owner: u64) {
-        self.xmins.retain(|e| e.0 != owner);
-        self.visible_mxacts.retain(|e| e.0 != owner);
-        self.in_vacuum.retain(|e| e.0 != owner);
-    }
+    /// about to be, the record not yet in WAL (set under the shared lock).
+    in_commit: AtomicBool,
 }
 
 impl Transam {
@@ -265,22 +345,76 @@ impl Transam {
                 oid_count: 0,
                 standalone: false,
             }),
-            inner: Mutex::new(TransamState {
+            inner: RwLock::new(TransamState {
                 next_xid,
                 latest_completed: (next_xid as u32).wrapping_sub(1),
                 running: Vec::new(),
-                xmins: Vec::new(),
-                xmin_serial: 0,
-                visible_mxacts: Vec::new(),
-                in_vacuum: Vec::new(),
                 limits,
             }),
+            slots: RwLock::default(),
+            xmin_serial: AtomicU64::new(0),
             ended: Condvar::new(),
+            ended_lock: Mutex::new(()),
         }
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, TransamState> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    /// `ProcArrayLock` shared.
+    pub fn read(&self) -> RwLockReadGuard<'_, TransamState> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `ProcArrayLock` exclusive.
+    pub fn write(&self) -> RwLockWriteGuard<'_, TransamState> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wake `XactLockTableWait`ers: a transaction or subtransaction ended.
+    pub(crate) fn notify_ended(&self) {
+        self.ended.notify_all();
+    }
+
+    /// A free xmin slot for lock owner `owner`.
+    pub(crate) fn claim(&self, owner: u64) -> Arc<XminSlot> {
+        let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
+        let free =
+            |s: &&Arc<XminSlot>| (s.owner).compare_exchange(0, owner, SeqCst, SeqCst).is_ok();
+        if let Some(s) = slots.iter().find(free) {
+            return s.clone();
+        }
+        drop(slots);
+        let s = Arc::new(XminSlot::default());
+        s.owner.store(owner, SeqCst);
+        (self.slots.write().unwrap_or_else(|e| e.into_inner())).push(s.clone());
+        s
+    }
+
+    /// The slot is free again.
+    pub(crate) fn release(&self, s: &XminSlot) {
+        s.clear();
+        s.owner.store(0, SeqCst);
+    }
+
+    /// Each xmin held, as [`XminSlot::held`] reads it.
+    pub(crate) fn held(&self) -> impl Iterator<Item = Held> {
+        let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
+        (0..slots.len()).filter_map(move |i| slots[i].held())
+    }
+
+    /// The slot of lock owner `owner`, if it has one.
+    fn slot_of(&self, owner: u64) -> Option<Arc<XminSlot>> {
+        let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
+        (slots.iter())
+            .find(|s| s.owner.load(SeqCst) == owner)
+            .cloned()
+    }
+
+    /// Hold `xmin` in `slot` (database `db`), with a new serial and
+    /// `nextMXact` (`MultiXactIdSetOldestVisible`); call under the shared
+    /// lock at least. Returns the serial.
+    fn publish(&self, c: &Cluster, slot: &XminSlot, xmin: TransactionId, db: Oid) -> u64 {
+        let serial = self.xmin_serial.fetch_add(1, SeqCst) + 1;
+        slot.publish(xmin, serial, db, c.multixact.counters().next);
+        serial
     }
 
     fn xid_gen(&self) -> MutexGuard<'_, ()> {
@@ -341,7 +475,7 @@ impl Cluster {
             return Ok(end);
         };
         use crate::wait_event as we;
-        if wait.delay_us > 0 && self.transam.lock().running.len() > wait.siblings as usize {
+        if wait.delay_us > 0 && self.transam.read().running.len() > wait.siblings as usize {
             let _w = self.io.wait.start(we::COMMIT_DELAY);
             std::thread::sleep(std::time::Duration::from_micros(wait.delay_us as u64));
         }
@@ -476,7 +610,7 @@ impl Cluster {
     pub fn xid_in_progress(&self, xid: TransactionId) -> bool {
         let mut overflowed = Vec::new();
         {
-            let st = self.transam.lock();
+            let st = self.transam.read();
             for p in &st.running {
                 if p.xid == xid || (!xid_precedes(xid, p.xid) && p.subxids.contains(&xid)) {
                     return true;
@@ -503,7 +637,7 @@ impl Cluster {
     /// holds its transaction lock, lock.c `LOCKTAG_TRANSACTION`).
     pub(crate) fn xid_owner(&self, xid: TransactionId) -> Option<u64> {
         let own = |x: TransactionId| {
-            (self.transam.lock().running.iter())
+            (self.transam.read().running.iter())
                 .find(|p| p.xid == x || p.subxids.contains(&x))
                 .map(|p| p.owner)
         };
@@ -523,7 +657,7 @@ impl Cluster {
     /// The xids running transactions hold locks on: `(owner, xid)` for
     /// each top xid and cached subxid.
     pub(crate) fn running_xids(&self) -> Vec<(u64, TransactionId)> {
-        let st = self.transam.lock();
+        let st = self.transam.read();
         (st.running.iter())
             .flat_map(|p| {
                 std::iter::once(p.xid)
@@ -535,7 +669,7 @@ impl Cluster {
 
     /// `ReadNextFullTransactionId` (for xid8funcs.c, added by P1-134).
     pub fn next_full_xid(&self) -> u64 {
-        self.transam.lock().next_xid
+        self.transam.read().next_xid
     }
 
     /// `GetOldestActiveTransactionId(inCommitOnly, allDbs)`: the oldest
@@ -544,11 +678,11 @@ impl Cluster {
     /// `DELAY_CHKPT_IN_COMMIT`), else `nextXid`. Entries of no known
     /// database count everywhere (never too new).
     pub fn oldest_active_xid(&self, db: Option<Oid>, in_commit: bool) -> TransactionId {
-        let st = self.transam.lock();
+        let st = self.transam.read();
         let mut h = st.next_xid as u32;
         for p in &st.running {
             if p.xid >= FIRST_NORMAL_XID
-                && (!in_commit || p.in_commit)
+                && (!in_commit || p.in_commit.load(SeqCst))
                 && db.is_none_or(|d| p.db == d || p.db == 0)
                 && xid_precedes(p.xid, h)
             {
@@ -560,9 +694,9 @@ impl Cluster {
 
     /// `DELAY_CHKPT_IN_COMMIT` on (`on`) or off for running top xid `xid`.
     pub(crate) fn set_in_commit(&self, xid: TransactionId, on: bool) {
-        let mut st = self.transam.lock();
-        if let Some(p) = st.running.iter_mut().find(|p| p.xid == xid) {
-            p.in_commit = on;
+        let st = self.transam.read();
+        if let Some(p) = st.running.iter().find(|p| p.xid == xid) {
+            p.in_commit.store(on, SeqCst);
         }
     }
 
@@ -585,7 +719,7 @@ impl Cluster {
         let new = {
             // the transaction state locked while the xmin changes (stock's
             // ProcArrayLock + XidGenLock): no xid is assigned in between
-            let st = self.transam.lock();
+            let st = self.transam.write();
             let mut h = st.next_xid as u32;
             let slots = self.slots.list();
             let running = st.running.iter().map(|p| p.xid);
@@ -607,7 +741,7 @@ impl Cluster {
 
     /// `oldestXid` and its limits (`TransamVariables`).
     pub fn xid_limits(&self) -> XidLimits {
-        self.transam.lock().limits.clone()
+        self.transam.read().limits.clone()
     }
 
     /// varsup.c `SetTransactionIdLimit`: the new `oldestXid` (the oldest
@@ -620,7 +754,7 @@ impl Cluster {
         name: Option<String>,
     ) -> Option<PgError> {
         let l = XidLimits::new(oldest, db, name);
-        let mut st = self.transam.lock();
+        let mut st = self.transam.write();
         let cur = st.next_xid as u32;
         st.limits = l;
         xid_follows_or_equals(cur, st.limits.warn).then(|| st.limits.warning(cur))
@@ -629,10 +763,11 @@ impl Cluster {
     /// multixact.c `GetOldestMultiXactId`: the oldest multixact a running
     /// transaction may be a member of or may read (`nextMXact` if none).
     pub fn oldest_multixact(&self) -> u32 {
-        let st = self.transam.lock();
+        // exclusive: no snapshot is between reading nextMXact and
+        // publishing it (multixacts are made without this lock)
+        let st = self.transam.write();
         let mut oldest = self.multixact.counters().next;
-        let mine =
-            (st.running.iter().map(|p| p.mxact)).chain(st.visible_mxacts.iter().map(|e| e.1));
+        let mine = (st.running.iter().map(|p| p.mxact)).chain(self.transam.held().map(|h| h.mxact));
         for m in mine {
             if m != 0 && crate::multixact::precedes(m, oldest) {
                 oldest = m;
@@ -685,7 +820,7 @@ impl Cluster {
         vacuum: Option<&Transaction>,
         skip_vacuum: bool,
     ) -> TransactionId {
-        let st = self.transam.lock();
+        let st = self.transam.read();
         let older = |a: TransactionId, b: TransactionId| if xid_precedes(b, a) { b } else { a };
         let counts = |d: Oid| db.is_none_or(|db| d == db || d == 0);
         let mut h = st.latest_completed.wrapping_add(1);
@@ -696,13 +831,11 @@ impl Cluster {
             h = older(h, p.xid);
         }
         let own = vacuum.map(|x| x.lock_owner);
-        // ComputeXidHorizons skips backends running lazy VACUUM
-        for &(o, x, _, d) in &st.xmins {
-            if Some(o) != own
-                && counts(d)
-                && !(skip_vacuum && st.in_vacuum.iter().any(|v| v.0 == o))
-            {
-                h = older(h, x);
+        // the slots last, under the shared lock (see Transam); ComputeXidHorizons
+        // skips backends running lazy VACUUM
+        for e in self.transam.held() {
+            if Some(e.owner) != own && counts(e.db) && !(skip_vacuum && e.vacuum != 0) {
+                h = older(h, e.xmin);
             }
         }
         // replication_slot_xmin, and walsenders' hot standby feedback
@@ -710,6 +843,7 @@ impl Cluster {
         for x in self.slots.xmins().into_iter().chain(self.walsnds.xmins()) {
             h = older(h, x);
         }
+        drop(st);
         h
     }
 
@@ -720,7 +854,7 @@ impl Cluster {
         if top_xid != 0 {
             return top_xid;
         }
-        let h = self.transam.lock().latest_completed.wrapping_add(1);
+        let h = self.transam.read().latest_completed.wrapping_add(1);
         h.max(FIRST_NORMAL_XID)
     }
 
@@ -737,7 +871,7 @@ impl Cluster {
         if rel.backend.is_some() {
             return self.temp_horizon(top_xid);
         }
-        let st = self.transam.lock();
+        let st = self.transam.read();
         let mut h = st.next_xid as u32;
         for p in &st.running {
             if (rel.db == 0 || p.db == rel.db || p.db == 0) && xid_precedes(p.xid, h) {
@@ -750,7 +884,7 @@ impl Cluster {
     /// Whether lock owner `owner` runs a VACUUM for wraparound
     /// (`PROC_VACUUM_FOR_WRAPAROUND`), which lock waiters don't cancel.
     pub fn vacuum_for_wraparound(&self, owner: u64) -> bool {
-        (self.transam.lock().in_vacuum.iter()).any(|&(o, w)| o == owner && w)
+        (self.transam.slot_of(owner)).is_some_and(|s| s.vacuum.load(SeqCst) == 2)
     }
 
     /// `GetCurrentVirtualXIDs(limitXmin, excludeXmin0, allDbs = false)`:
@@ -766,12 +900,11 @@ impl Cluster {
         except: u64,
         db: Oid,
     ) -> Vec<(u64, u64)> {
-        let st = self.transam.lock();
-        (st.xmins.iter())
-            .filter(|e| e.0 != except && e.1 != 0 && !xid_precedes(limit, e.1))
-            .filter(|e| db == 0 || e.3 == db || e.3 == 0)
-            .filter(|e| !st.in_vacuum.iter().any(|v| v.0 == e.0))
-            .map(|e| (e.0, e.2))
+        (self.transam.held())
+            .filter(|e| e.owner != except && !xid_precedes(limit, e.xmin))
+            .filter(|e| db == 0 || e.db == db || e.db == 0)
+            .filter(|e| e.vacuum == 0)
+            .map(|e| (e.owner, e.serial))
             .collect()
     }
 
@@ -789,17 +922,16 @@ impl Cluster {
         self.oldest_nonremovable(Some(rel), None)
     }
 
-    /// `GetSnapshotData` for lock owner `owner`, whose top xid is `own`;
-    /// with `register = Some(db)`, its xmin (if it holds none yet) holds
-    /// back the horizons of database `db` (0: all) until the owner's
+    /// `GetSnapshotData` for a transaction whose top xid is `own`; with
+    /// `register = Some((slot, db))`, its xmin (if the slot holds none yet)
+    /// holds back the horizons of database `db` (0: all) until the owner's
     /// transaction ends or [`Self::forget_scan_snapshot`].
     pub(crate) fn snapshot_for(
         &self,
         own: Option<TransactionId>,
-        owner: u64,
-        register: Option<Oid>,
+        register: Option<(&XminSlot, Oid)>,
     ) -> Snapshot {
-        let mut st = self.transam.lock();
+        let st = self.transam.read();
         let xmax = st.next_xid as u32;
         let (mut xip, mut subxip, mut suboverflowed) = (Vec::new(), Vec::new(), false);
         for p in st.running.iter().filter(|p| Some(p.xid) != own) {
@@ -816,16 +948,14 @@ impl Cluster {
             .iter()
             .map(|p| p.xid)
             .fold(xmax, |m, x| if xid_precedes(x, m) { x } else { m });
-        if let Some(db) = register
-            && !st.xmins.iter().any(|e| e.0 == owner)
+        // MyProc->xmin set under the shared lock (see Transam); with
+        // MultiXactIdSetOldestVisible (lock order: transam, multixact)
+        if let Some((slot, db)) = register
+            && slot.xmin.load(SeqCst) == 0
         {
-            st.xmin_serial += 1;
-            let serial = st.xmin_serial;
-            st.xmins.push((owner, xmin, serial, db));
-            // MultiXactIdSetOldestVisible (lock order: transam, multixact)
-            let m = self.multixact.counters().next;
-            st.visible_mxacts.push((owner, m));
+            self.transam.publish(self, slot, xmin, db);
         }
+        drop(st);
         Snapshot {
             xmin,
             xmax,
@@ -842,11 +972,14 @@ impl Cluster {
     // matches src/backend/utils/time/snapmgr.c GetCatalogSnapshot
     pub(crate) fn scan_snapshot(&self) -> (Snapshot, u64) {
         let owner = self.locks.new_owner();
-        (self.snapshot_for(None, owner, Some(0)), owner)
+        let slot = self.transam.claim(owner);
+        (self.snapshot_for(None, Some((&slot, 0))), owner)
     }
 
     pub(crate) fn forget_scan_snapshot(&self, owner: u64) {
-        self.transam.lock().forget_xmin(owner);
+        if let Some(s) = self.transam.slot_of(owner) {
+            self.transam.release(&s);
+        }
     }
 
     /// `TransactionIdDidCommit` (bootstrap and frozen xids always did).
@@ -860,7 +993,7 @@ impl Cluster {
     /// `ProcArrayEndTransaction` / `ProcArrayRemove`: top xid `top` (with
     /// `xids`, itself and its subxids) no longer runs.
     pub(crate) fn proc_array_end(&self, top: TransactionId, xids: &[TransactionId]) {
-        let mut st = self.transam.lock();
+        let mut st = self.transam.write();
         st.running.retain(|p| p.xid != top);
         for &x in xids {
             if xid_precedes(st.latest_completed, x) {
@@ -868,7 +1001,7 @@ impl Cluster {
             }
         }
         drop(st);
-        self.transam.ended.notify_all();
+        self.transam.notify_ended();
     }
 
     /// Hot standby's `RecordKnownAssignedTransactionIds`: xids from
@@ -884,7 +1017,7 @@ impl Cluster {
         if xid < FIRST_NORMAL_XID || !xid_precedes(*latest, xid) {
             return;
         }
-        let mut st = self.transam.lock();
+        let mut st = self.transam.write();
         let mut x = latest.wrapping_add(1);
         loop {
             if x >= FIRST_NORMAL_XID {
@@ -896,7 +1029,7 @@ impl Cluster {
                     prepared: false,
                     mxact: 0,
                     db: 0,
-                    in_commit: false,
+                    in_commit: AtomicBool::new(false),
                 });
             }
             if x == xid {
@@ -911,7 +1044,7 @@ impl Cluster {
     /// `ExpireTreeKnownAssignedTransactionIds`: `xids` ended (replayed
     /// commit or abort).
     pub(crate) fn known_assigned_end(&self, xids: &[TransactionId]) {
-        let mut st = self.transam.lock();
+        let mut st = self.transam.write();
         st.running
             .retain(|p| p.owner != KNOWN_ASSIGNED || !xids.contains(&p.xid));
         for &x in xids {
@@ -920,24 +1053,24 @@ impl Cluster {
             }
         }
         drop(st);
-        self.transam.ended.notify_all();
+        self.transam.notify_ended();
     }
 
     /// `ExpireOldKnownAssignedTransactionIds`: xids before `oldest` (an
     /// `XLOG_RUNNING_XACTS`' oldest running one) ended without a record
     /// (a crash on the primary); `None`: all of them (end of recovery).
     pub(crate) fn known_assigned_expire(&self, oldest: Option<TransactionId>) {
-        let mut st = self.transam.lock();
+        let mut st = self.transam.write();
         st.running.retain(|p| {
             p.owner != KNOWN_ASSIGNED || oldest.is_some_and(|o| !xid_precedes(p.xid, o))
         });
         drop(st);
-        self.transam.ended.notify_all();
+        self.transam.notify_ended();
     }
 
     /// Replay moved `nextXid` / `nextOid` on.
     pub(crate) fn set_next_ids(&self, next_xid: u64, next_oid: Oid) {
-        let mut st = self.transam.lock();
+        let mut st = self.transam.write();
         if next_xid > st.next_xid {
             st.next_xid = next_xid;
         }
@@ -950,10 +1083,8 @@ impl Cluster {
     /// The oldest xmin of the snapshots taken here (hot standby feedback's
     /// xmin, `GetOldestXmin` of the standby's own backends): `None` if none.
     pub fn oldest_snapshot_xmin(&self) -> Option<TransactionId> {
-        let st = self.transam.lock();
-        st.xmins
-            .iter()
-            .map(|e| e.1)
+        (self.transam.held())
+            .map(|e| e.xmin)
             .reduce(|m, x| if xid_precedes(x, m) { x } else { m })
     }
 
@@ -968,7 +1099,7 @@ impl Cluster {
         oldest_member: Option<u32>,
         db: Oid,
     ) {
-        let mut st = self.transam.lock();
+        let mut st = self.transam.write();
         for &x in std::iter::once(&xid).chain(subxids) {
             crate::xlogrecovery::advance_xid(&mut st.next_xid, x);
         }
@@ -980,7 +1111,7 @@ impl Cluster {
             prepared: true,
             mxact: oldest_member.unwrap_or(0),
             db,
-            in_commit: false,
+            in_commit: AtomicBool::new(false),
         });
     }
 
@@ -1027,7 +1158,7 @@ impl Cluster {
             self.buffers.with_wal(true, |w, smgr| w.switch(smgr))?;
         }
         let _gen = self.transam.xid_gen();
-        let st = self.transam.lock();
+        let st = self.transam.read();
         let live = st.running.iter().filter(|p| !p.prepared).count();
         if live > 0 {
             return Err(error!(
@@ -1121,7 +1252,7 @@ impl Cluster {
         (self.slots).invalidate_obsolete(&self.smgr, oldest, idle, false);
         let multi = self.multixact.counters();
         let _gen = self.transam.xid_gen();
-        let st = self.transam.lock();
+        let st = self.transam.read();
         let (r, xids) = running_xacts(&st);
         let locks = self.running_locks(&st);
         let next = st.next_xid as u32;
@@ -1163,7 +1294,7 @@ impl Cluster {
     /// Returns its start and end.
     /// Also `oldestRunningXid` (`GetOldestSafeDecodingTransactionId`).
     pub fn log_standby_snapshot(&self) -> Result<(xlog::Lsn, xlog::Lsn, TransactionId)> {
-        let st = self.transam.lock();
+        let st = self.transam.read();
         let (r, _) = running_xacts(&st);
         let locks = self.running_locks(&st);
         let oldest = u32::from_le_bytes(r.main[16..20].try_into().unwrap());
@@ -1358,6 +1489,8 @@ pub struct Transaction {
     start_time: Cell<i64>,
     /// Who holds this transaction's relation locks in the shared table.
     pub(crate) lock_owner: u64,
+    /// Where its snapshots' xmin is held ([`Transaction::xmin_slot`]).
+    xmin_slot: std::cell::OnceCell<Arc<XminSlot>>,
     /// The relation locks held (`LOCALLOCK`s): tag, mode, the nest level
     /// that took it.
     pub(crate) rel_locks: RefCell<Vec<(crate::lmgr::RelTag, i32, usize)>>,
@@ -1512,6 +1645,7 @@ impl Transaction {
             toast_infos: RefCell::default(),
             start_time: Cell::new(start_time),
             lock_owner: cluster.locks.new_owner(),
+            xmin_slot: Default::default(),
             rel_locks: RefCell::default(),
             lock_wait: RefCell::default(),
             wait_position: Cell::new(None),
@@ -1833,7 +1967,7 @@ impl Transaction {
         let _gen = c.transam.xid_gen();
         let mut st = loop {
             let xid = {
-                let st = c.transam.lock();
+                let st = c.transam.read();
                 let xid = st.next_xid as u32;
                 if xid_follows_or_equals(xid, st.limits.vac) {
                     if xid_follows_or_equals(xid, st.limits.stop) {
@@ -1846,7 +1980,7 @@ impl Transaction {
                 xid
             };
             self.extend_for_xid(xid)?;
-            let st = c.transam.lock();
+            let st = c.transam.write();
             // (only replay moves nextXid otherwise)
             if st.next_xid as u32 == xid {
                 break st;
@@ -1868,7 +2002,7 @@ impl Transaction {
                 prepared: false,
                 mxact: c.multixact.counters().next,
                 db: self.db.get(),
-                in_commit: false,
+                in_commit: AtomicBool::new(false),
             }),
             Some(p) => {
                 c.subtrans.set_parent(xid, p);
@@ -2084,12 +2218,12 @@ impl Transaction {
                 )
                 .and_then(|_| c.clog.set_tree(&c.smgr, &xids, XidStatus::Aborted));
             let top = self.top_xid_if_any();
-            let mut st = c.transam.lock();
+            let mut st = c.transam.write();
             if let Some(proc) = st.running.iter_mut().find(|p| Some(p.xid) == top) {
                 proc.subxids.retain(|s| !xids.contains(s));
             }
             drop(st);
-            c.transam.ended.notify_all();
+            c.transam.notify_ended();
         }
         let mut mine = Vec::new();
         self.pending_deletes.borrow_mut().retain(|p| {
@@ -2146,16 +2280,21 @@ impl Transaction {
     /// `SnapshotResetXmin` once no snapshot is left: until its next one,
     /// the transaction holds back no horizon and no WaitForOlderSnapshots.
     pub fn reset_xmin(&self) {
-        self.cluster.transam.lock().forget_xmin(self.lock_owner);
+        if let Some(s) = self.xmin_slot.get() {
+            s.clear();
+        }
+    }
+
+    /// Our xmin slot (claimed on first use, freed when dropped).
+    fn xmin_slot(&self) -> &XminSlot {
+        (self.xmin_slot).get_or_init(|| self.cluster.transam.claim(self.lock_owner))
     }
 
     /// vacuum.c `vacuum_rel`'s `PROC_IN_VACUUM` (and, `wraparound`,
     /// `PROC_VACUUM_FOR_WRAPAROUND`) for lazy VACUUM, until the
     /// transaction ends: other vacuums and pruning ignore its xmin.
     pub fn set_in_vacuum(&self, wraparound: bool) {
-        let mut st = self.cluster.transam.lock();
-        st.in_vacuum.retain(|e| e.0 != self.lock_owner);
-        st.in_vacuum.push((self.lock_owner, wraparound));
+        (self.xmin_slot().vacuum).store(1 + wraparound as u8, SeqCst);
     }
 
     /// `GetSnapshotData` (`GetTransactionSnapshot` / `GetLatestSnapshot`):
@@ -2167,21 +2306,15 @@ impl Transaction {
     /// `RestoreTransactionSnapshot`: take `s` as the transaction's
     /// snapshot, our xmin held at its xmin.
     pub fn import_snapshot(&self, s: &Snapshot) {
-        let mut st = self.cluster.transam.lock();
-        self.install_xmin(&mut st, s.xmin);
+        let _st = self.cluster.transam.read();
+        self.install_xmin(s.xmin);
     }
 
-    /// Our xmin is `xmin` from now on; returns its serial.
-    fn install_xmin(&self, st: &mut TransamState, xmin: TransactionId) -> u64 {
-        st.xmins.retain(|e| e.0 != self.lock_owner);
-        st.visible_mxacts.retain(|e| e.0 != self.lock_owner);
-        st.xmin_serial += 1;
-        let serial = st.xmin_serial;
-        st.xmins
-            .push((self.lock_owner, xmin, serial, self.db.get()));
-        let m = self.cluster.multixact.counters().next;
-        st.visible_mxacts.push((self.lock_owner, m));
-        serial
+    /// Our xmin is `xmin` from now on (call with the transaction state
+    /// locked); returns its serial.
+    fn install_xmin(&self, xmin: TransactionId) -> u64 {
+        let c = &self.cluster;
+        c.transam.publish(c, self.xmin_slot(), xmin, self.db.get())
     }
 
     /// `ImportSnapshot`'s `ProcArrayInstallImportedXmin` +
@@ -2191,17 +2324,20 @@ impl Transaction {
     /// the horizon never goes back. `false`: the source is gone.
     // matches src/backend/storage/ipc/procarray.c ProcArrayInstallImportedXmin
     pub fn import_snapshot_from(&self, s: &Snapshot, src: (u64, u64)) -> bool {
-        let mut st = self.cluster.transam.lock();
+        // exclusive, so no horizon is computed between seeing the
+        // source's xmin and holding ours (the source may let go any time)
+        self.xmin_slot();
+        let _st = self.cluster.transam.write();
         let db = self.db.get();
-        let ok = !st.in_vacuum.iter().any(|v| v.0 == src.0)
-            && st.xmins.iter().any(|e| {
-                (e.0, e.2) == src
-                    && e.3 == db
-                    && e.1 >= FIRST_NORMAL_XID
-                    && !xid_precedes(s.xmin, e.1)
-            });
+        let ok = self.cluster.transam.held().any(|e| {
+            (e.owner, e.serial) == src
+                && e.vacuum == 0
+                && e.db == db
+                && e.xmin >= FIRST_NORMAL_XID
+                && !xid_precedes(s.xmin, e.xmin)
+        });
         if ok {
-            self.install_xmin(&mut st, s.xmin);
+            self.install_xmin(s.xmin);
         }
         ok
     }
@@ -2210,10 +2346,10 @@ impl Transaction {
     /// serial of its xmin), its xmin held until it ends (registered at
     /// `xmin` if it holds none). The caller must not reset the xmin later.
     pub fn export_vxid(&self, xmin: TransactionId) -> (u64, u64) {
-        let mut st = self.cluster.transam.lock();
-        let serial = match st.xmins.iter().find(|e| e.0 == self.lock_owner) {
-            Some(e) => e.2,
-            None => self.install_xmin(&mut st, xmin),
+        let _st = self.cluster.transam.read();
+        let serial = match self.xmin_slot().held() {
+            Some(e) => e.serial,
+            None => self.install_xmin(xmin),
         };
         (self.lock_owner, serial)
     }
@@ -2232,10 +2368,10 @@ impl Transaction {
 
     fn snapshot_data(&self, register: bool) -> Snapshot {
         let own = self.top_xid_if_any();
-        let db = register.then(|| self.db.get());
+        let reg = register.then(|| (self.xmin_slot(), self.db.get()));
         Snapshot {
             curcid: self.cid.get(),
-            ..self.cluster.snapshot_for(own, self.lock_owner, db)
+            ..self.cluster.snapshot_for(own, reg)
         }
     }
 
@@ -2668,7 +2804,7 @@ impl Transaction {
         };
         self.done.set(true);
         let c = &self.cluster;
-        c.transam.lock().forget_xmin(self.lock_owner);
+        self.reset_xmin();
         let mut pending = self.log_pending_create();
         if let Some(top) = self.top_xid_if_any() {
             if commit && pending.is_ok() {
@@ -2984,7 +3120,7 @@ impl Transaction {
             // xid and holds the locks.
             let dummy = c.locks.new_owner();
             c.locks.transfer(self.lock_owner, dummy, &locks);
-            let mut st = c.transam.lock();
+            let mut st = c.transam.write();
             let fxid = crate::twophase::full_xid(st.next_xid, top);
             if let Some(p) = st.running.iter_mut().find(|p| p.xid == top) {
                 p.owner = dummy;
@@ -2992,8 +3128,8 @@ impl Transaction {
                 p.overflowed = false;
                 p.prepared = true;
             }
-            st.forget_xmin(self.lock_owner);
             drop(st);
+            self.reset_xmin();
             Ok((fxid, info, dummy, state, end))
         });
         if let Err(e) = r {
@@ -3160,6 +3296,9 @@ impl Drop for Transaction {
             // a worker's exit: its locks go
             self.release_locks(0);
             self.reset_xmin();
+        }
+        if let Some(s) = self.xmin_slot.get() {
+            self.cluster.transam.release(s);
         }
         self.cluster.locks.forget_owner(self.lock_owner);
     }

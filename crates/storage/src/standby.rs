@@ -492,11 +492,10 @@ impl Cluster {
     /// whose snapshot xmin is at most `horizon`; horizon 0: all of them,
     /// db 0: in any database.
     pub fn snapshot_conflicts(&self, horizon: u32, db: crate::Oid) -> Vec<i32> {
-        let st = self.transam.lock();
-        (st.xmins.iter())
-            .filter(|e| db == 0 || e.3 == db || e.3 == 0)
-            .filter(|e| horizon == 0 || !crate::xact::xid_precedes(horizon, e.1))
-            .map(|e| self.locks.pid_of(e.0))
+        (self.transam.held())
+            .filter(|e| db == 0 || e.db == db || e.db == 0)
+            .filter(|e| horizon == 0 || !crate::xact::xid_precedes(horizon, e.xmin))
+            .map(|e| self.locks.pid_of(e.owner))
             .filter(|&p| p != 0)
             .collect()
     }
