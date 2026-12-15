@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P5-4 (parallel query errors), P5-5 (FK validation plan). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P5-4 (parallel query errors). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2892,11 +2892,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: all 22 TPC-H queries run with default settings and match stock's output; one stock test per cause.
 
 ### P5-5 RI initial check runs a nested loop inside ALTER TABLE ADD FOREIGN KEY (TPC-H load never finishes)
-- status: doing (p5-5)
+- status: done (p5-5: ri_triggers.rs execute() builds the SPI planning context (planner GUCs, role, temp schema, tablespace costs) and calls plan_with; was crate::plan::plan (no context, seq scans only) for every RI query. Repro 200k x 10k FK add: >60 s -> 88 ms. TPC-H SF1 load 71 s vs stock 40 s (load avg 5-12). Stock test fk_add_large. Gaps: RI planned as session user not table owner; same context-free plan::plan in CTAS and matview refresh -> P5-14)
 - deps: none
 - owns: crates/query/src/ri_triggers.rs, whatever planner input differs inside ALTER TABLE phase 3
 - do: found by P5-3. `ALTER TABLE partsupp ADD FOREIGN KEY (ps_suppkey) REFERENCES supplier` (800k × 10k rows) ran > 6 min before it was cancelled; profile: `ri_triggers::initial_check` → `run` → `NestLoop::next` over a Tuplestore (materialized supplier), per-row `Vec<Option<Datum>>` clones. The same SQL run on its own (`SELECT fk.ps_suppkey FROM ONLY partsupp fk LEFT JOIN ONLY supplier pk ON ... WHERE pk.s_suppkey IS NULL ...`) plans a Hash Anti Join. Find what the planner sees differently inside ALTER TABLE (stale relpages/reltuples in the catalog snapshot, hash join disabled, missing index info...). The lineitem FKs (6M × 1.5M) would never finish.
 - done when: `scripts/bench-tpch.sh` loads SF1 on ours with all FKs validated, load time within 2x of stock (stock 40 s on 2026-12-14); a stock test checks the check query's plan (e.g. via a large-ish FK add finishing under a timeout).
+
+### P5-14 CREATE TABLE AS / matview refresh use the context-free planner
+- status: todo
+- deps: none
+- owns: crates/query/src/tablecmds.rs (CTAS), crates/query/src/matview.rs
+- do: from P5-5: tablecmds.rs:~4324 (CTAS when the query hasn't run yet) and matview.rs:~326 (REFRESH) call crate::plan::plan without a planning context (no planner GUCs, no real rel sizes: seq-scan-only plans), the trap that made FK adds take minutes. Plan with the session context like spi.rs / ri_triggers.rs execute() do now. Grep for other plan::plan callers too.
+- done when: no production caller of the context-free plan::plan left (or each justified); a stock test where REFRESH MATERIALIZED VIEW / CTAS over a join of a few hundred thousand rows finishes fast.
 
 ### P5-6 WAL mutex: split insert from write/flush; read-only commits don't wait on WAL
 - status: todo
@@ -4655,6 +4662,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-14 P5-5: RI queries use the costed planner; TPC-H SF1 loads (71 s vs stock 40 s).
 - 2026-12-14 P5-3: perf baseline vs stock (pgbench 0.09-0.40x, TPC-H 5x slower); P5-4..13 filed.
 - 2026-12-14 P9-52c: crash restart of a killed backend (injection point + TAP overrides); TAP recovery/013, 022 pass.
 - 2026-12-14 P8-21d: zero_damaged_pages / ignore_checksum_failure in the buffer manager; TAP test_aio/001 479/485.
