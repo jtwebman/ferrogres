@@ -10635,6 +10635,60 @@ fn fk_audit() {
 }
 
 /// ALTER TABLE ADD FOREIGN KEY over 300k never-analyzed rows (P5-5): the
+/// Seq scans deform lazily (P5-10): each qual's columns just before it,
+/// the rest for rows that pass. NULLs, a dropped column, a missing
+/// (`atthasmissing`) one, out-of-line TOAST, system columns, a subplan in
+/// the qual (all columns at once), a cursor resumed between rows, a
+/// parallel scan, and a LATIN1 database (text converted: all at once).
+#[test]
+fn seqscan_lazy_deform() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(
+        "create table ld (a int, b text, c numeric, d date, e text, f int);\n\
+         insert into ld select g, case when g % 5 = 0 then null else 'b' || g end, g / 3.0,\n\
+           date '2020-01-01' + g, case when g % 100 = 1 then (select string_agg(md5(i::text || g), '')\n\
+           from generate_series(1, 300) i) else repeat('é', g % 50) end,\n\
+           case when g % 7 = 0 then null else g end from generate_series(1, 3000) g;\n\
+         alter table ld add column g int default 42;\n\
+         alter table ld drop column a;\n\
+         insert into ld (b, c, d, e, f, g) values ('new', 1, date '2030-01-01', 'x', 1, 7);\n\
+         select b, f, g from ld where d < date '2020-01-12' and c > 1 order by d;\n\
+         select count(*), sum(length(e)), sum(c), sum(g) from ld where f % 2 = 0 and b like 'b1%';\n\
+         select d, md5(e) from ld where length(e) > 1000 and c < 500 order by d;\n\
+         select ctid, xmin::text::int > 0, d from ld where d > date '2028-03-01' and f is null order by d;\n\
+         select e is null, c, g from ld where coalesce(f, 0) = 0 and g = 42 order by c limit 4;\n\
+         select d from ld where c = (select max(c) from ld where g = 42) and b is not null;\n\
+         select b, c from ld where tableoid > 0 and d between date '2025-01-01' and date '2025-01-04' order by d;\n\
+         select count(*) from ld where b is null;\n\
+         begin;\n\
+         declare cu cursor for select b, d from ld where c < 4 and b is not null;\n\
+         fetch 3 from cu;\n\
+         fetch 3 from cu;\n\
+         commit;\n\
+         set parallel_setup_cost = 0;\n\
+         set parallel_tuple_cost = 0;\n\
+         set min_parallel_table_scan_size = 0;\n\
+         select count(*), sum(c), max(e) from ld where d < date '2027-01-01' and c > 10;\n",
+    );
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let sum = difftest::compare(&mut a, &mut b, &script, "seqscan_lazy_deform", &opts, &mut out);
+    assert_eq!(sum.unwrap().differ, 0, "{}", String::from_utf8_lossy(&out));
+    drop((a, b, stock, ours));
+    let (stock, ours) = both_enc(&bin, "LATIN1");
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(&mut a, &mut b, &script, "seqscan_lazy_deform", &opts, &mut out);
+    assert_eq!(sum.unwrap().differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// RI initial check is planned with costs like stock's SPI query (a hash
 /// anti join), not as a nested loop, which ran for hours on TPC-H.
 #[test]
