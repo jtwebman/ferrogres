@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P5-23 (disabled-node counting through Gather). Batch check 2026-12-15 on a093a281: check ok, regress 243/243, isolation 139/139, modules 8/8, ecpg 66/66, contrib 197/197 (on 6575db0c). Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: none (batch check running). Batch check 2026-12-15 on a093a281: check ok, regress 243/243, isolation 139/139, modules 8/8, ecpg 66/66, contrib 197/197 (on 6575db0c). Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2990,7 +2990,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: 10 runs under a parallel stock run pass.
 
 ### P5-23 planner: disabled Parallel Seq Scan under Gather beats an enabled index scan (upper_disabled)
-- status: doing (p5-23)
+- status: done (p5-23: upper_disabled had a deliberate saturating_sub for Gather; now Gather/Gather Merge count own flag + partial subtree, non-final non-hashed Agg counts its input (minus its counted Sort), default case counts the whole subtree. Stock test disabled_gather (needs min_parallel_index_scan_size=1000 to reproduce). Whole stock 543/543, crashtest 20/20 (-n 40 not run). Gaps -> P5-12)
 - deps: none
 - owns: crates/query/src/plan/mod.rs (upper_disabled, disabled-node counting through Gather)
 - do: found by P5-22 and the post-merge crashtest (2026-12-15): with enable_seqscan=off, once docs passes ~8 MB (1032 pages) ours plans Finalize Aggregate -> Gather -> Partial Aggregate -> Parallel Seq Scan (Disabled: true) instead of the index scan, because the Gather case in upper_disabled stops counting the disabled seq scan under it, so it compares as 0 disabled nodes. Stock counts disabled_nodes up through Gather / Gather Merge (cost_gather adds the subpath's disabled_nodes). Repro: scripts/crashtest.sh seeds with a larger docs table, or a stock test: enable_seqscan=off on a ~10 MB table with an index, count(*) with a range qual, EXPLAIN ours vs stock.
@@ -3029,6 +3029,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - deps: P5-4
 - owns: crates/query/src/plan/ (costing, parallel paths, incremental sort)
 - also (P5-9): for a 20k-row table in a non-default tablespace, `a < 200`, identical relpages/reltuples after ANALYZE, ours plans Seq Scan where stock plans Bitmap Heap Scan.
+- also (P5-23): (1) parallel plan within 1% of a non-parallel one: ours picks parallel, stock keeps non-parallel (add_path tie-break prefers parallel_safe / fewer workers); seen on a 100k-row index-only count(*). (2) group by + order by: stock Gather Merge -> Sort -> Partial HashAggregate, ours Sort -> Gather.
 - do: found by P5-3: `EXPLAIN (COSTS OFF)` ours vs stock at SF1 after `VACUUM ANALYZE`. Q7 (7.5x): ours a serial chain of nested loops from nation, stock a parallel plan with Partial GroupAggregate and hash joins. Q21 (9.9x): different join order (ours Gather Merge + Sort on s_name under the anti/semi joins). Q18 (6.3x): stock Incremental Sort + Merge Join on customer, ours Parallel Hash Join + full Sort on o_custkey. Q1 and Q12: ours Sort above Gather, stock Gather Merge over per-worker Sort + Partial GroupAggregate. Compare costs path by path (upstream OPTIMIZER_DEBUG style) and fix the cost/path differences.
 - done when: EXPLAIN (COSTS OFF) of Q1, Q7, Q12, Q18, Q21 matches stock at SF1, or the remaining difference is in DEVIATIONS.md with a benchmark reason.
 
@@ -4768,6 +4769,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-15 P5-23: disabled nodes counted through Gather and upper paths; crashtest plan check fixed.
 - 2026-12-15 P9-54: brin_wal_recovery flake was async commit of the final VACUUM (stock same); test flushes first.
 - 2026-12-15 P5-22: heap fetch keeps its pin, btree reads in place; TPC-H Q18 2.8x of stock.
 - 2026-12-15 P9-10b: Linux stock binary passes in the container (lib-version tests gated with reasons).
