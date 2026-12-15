@@ -1,0 +1,26 @@
+-- function-level SET applies inside the body (SQL and plpgsql)
+create function fs_ds() returns text set datestyle = 'SQL, MDY' as $$ select '2024-04-03'::date::text $$ language sql;
+create function fs_ds2() returns text set datestyle = 'German' as $$ select (timestamp '2024-04-03 01:02:03')::text $$ language sql;
+create function fs_ds3() returns text set datestyle = 'SQL, MDY' as $$ begin return '2024-04-03'::date::text; end $$ language plpgsql;
+create function fs_tz() returns text set timezone = 'Asia/Tokyo' as $$ select (timestamptz '2024-04-03 00:00:00+00')::text $$ language sql;
+create function fs_tz2() returns text set timezone = 'Asia/Tokyo' as $$ begin return (timestamptz '2024-04-03 00:00:00+00')::text; end $$ language plpgsql;
+create function fs_fd() returns text set extra_float_digits = 3 as $$ select (0.1::float8)::text $$ language sql;
+create function fs_fd2() returns text set extra_float_digits = -3 as $$ select (1.0/3)::float8::text $$ language sql;
+create function fs_fd3() returns text set extra_float_digits = 3 as $$ begin return (0.1::float4)::text; end $$ language plpgsql;
+create schema fs_s;
+create table fs_s.t (a text);
+insert into fs_s.t values ('in fs_s');
+create table public.t (a text);
+insert into public.t values ('in public');
+create function fs_sp() returns text set search_path = fs_s as $$ select a from t $$ language sql;
+create function fs_sp2() returns text set search_path = fs_s as $$ begin return (select a from t); end $$ language plpgsql;
+set timezone = 'UTC';
+select fs_ds(), fs_ds2(), fs_ds3();
+select fs_tz(), fs_tz2();
+select fs_fd(), fs_fd2(), fs_fd3();
+select fs_sp(), fs_sp2();
+select '2024-04-03'::date::text;
+select (timestamptz '2024-04-03 00:00:00+00')::text, 0.1::float8::text;
+select fs_ds() from generate_series(1, 3);
+set datestyle = 'Postgres';
+select fs_ds(), '2024-04-03'::date::text;

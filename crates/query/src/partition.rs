@@ -1705,6 +1705,7 @@ pub(crate) fn satisfies_hash(
                 dt: fx.io.dt,
                 env: Some(env),
             };
+            // context-free is fine: an empty query reads no tables
             let planned = crate::plan::plan(cat, &crate::analyze::empty_query(CmdType::Select))?;
             let cx = crate::exec::ExecCx::new(
                 env.xact.cluster(),

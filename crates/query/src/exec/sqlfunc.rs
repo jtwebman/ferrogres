@@ -554,7 +554,7 @@ impl Body {
             // (moved, not cloned: a derived Clone of a deeply nested
             // query has no stack depth check)
             steps.push(Step {
-                planned: crate::plan::plan(cat, &q)?,
+                planned: crate::ri_triggers::plan_in_session(cat, io.env, &q)?,
                 perms: crate::aclchk::perms_of(&q),
                 command: q.command_type,
                 query: q,
@@ -692,9 +692,44 @@ pub(crate) fn as_definer<T>(
         Some(u) => as_role(cx, u, run),
         None => run(cx),
     };
-    let r = match sp {
-        Some(sp) => with_io(cx, IoCx { sp, ..cx.io }, run),
-        None => run(cx),
+    // SET datestyle / intervalstyle / timezone / extra_float_digits /
+    // bytea_output items: the body's output functions read them from the
+    // statement's IoCx, which was built before the call
+    let touches = |names: &[&str]| {
+        items.iter().any(|it| {
+            let n = it.split('=').next().unwrap_or("");
+            names.iter().any(|x| n.eq_ignore_ascii_case(x))
+        })
+    };
+    let dt = touches(&["datestyle", "intervalstyle", "timezone", "time zone"]).then(|| {
+        let g = env.guc.guc();
+        let mut dt = cx.io.dt.clone();
+        let (style, order) = (dt.date_style, dt.date_order);
+        if let Ok((s, o, _)) =
+            types::datetime::check_datestyle(g.str("DateStyle"), (style, order), "ISO, MDY")
+        {
+            (dt.date_style, dt.date_order) = (s, o);
+        }
+        if let Some(i) = types::datetime::interval_style(g.enum_str("IntervalStyle")) {
+            dt.interval_style = i;
+        }
+        if let Ok(tz) = types::datetime::check_timezone(g.str("TimeZone"), &dt.tzdb) {
+            dt.timezone = tz;
+        }
+        dt
+    });
+    let cfg = touches(&["extra_float_digits", "bytea_output"])
+        .then(|| crate::output_config(&env.guc.guc()));
+    let r = if sp.is_some() || dt.is_some() || cfg.is_some() {
+        let io = IoCx {
+            sp: sp.unwrap_or(cx.io.sp),
+            dt: dt.as_ref().unwrap_or(cx.io.dt),
+            cfg: cfg.unwrap_or(cx.io.cfg),
+            ..cx.io
+        };
+        with_io(cx, io, run)
+    } else {
+        run(cx)
     };
     let mut g = env.guc.guc();
     // elog.c filters at raise time: drop what the call's own
@@ -747,6 +782,7 @@ pub(crate) fn as_role<T>(
 
 /// Run `f` in an executor context like `cx` with `io` in place of its own.
 fn with_io<T>(cx: &ExecCx, io: IoCx, f: impl FnOnce(&ExecCx) -> Result<T>) -> Result<T> {
+    // context-free is fine: an empty query reads no tables
     let planned = crate::plan::plan(io.cat, &crate::analyze::empty_query(CmdType::Select))?;
     let mut inner = ExecCx::new(cx.cluster, cx.xact, cx.snapshot, io, cx.cancel, &planned);
     inner.xact_snapshot = cx.xact_snapshot;
@@ -773,6 +809,7 @@ pub(crate) fn call_by_oid(io: &IoCx, funcid: Oid, args: Row) -> Result<Option<Da
         )
     })?;
     let snap = env.snapshot.cloned().unwrap_or_else(|| env.xact.snapshot());
+    // context-free is fine: an empty query reads no tables
     let planned = crate::plan::plan(cat, &crate::analyze::empty_query(CmdType::Select))?;
     let io = IoCx {
         cat,

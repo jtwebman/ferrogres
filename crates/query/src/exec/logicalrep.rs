@@ -233,6 +233,7 @@ pub(crate) fn row_filter(
         })
         .collect();
     let snap = env.xact.snapshot();
+    // context-free is fine: an empty query reads no tables
     let planned = crate::plan::plan(
         cat,
         &crate::analyze::empty_query(crate::nodes::CmdType::Select),

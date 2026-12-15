@@ -4321,7 +4321,8 @@ pub(crate) fn create_table_as(
     } else {
         let start = std::time::Instant::now();
         let nest = ctx.session.nest();
-        let plan = crate::plan::plan(cx.cat, &query)?;
+        let plan =
+            crate::ri_triggers::plan_in_session(cx.cat, crate::copy::bare_cx(ctx).io.env, &query)?;
         drop(nest);
         let (_, span, query_id, _) = hook_stmt;
         crate::modules::planned(&crate::io_cx(ctx), cx.sql, span, query_id, start.elapsed())?;

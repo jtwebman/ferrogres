@@ -323,7 +323,7 @@ fn run_query(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Ro
     crate::rewrite::rewrite(cat, ctx.search_path, ctx.dt, Some(rls), &mut q)?;
     // AcquireRewriteLocks
     crate::lockcmds::lock_query(ctx, &q, None)?;
-    let plan = crate::plan::plan(cat, &q)?;
+    let plan = crate::ri_triggers::plan_in_session(cat, crate::copy::bare_cx(ctx).io.env, &q)?;
     let p = crate::Prepared::bare(q, plan, "".into(), (-1, 0), 0);
     crate::aclchk::check(ctx, &p.perms)?;
     let ecx = crate::exec_cx(&p, ctx);
