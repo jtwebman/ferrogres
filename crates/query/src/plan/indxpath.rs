@@ -556,6 +556,8 @@ struct Rel<'a, 'q> {
     partial_ix: std::cell::RefCell<Vec<Path>>,
     /// [`Rel::selectivity`]'s results by qual list.
     sel_memo: std::cell::RefCell<Vec<(Vec<Expr>, f64)>>,
+    /// [`Rel::bt_correlation`]'s results by index.
+    corr_memo: std::cell::RefCell<Vec<(Oid, f64)>>,
 }
 
 /// The cheapest scan of `r` for `want`, and whether it returns the rows
@@ -773,6 +775,7 @@ fn rel_paths_ex<T>(
         expr_stats: !env.expr_stats_denied.contains(&r.relid),
         partial_ix: Default::default(),
         sel_memo: Default::default(),
+        corr_memo: Default::default(),
     };
     rel.indexes = rel.relation_info(env)?;
     rel.rows = clamp_row_est(tuples * rel.selectivity(&r.quals.iter().collect::<Vec<_>>()));
@@ -3258,6 +3261,15 @@ impl<'a> Rel<'a, '_> {
     /// `btcost_correlation`: the first column's correlation, if analyzed
     /// with the index's `<` (an expression column from the index's statistics).
     fn bt_correlation(&self, ix: &IndexOpt) -> f64 {
+        if let Some(&(_, c)) = self.corr_memo.borrow().iter().find(|m| m.0 == ix.oid) {
+            return c;
+        }
+        let c = self.bt_correlation_uncached(ix);
+        self.corr_memo.borrow_mut().push((ix.oid, c));
+        c
+    }
+
+    fn bt_correlation_uncached(&self, ix: &IndexOpt) -> f64 {
         let Some(&key) = ix.keys.first() else {
             return 0.0;
         };
