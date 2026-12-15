@@ -21,10 +21,14 @@ use Test::More;
 # can't reach one (DEVIATIONS.md). injection_points_kill_backend makes the
 # server treat backend $pid as dead of signal $signo (crash restart). The
 # asking session ends in that restart too, maybe before psql has read its
-# result: that counts as sent.
+# result: that counts as sent. Stock (no such extension): pg_ctl kill.
 sub kill_backend
 {
 	my ($node, $signo, $pid) = @_;
+	return PostgreSQL::Test::Utils::system_log('pg_ctl', 'kill',
+		$signo == 3 ? 'QUIT' : 'KILL', $pid)
+	  if !$node->safe_psql('postgres',
+		"SELECT count(*) FROM pg_available_extensions WHERE name = 'injection_points'");
 	$node->safe_psql('postgres',
 		'CREATE EXTENSION IF NOT EXISTS injection_points');
 	my ($ret, $stdout, $stderr) = $node->psql('postgres',
