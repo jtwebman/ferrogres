@@ -815,6 +815,46 @@ fn we_recover_our_crash() {
     assert!(!log.contains("redo starts at"), "{log}");
 }
 
+/// P5-6: commits flush outside the WAL lock (group commit, partial pages
+/// rewritten by whichever flusher is newest, full tails written while
+/// others flush): every commit that returned survives a crash.
+#[test]
+fn concurrent_commits_survive_a_crash() {
+    let Some(s) = Stock::init("group") else {
+        return;
+    };
+    s.start();
+    s.psql("create table t (id int, name text)");
+    let t = describe(&s);
+    s.stop();
+
+    let c = Arc::new(Cluster::open(&s.dir).unwrap());
+    let long = "x".repeat(1500);
+    std::thread::scope(|sc| {
+        for th in 0..8 {
+            let (c, t, long) = (&c, &t, &long);
+            sc.spawn(move || {
+                for i in 0..150 {
+                    let x = Transaction::start(c);
+                    let id = (th * 1000 + i).to_string();
+                    let row = t.row(&[Some(&id), Some(long)]);
+                    heapam::insert(&x, t.loc, &t.desc, &row).unwrap();
+                    x.commit().unwrap();
+                }
+            });
+        }
+    });
+    std::mem::forget(c);
+
+    let c = Cluster::startup(&s.dir, Default::default(), 16384, &mut |_| {}).unwrap();
+    let c = Arc::new(c);
+    assert_eq!(name_counts(&c, &t), format!("{long}|1200\n"));
+    c.shutdown().unwrap();
+    drop(c);
+    s.start();
+    assert_eq!(s.psql("select count(*) from t"), "1200\n");
+}
+
 /// P2-72: a failed write keeps what it was writing for the next checkpoint;
 /// a failed fsync is a PANIC: no later checkpoint (shutdown's included)
 /// succeeds, so crash recovery replays what the kernel may have dropped.

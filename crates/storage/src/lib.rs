@@ -468,12 +468,10 @@ impl Cluster {
         if !self.buffers.wal_open() || self.in_recovery() {
             return Ok(());
         }
-        (self.buffers).with_wal(false, |w, smgr| {
-            if w.failed() {
-                return Ok(());
-            }
-            w.flush(smgr)
-        })
+        if (self.buffers).with_wal(false, |w, _| Ok(w.failed()))? {
+            return Ok(());
+        }
+        self.buffers.flush_wal_to(false, xlog::Lsn::MAX)
     }
 
     /// Whether WAL volume calls for a checkpoint (`CHECKPOINT_CAUSE_XLOG`):
@@ -725,7 +723,7 @@ impl Cluster {
 
     /// `XLogFlush(lsn)`.
     pub fn flush_wal(&self, lsn: xlog::Lsn) -> Result<()> {
-        self.buffers.with_wal(true, |w, smgr| w.flush_to(smgr, lsn))
+        self.buffers.flush_wal_to(true, lsn)
     }
 
     /// `RelationGetNumberOfBlocks`: the main fork's length in blocks.

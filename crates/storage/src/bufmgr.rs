@@ -828,8 +828,17 @@ impl Shared {
     /// `XLogFlush(lsn)` before a page write; during recovery (no WAL to
     /// write) `minRecoveryPoint` moves past `lsn` instead.
     fn flush_wal(&self, smgr: &Smgr, lsn: Lsn) -> Result<()> {
-        if let Some(w) = lk(&self.wal).as_mut() {
-            return w.flush_to(smgr, lsn);
+        let mut open = true;
+        xlog::flush_upto(smgr, || {
+            let mut g = lk(&self.wal);
+            let Some(w) = g.as_mut() else {
+                open = false;
+                return Ok(None);
+            };
+            w.chunk_unless_flushed(lsn)
+        })?;
+        if open {
+            return Ok(());
         }
         self.min_recovery.update(smgr, lsn)
     }
@@ -2212,7 +2221,7 @@ impl Buffers {
             local: *lk(&sh.local_counters),
             ..*lk(&sh.counters)
         };
-        let wal = lk(&self.wal).as_ref().map(|w| w.stats);
+        let wal = lk(&self.wal).as_ref().map(|w| w.stats());
         (io, wal.unwrap_or_default())
     }
 
@@ -2305,11 +2314,23 @@ impl Buffers {
         f(w, &self.smgr)
     }
 
+    /// `XLogFlush(upto)` (everything inserted with `Lsn::MAX`; `begin` as
+    /// in [`Self::with_wal`]) with the write and fsync outside the WAL
+    /// lock, so inserts go on meanwhile. The writer takes all WAL inserted
+    /// by the time it got the write lock: commits waiting for that lock
+    /// find theirs flushed when they get it (group commit).
+    // matches src/backend/access/transam/xlog.c XLogFlush
+    pub fn flush_wal_to(&self, begin: bool, upto: Lsn) -> Result<()> {
+        xlog::flush_upto(&self.smgr, || {
+            self.with_wal(begin, |w, _| w.chunk_unless_flushed(upto))
+        })
+    }
+
     /// [`crate::Cluster::take_checkpoint_request`].
     pub fn take_checkpoint_request(&self) -> bool {
-        let mut g = lk(&self.wal);
-        g.as_mut()
-            .is_some_and(|w| std::mem::take(&mut w.checkpoint_wanted))
+        lk(&self.wal)
+            .as_ref()
+            .is_some_and(|w| w.take_checkpoint_wanted())
     }
 
     /// Whether the WAL was opened (something was written).
@@ -2864,7 +2885,7 @@ impl Buffers {
         let mut pool = self.lock(&Default::default());
         // WAL before data.
         if self.wal_open() {
-            self.with_wal(false, |w, smgr| w.flush(smgr))?;
+            self.flush_wal_to(false, Lsn::MAX)?;
         }
         pool.write_dirty(smgr)
     }
