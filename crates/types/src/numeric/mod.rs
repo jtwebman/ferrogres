@@ -168,14 +168,27 @@ fn make_result(var: &Var) -> Result<Vec<u8>> {
     pack(var.sign, var.weight - lead as i32, var.dscale, digits)
 }
 
-/// The packed form of a finite value with stripped `digits`.
-fn pack(mut sign: u16, mut weight: i32, dscale: i32, digits: &[i16]) -> Result<Vec<u8>> {
+/// The packed form of a finite value with stripped `digits`, built on
+/// the stack for the usual sizes (`T`: `Vec<u8>` or a datum's `Arc<[u8]>`).
+fn pack<T: for<'b> From<&'b [u8]>>(
+    mut sign: u16,
+    mut weight: i32,
+    dscale: i32,
+    digits: &[i16],
+) -> Result<T> {
     if digits.is_empty() {
         weight = 0;
         sign = NUMERIC_POS;
     }
-    let mut out = Vec::with_capacity(4 + 2 * digits.len());
-    if can_be_short(dscale, weight) {
+    let mut stack = [0u8; 4 + 2 * 12];
+    let mut heap = Vec::new();
+    let out: &mut [u8] = if digits.len() <= 12 {
+        &mut stack
+    } else {
+        heap.resize(4 + 2 * digits.len(), 0);
+        &mut heap
+    };
+    let mut len = if can_be_short(dscale, weight) {
         let h = if sign == NUMERIC_NEG {
             NUMERIC_SHORT | NUMERIC_SHORT_SIGN_MASK
         } else {
@@ -187,18 +200,21 @@ fn pack(mut sign: u16, mut weight: i32, dscale: i32, digits: &[i16]) -> Result<V
                 0
             }
             | (weight as u16 & NUMERIC_SHORT_WEIGHT_MASK);
-        out.extend(h.to_le_bytes());
+        out[..2].copy_from_slice(&h.to_le_bytes());
+        2
     } else {
         if weight as i16 as i32 != weight || dscale & NUMERIC_DSCALE_MASK as i32 != dscale {
             return Err(overflow());
         }
-        out.extend((sign | (dscale as u16 & NUMERIC_DSCALE_MASK)).to_le_bytes());
-        out.extend((weight as i16).to_le_bytes());
-    }
+        out[..2].copy_from_slice(&(sign | (dscale as u16 & NUMERIC_DSCALE_MASK)).to_le_bytes());
+        out[2..4].copy_from_slice(&(weight as i16).to_le_bytes());
+        4
+    };
     for d in digits {
-        out.extend(d.to_le_bytes());
+        out[len..len + 2].copy_from_slice(&d.to_le_bytes());
+        len += 2;
     }
-    Ok(out)
+    Ok(T::from(&out[..len]))
 }
 
 /// A finite value as `m * NBASE^e` when its digits fit an i128: the fast
@@ -230,7 +246,7 @@ fn small_add((m1, e1): (i128, i32), (m2, e2): (i128, i32)) -> Option<(i128, i32)
 }
 
 /// Pack `m * NBASE^e` (see [`small`]).
-fn pack_small(m: i128, mut e: i32, dscale: i32) -> Result<Vec<u8>> {
+fn pack_small<T: for<'b> From<&'b [u8]>>(m: i128, mut e: i32, dscale: i32) -> Result<T> {
     let sign = if m < 0 { NUMERIC_NEG } else { NUMERIC_POS };
     let mut u = m.unsigned_abs();
     let mut buf = [0i16; 10];
@@ -1060,9 +1076,14 @@ pub fn in_range_numeric_numeric(
 
 /// `numeric_add`
 pub fn numeric_add(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
+    numeric_add_to(a, b)
+}
+
+/// [`numeric_add`] into a `Vec<u8>` or a datum's `Arc<[u8]>`.
+pub fn numeric_add_to<T: for<'b> From<&'b [u8]> + From<Vec<u8>>>(a: &[u8], b: &[u8]) -> Result<T> {
     let (x, y) = (num(a), num(b));
     if x.is_special() || y.is_special() {
-        return Ok(if x.is_nan() || y.is_nan() {
+        return Ok(T::from(if x.is_nan() || y.is_nan() {
             nan()
         } else if x.is_pinf() {
             if y.is_ninf() { nan() } else { pinf() }
@@ -1072,7 +1093,7 @@ pub fn numeric_add(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
             pinf()
         } else {
             ninf()
-        });
+        }));
     }
     let dscale = x.dscale().max(y.dscale());
     if let (Some(a), Some(b)) = (small(x), small(y))
@@ -1080,14 +1101,19 @@ pub fn numeric_add(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
     {
         return pack_small(m, e, dscale);
     }
-    make_result(&add_var(&x.var(), &y.var()))
+    make_result(&add_var(&x.var(), &y.var())).map(T::from)
 }
 
 /// `numeric_sub`
 pub fn numeric_sub(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
+    numeric_sub_to(a, b)
+}
+
+/// [`numeric_sub`] into a `Vec<u8>` or a datum's `Arc<[u8]>`.
+pub fn numeric_sub_to<T: for<'b> From<&'b [u8]> + From<Vec<u8>>>(a: &[u8], b: &[u8]) -> Result<T> {
     let (x, y) = (num(a), num(b));
     if x.is_special() || y.is_special() {
-        return Ok(if x.is_nan() || y.is_nan() {
+        return Ok(T::from(if x.is_nan() || y.is_nan() {
             nan()
         } else if x.is_pinf() {
             if y.is_pinf() { nan() } else { pinf() }
@@ -1097,7 +1123,7 @@ pub fn numeric_sub(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
             ninf()
         } else {
             pinf()
-        });
+        }));
     }
     let dscale = x.dscale().max(y.dscale());
     if let (Some(a), Some((m2, e2))) = (small(x), small(y))
@@ -1105,7 +1131,7 @@ pub fn numeric_sub(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
     {
         return pack_small(m, e, dscale);
     }
-    make_result(&sub_var(&x.var(), &y.var()))
+    make_result(&sub_var(&x.var(), &y.var())).map(T::from)
 }
 
 /// The result of Inf * y or Inf / y by the sign of finite y (0 -> `zero`).
@@ -1120,15 +1146,20 @@ fn inf_times(pos: bool, s: i32, zero: Vec<u8>) -> Vec<u8> {
 
 /// `numeric_mul`
 pub fn numeric_mul(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
+    numeric_mul_to(a, b)
+}
+
+/// [`numeric_mul`] into a `Vec<u8>` or a datum's `Arc<[u8]>`.
+pub fn numeric_mul_to<T: for<'b> From<&'b [u8]> + From<Vec<u8>>>(a: &[u8], b: &[u8]) -> Result<T> {
     let (x, y) = (num(a), num(b));
     if x.is_special() || y.is_special() {
-        return Ok(if x.is_nan() || y.is_nan() {
+        return Ok(T::from(if x.is_nan() || y.is_nan() {
             nan()
         } else if x.is_special() {
             inf_times(x.is_pinf(), sign_internal(y), nan())
         } else {
             inf_times(y.is_pinf(), sign_internal(x), nan())
-        });
+        }));
     }
     let dscale = x.dscale() + y.dscale();
     if let (Some((m1, e1)), Some((m2, e2))) = (small(x), small(y))
@@ -1142,7 +1173,7 @@ pub fn numeric_mul(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
     if r.dscale > NUMERIC_DSCALE_MASK as i32 {
         round_var(&mut r, NUMERIC_DSCALE_MASK as i32);
     }
-    make_result(&r)
+    make_result(&r).map(T::from)
 }
 
 /// Special-value handling shared by `numeric_div` and `numeric_div_trunc`.
