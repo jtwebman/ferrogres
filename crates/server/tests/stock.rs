@@ -21085,6 +21085,79 @@ fn we_recover_our_wal() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P5-9: the relation maps are kept in memory: after one session commits
+/// VACUUM FULL of a mapped catalog (a new `pg_filenode.map`), the next
+/// sessions read the catalog at its new file.
+#[test]
+fn relmap_cached_sees_vacuum_full() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    let out = s.psql(&["-c", "create table rm_t (id int); insert into rm_t values (1)"]);
+    assert!(!out.contains("ERROR"), "{out}");
+    let q = "select pg_relation_filenode('pg_class'), pg_relation_filenode('pg_attribute'), (select count(*) from pg_class where relname = 'rm_t')";
+    let mut last = s.psql(&["-Atc", q]);
+    for rel in ["pg_class", "pg_attribute", "pg_class"] {
+        let out = s.psql(&["-c", &format!("vacuum full {rel}")]);
+        assert!(!out.contains("ERROR"), "{out}");
+        let now = s.psql(&["-Atc", q]);
+        assert_ne!(now, last, "{rel}: file unchanged");
+        assert!(now.trim_end().ends_with("|1"), "{now}");
+        last = now;
+    }
+    stop(&bin, &mut s);
+}
+
+/// P5-9: ALTER TABLESPACE SET (random_page_cost) changes the plan of the
+/// next statement (page costs are cached per catalog snapshot), also
+/// inside one transaction and after it rolls back.
+#[test]
+fn tablespace_cost_alter_replans() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    let sql = |s: &Server, q: &str| {
+        let out = s.psql(&["-Atc", q]);
+        assert!(!out.contains("ERROR"), "{q}: {out}");
+        out
+    };
+    let out = s.psql(&[
+        "-c",
+        "set allow_in_place_tablespaces = true",
+        "-c",
+        "create tablespace spc_c location ''",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    sql(&s, "create table spc_t (a int primary key, b int) tablespace spc_c");
+    sql(&s, "insert into spc_t select g, g from generate_series(1, 20000) g");
+    sql(&s, "analyze spc_t");
+    let plan = |s: &Server| sql(s, "explain (costs off) select * from spc_t where a < 3000");
+    let base = plan(&s);
+    sql(&s, "alter tablespace spc_c set (random_page_cost = 1000)");
+    let dear = plan(&s);
+    assert_ne!(base, dear, "random_page_cost = 1000 kept the plan");
+    sql(&s, "alter tablespace spc_c reset (random_page_cost)");
+    assert_eq!(plan(&s), base);
+    let out = sql(
+        &s,
+        "alter tablespace spc_c set (random_page_cost = 1000)",
+    );
+    assert!(out.contains("ALTER") || out.is_empty(), "{out}");
+    // inside one transaction: own change seen at once, gone after ROLLBACK
+    let out = s.psql(&[
+        "-Atc",
+        "begin; alter tablespace spc_c reset (random_page_cost); explain (costs off) select * from spc_t where a < 3000; rollback",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    assert!(out.contains(base.trim()), "{out}");
+    assert_eq!(plan(&s), dear);
+    stop(&bin, &mut s);
+}
+
 /// P2-77: kill the server (injection point, storage::injection) while
 /// VACUUM FULL of a mapped catalog is at each step of the relmap switch;
 /// the restart must recover and the catalogs read fine, for ours and for
