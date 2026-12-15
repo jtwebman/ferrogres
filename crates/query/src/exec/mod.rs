@@ -605,6 +605,15 @@ pub enum Node {
         cols: Vec<i16>,
         missing: Vec<Option<Datum>>,
         qual: Vec<ExprState>,
+        /// The columns of `desc` that `cols` reads (only those are
+        /// deformed, `slot_getsomeattrs`), and whether text needs an
+        /// encoding conversion ([`storage::dbenc::converts`]).
+        need: Vec<bool>,
+        convert: bool,
+        /// The deformed tuple and the row built from it, reused across
+        /// tuples (a row leaves as a copy once it passes the quals).
+        vals: Row,
+        row: Row,
         /// The tuple returned last (`ss_ScanTupleSlot`'s).
         last: Option<storage::Tid>,
         /// A Sample Scan's sampler.
@@ -1370,7 +1379,9 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let attrs = cat.columns(*relid);
             let desc: Vec<Attr> = attrs[..maxatt].iter().map(|a| a.attr()).collect();
             let missing = attrs[..maxatt].iter().map(|a| a.missing_value()).collect();
+            let need = (1..=maxatt as i16).map(|a| cols.contains(&a)).collect();
             let loc = cat.locator(cx.cluster, *relid)?;
+            let convert = storage::dbenc::converts(cx.cluster, loc.db);
             let mut scan = HeapScan::shared(cx.xact.cluster().clone(), loc)?;
             scan.prune_on_access(cx.prune_opt(*relid));
             if let Some(parallel::Shared::Blocks(b)) = cx.shared(plan) {
@@ -1383,6 +1394,10 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 cols: cols.clone(),
                 missing,
                 qual: quals(qual, &layout_of(&plan.layout()))?,
+                need,
+                convert,
+                vals: Vec::new(),
+                row: Vec::new(),
                 last: None,
                 sample: sample
                     .as_ref()
@@ -2214,6 +2229,10 @@ impl<'a> Node {
                 cols,
                 missing,
                 qual: q,
+                need,
+                convert,
+                vals,
+                row,
                 last,
                 sample,
                 counted,
@@ -2225,9 +2244,13 @@ impl<'a> Node {
                     // heap_beginscan: a seq (or sample) scan reads it all
                     storage::predicate::lock_relation(cx.xact, &scan.rel());
                 }
-                let t = match sample {
-                    Some(s) if s.is_ext() => s.next_ext(cx, scan),
-                    _ => scan.next().transpose(),
+                let ext = match sample {
+                    Some(s) if s.is_ext() => Some(s.next_ext(cx, scan)),
+                    _ => None,
+                };
+                let more = match ext {
+                    None => scan.advance(),
+                    Some(_) => Ok(false),
                 };
                 let (h, r) = scan.take_blocks();
                 if h + r > 0 {
@@ -2238,10 +2261,15 @@ impl<'a> Node {
                     cx.stat(|s, _| s.count_pruned(*relid, pruned));
                 }
                 *last = None;
-                let t = t?;
+                let ext = ext.transpose()?;
+                let more = more?;
+                let t = match &ext {
+                    Some(t) => t.as_ref(),
+                    None => more.then(|| scan.current()),
+                };
                 if let Some(s) = sample
                     && !s.is_ext()
-                    && !s.keep(cx, t.as_ref().map(|t| t.tid))?
+                    && !s.keep(cx, t.map(|t| t.tid))?
                 {
                     if t.is_none() {
                         return Ok(None);
@@ -2253,35 +2281,33 @@ impl<'a> Node {
                 };
                 // The scan outlives its borrows (a portal resumes it), so
                 // visibility is checked here.
-                let visible = storage::heap::satisfies_mvcc(&t, cx.snapshot, cx.xact)?;
-                storage::predicate::check_conflict_out(cx.xact, visible, &t)?;
+                let visible = storage::heap::satisfies_mvcc(t, cx.snapshot, cx.xact)?;
+                storage::predicate::check_conflict_out(cx.xact, visible, t)?;
                 if !visible {
                     continue;
                 }
                 cx.stat(|s, _| s.count_returned(*relid, 1));
-                let vals = t.deform(cx.cluster, cx.io.cat, desc)?;
+                t.deform_some(cx.cluster, cx.io.cat, desc, Some(need), *convert, vals)?;
                 let natts = t.natts();
-                let row: Row = cols
-                    .iter()
-                    .map(|&a| match a {
-                        a if a > 0 => {
-                            let i = a as usize - 1;
-                            if i >= natts {
-                                missing[i].clone()
-                            } else {
-                                vals[i].clone()
-                            }
+                row.clear();
+                row.extend(cols.iter().map(|&a| match a {
+                    a if a > 0 => {
+                        let i = a as usize - 1;
+                        if i >= natts {
+                            missing[i].clone()
+                        } else {
+                            vals[i].clone()
                         }
-                        -1 => Some(modify::tid_datum(t.tid)),
-                        -2 => Some(Datum::from_oid(t.xmin)),
-                        -3 | -5 => Some(Datum::from_oid(t.cid)),
-                        -4 => Some(Datum::from_oid(t.xmax)),
-                        _ => Some(Datum::from_oid(*relid)),
-                    })
-                    .collect();
-                if qual(q, &row, cx)? {
+                    }
+                    -1 => Some(modify::tid_datum(t.tid)),
+                    -2 => Some(Datum::from_oid(t.xmin)),
+                    -3 | -5 => Some(Datum::from_oid(t.cid)),
+                    -4 => Some(Datum::from_oid(t.xmax)),
+                    _ => Some(Datum::from_oid(*relid)),
+                }));
+                if qual(q, row, cx)? {
                     *last = Some(t.tid);
-                    return Ok(Some(row));
+                    return Ok(Some(row.clone()));
                 }
             },
             Node::IndexScan(n) => n.next(cx),
