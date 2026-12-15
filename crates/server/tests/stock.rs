@@ -29295,6 +29295,40 @@ fn parallel_hash() {
     );
 }
 
+/// `sql/parallel_merge_exprs.sql` (P5-4, TPC-H Q9/Q22): Gather Merge on
+/// computed sort keys (scan, join, Incremental Sort on an expression
+/// index); plans and results, both protocols.
+#[test]
+fn parallel_merge_exprs() {
+    difftest_file(
+        "parallel_merge_exprs.sql",
+        include_str!("sql/parallel_merge_exprs.sql"),
+        20,
+    );
+}
+
+/// `sql/parallel_varchar_sort.sql` (P5-4, TPC-H Q16): a varchar column
+/// sorted under a Gather Merge compares as text; plans and results.
+#[test]
+fn parallel_varchar_sort() {
+    difftest_file(
+        "parallel_varchar_sort.sql",
+        include_str!("sql/parallel_varchar_sort.sql"),
+        10,
+    );
+}
+
+/// `sql/parallel_eager_nestloop.sql` (P5-4, TPC-H Q3): an eagerly grouped
+/// inner side of a partial nested loop keeps its Partial Aggregate.
+#[test]
+fn parallel_eager_nestloop() {
+    difftest_file(
+        "parallel_eager_nestloop.sql",
+        include_str!("sql/parallel_eager_nestloop.sql"),
+        10,
+    );
+}
+
 /// `sql/parallel_workers.sql` (P4-6: Gather and Gather Merge start worker
 /// threads sharing the parallel seq scans' blocks: same rows, Workers
 /// Launched and per-worker loops, LIMIT, worker errors and notices with
