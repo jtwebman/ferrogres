@@ -879,8 +879,10 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     });
     let level = g.done_levels.len() - 1;
     let mut plan = plan;
-    // (only SubPlans have alternatives)
-    if g.nsubplans > 0
+    // (only SubPlans have alternatives; a foreign scan's estimate asks its
+    // wrapper, whose errors, e.g. a missing user mapping, are planning's)
+    if (g.nsubplans > 0
+        || (rtable.iter()).any(|r| matches!(r.kind, RteKind::Relation { relkind: b'f', .. })))
         && let Some(est) = glob_estimator(g)
     {
         choose_alternatives(&est, &mut plan, level);
