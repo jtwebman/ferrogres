@@ -69,6 +69,13 @@ pub fn xid_precedes(a: TransactionId, b: TransactionId) -> bool {
 #[derive(Debug)]
 pub(crate) struct Transam {
     inner: Mutex<TransamState>,
+    /// `XidGenLock`: held while a new xid's `pg_xact`, `pg_commit_ts` and
+    /// `pg_subtrans` pages are made (maybe logging their zero-page
+    /// records), so the transaction state lock never waits for the WAL;
+    /// the checkpoints take it so no xid is handed out meanwhile.
+    xid_gen: Mutex<()>,
+    /// `OidGenLock`: OID assignment (its `XLOG_NEXTOID` records).
+    oids: Mutex<OidGen>,
     /// Notified when transactions or subtransactions leave the running
     /// set: what `XactLockTableWait` blocks on.
     pub(crate) ended: Condvar,
@@ -78,12 +85,6 @@ pub(crate) struct Transam {
 pub(crate) struct TransamState {
     /// `nextXid` as a FullTransactionId (epoch << 32 | xid).
     pub next_xid: u64,
-    pub next_oid: Oid,
-    /// OIDs left before the next `XLOG_NEXTOID` (`oidCount`).
-    oid_count: u32,
-    /// Not under a postmaster (`!IsPostmasterEnvironment`: bootstrap and
-    /// single-user mode): OIDs below `FirstNormalObjectId` are handed out.
-    standalone: bool,
     /// `latestCompletedXid`.
     latest_completed: TransactionId,
     /// Running transactions (the proc array).
@@ -106,6 +107,17 @@ pub(crate) struct TransamState {
     in_vacuum: Vec<(u64, bool)>,
     /// `oldestXid` and the limits derived from it.
     pub limits: XidLimits,
+}
+
+/// `TransamVariables`' OID counter.
+#[derive(Debug)]
+struct OidGen {
+    next_oid: Oid,
+    /// OIDs left before the next `XLOG_NEXTOID` (`oidCount`).
+    oid_count: u32,
+    /// Not under a postmaster (`!IsPostmasterEnvironment`: bootstrap and
+    /// single-user mode): OIDs below `FirstNormalObjectId` are handed out.
+    standalone: bool,
 }
 
 /// `TransamVariables`' `oldestXid`, `oldestXidDB` and the limits
@@ -247,11 +259,14 @@ impl TransamState {
 impl Transam {
     pub fn new(next_xid: u64, next_oid: Oid, limits: XidLimits) -> Transam {
         Transam {
-            inner: Mutex::new(TransamState {
-                next_xid,
+            xid_gen: Mutex::new(()),
+            oids: Mutex::new(OidGen {
                 next_oid,
                 oid_count: 0,
                 standalone: false,
+            }),
+            inner: Mutex::new(TransamState {
+                next_xid,
                 latest_completed: (next_xid as u32).wrapping_sub(1),
                 running: Vec::new(),
                 xmins: Vec::new(),
@@ -266,6 +281,14 @@ impl Transam {
 
     pub fn lock(&self) -> MutexGuard<'_, TransamState> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn xid_gen(&self) -> MutexGuard<'_, ()> {
+        self.xid_gen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn oids(&self) -> MutexGuard<'_, OidGen> {
+        self.oids.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -333,7 +356,7 @@ impl Cluster {
     /// recovery never hands them out again. Uniqueness within a catalog is
     /// the caller's check (`GetNewOidWithIndex`).
     pub fn new_oid(&self) -> Result<Oid> {
-        let mut st = self.transam.lock();
+        let mut st = self.transam.oids();
         self.begin_writing()?;
         // standalone, only a wraparound below FirstGenbkiObjectId wraps
         let floor = if st.standalone {
@@ -360,14 +383,14 @@ impl Cluster {
     /// Bootstrap or single-user mode (`IsPostmasterEnvironment` false):
     /// [`Cluster::new_oid`] hands out OIDs from `FirstGenbkiObjectId` on.
     pub fn set_standalone(&self) {
-        self.transam.lock().standalone = true;
+        self.transam.oids().standalone = true;
     }
 
     /// `StopGeneratingPinnedObjectIds`: OIDs from here on are at least
     /// `FirstUnpinnedObjectId` (initdb, after the objects it pins).
     // matches src/backend/access/transam/varsup.c StopGeneratingPinnedObjectIds, SetNextObjectId
     pub fn stop_generating_pinned_oids(&self) -> Result<()> {
-        let mut st = self.transam.lock();
+        let mut st = self.transam.oids();
         if !st.standalone {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
@@ -918,8 +941,10 @@ impl Cluster {
         if next_xid > st.next_xid {
             st.next_xid = next_xid;
         }
-        st.next_oid = next_oid;
-        st.oid_count = 0;
+        drop(st);
+        let mut o = self.transam.oids();
+        o.next_oid = next_oid;
+        o.oid_count = 0;
     }
 
     /// The oldest xmin of the snapshots taken here (hot standby feedback's
@@ -1001,7 +1026,8 @@ impl Cluster {
         if self.buffers.wal_settings.archive_mode != crate::xlogarchive::ARCHIVE_MODE_OFF {
             self.buffers.with_wal(true, |w, smgr| w.switch(smgr))?;
         }
-        let mut st = self.transam.lock();
+        let _gen = self.transam.xid_gen();
+        let st = self.transam.lock();
         let live = st.running.iter().filter(|p| !p.prepared).count();
         if live > 0 {
             return Err(error!(
@@ -1019,10 +1045,11 @@ impl Cluster {
         self.multixact.flush(&self.smgr)?;
         self.checkpoint_twophase(None)?;
         let multi = self.multixact.counters();
-        let (next_xid, next_oid) = (st.next_xid, st.next_oid);
+        let mut oids = self.transam.oids();
+        let (next_xid, next_oid) = (st.next_xid, oids.next_oid);
         let (oldest, oldest_db) = (st.limits.oldest, st.limits.oldest_db);
         // The record says exactly where OIDs continue.
-        st.oid_count = 0;
+        oids.oid_count = 0;
         let commit_ts = self.commit_ts.limits();
         let slot_min = self.slots.checkpoint(&self.smgr)?;
         self.origins.checkpoint(&self.smgr)?;
@@ -1037,7 +1064,7 @@ impl Cluster {
             w.writing = false;
             Ok(())
         })?;
-        drop(st);
+        drop((st, oids));
         self.truncate_subtrans();
         Ok(())
     }
@@ -1093,11 +1120,16 @@ impl Cluster {
             .with_wal(false, |w, _| Ok(w.slot_limits(redo, w.end_lsn(), slot_min)))?;
         (self.slots).invalidate_obsolete(&self.smgr, oldest, idle, false);
         let multi = self.multixact.counters();
+        let _gen = self.transam.xid_gen();
         let st = self.transam.lock();
         let (r, xids) = running_xacts(&st);
         let locks = self.running_locks(&st);
         let next = st.next_xid as u32;
-        let (next_xid, next_oid) = (st.next_xid, st.next_oid.wrapping_add(st.oid_count));
+        let next_oid = {
+            let o = self.transam.oids();
+            o.next_oid.wrapping_add(o.oid_count)
+        };
+        let next_xid = st.next_xid;
         let (oldest_xid, oldest_db) = (st.limits.oldest, st.limits.oldest_db);
         // GetOldestActiveTransactionId: top-level xids only.
         let active = xids
@@ -1794,37 +1826,39 @@ impl Transaction {
             d => Some(self.assign_xid(d - 1)?),
         };
         let c = &self.cluster;
-        let mut st = c.transam.lock();
         c.begin_writing()?;
+        // matches src/backend/access/transam/varsup.c GetNewTransactionId:
+        // the pages for the xid are made under XidGenLock only; the
+        // transaction state is locked just to publish it
+        let _gen = c.transam.xid_gen();
+        let mut st = loop {
+            let xid = {
+                let st = c.transam.lock();
+                let xid = st.next_xid as u32;
+                if xid_follows_or_equals(xid, st.limits.vac) {
+                    if xid_follows_or_equals(xid, st.limits.stop) {
+                        return Err(st.limits.stop_error());
+                    }
+                    if xid_follows_or_equals(xid, st.limits.warn) {
+                        self.notices.borrow_mut().push(st.limits.warning(xid));
+                    }
+                }
+                xid
+            };
+            self.extend_for_xid(xid)?;
+            let st = c.transam.lock();
+            // (only replay moves nextXid otherwise)
+            if st.next_xid as u32 == xid {
+                break st;
+            }
+        };
         let xid = st.next_xid as u32;
-        // matches src/backend/access/transam/varsup.c GetNewTransactionId
-        if xid_follows_or_equals(xid, st.limits.vac) {
-            if xid_follows_or_equals(xid, st.limits.stop) {
-                return Err(st.limits.stop_error());
-            }
-            if xid_follows_or_equals(xid, st.limits.warn) {
-                self.notices.borrow_mut().push(st.limits.warning(xid));
-            }
-        }
-        if xid.is_multiple_of(crate::clog::XACTS_PER_PAGE) || xid == FIRST_NORMAL_XID {
-            // ExtendCLOG's CLOG_ZEROPAGE
-            let mut r = Record::new(xlog::RM_CLOG_ID, 0x00, 0);
-            r.main.u64((xid / crate::clog::XACTS_PER_PAGE) as u64);
-            c.log(&r, false)?;
-        }
-        c.clog.extend(xid);
-        if c.commit_ts.extend(xid) {
-            // ExtendCommitTs's COMMIT_TS_ZEROPAGE
-            let mut r = Record::new(xlog::RM_COMMIT_TS_ID, crate::commit_ts::ZEROPAGE, 0);
-            r.main.u64((xid / crate::commit_ts::XACTS_PER_PAGE) as u64);
-            c.log(&r, false)?;
-        }
-        c.subtrans.extend(xid);
         // FullTransactionIdAdvance: skip the special xids after wraparound.
         st.next_xid += 1;
         while (st.next_xid as u32) < FIRST_NORMAL_XID {
             st.next_xid += 1;
         }
+        drop(_gen);
         match parent {
             None => st.running.push(Proc {
                 xid,
@@ -1866,6 +1900,26 @@ impl Transaction {
             c.log(&r, false)?;
         }
         Ok(xid)
+    }
+
+    /// `ExtendCLOG`, `ExtendCommitTs`, `ExtendSUBTRANS` for `xid`.
+    fn extend_for_xid(&self, xid: TransactionId) -> Result<()> {
+        let c = &self.cluster;
+        if xid.is_multiple_of(crate::clog::XACTS_PER_PAGE) || xid == FIRST_NORMAL_XID {
+            // ExtendCLOG's CLOG_ZEROPAGE
+            let mut r = Record::new(xlog::RM_CLOG_ID, 0x00, 0);
+            r.main.u64((xid / crate::clog::XACTS_PER_PAGE) as u64);
+            c.log(&r, false)?;
+        }
+        c.clog.extend(xid);
+        if c.commit_ts.extend(xid) {
+            // ExtendCommitTs's COMMIT_TS_ZEROPAGE
+            let mut r = Record::new(xlog::RM_COMMIT_TS_ID, crate::commit_ts::ZEROPAGE, 0);
+            r.main.u64((xid / crate::commit_ts::XACTS_PER_PAGE) as u64);
+            c.log(&r, false)?;
+        }
+        c.subtrans.extend(xid);
+        Ok(())
     }
 
     /// `TransactionIdIsCurrentTransactionId`: ours, the top transaction's
