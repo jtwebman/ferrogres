@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P5-2 (WAL fsync per commit), P5-8 (GUC lookups, encoding setup). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P5-8 (GUC lookups, encoding setup). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2870,7 +2870,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - P5-3 (2026-12-14, release builds, load ~22): 100× `create table (a int primary key, b text); drop table` 3.78 s vs stock 0.36 s (10.6x, ~19 ms per statement).
 
 ### P5-2 commit WAL flush: Smgr::sync opens and fsyncs the WAL file on every commit
-- status: doing (p5-2)
+- status: done (p5-2: smgr sync_by fsyncs via the cached fd (rename/remove drop it); WAL written via O_DSYNC/O_SYNC fds for open_datasync/open_sync (cache keeps open flags, reopens on method change; other platforms keep write+sync); new segment + pg_wal fsynced. tpcb c=1 670 -> 1105 tps (stock 2488, 0.44x), c=8 1683 -> 4287 (stock 16034); load 13-26. pwrite 19% was the previous fdatasync's I/O, bytes/xact equal to stock. Left at c=1: commit flush 28% (0.39 vs 0.21 ms), data-page reads 26% (-> P5-15), eviction writes 7%, parse/plan/exec 45%. Group commit needs P5-6)
 - deps: none
 - owns: crates/storage (xlog write/flush)
 - do: (audit 2026-12-13: commit_delay/commit_siblings group-commit sleep exists, storage/xact.rs) left: Smgr::sync_by still does File::open + fsync per flush (smgr.rs:471); keep WAL segment fds open between flushes.
@@ -2904,6 +2904,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/tablecmds.rs (CTAS), crates/query/src/matview.rs
 - do: from P5-5: tablecmds.rs:~4324 (CTAS when the query hasn't run yet) and matview.rs:~326 (REFRESH) call crate::plan::plan without a planning context (no planner GUCs, no real rel sizes: seq-scan-only plans), the trap that made FK adds take minutes. Plan with the session context like spi.rs / ri_triggers.rs execute() do now. Grep for other plan::plan callers too.
 - done when: no production caller of the context-free plan::plan left (or each justified); a stock test where REFRESH MATERIALIZED VIEW / CTAS over a join of a few hundred thousand rows finishes fast.
+
+### P5-15 data-page reads slow at tpcb c=1 (26% of session time); pg_stat_wal.wal_fpi always 0
+- status: todo
+- deps: none
+- owns: crates/storage (smgr reads, bufmgr eviction), crates/query (pg_stat_wal)
+- do: from P5-2's profile: at tpcb c=1 we read fewer data pages than stock (2.8k vs 5.1k per 3000 xacts) but each read takes much longer (OS-cache reads look cold: check open-per-read, read size, posix_fadvise/readahead, F_NOCACHE-like flags, pread vs read+seek); dirty-page writes on eviction 7% (no bgwriter ahead of backends?). Also pg_stat_wal.wal_fpi reports 0 while stock counts FPIs for the same WAL bytes.
+- done when: data-page read time per page within 1.5x of stock's at tpcb c=1 (sample profile); wal_fpi counted like stock (stock test).
 
 ### P5-6 WAL mutex: split insert from write/flush; read-only commits don't wait on WAL
 - status: todo
@@ -4662,6 +4669,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-14 P5-2: WAL fd reuse + O_DSYNC writes (macOS durability fix); tpcb c=1 0.27x -> 0.44x of stock.
 - 2026-12-14 P5-4: parallel query fixes (Gather Merge expression keys, varchar sort support, eager agg nestloop); all 22 TPC-H queries match stock.
 - 2026-12-14 P5-5: RI queries use the costed planner; TPC-H SF1 loads (71 s vs stock 40 s).
 - 2026-12-14 P5-3: perf baseline vs stock (pgbench 0.09-0.40x, TPC-H 5x slower); P5-4..13 filed.
