@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P5-18 (checkpoint storms), P1-405 (RI regression). Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P9-10a (Linux in Docker), P5-19 (select-only mutex waits). Batch check rerun after P1-405. Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2948,8 +2948,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: checkpoint frequency under pgbench tpcb c=32 matches stock's for the same max_wal_size with correct distance/estimate in the log; no query waits on the buffer pool's global writer during a checkpoint (profile); tpcb c=32 >= 0.7x stock.
 
 ### P5-19 select-only c=32 mutex waits: LockTable, Catalogs::get_or_load, Smgr::file_with
-- status: todo
-- deps: P5-9 (relmap/tablespace per query first)
+- status: doing (p5-19)
+- deps: P5-9 (done) (relmap/tablespace per query first)
 - owns: crates/storage (lmgr.rs lock table, smgr file table), crates/catalog (Catalogs cache)
 - do: from P5-7's select-only c=32 profile after the Transam fix: remaining waits are LockTable (acquire_as, set_pid, release, forget_owner; stock: fast-path relation locks per backend + partitioned lock table), Catalogs::get_or_load, Cluster::locator (relmap file read per query, P5-9), Smgr::file_with.
 - done when: pgbench select-only c=32 >= 0.7x stock (P5-7's target); profile shows no single mutex > 3%.
@@ -3019,7 +3019,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock test comparing function-level SET datestyle / timezone / extra_float_digits output with stock.
 
 ### P1-405 regress foreign_key + alter_table fail since RI queries use the costed planner (P5-5/P5-14)
-- status: doing (p1-405, finished, merging)
+- status: done (p1-405: (1) validate_rec queues leaf FKs on tab.verify_fks for phase 3 (QueueFKConstraintValidation), not checked in phase 2 before the rewrite; (2) not the lock: btree scans compared only with the opclass cmp fn, stock _bt_checkkeys calls the operator fn; indexscan.rs now rechecks keys whose operator fn is SQL/PL on fetched rows before LockRows. Stock tests fk_validate_after_rewrite, fk_check_lock_cid. Gaps: SQL/PL op fn called per returned row, not per index entry; bitmap scans not rechecked)
 - deps: none
 - owns: crates/query (ri_triggers.rs, ALTER TABLE phase 3 ordering in tablecmds/alter code)
 - do: batch check 2026-12-15 on e2a25078: regress 241/243. (1) alter_table ~1407: `alter table atacc1 validate constraint atacc1_fkey, alter a type bigint` -> ERROR could not read blocks 0..0 in file ... from the RI check query: the costed planner now picks an index scan, and our FK validation runs before the rewrite rebuilds the indexes (stock ATRewriteTables then validate: phase 3 after rewrite). Fix the ordering (stock tablecmds.c ATRewriteTables / validateForeignKeyConstraint), not by forcing seq scans. (2) foreign_key ~4339 (PG19 test fp_pk_cid): equality function that UPDATEs the referenced row during the index scan; stock reports the violation (row lock uses the check snapshot's command ID: tuple updated by own later command = not present); ours passes. Check the RI row-lock path's command ID / TM_SelfModified handling with index scans (ri_triggers.c ri_PerformCheck / RI_FKey_check, and the PG19 fast-path ri_FastPathCheck if present).
@@ -4202,7 +4202,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: check.sh --regress --isolation and contrib pass on Linux; an image runs pgbench.
 
 ### P9-10a Linux in Docker: build, checks, relative perf (aarch64 first)
-- status: todo
+- status: doing (p9-10a)
 - deps: none
 - owns: scripts/ (docker/linux runner), new docker/ dir; fixes for Linux-only breakage anywhere (small, say why)
 - do: owner 2026-12-14: Docker (linux/arm64, 29.x) is installed on the dev Mac. A Dockerfile/script that builds ferrogres + stock Postgres (scripts/build-upstream.sh) in a Linux container and runs check.sh --regress --isolation and contrib-regress.sh there, data dirs on the container's own filesystem (not a bind mount: fsync semantics differ). Fix what breaks on Linux (signals.rs linux cfg, O_DSYNC flag values from P5-2, SysV shm, socket paths, fdatasync). Then pgbench ours vs stock inside the same container as a relative check (absolute numbers are a VM on a Mac, not bare metal). x86_64 later (emulated under Docker on arm64 = slow; real hardware or CI).
@@ -4726,6 +4726,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-15 P1-405: FK validation after rewrite, SQL/PL operator recheck in btree scans; regress foreign_key/alter_table fixed.
 - 2026-12-15 P5-18: spread checkpoints, no global buffer lock during checkpoints, real checkpoint log figures.
 - 2026-12-15 P5-9: relmap and tablespace costs cached; no per-query file read / catalog scan.
 - 2026-12-14 P5-1: structurally shared catalog snapshot; create/drop table 10.6x -> 2.9x of stock.
