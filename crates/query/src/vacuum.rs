@@ -152,32 +152,34 @@ fn checkpoint(cx: &Cx, options: &[DefElem], ctx: &QueryCtx) -> Result<()> {
         );
         ctx.session.notices.borrow_mut().push(start);
     }
-    let t0 = std::time::Instant::now();
-    let written = cluster.checkpoint()?;
+    let st = cluster.checkpoint_with(None)?;
     if let Some(h) = &ctx.session.stats_hub {
-        h.count_checkpoint(written);
+        h.count_checkpoint(st.bufs_written);
     }
     if log {
         let nbuf = ctx.guc.guc().int("shared_buffers");
-        let end = checkpoint_complete(cluster, nbuf, FLAGS, written, t0);
+        let end = checkpoint_complete(cluster, nbuf, FLAGS, &st);
         ctx.session.notices.borrow_mut().push(end);
     }
     Ok(())
 }
 
 /// xlog.c `LogCheckpointEnd`'s message for a checkpoint of `flags` that
-/// started at `t0` and wrote `bufs` of `nbuf` shared buffers.
-// ponytail: only the buffer count and the total time are known; the SLRU,
-// WAL file, sync and distance figures read as 0.
+/// did `st`, with `nbuf` shared buffers.
 pub fn checkpoint_complete(
     cluster: &storage::Cluster,
     nbuf: i32,
     flags: &str,
-    bufs: u64,
-    t0: std::time::Instant,
+    st: &storage::CheckpointStats,
 ) -> PgError {
-    let total = t0.elapsed().as_millis() as i64;
+    let ms = |d: std::time::Duration| d.as_millis() as i64;
+    // (rounded up, as stock's microseconds to milliseconds)
+    let ms_up = |d: std::time::Duration| d.as_micros().div_ceil(1000) as i64;
+    let (write, sync, total) = (ms(st.write), ms(st.sync), ms(st.total));
+    let longest = ms_up(st.longest_sync);
+    let average = ms_up(st.agg_sync / st.sync_rels.max(1));
     let nbuf = i64::from(nbuf).max(1);
+    let bufs = st.bufs_written;
     let (lsn, redo) = storage::control::ControlFile::read(&cluster.smgr)
         .map_or((0, 0), |c| (c.checkpoint, c.redo));
     report!(
@@ -187,23 +189,23 @@ pub fn checkpoint_complete(
         flags,
         bufs,
         bufs as f64 * 100.0 / nbuf as f64,
-        0,
-        0,
-        0,
-        0,
+        st.slru_written,
+        st.segs_added,
+        st.segs_removed,
+        st.segs_recycled,
+        write / 1000,
+        write % 1000,
+        sync / 1000,
+        sync % 1000,
         total / 1000,
         total % 1000,
-        0,
-        0,
-        total / 1000,
-        total % 1000,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
+        st.sync_rels,
+        longest / 1000,
+        longest % 1000,
+        average / 1000,
+        average % 1000,
+        (st.distance / 1024) as i32,
+        (st.estimate / 1024) as i32,
         lsn >> 32,
         lsn & 0xffff_ffff,
         redo >> 32,

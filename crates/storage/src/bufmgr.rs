@@ -39,8 +39,9 @@
 //!
 //! [`Buffers::lock`] (the writer lock: one such writer at a time,
 //! concurrently with [`Buffers::write`] writers) is left to
-//! `create_database_dir`, which holds it while copying, and to
-//! [`Buffers::flush`]. A background writer is P2-1c.
+//! `create_database_dir`, which holds it while copying. A checkpoint
+//! ([`Buffers::flush`]) holds no pool-wide lock. A background writer is
+//! P2-1c.
 
 use crate::localbuf::{LocalBuffers, LocalCounters};
 use crate::xlog::{self, Lsn, Record, Wal};
@@ -128,6 +129,30 @@ pub struct BufInfo {
 }
 
 type SharedWal = Arc<Mutex<Option<Wal>>>;
+
+/// What a checkpoint did (xlog.c `CheckpointStatsData`), for its log
+/// line (`LogCheckpointEnd`) and pg_stat_checkpointer.
+// ponytail: SLRU pages written aren't counted (read as 0).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CheckpointStats {
+    pub bufs_written: u64,
+    pub slru_written: u64,
+    /// WAL segment files preallocated, removed and recycled.
+    pub segs_added: u32,
+    pub segs_removed: u32,
+    pub segs_recycled: u32,
+    /// The buffer write pass, the fsyncs after it, the whole checkpoint.
+    pub write: Duration,
+    pub sync: Duration,
+    pub total: Duration,
+    /// Files fsynced (relation forks here), the longest fsync and their sum.
+    pub sync_rels: u32,
+    pub longest_sync: Duration,
+    pub agg_sync: Duration,
+    /// `PrevCheckPointDistance` and `CheckPointDistanceEstimate`, bytes.
+    pub distance: u64,
+    pub estimate: u64,
+}
 
 fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1398,7 +1423,7 @@ impl PoolGuard<'_> {
     ) -> Result<()> {
         self.log_touched()?;
         let ours = |t: &Tag| t.0 == rel && fork.is_none_or(|x| x == t.1);
-        let n = self.pool.write_frames(smgr, &ours)?;
+        let n = self.pool.write_frames(smgr, &ours, &mut |_| ())?;
         let mut c = lk(&self.pool.sh.counters);
         c.extends = c.extends.saturating_sub(n);
         drop(c);
@@ -2005,7 +2030,14 @@ impl Pool {
 
     /// Write the dirty blocks `pick` picks (WAL flushed up to each page's
     /// LSN first): the ones this guard holds, then the frames'. How many.
-    fn write_frames(&mut self, smgr: &Smgr, pick: &impl Fn(&Tag) -> bool) -> Result<u64> {
+    /// `delay(progress)` after each frame of the pass over the frames
+    /// (`BufferSync`'s `CheckpointWriteDelay`; progress from 0 to 1).
+    fn write_frames(
+        &mut self,
+        smgr: &Smgr,
+        pick: &impl Fn(&Tag) -> bool,
+        delay: &mut dyn FnMut(f64),
+    ) -> Result<u64> {
         let sh = &*self.sh;
         let mut n = 0;
         let mut mine: Vec<&Tag> = self.held.keys().filter(|t| pick(t)).collect();
@@ -2024,7 +2056,9 @@ impl Pool {
         }
         // Pages other pools have out for change are waited for, so what
         // was logged before now is written (`BufferSync`).
-        for (t, i) in sh.dirty_frames(pick) {
+        let frames = sh.dirty_frames(pick);
+        let total = frames.len().max(1) as f64;
+        for (k, (t, i)) in frames.into_iter().enumerate() {
             if self.held.contains_key(&t) {
                 continue;
             }
@@ -2032,6 +2066,7 @@ impl Pool {
             let r = sh.flush_frame(smgr, i, t, true);
             sh.unpin(i);
             n += r? as u64;
+            delay((k + 1) as f64 / total);
         }
         let frameless: Vec<Tag> = (lk(&sh.frameless).iter())
             .filter(|t| pick(t) && !self.held.contains_key(t))
@@ -2046,9 +2081,8 @@ impl Pool {
     /// Write `db`'s dirty pages (`FlushDatabaseBuffers`), so a copy of
     /// its files sees them (CREATE DATABASE's file copy).
     pub fn flush_db(&mut self, smgr: &Smgr, db: crate::Db) -> Result<()> {
-        let n = self.write_frames(smgr, &|t: &Tag| {
-            t.0.db == db.oid && t.0.spc == db.tablespace
-        })?;
+        let ours = |t: &Tag| t.0.db == db.oid && t.0.spc == db.tablespace;
+        let n = self.write_frames(smgr, &ours, &mut |_| ())?;
         lk(&self.sh.counters).writes += n;
         Ok(())
     }
@@ -2056,23 +2090,41 @@ impl Pool {
     /// Write every dirty page and fsync every file written since the last
     /// checkpoint (`BufferSync` + `ProcessSyncRequests`); the WAL must be
     /// flushed already. A failed fsync is a PANIC that stops the WAL.
-    /// Returns the pages written.
-    pub(crate) fn write_dirty(&mut self, smgr: &Smgr) -> Result<u64> {
-        let n = self.write_frames(smgr, &|_: &Tag| true)?;
+    /// `delay` paces the writes ([`Self::write_frames`]). Returns the
+    /// pages written, the time writing and fsyncing took and the fsyncs.
+    pub(crate) fn write_dirty(
+        &mut self,
+        smgr: &Smgr,
+        delay: &mut dyn FnMut(f64),
+    ) -> Result<CheckpointStats> {
+        let t0 = Instant::now();
+        let n = self.write_frames(smgr, &|_: &Tag| true, delay)?;
         lk(&self.sh.counters).writes += n;
+        let t1 = Instant::now();
         let mut files: Vec<_> = std::mem::take(&mut *lk(&self.sh.unsynced))
             .into_iter()
             .collect();
         files.sort_by_key(|t| (t.0.rel, t.1 as u8));
+        let mut st = CheckpointStats {
+            bufs_written: n,
+            write: t1 - t0,
+            sync_rels: files.len() as u32,
+            ..Default::default()
+        };
         for (k, t) in files.iter().enumerate() {
+            let s0 = Instant::now();
             if let Err(e) = smgr.sync_rel(&t.0, t.1) {
                 lk(&self.sh.unsynced).extend(&files[k..]);
                 return Err(panic(&self.sh.wal, e));
             }
+            let took = s0.elapsed();
+            st.longest_sync = st.longest_sync.max(took);
+            st.agg_sync += took;
         }
         lk(&self.sh.counters).fsyncs += files.len() as u64;
+        st.sync = t1.elapsed();
         // (The sizes stay: an extension made since may not be on disk.)
-        Ok(n)
+        Ok(st)
     }
 
     /// Crash recovery's pool (xlogutils.c): `n` frames and no WAL behind
@@ -2897,12 +2949,24 @@ impl Buffers {
     /// (`CheckPointBuffers`: `BufferSync` + `ProcessSyncRequests`). Local
     /// buffers (temporary relations) are left alone.
     pub fn flush(&self, smgr: &Smgr, _checksums: bool) -> Result<u64> {
-        let mut pool = self.lock(&Default::default());
+        self.flush_paced(smgr, &mut |_| ()).map(|s| s.bufs_written)
+    }
+
+    /// [`Self::flush`] with `delay(progress)` after each frame of the
+    /// write pass (a spread checkpoint's pacing). No pool-wide lock is
+    /// held: each frame is written under its own content lock, as
+    /// writers go on.
+    pub(crate) fn flush_paced(
+        &self,
+        smgr: &Smgr,
+        delay: &mut dyn FnMut(f64),
+    ) -> Result<CheckpointStats> {
+        let mut pool = self.write(&Default::default());
         // WAL before data.
         if self.wal_open() {
             self.flush_wal_to(false, Lsn::MAX)?;
         }
-        pool.write_dirty(smgr)
+        pool.write_dirty(smgr, delay)
     }
 }
 

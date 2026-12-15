@@ -1261,9 +1261,7 @@ impl<'a> HeapScan<'a> {
         // before the length: what it sees committed is in those blocks
         let latest = matches!(vis, Vis::Latest).then(|| cluster.scan_snapshot());
         let forget = |o| cluster.forget_scan_snapshot(o);
-        let nblocks = cluster
-            .buffers
-            .lock(&cluster.io)
+        let nblocks = (cluster.buffers)
             .nblocks(&cluster.smgr, rel, Fork::Main)
             .inspect_err(|_| latest.iter().for_each(|l| forget(l.1)))?;
         Ok(HeapScan {

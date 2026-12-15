@@ -101,6 +101,7 @@ pub mod xlogarchive;
 pub mod xlogreader;
 pub mod xlogrecovery;
 
+pub use bufmgr::CheckpointStats;
 pub use control::ControlFile;
 pub use dropped::CatalogPin;
 pub use errors::{PgError, Result};
@@ -158,6 +159,9 @@ pub struct ClusterState {
     pub(crate) multixact: multixact::MultiXact,
     /// One checkpoint at a time (the checkpointer's and SQL CHECKPOINT's).
     pub(crate) checkpointing: std::sync::Mutex<()>,
+    /// Callers waiting for [`Self::checkpointing`] that a spread
+    /// checkpoint stops pacing for (`FastCheckpointRequested`).
+    pub(crate) checkpoint_fast: std::sync::atomic::AtomicUsize,
     /// Held shared by a commit from its commit record until `pg_xact`
     /// says committed (`DELAY_CHKPT_START`); a checkpoint takes it
     /// exclusively once its redo point is set, so a commit whose record
@@ -275,6 +279,7 @@ impl Cluster {
                 transam,
                 multixact,
                 checkpointing: Default::default(),
+                checkpoint_fast: Default::default(),
                 delay_checkpoint: Default::default(),
                 relmap_pending: Default::default(),
                 relmap_write: Default::default(),

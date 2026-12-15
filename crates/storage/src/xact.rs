@@ -1151,7 +1151,7 @@ impl Cluster {
     }
 
     fn shutdown_checkpoint(&self) -> Result<()> {
-        let _one = self.checkpointing.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = self.lock_checkpoint();
         if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
             return Ok(());
         }
@@ -1219,19 +1219,58 @@ impl Cluster {
     /// fsync) stops the WAL, so no later checkpoint passes what it lost.
     /// Returns the buffers it wrote (`CheckpointStats.ckpt_bufs_written`).
     pub fn checkpoint(&self) -> Result<u64> {
-        // a standby's CHECKPOINT is a restartpoint
-        if self.in_recovery() {
-            return self.restartpoint(false).map(|()| 0);
-        }
-        (self.online_checkpoint()).map_err(|e| self.buffers.stop_wal_on_panic(e))
+        self.checkpoint_with(None).map(|s| s.bufs_written)
     }
 
-    fn online_checkpoint(&self) -> Result<u64> {
-        let _one = self.checkpointing.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
-            return Ok(0);
+    /// [`Self::checkpoint`], with what it did. `spread`: the
+    /// checkpointer's checkpoint (no `CHECKPOINT_FAST`), paced to finish
+    /// its buffer writes within `checkpoint_completion_target` of the
+    /// time (`checkpoint_timeout`, the first) and WAL (`CheckPointSegments`)
+    /// to the next one: after each buffer, ahead of schedule, it calls the
+    /// second (`CheckpointWriteDelay`: the checkpointer's duties and a
+    /// 100 ms nap). Pacing stops while another checkpoint waits for this
+    /// one.
+    pub fn checkpoint_with(
+        &self,
+        spread: Option<(std::time::Duration, &mut dyn FnMut())>,
+    ) -> Result<crate::bufmgr::CheckpointStats> {
+        // a standby's CHECKPOINT is a restartpoint
+        if self.in_recovery() {
+            return self.restartpoint(false).map(|()| Default::default());
         }
-        let redo = (self.buffers).with_wal(true, |w, smgr| w.checkpoint_redo(smgr))?;
+        let t0 = std::time::Instant::now();
+        let mut st =
+            (self.online_checkpoint(spread)).map_err(|e| self.buffers.stop_wal_on_panic(e))?;
+        st.total = t0.elapsed();
+        Ok(st)
+    }
+
+    /// `checkpointing` for a checkpoint that doesn't wait for a spread
+    /// one to finish at its pace (`RequestCheckpoint(CHECKPOINT_FAST)`).
+    pub(crate) fn lock_checkpoint(&self) -> MutexGuard<'_, ()> {
+        self.checkpoint_fast.fetch_add(1, SeqCst);
+        let g = self.checkpointing.lock().unwrap_or_else(|e| e.into_inner());
+        self.checkpoint_fast.fetch_sub(1, SeqCst);
+        g
+    }
+
+    fn online_checkpoint(
+        &self,
+        mut spread: Option<(std::time::Duration, &mut dyn FnMut())>,
+    ) -> Result<crate::bufmgr::CheckpointStats> {
+        let _one = match spread {
+            Some(_) => self.checkpointing.lock().unwrap_or_else(|e| e.into_inner()),
+            None => self.lock_checkpoint(),
+        };
+        if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
+            return Ok(Default::default());
+        }
+        let (redo, segs, target) = (self.buffers).with_wal(true, |w, smgr| {
+            let redo = w.checkpoint_redo(smgr)?;
+            let segs = (w.checkpoint_segments() * w.seg_size()) as f64;
+            Ok((redo, segs, w.settings.completion_target))
+        })?;
+        let started = std::time::Instant::now();
         // Wait for commits logged before the redo point to reach pg_xact
         // (CreateCheckPoint's GetVirtualXIDsDelayingChkpt loop).
         drop(
@@ -1239,7 +1278,25 @@ impl Cluster {
                 .write()
                 .unwrap_or_else(|e| e.into_inner()),
         );
-        let written = self.buffers.flush(&self.smgr, self.checksums())?;
+        // matches src/backend/postmaster/checkpointer.c IsCheckpointOnSchedule
+        let mut cached = 0.0;
+        let mut delay = |progress: f64| {
+            let Some((timeout, nap)) = spread.as_mut() else {
+                return;
+            };
+            let progress = progress * target;
+            if progress < cached || self.checkpoint_fast.load(SeqCst) > 0 {
+                return;
+            }
+            let lsn = self.insert_lsn().unwrap_or(redo);
+            let elapsed_wal = lsn.saturating_sub(redo) as f64 / segs;
+            let elapsed_time = started.elapsed().as_secs_f64() / timeout.as_secs_f64();
+            match elapsed_wal.max(elapsed_time) {
+                behind if progress < behind => cached = behind,
+                _ => nap(),
+            }
+        };
+        let mut stats = self.buffers.flush_paced(&self.smgr, &mut delay)?;
         self.flush_clog()?;
         self.commit_ts.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
@@ -1284,11 +1341,14 @@ impl Cluster {
             w.set_oldest_xid(oldest_xid, oldest_db);
             w.set_commit_ts(commit_ts);
             w.slot_min_lsn = slot_min;
-            w.checkpoint(smgr, false, next_xid, next_oid, active)
+            w.checkpoint(smgr, false, next_xid, next_oid, active)?;
+            [stats.segs_added, stats.segs_removed, stats.segs_recycled] = w.ckpt_segs;
+            (stats.distance, stats.estimate) = (w.prev_distance, w.distance_estimate());
+            Ok(())
         })?;
         drop(st);
         self.truncate_subtrans();
-        Ok(written)
+        Ok(stats)
     }
 
     /// `LogStandbySnapshot`'s `XLOG_RUNNING_XACTS` (logical decoding builds
