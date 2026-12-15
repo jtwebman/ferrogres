@@ -340,7 +340,7 @@ impl HeapTuple {
         desc: &[Attr],
     ) -> Result<Vec<Option<Datum>>> {
         let mut v = Vec::with_capacity(desc.len());
-        self.deform_some(c, toast, desc, None, true, &mut v)?;
+        self.deform_some(c, toast, desc, None, true, &mut v, None)?;
         Ok(v)
     }
 
@@ -351,6 +351,9 @@ impl HeapTuple {
     /// `out` replaced. `convert`: the relation's database stores text in
     /// another encoding ([`crate::dbenc::converts`], asked once per scan;
     /// it converts every value in `out`, so deform all columns at once).
+    /// `pos`: where earlier calls on this tuple got to, so the columns
+    /// aren't walked again (reset it for each tuple).
+    #[allow(clippy::too_many_arguments)]
     pub fn deform_some(
         &self,
         c: &Cluster,
@@ -359,12 +362,14 @@ impl HeapTuple {
         need: Option<&[bool]>,
         convert: bool,
         out: &mut Vec<Option<Datum>>,
+        pos: Option<&mut DeformPos>,
     ) -> Result<()> {
         self.deform_into(
             desc,
             need,
             &mut |ptr| crate::toast::detoast(c, toast, ptr),
             out,
+            pos,
         )?;
         if convert && let Some(rel) = self.rel {
             crate::dbenc::from_disk(
@@ -386,24 +391,25 @@ impl HeapTuple {
         detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
     ) -> Result<Vec<Option<Datum>>> {
         let mut out = Vec::with_capacity(desc.len());
-        self.deform_into(desc, None, detoast, &mut out)?;
+        self.deform_into(desc, None, detoast, &mut out, None)?;
         Ok(out)
     }
 
     /// `heap_deform_tuple` into `out` (see [`Self::deform_some`] for
-    /// `need`); columns it doesn't mark are stepped over (their length
-    /// read, nothing parsed or copied), the walk stops after the last.
+    /// `need` and `pos`); columns it doesn't mark are stepped over (their
+    /// length read, nothing parsed or copied), the walk stops after the
+    /// last.
     fn deform_into(
         &self,
         desc: &[Attr],
         need: Option<&[bool]>,
         detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
         out: &mut Vec<Option<Datum>>,
+        mut pos: Option<&mut DeformPos>,
     ) -> Result<()> {
         use types::varlena::Varlena;
         let corrupt = || corrupted(self.lp_off, self.data.len());
         let tp = &self.data[self.hoff as usize..];
-        let mut off = 0usize;
         let end = match need {
             Some(n) => {
                 out.resize(desc.len(), None);
@@ -419,35 +425,78 @@ impl HeapTuple {
             Some(_) => out[i] = v,
             None => out.push(v),
         };
+        // the columns walked before, and the offset after the last of them;
+        // with no NULLs, the leading fixed-width columns' starts are known
+        // (attcacheoff)
+        if let Some(p) = pos.as_mut()
+            && p.starts.is_empty()
+            && self.infomask & HEAP_HASNULL == 0
+        {
+            let fixed = p.fixed.get_or_insert_with(|| {
+                let mut off = 0usize;
+                let starts = (desc.iter().take_while(|a| a.len > 0))
+                    .map(|a| {
+                        let s = off.next_multiple_of(alignby(a.align));
+                        off = s + a.len as usize;
+                        s as u32
+                    })
+                    .collect();
+                (starts, off)
+            });
+            if natts >= fixed.0.len() {
+                p.starts.extend_from_slice(&fixed.0);
+                p.next = fixed.1;
+            }
+        }
+        let (known, mut off) = pos.as_ref().map_or((0, 0), |p| (p.starts.len(), p.next));
         for (i, a) in desc[..end].iter().enumerate() {
-            if i >= natts || self.is_null(i) {
+            let null = i >= natts || self.is_null(i);
+            // the column's start (att_align_pointer), and the walk past it
+            // (att_addlength_pointer)
+            let start = match pos.as_ref() {
+                Some(p) if i < known => p.starts[i] as usize,
+                _ => {
+                    let start = if null {
+                        off
+                    } else if a.len == -1 {
+                        // A pad byte is 0 and a 1-byte header has its low bit set.
+                        match tp.get(off).ok_or_else(corrupt)? & 1 {
+                            0 => off.next_multiple_of(alignby(a.align)),
+                            _ => off,
+                        }
+                    } else {
+                        off.next_multiple_of(alignby(a.align))
+                    };
+                    off = match (null, a.len) {
+                        (true, _) => start,
+                        (_, n) if n > 0 => start + n as usize,
+                        (_, -1) => {
+                            let rest = tp.get(start..).ok_or_else(corrupt)?;
+                            start + types::varlena::total_size(rest).ok_or_else(corrupt)?
+                        }
+                        (_, -2) => {
+                            let rest = tp.get(start..).ok_or_else(corrupt)?;
+                            start + rest.iter().position(|&c| c == 0).ok_or_else(corrupt)? + 1
+                        }
+                        _ => return Err(corrupt()),
+                    };
+                    if let Some(p) = pos.as_mut() {
+                        p.starts.push(start as u32);
+                        p.next = off;
+                    }
+                    start
+                }
+            };
+            if null {
                 put(out, i, None);
                 continue;
             }
             if need.is_some_and(|n| !n[i]) {
-                // att_addlength_pointer only
-                if a.len > 0 {
-                    off = off.next_multiple_of(alignby(a.align)) + a.len as usize;
-                } else if a.len == -1 {
-                    if tp.get(off).ok_or_else(corrupt)? & 1 == 0 {
-                        off = off.next_multiple_of(alignby(a.align));
-                    }
-                    let rest = tp.get(off..).ok_or_else(corrupt)?;
-                    off += types::varlena::total_size(rest).ok_or_else(corrupt)?;
-                } else if a.len == -2 {
-                    off = off.next_multiple_of(alignby(a.align));
-                    let rest = tp.get(off..).ok_or_else(corrupt)?;
-                    off += rest.iter().position(|&c| c == 0).ok_or_else(corrupt)? + 1;
-                } else {
-                    return Err(corrupt());
-                }
                 continue;
             }
             let v = if a.len > 0 {
-                off = off.next_multiple_of(alignby(a.align));
                 let n = a.len as usize;
-                let b = tp.get(off..off + n).ok_or_else(corrupt)?;
-                off += n;
+                let b = tp.get(start..start + n).ok_or_else(corrupt)?;
                 if a.byval {
                     if !matches!(n, 1 | 2 | 4 | 8) {
                         return Err(corrupt());
@@ -459,14 +508,9 @@ impl HeapTuple {
                     Datum::from_bytes(b)
                 }
             } else if a.len == -1 {
-                // A pad byte is 0 and a 1-byte header has its low bit set.
-                if tp.get(off).ok_or_else(corrupt)? & 1 == 0 {
-                    off = off.next_multiple_of(alignby(a.align));
-                }
-                let rest = tp.get(off..).ok_or_else(corrupt)?;
+                let rest = tp.get(start..).ok_or_else(corrupt)?;
                 let n = types::varlena::total_size(rest).ok_or_else(corrupt)?;
                 let (v, _) = types::varlena::parse(rest)?;
-                off += n;
                 // Detoasted, but remembering the stored form (Datum::Toasted)
                 // for varlena.c pg_column_compression / pg_column_size.
                 let toasted = |bytes: Vec<u8>, size, method, ext: Option<(Oid, Oid)>| {
@@ -494,18 +538,36 @@ impl HeapTuple {
                         Some((ptr.valueid, ptr.toastrelid)),
                     ),
                 }
-            } else if a.len == -2 {
-                off = off.next_multiple_of(alignby(a.align));
-                let rest = tp.get(off..).ok_or_else(corrupt)?;
-                let n = rest.iter().position(|&c| c == 0).ok_or_else(corrupt)?;
-                off += n + 1;
-                Datum::from_bytes(&rest[..n])
             } else {
-                return Err(corrupt());
+                // (a.len == -2, checked by the walk)
+                let rest = tp.get(start..).ok_or_else(corrupt)?;
+                let n = rest.iter().position(|&c| c == 0).ok_or_else(corrupt)?;
+                Datum::from_bytes(&rest[..n])
             };
             put(out, i, Some(v));
         }
         Ok(())
+    }
+}
+
+/// How far [`HeapTuple::deform_some`] walked a tuple (a slot's
+/// `tts_nvalid` and `off`): each column's start so far, and the offset
+/// after the last.
+#[derive(Debug, Default)]
+pub struct DeformPos {
+    starts: Vec<u32>,
+    next: usize,
+    /// The leading fixed-width columns' starts and the end of the last,
+    /// in a tuple without NULLs (the same for every tuple of a scan: keep
+    /// one `DeformPos` per tuple descriptor).
+    fixed: Option<(Vec<u32>, usize)>,
+}
+
+impl DeformPos {
+    /// For the next tuple.
+    pub fn reset(&mut self) {
+        self.starts.clear();
+        self.next = 0;
     }
 }
 

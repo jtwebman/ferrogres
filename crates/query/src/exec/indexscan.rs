@@ -150,6 +150,7 @@ impl HeapCols {
             Some(&self.need),
             self.convert,
             vals,
+            None,
         )?;
         let natts = t.natts();
         Ok(self

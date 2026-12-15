@@ -317,24 +317,28 @@ fn checksum_comp(sum: &mut u32, value: u32) {
     *sum = tmp.wrapping_mul(FNV_PRIME) ^ (tmp >> 17);
 }
 
+/// [`checksum`]'s main loop, out of line so it vectorizes (its sums
+/// kept in vector registers, not one scalar per lane).
+#[inline(never)]
+fn checksum_rows(sums: &mut [u32; N_SUMS], rows: &[[[u8; 4]; N_SUMS]]) {
+    for r in rows {
+        for (s, w) in sums.iter_mut().zip(r) {
+            checksum_comp(s, u32::from_le_bytes(*w));
+        }
+    }
+}
+
 /// `pg_checksum_page`: the FNV-1a variant over 32 parallel lanes, with
 /// `pd_checksum` treated as zero and the block number mixed in.
 // matches src/include/storage/checksum_impl.h pg_checksum_block (row by
 // row of N_SUMS words, the form that auto-vectorizes)
 pub fn checksum(page: &[u8], blkno: u32) -> u16 {
     let mut sums = CHECKSUM_BASE_OFFSETS;
-    let row = |sums: &mut [u32; N_SUMS], r: &[[u8; 4]; N_SUMS]| {
-        for (s, w) in sums.iter_mut().zip(r) {
-            checksum_comp(s, u32::from_le_bytes(*w));
-        }
-    };
     let rows = page[..BLCKSZ].as_chunks::<4>().0.as_chunks::<N_SUMS>().0;
     let mut first = rows[0];
     first[2][..2].fill(0); // pd_checksum, the low half of word 2
-    row(&mut sums, &first);
-    for r in &rows[1..] {
-        row(&mut sums, r);
-    }
+    checksum_rows(&mut sums, &[first]);
+    checksum_rows(&mut sums, &rows[1..]);
     for _ in 0..2 {
         for s in &mut sums {
             checksum_comp(s, 0);

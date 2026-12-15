@@ -650,6 +650,11 @@ pub enum Node {
         /// tuples (a row leaves as a copy once it passes the quals).
         vals: Row,
         row: Row,
+        /// How far the stages deformed the current tuple.
+        pos: storage::heap::DeformPos,
+        /// Tuples returned not yet counted (`pgstat_count_heap_getnext`,
+        /// counted as a row leaves, a block is read, or the scan ends).
+        returned: u64,
         /// The tuple returned last (`ss_ScanTupleSlot`'s).
         last: Option<storage::Tid>,
         /// A Sample Scan's sampler.
@@ -1435,6 +1440,8 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 convert,
                 vals: Vec::new(),
                 row: Vec::new(),
+                pos: Default::default(),
+                returned: 0,
                 last: None,
                 sample: sample
                     .as_ref()
@@ -2275,6 +2282,8 @@ impl<'a> Node {
                 convert,
                 vals,
                 row,
+                pos,
+                returned,
                 last,
                 sample,
                 counted,
@@ -2295,8 +2304,12 @@ impl<'a> Node {
                     Some(_) => Ok(false),
                 };
                 let (h, r) = scan.take_blocks();
-                if h + r > 0 {
-                    cx.stat(|s, _| s.count_blocks(*relid, h, r));
+                if h + r > 0 || !matches!(more, Ok(true)) {
+                    let n = std::mem::take(returned);
+                    cx.stat(|s, _| {
+                        s.count_blocks(*relid, h, r);
+                        s.count_returned(*relid, n)
+                    });
                 }
                 let pruned = scan.take_pruned();
                 if pruned > 0 {
@@ -2328,14 +2341,16 @@ impl<'a> Node {
                 if !visible {
                     continue;
                 }
-                cx.stat(|s, _| s.count_returned(*relid, 1));
+                *returned += 1;
                 let natts = t.natts();
                 row.clear();
                 row.resize(cols.len(), None);
                 let mut pass = true;
+                pos.reset();
                 for (k, (need, fill)) in stages.iter().enumerate() {
                     if !fill.is_empty() {
-                        t.deform_some(cx.cluster, cx.io.cat, desc, Some(need), *convert, vals)?;
+                        let n = Some(&need[..]);
+                        t.deform_some(cx.cluster, cx.io.cat, desc, n, *convert, vals, Some(pos))?;
                         for &j in fill {
                             row[j] = match cols[j] {
                                 a if a > 0 => {
@@ -2361,6 +2376,8 @@ impl<'a> Node {
                 }
                 if pass {
                     *last = Some(t.tid);
+                    let n = std::mem::take(returned);
+                    cx.stat(|s, _| s.count_returned(*relid, n));
                     return Ok(Some(std::mem::take(row)));
                 }
             },
