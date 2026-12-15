@@ -47,7 +47,22 @@ pub(super) fn expand_inherited_tables(
     };
     let mut identity = q.command_type == CmdType::Select;
     let own = match env {
-        Some(e) if e.enable.partition_pruning => own_quals(q),
+        // (only partitioned tables read them)
+        Some(e)
+            if e.enable.partition_pruning
+                && (q.rtable.iter()).any(|r| {
+                    matches!(
+                        r.kind,
+                        RteKind::Relation {
+                            relkind: b'p',
+                            inh: true,
+                            ..
+                        }
+                    )
+                }) =>
+        {
+            own_quals(q)
+        }
         _ => HashMap::new(),
     };
     for rti in 1..=q.rtable.len() {

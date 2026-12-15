@@ -554,6 +554,8 @@ struct Rel<'a, 'q> {
     expr_stats: bool,
     /// The partial index and bitmap heap paths `index_paths` made.
     partial_ix: std::cell::RefCell<Vec<Path>>,
+    /// [`Rel::selectivity`]'s results by qual list.
+    sel_memo: std::cell::RefCell<Vec<(Vec<Expr>, f64)>>,
 }
 
 /// The cheapest scan of `r` for `want`, and whether it returns the rows
@@ -770,6 +772,7 @@ fn rel_paths_ex<T>(
         advice: r.advice.clone(),
         expr_stats: !env.expr_stats_denied.contains(&r.relid),
         partial_ix: Default::default(),
+        sel_memo: Default::default(),
     };
     rel.indexes = rel.relation_info(env)?;
     rel.rows = clamp_row_est(tuples * rel.selectivity(&r.quals.iter().collect::<Vec<_>>()));
@@ -1259,6 +1262,19 @@ impl<'a> Rel<'a, '_> {
     }
 
     fn selectivity(&self, quals: &[&Expr]) -> f64 {
+        // (each path's costing asks again for the same quals: stock keeps
+        // a clause's selectivity in its RestrictInfo)
+        if let Some(&(_, s)) = (self.sel_memo.borrow().iter())
+            .find(|(k, _)| k.len() == quals.len() && k.iter().zip(quals).all(|(a, b)| a == *b))
+        {
+            return s;
+        }
+        let s = self.selectivity_uncached(quals);
+        (self.sel_memo.borrow_mut()).push((quals.iter().map(|&e| e.clone()).collect(), s));
+        s
+    }
+
+    fn selectivity_uncached(&self, quals: &[&Expr]) -> f64 {
         let (rti, rel) = (self.r.rti, (self.r.relid, self.tuples, !self.expr_stats));
         // a qual computing a lateral PlaceHolderVar (its outer Vars nested
         // loop parameters by now) reads the PlaceHolderVar, a variable of

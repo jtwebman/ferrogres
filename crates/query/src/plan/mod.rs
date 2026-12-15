@@ -879,7 +879,10 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     });
     let level = g.done_levels.len() - 1;
     let mut plan = plan;
-    if let Some(est) = glob_estimator(g) {
+    // (only SubPlans have alternatives)
+    if g.nsubplans > 0
+        && let Some(est) = glob_estimator(g)
+    {
         choose_alternatives(&est, &mut plan, level);
     }
     if g.env.is_none_or(|e| e.enable.async_append) {
@@ -2082,8 +2085,10 @@ fn simple_values(sq: &Query) -> Option<RangeTblEntry> {
 /// the pull-ups), noted in `nulled_lateral`; before the pull-ups they stay
 /// (is_simple_subquery and friends see them in stock).
 fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query, lateral: bool) {
-    // (the arms of a set operation are read whole)
-    if q.set_operations.is_some() {
+    // (the arms of a set operation are read whole; no FROM subquery: nothing to do)
+    if q.set_operations.is_some()
+        || !(q.rtable.iter()).any(|r| matches!(r.kind, RteKind::Subquery(_)))
+    {
         return;
     }
     let mut used: Vec<Option<BTreeSet<i16>>> = vec![Some(BTreeSet::new()); q.rtable.len()];
