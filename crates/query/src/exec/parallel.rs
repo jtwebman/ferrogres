@@ -172,8 +172,11 @@ pub struct Gather {
     pscans: Vec<Shared>,
     workers: u32,
     single_copy: bool,
-    /// Gather Merge: the sort keys.
+    /// Gather Merge: the sort keys, the computed ones' expressions and the
+    /// child's width.
     merge: Option<Vec<(crate::nodes::SortKey, types::Support)>>,
+    exprs: Vec<super::ExprState>,
+    width: usize,
     /// EXPLAIN ANALYZE: this node's statistics key and the plan below's in
     /// pre-order.
     key: usize,
@@ -327,6 +330,7 @@ impl Gather {
             workers,
             single_copy,
             merge,
+            exprs,
             ..
         } = plan
         else {
@@ -359,6 +363,10 @@ impl Gather {
             merge: (!merge.is_empty())
                 .then(|| sort_fns(cx.io.cat, merge))
                 .transpose()?,
+            exprs: (exprs.iter())
+                .map(|e| super::expr::compile(cx.io.cat, e, &super::layout_of(&child.layout())))
+                .collect::<Result<_>>()?,
+            width: child.layout().len(),
             key,
             keys: Arc::new(keys),
             bound: None,
@@ -499,13 +507,12 @@ impl Gather {
                 children.extend(local);
             }
             children.extend(streams);
-            self.merger = Some(MergeAppend {
-                slots: vec![None; children.len()],
+            self.merger = Some(MergeAppend::new(
                 children,
-                keys: self.merge.clone().unwrap(),
-                heap: Vec::new(),
-                initialized: false,
-            });
+                self.merge.clone().unwrap(),
+                std::mem::take(&mut self.exprs),
+                self.width,
+            ));
         }
         if self.merge.is_none() {
             rxs.push(Queue::new(shared_rx));

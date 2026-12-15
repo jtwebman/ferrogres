@@ -1269,6 +1269,7 @@ fn project(plan: Plan, tlist: &[Expr]) -> Plan {
         single_copy,
         invisible,
         merge,
+        exprs: gexprs,
     } = plan
     else {
         return result(plan);
@@ -1287,6 +1288,7 @@ fn project(plan: Plan, tlist: &[Expr]) -> Plan {
             single_copy,
             invisible,
             merge,
+            exprs: gexprs,
         });
     };
     let child = match (sort, *child) {
@@ -1312,5 +1314,6 @@ fn project(plan: Plan, tlist: &[Expr]) -> Plan {
         single_copy,
         invisible,
         merge: merge_keys,
+        exprs: gexprs,
     }
 }

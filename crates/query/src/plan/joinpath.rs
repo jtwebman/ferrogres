@@ -2910,9 +2910,10 @@ impl<'a> Solver<'_, 'a> {
     /// table: one per set of outer relations a join clause needs
     /// (`consider_index_join_outer_rels`), within the outer side.
     /// ponytail: no unions of clauses' outer relations (an index on
-    /// columns joined to two other tables uses one of them).
+    /// columns joined to two other tables uses one of them). None for a
+    /// grouped inner side (its paths are Partial Aggs, not the table's).
     fn param_paths(&self, s: &JoinSides) -> Vec<(usize, BTreeSet<usize>, Rc<ParamPath>)> {
-        let Some(&r) = s.irels.first() else {
+        let Some(&r) = s.irels.first().filter(|_| !s.grouped_inner) else {
             return Vec::new();
         };
         if s.irels.len() != 1 || !(self.scanrels.contains_key(&r) || self.inh_rels.contains_key(&r))
@@ -9419,7 +9420,7 @@ struct Builder<'b> {
 
 /// The type btree family `fam` sorts `t` as (`em_datatype`: a varchar
 /// column's is text, its default opclass's input type).
-fn family_type(cat: &catalog::CatalogSnapshot, fam: Oid, t: Oid) -> Oid {
+pub(super) fn family_type(cat: &catalog::CatalogSnapshot, fam: Oid, t: Oid) -> Oid {
     if cat.amop(fam, t, t, 1).is_some() {
         return t;
     }
@@ -10330,7 +10331,7 @@ impl Builder<'_> {
                 Some((layout.len() + k, v))
             });
             let Some((col, v)) = found else { continue };
-            let t = ms[v].typ;
+            let t = family_type(self.cat, pk.opfamily, ms[v].typ);
             sk.push(SortKey {
                 col,
                 cmp_proc: self
@@ -10425,19 +10426,21 @@ impl Builder<'_> {
             } => {
                 let mut child = self.build(child);
                 // (a presorted child: its pathkeys as sort keys over its
-                // columns)
-                let mut keys = Vec::new();
+                // columns; computed ones the merge computes again)
+                let (mut keys, mut exprs) = (Vec::new(), Vec::new());
                 if let Some((k, sort)) = merge {
                     let s = self.sort(child.clone(), k);
                     if let Plan::Sort {
-                        keys: sk, exprs, ..
+                        keys: sk,
+                        exprs: se,
+                        ..
                     } = &s
-                        && (*sort || exprs.is_empty())
                     {
-                        keys = sk.clone();
+                        (keys, exprs) = (sk.clone(), se.clone());
                     }
-                    if *sort {
-                        child = s;
+                    match *sort {
+                        true => child = s,
+                        false => super::mark_sort_input(&mut child, &exprs),
                     }
                 }
                 Plan::Gather {
@@ -10446,6 +10449,7 @@ impl Builder<'_> {
                     single_copy: false,
                     invisible: false,
                     merge: keys,
+                    exprs,
                 }
             }
             Shape::Memo(c, m) => Plan::Memoize {
@@ -10553,16 +10557,19 @@ impl Builder<'_> {
                     },
                     None => {
                         let ukeys = (keys.iter().zip(&cols))
-                            .map(|((e, family, c), &col)| SortKey {
-                                col,
-                                cmp_proc: self
-                                    .cat
-                                    .amproc(*family, e.typ(), e.typ(), BTORDER_PROC)
-                                    .map_or(0, |p| p.amproc),
-                                opfamily: Some((*family, e.typ())),
-                                reverse: false,
-                                nulls_first: false,
-                                collation: Some(*c),
+                            .map(|((e, family, c), &col)| {
+                                let t = family_type(self.cat, *family, e.typ());
+                                SortKey {
+                                    col,
+                                    cmp_proc: self
+                                        .cat
+                                        .amproc(*family, t, t, BTORDER_PROC)
+                                        .map_or(0, |p| p.amproc),
+                                    opfamily: Some((*family, t)),
+                                    reverse: false,
+                                    nulls_first: false,
+                                    collation: Some(*c),
+                                }
                             })
                             .collect::<Vec<_>>();
                         let child = match sort {

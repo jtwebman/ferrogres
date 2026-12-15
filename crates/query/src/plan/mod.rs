@@ -5424,7 +5424,7 @@ fn project_below_gather(cat: &CatalogSnapshot, plan: Plan) -> Plan {
             qual,
             child: Some(c),
         } if qual.is_empty()
-            && matches!(*c, Plan::Gather { .. })
+            && matches!(&*c, Plan::Gather { exprs, .. } if exprs.is_empty())
             && parallel::safe(cat, &tlist) =>
         {
             let Plan::Gather {
@@ -5433,6 +5433,7 @@ fn project_below_gather(cat: &CatalogSnapshot, plan: Plan) -> Plan {
                 single_copy,
                 invisible,
                 merge,
+                ..
             } = *c
             else {
                 unreachable!()
@@ -5447,6 +5448,7 @@ fn project_below_gather(cat: &CatalogSnapshot, plan: Plan) -> Plan {
                 single_copy,
                 invisible,
                 merge,
+                exprs: Vec::new(),
             }
         }
         Plan::ProjectSet {
@@ -5467,7 +5469,8 @@ fn project_below_gather(cat: &CatalogSnapshot, plan: Plan) -> Plan {
 /// The sort-input projection over a Gather Merge goes under it and its
 /// Sort, onto the scan/join (stock applies it as the scan/join target to
 /// the partial paths before `generate_useful_gather_paths`): the sort keys
-/// then name its columns. Unchanged if a key isn't one of its plain Vars.
+/// then name its columns. Unchanged if a key isn't one of its plain Vars
+/// or computed sort expressions.
 // matches planner.c apply_scanjoin_target_to_paths
 fn sort_input_below_gather(plan: Plan) -> Plan {
     let Plan::Result {
@@ -5478,16 +5481,18 @@ fn sort_input_below_gather(plan: Plan) -> Plan {
     else {
         return plan;
     };
-    let remap = |keys: &[SortKey], layout: &[(usize, i16)]| -> Option<Vec<SortKey>> {
+    let remap = |keys: &[SortKey], layout: &[(usize, i16)], exprs: &[Expr]| {
         (keys.iter())
             .map(|k| {
-                let (vn, va) = *layout.get(k.col)?;
-                let col = tlist.iter().position(|e| {
-                    matches!(e, Expr::Var(v) if v.varno == vn && v.varattno == va && v.varlevelsup == 0)
-                })?;
+                let col = match layout.get(k.col) {
+                    Some(&(vn, va)) => tlist.iter().position(|e| {
+                        matches!(e, Expr::Var(v) if v.varno == vn && v.varattno == va && v.varlevelsup == 0)
+                    }),
+                    None => tlist.iter().position(|e| *e == exprs[k.col - layout.len()]),
+                }?;
                 Some(SortKey { col, ..k.clone() })
             })
-            .collect()
+            .collect::<Option<Vec<_>>>()
     };
     if qual.is_empty()
         && let Plan::Gather {
@@ -5496,6 +5501,7 @@ fn sort_input_below_gather(plan: Plan) -> Plan {
             workers,
             single_copy,
             invisible,
+            exprs: gexprs,
         } = &*c
         && let Plan::Sort {
             keys,
@@ -5503,10 +5509,11 @@ fn sort_input_below_gather(plan: Plan) -> Plan {
             presorted,
             child: scan,
         } = &**s
-        && exprs.is_empty()
+        && exprs == gexprs
         && !merge.is_empty()
         && let layout = scan.layout()
-        && let (Some(keys), Some(merge)) = (remap(keys, &layout), remap(merge, &layout))
+        && let (Some(keys), Some(merge)) =
+            (remap(keys, &layout, exprs), remap(merge, &layout, exprs))
     {
         return Plan::Gather {
             child: Box::new(Plan::Sort {
@@ -5520,6 +5527,7 @@ fn sort_input_below_gather(plan: Plan) -> Plan {
                 }),
             }),
             merge,
+            exprs: Vec::new(),
             workers: *workers,
             single_copy: *single_copy,
             invisible: *invisible,
@@ -6731,6 +6739,18 @@ impl Planner<'_, '_> {
                 child: child.map(Box::new),
             },
         )?;
+        // (over a Gather Merge on computed keys: the workers compute the
+        // group input, apply_scanjoin_target_to_paths)
+        if let Plan::Result {
+            tlist,
+            child: Some(c),
+            ..
+        } = &input
+            && matches!(&**c, Plan::Gather { exprs, .. } if !exprs.is_empty())
+            && parallel::safe(self.cat, tlist)
+        {
+            input = sort_input_below_gather(input);
+        }
         let mut group = Vec::new();
         for (i, g) in gc.iter().enumerate() {
             group.push(if can_sort {
@@ -7802,6 +7822,7 @@ impl Planner<'_, '_> {
             single_copy: false,
             invisible: false,
             merge,
+            exprs: Vec::new(),
         };
         let dkeys = sort_keys(cat, tl, &dclauses)?;
         let order: Vec<SortGroupClause> = dclauses.iter().map(|c| (*c).clone()).collect();
@@ -9293,6 +9314,7 @@ impl Planner<'_, '_> {
                 single_copy: false,
                 invisible: false,
                 merge: Vec::new(),
+                exprs: Vec::new(),
             };
             let pair = [cands[0].clone(), gather];
             let off = (

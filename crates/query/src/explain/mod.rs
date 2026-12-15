@@ -2325,10 +2325,11 @@ impl<'a> Ex<'a> {
                     self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
                 }
                 // a Group Key over an aggregating child names its aggregate
-                // as that child's tlist has it (show_sort_group_keys)
+                // as that child's tlist has it (show_sort_group_keys; a
+                // Sort or Gather passes its input's columns on)
                 Some(c)
                     if group
-                        && !matches!(child, Plan::Sort { .. })
+                        && !matches!(child, Plan::Sort { .. } | Plan::Gather { .. })
                         && sk.is_none()
                         && (matches!(sh.p, Plan::Agg { .. })
                             || !matches!(*c.expr, Expr::Var(_))) =>
