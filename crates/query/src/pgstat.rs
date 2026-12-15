@@ -988,7 +988,7 @@ struct Snap {
 pub struct Local {
     /// `MyDatabaseId`.
     pub db: Oid,
-    tabs: HashMap<Oid, TabStatus>,
+    tabs: HashMap<Oid, TabStatus, catalog::FastHash>,
     funcs: HashMap<Oid, FuncEntry>,
     /// The time spent in tracked functions called by each running one.
     fn_stack: Vec<Counter>,

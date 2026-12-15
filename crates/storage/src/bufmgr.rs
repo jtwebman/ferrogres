@@ -1259,16 +1259,33 @@ impl Shared {
         f: &mut dyn FnMut(&[u8; BLCKSZ]),
     ) -> Result<(bool, bool)> {
         let ring = io.ring_ctx();
+        /// Unpins when dropped: a panic in `f` leaves no pin behind.
+        struct Pinned<'a>(&'a Shared, usize);
+        impl Drop for Pinned<'_> {
+            fn drop(&mut self) {
+                self.0.unpin(self.1);
+            }
+        }
         loop {
-            let i = match self.lookup_pin(io, &tag, ring.is_some()) {
+            let (i, hit) = match self.lookup_pin(io, &tag, ring.is_some()) {
                 Some(i) => {
                     if let Some(c) = ring {
                         lk(&self.counters).ctx[c].hits += 1;
                     }
-                    i
+                    (i, true)
                 }
                 None => match self.load(io, smgr, tag, false)? {
-                    Loaded::Mapped(j) => j,
+                    Loaded::Mapped(j) => (j, true),
+                    // back in its frame first, so `f` reads it there
+                    Loaded::Fresh {
+                        idx: Some(v),
+                        page,
+                        ok: true,
+                    } => {
+                        self.pin_raw(v);
+                        self.put_back(io, v, page, false);
+                        (v, false)
+                    }
                     Loaded::Fresh { idx, page, ok } => {
                         f(&page);
                         match idx {
@@ -1280,6 +1297,7 @@ impl Shared {
                     }
                 },
             };
+            let pin = Pinned(self, i);
             let done = {
                 let s = rd(&self.slots[i]);
                 if s.tag != Some(tag) {
@@ -1293,10 +1311,10 @@ impl Shared {
                     true
                 }
             };
-            self.unpin(i);
+            drop(pin);
             if done {
                 self.jitter();
-                return Ok((true, true));
+                return Ok((hit, true));
             }
         }
     }

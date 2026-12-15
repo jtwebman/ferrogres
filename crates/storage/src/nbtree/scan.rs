@@ -67,6 +67,8 @@ pub struct BtScan<'a> {
     par: Option<Par>,
     /// Descents of the tree not yet taken by [`BtScan::take_descents`].
     descents: u32,
+    /// [`BtScan::tids_only`]: the empty tuple every match gets.
+    no_itup: Option<Arc<[u8]>>,
 }
 
 /// One participant's view of a parallel scan: the shared position, the
@@ -115,6 +117,14 @@ enum Seized {
     First,
     /// Read page `next`, reached from `curr`.
     Page { next: u32, curr: u32 },
+}
+
+/// What `_bt_readpage` saw of a leaf besides its matches: its LSN, the
+/// next page in scan order, and whether the scan ends there.
+struct PageRead {
+    lsn: u64,
+    next: u32,
+    done: bool,
 }
 
 impl BtParallel {
@@ -241,7 +251,15 @@ impl<'a> BtScan<'a> {
             ssi: None,
             par: None,
             descents: 0,
+            no_itup: None,
         }
+    }
+
+    /// Give each match's heap TID with an empty index tuple (no copy per
+    /// match): for callers that only want the TIDs.
+    pub fn tids_only(mut self) -> Self {
+        self.no_itup = Some(Arc::from(&[][..]));
+        self
     }
 
     /// Make this scan a participant of parallel scan `shared`, running its
@@ -344,6 +362,75 @@ impl<'a> BtScan<'a> {
         Ok(p)
     }
 
+    /// [`Self::page`] `blk` handed to `f` in place, under its frame's share
+    /// lock (`_bt_getbuf(BT_READ)`): `f` must not touch the buffer pool.
+    /// (The key comparisons `f` makes call support functions, as stock's
+    /// `_bt_compare` does under the lock.) A serializable scan (its leaf's
+    /// SIREAD lock taken with the page locked) and a temporary index (the
+    /// session's local buffers) read a copy.
+    fn in_place<R>(&self, blk: u32, f: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
+        if self.ssi.is_some() || self.ix.loc.backend.is_some() {
+            return f(&self.page(blk)?[..]);
+        }
+        let (c, ix) = (&self.c, &self.ix);
+        let g = |p: &[u8]| check_page(ix, blk, p).and_then(|()| f(p));
+        (c.buffers).read_with(&c.io, &c.smgr, ix.loc, Fork::Main, blk, g)?
+    }
+
+    /// `_bt_search` for a reader from root `root` (`_bt_moveright` follows
+    /// right-links; incomplete splits are left alone) and `_bt_readpage`
+    /// of the leaf it finds, from `key`'s position on: each page read in
+    /// place, its matches copied out.
+    // matches src/backend/access/nbtree/nbtsearch.c _bt_search, _bt_moveright
+    fn search(&mut self, key: &ScanInsert, root: u32) -> Result<()> {
+        enum Step {
+            /// The right sibling; still looking for a live root.
+            Right(u32, bool),
+            Down(u32),
+            Leaf(PageRead),
+        }
+        let cmpval = if key.nextkey { 0 } else { 1 };
+        let (mut blk, mut at_root) = (root, true);
+        let mut buf = std::mem::take(&mut self.buf);
+        let read = loop {
+            let step = self.in_place(blk, |p| {
+                if at_root && ignore(p) {
+                    if is_rightmost(p) {
+                        return Err(error!(
+                            sqlstate::INTERNAL_ERROR,
+                            "no live root page found in index \"%s\"", &self.ix.name
+                        ));
+                    }
+                    return Ok(Step::Right(opaque_next(p), true));
+                }
+                if !is_rightmost(p) && (ignore(p) || compare(&self.ix, key, p, P_HIKEY)? >= cmpval)
+                {
+                    return Ok(Step::Right(opaque_next(p), false));
+                }
+                if ignore(p) {
+                    return Err(error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "fell off the end of index \"%s\"", &self.ix.name
+                    ));
+                }
+                let off = binsrch(&self.ix, key, p)?;
+                if is_leaf(p) {
+                    return Ok(Step::Leaf(self.read_items(p, off, &mut buf)?));
+                }
+                Ok(Step::Down(downlink(item(p, off))))
+            });
+            match step {
+                Ok(Step::Right(next, root)) => (blk, at_root) = (next, root),
+                Ok(Step::Down(child)) => (blk, at_root) = (child, false),
+                Ok(Step::Leaf(r)) => break Ok(r),
+                Err(e) => break Err(e),
+            }
+        };
+        self.buf = buf;
+        self.at_page(blk, read?);
+        Ok(())
+    }
+
     /// `_bt_first`: position on the first leaf page and read it.
     fn first(&mut self) -> Result<()> {
         self.descents += 1;
@@ -375,11 +462,7 @@ impl<'a> BtScan<'a> {
             }
             break;
         }
-        let (_, meta) = {
-            let p = self.page(BTREE_METAPAGE)?;
-            let m = read_meta(&p[..], &self.ix.name)?;
-            (p, m)
-        };
+        let meta = self.in_place(BTREE_METAPAGE, |p| read_meta(p, &self.ix.name))?;
         if meta.root == P_NONE {
             // an empty index: lock it all
             crate::predicate::lock_page(&self.c, self.ssi, &self.ix.loc, None);
@@ -413,35 +496,7 @@ impl<'a> BtScan<'a> {
             allequalimage: meta.allequalimage,
             anynullkeys: false,
         };
-        let found = {
-            let mut pool = match self.ssi {
-                Some(_) => self.c.buffers.write(&self.c.io),
-                None => self.c.buffers.share(&self.c.io),
-            };
-            let mut r = Rel {
-                pool: &mut pool,
-                c: &self.c,
-                ix: &self.ix,
-                xid: 0,
-                top_xid: 0,
-            };
-            let mut found = r.search(&key, false)?;
-            if let Some((blk, p, _)) = &mut found {
-                if self.ssi.is_some() {
-                    // the SIREAD lock with the leaf locked (see [`Self::page`])
-                    *p = r.lock(*blk)?;
-                }
-                crate::predicate::lock_page(&self.c, self.ssi, &self.ix.loc, Some(*blk));
-            }
-            found
-        };
-        let Some((blk, p, _)) = found else {
-            crate::predicate::lock_page(&self.c, self.ssi, &self.ix.loc, None);
-            self.done = true;
-            return Ok(());
-        };
-        let off = binsrch(&self.ix, &key, &p[..])?;
-        self.readpage(blk, &p[..], off)
+        self.search(&key, meta.fastroot)
     }
 
     /// `_bt_endpoint`: the first (or last) leaf page.
@@ -521,9 +576,31 @@ impl<'a> BtScan<'a> {
     /// `_bt_readpage`: the matching items of leaf page `blk` from `off`
     /// on, in scan order.
     fn readpage(&mut self, blk: u32, p: &[u8], off: u16) -> Result<()> {
+        let mut buf = std::mem::take(&mut self.buf);
+        let read = self.read_items(p, off, &mut buf);
+        self.buf = buf;
+        self.at_page(blk, read?);
+        Ok(())
+    }
+
+    /// The scan is on leaf `blk` now, which [`Self::read_items`] read.
+    fn at_page(&mut self, blk: u32, r: PageRead) {
         self.cur = blk;
-        self.lsn = crate::xlog::page_lsn(p);
-        self.next = if self.backward {
+        self.lsn = r.lsn;
+        self.next = r.next;
+        if r.done {
+            self.done = true;
+        }
+    }
+
+    /// [`Self::readpage`]'s reading of the page: its matches into `buf`.
+    fn read_items(
+        &self,
+        p: &[u8],
+        off: u16,
+        buf: &mut VecDeque<(Tid, Arc<[u8]>, u16)>,
+    ) -> Result<PageRead> {
+        let next = if self.backward {
             opaque_prev(p)
         } else {
             opaque_next(p)
@@ -544,13 +621,16 @@ impl<'a> BtScan<'a> {
             let t = item(p, o);
             let (ok, c) = self.checkkeys(t)?;
             if ok {
-                let shared: Arc<[u8]> = Arc::from(&t[..tuple_size(t)]);
+                let shared: Arc<[u8]> = match &self.no_itup {
+                    Some(e) => e.clone(),
+                    None => Arc::from(&t[..tuple_size(t)]),
+                };
                 let mut tids = heap_tids(t);
                 if self.backward {
                     tids.reverse();
                 }
                 for tid in tids {
-                    self.buf.push_back((tid, shared.clone(), o));
+                    buf.push_back((tid, shared.clone(), o));
                 }
             }
             if !c {
@@ -558,10 +638,11 @@ impl<'a> BtScan<'a> {
                 break;
             }
         }
-        if !cont || self.next == P_NONE {
-            self.done = true;
-        }
-        Ok(())
+        Ok(PageRead {
+            lsn: crate::xlog::page_lsn(p),
+            next,
+            done: !cont || next == P_NONE,
+        })
     }
 
     /// The heap tuple last returned is dead to every transaction
@@ -696,15 +777,23 @@ impl<'a> BtScan<'a> {
             self.readpage(blk, &p[..], max)
         } else {
             let blk = self.next;
-            let p = self.page(blk)?;
-            if ignore(&p[..]) {
-                self.cur = blk;
-                self.next = opaque_next(&p[..]);
-                self.done = self.next == P_NONE;
-                return Ok(());
+            let mut buf = std::mem::take(&mut self.buf);
+            let read = self.in_place(blk, |p| {
+                Ok(match ignore(p) {
+                    true => Err(opaque_next(p)),
+                    false => Ok(self.read_items(p, first_data_key(p), &mut buf)?),
+                })
+            });
+            self.buf = buf;
+            match read? {
+                Ok(r) => self.at_page(blk, r),
+                Err(next) => {
+                    self.cur = blk;
+                    self.next = next;
+                    self.done = next == P_NONE;
+                }
             }
-            let first = first_data_key(&p[..]);
-            self.readpage(blk, &p[..], first)
+            Ok(())
         }
     }
 

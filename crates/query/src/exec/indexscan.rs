@@ -516,7 +516,7 @@ impl IndexKeys {
         let (sets, _) = self.key_sets(cx, false)?;
         let n = self.searches(cx, sets.len());
         for keys in sets {
-            for r in BtScan::new(cx.cluster, &self.bt, keys, false).predicate(cx.xact) {
+            for r in (BtScan::new(cx.cluster, &self.bt, keys, false).tids_only()).predicate(cx.xact) {
                 cx.check_cancel()?;
                 out.insert(r?.0);
             }
@@ -844,6 +844,7 @@ impl<'a> IndexScanNode {
                     keys,
                     self.backward,
                 )
+                .tids_only()
                 .predicate(cx.xact);
                 self.cur = Some(match &self.par {
                     Some(p) => scan.parallel(p.clone(), self.par_set, self.par_sets.len()),
@@ -866,15 +867,20 @@ impl<'a> IndexScanNode {
                 continue;
             };
             let (tid, _) = r?;
-            cx.stat(|s, _| s.count_returned(id, 1));
-            let Some((row, tid)) = self.heap.fetch(cx, tid)? else {
+            let fetched = self.heap.fetch(cx, tid);
+            cx.stat(|s, _| {
+                s.count_returned(id, 1);
+                if let Ok(Some(_)) = fetched {
+                    s.count_fetched(id, 1);
+                }
+            });
+            let Some((row, tid)) = fetched? else {
                 // kill_prior_tuple (index_fetch_heap's all_dead)
                 if cx.xact.surely_dead(self.heap.loc, tid)? {
                     self.cur.as_mut().unwrap().kill_prior();
                 }
                 continue;
             };
-            cx.stat(|s, _| s.count_fetched(id, 1));
             let mut ok = true;
             for &i in &self.recheck {
                 let q = &self.keys.as_ref().unwrap().quals[i];

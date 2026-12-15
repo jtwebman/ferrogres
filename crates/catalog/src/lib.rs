@@ -227,11 +227,11 @@ type Multi<K> = std::sync::Arc<HashMap<K, Vec<usize>, FastHash>>;
 
 /// The syscache indexes' hasher: keys are OIDs and names, hashed on every
 /// catalog lookup; SipHash cost several percent of a one-row query.
-type FastHash = std::hash::BuildHasherDefault<FxHasher>;
+pub type FastHash = std::hash::BuildHasherDefault<FxHasher>;
 
 /// rustc's FxHash: multiply-rotate per word.
 #[derive(Default)]
-struct FxHasher(u64);
+pub struct FxHasher(u64);
 
 impl std::hash::Hasher for FxHasher {
     fn finish(&self) -> u64 {

@@ -1202,17 +1202,23 @@ impl Rel<'_> {
 pub(crate) fn read_page(pool: &Pool, c: &Cluster, ix: &BtIndex, blk: u32) -> Result<Page> {
     let mut p = new_page();
     pool.get(&c.smgr, c.checksums(), ix.loc, Fork::Main, blk, &mut p)?;
-    if page::is_new(&p[..]) {
+    check_page(ix, blk, &p[..])?;
+    Ok(p)
+}
+
+/// `_bt_checkpage`.
+pub(crate) fn check_page(ix: &BtIndex, blk: u32, p: &[u8]) -> Result<()> {
+    if page::is_new(p) {
         return Err(error!(
             sqlstate::INDEX_CORRUPTED,
             "index \"%s\" contains unexpected zero page at block %u", &ix.name, blk
         ));
     }
-    if page::header(&p[..]).special as usize != SPECIAL {
+    if page::header(p).special as usize != SPECIAL {
         return Err(error!(
             sqlstate::INDEX_CORRUPTED,
             "index \"%s\" contains corrupted page at block %u", &ix.name, blk
         ));
     }
-    Ok(p)
+    Ok(())
 }
