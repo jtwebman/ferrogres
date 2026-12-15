@@ -136,10 +136,10 @@ fn fsync_error(path: &str, e: &io::Error) -> PgError {
 const MAX_FILES: usize = 1000;
 
 /// Files kept open for reuse, by path (fd.c's VFD cache, which md.c's
-/// `MdfdVec` segments sit on): `(file, last use)`. Everything that removes
-/// or replaces a file drops its entry under the same lock that opens and
-/// inserts, so no entry outlives its file. `(file, last use, open flags)`:
-/// the flags are [`Smgr::sync_bit`]'s (WAL opened `O_DSYNC`), else 0.
+/// `MdfdVec` segments sit on): `(file, last use, open flags)`, the flags
+/// [`Smgr::sync_bit`]'s (WAL written `O_DSYNC`) or 0. Everything that
+/// removes or replaces a file drops its entry under the same lock that
+/// opens and inserts, so no entry outlives its file.
 #[derive(Debug, Default)]
 struct Fds {
     files: HashMap<String, (Arc<File>, u64, i32)>,
