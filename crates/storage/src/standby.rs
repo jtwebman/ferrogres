@@ -404,7 +404,7 @@ impl Cluster {
     /// replays from its redo point. `shutdown`: the standby stops
     /// (`DB_SHUTDOWNED_IN_RECOVERY`).
     pub fn restartpoint(&self, shutdown: bool) -> Result<()> {
-        let _one = self.checkpointing.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = self.lock_checkpoint();
         let ckpt = self.recovery.restart.lock().unwrap().take();
         self.buffers.flush(&self.smgr, self.checksums())?;
         self.clog.flush(&self.smgr)?;

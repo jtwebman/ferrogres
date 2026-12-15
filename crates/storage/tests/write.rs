@@ -715,6 +715,51 @@ fn crash_after_checkpoint() {
     assert!(control.checkpoint > control.redo);
 }
 
+/// P5-18: a spread checkpoint naps between buffer writes while ahead of
+/// schedule, stops napping once a CHECKPOINT waits for it, and reports
+/// the WAL distance between redo points.
+#[test]
+fn spread_checkpoint_paces_and_yields() {
+    let Some(s) = Stock::init("spread") else {
+        return;
+    };
+    s.start();
+    s.psql("create table t (id int, name text)");
+    let t = describe(&s);
+    s.stop();
+    let c = Arc::new(Cluster::open(&s.dir).unwrap());
+    let fill = |name: &str| {
+        let x = Transaction::start(&c);
+        for i in 0..5000 {
+            let row = t.row(&[Some(&i.to_string()), Some(name)]);
+            heapam::insert(&x, t.loc, &t.desc, &row).unwrap();
+        }
+        x.commit().unwrap();
+    };
+    let timeout = std::time::Duration::from_secs(300);
+    fill("one");
+    let mut naps = 0;
+    let st = c
+        .checkpoint_with(Some((timeout, &mut || naps += 1)))
+        .unwrap();
+    assert!(st.bufs_written > 10, "{st:?}");
+    assert!(naps as u64 >= st.bufs_written - 1, "{naps} naps, {st:?}");
+    fill("two");
+    let (mut naps, mut fast) = (0, None);
+    let mut nap = || {
+        naps += 1;
+        if fast.is_none() {
+            let c = c.clone();
+            fast = Some(std::thread::spawn(move || c.checkpoint().unwrap()));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    };
+    let st = c.checkpoint_with(Some((timeout, &mut nap))).unwrap();
+    fast.unwrap().join().unwrap();
+    assert_eq!(naps, 1, "{st:?}");
+    assert!(st.bufs_written > 10 && st.distance > 0 && st.estimate >= st.distance);
+}
+
 /// `name|count` lines of our committed rows of `t`, like stock's
 /// `select name, count(*) from t group by name order by name`.
 fn name_counts(c: &Arc<Cluster>, t: &Table) -> String {

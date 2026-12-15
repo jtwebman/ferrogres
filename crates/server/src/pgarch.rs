@@ -43,7 +43,12 @@ pub fn archiver(shared: Arc<Shared>, data_dir: &Path) {
             let _w = wait.start(storage::wait_event::ARCHIVER_MAIN);
             thread::sleep(Duration::from_secs(1));
         }
-        if *shared.checkpointing.lock().unwrap() {
+        // (held during a checkpoint, which mustn't hold us up)
+        if shared
+            .shutting_down
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && *shared.checkpointing.lock().unwrap()
+        {
             return; // shut down: the main thread ran the last pass
         }
         if let Some((at, reloads, n)) = gave_up {

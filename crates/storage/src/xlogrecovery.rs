@@ -261,7 +261,7 @@ impl<'a> Redo<'a> {
     /// Write and fsync everything replayed (the end-of-recovery
     /// checkpoint's `CheckPointBuffers`).
     fn finish(&mut self) -> Result<()> {
-        self.pool.write_dirty(self.smgr)?;
+        self.pool.write_dirty(self.smgr, &mut |_| ())?;
         self.mxact.flush(self.smgr)?;
         self.commit_ts.flush(self.smgr)?;
         self.clog.flush(self.smgr)

@@ -121,6 +121,7 @@ events! {
     WAIT_FOR_WAL_WRITE = "IPC" "WaitForWalWrite";
     WAL_RECEIVER_WAIT_START = "IPC" "WalReceiverWaitStart";
     SAFE_SNAPSHOT = "IPC" "SafeSnapshot";
+    CHECKPOINT_WRITE_DELAY = "Timeout" "CheckpointWriteDelay";
     PG_SLEEP = "Timeout" "PgSleep";
     COMMIT_DELAY = "Timeout" "CommitDelay";
     VACUUM_DELAY = "Timeout" "VacuumDelay";

@@ -1799,8 +1799,10 @@ fn checkpointer(shared: &Shared) {
     let mut last = Instant::now();
     // the last archive_timeout switch: when, and the insert LSN after it
     let mut switched = (Instant::now(), 0);
+    // a WAL-volume request came during the last checkpoint: no nap
+    let mut pending = false;
     loop {
-        {
+        if !pending {
             let _w = wait.start(storage::wait_event::CHECKPOINTER_MAIN);
             thread::sleep(Duration::from_secs(1));
         }
@@ -1821,14 +1823,33 @@ fn checkpointer(shared: &Shared) {
             continue; // restartpoints are replay's
         }
         check_archive_timeout(shared, &cluster, &mut switched);
-        let requested = cluster.take_checkpoint_request();
+        let requested = std::mem::take(&mut pending) || cluster.take_checkpoint_request();
         if !requested && last.elapsed() < every {
             continue;
         }
+        let elapsed = last.elapsed().as_secs();
         last = Instant::now();
         let stopped = shared.checkpointing.lock().unwrap();
         if *stopped {
             return;
+        }
+        if requested && elapsed < shared.guc().int("checkpoint_warning").max(0) as u64 {
+            let mut e = report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "checkpoints are occurring too frequently"
+            )
+            .hint(
+                "Consider increasing the configuration parameter \"%s\".",
+                errors::args!["max_wal_size"],
+            );
+            e.message = errors::Msg::plural(
+                "checkpoints are occurring too frequently (%d second apart)",
+                "checkpoints are occurring too frequently (%d seconds apart)",
+                elapsed,
+                errors::args![elapsed as i32],
+            );
+            log(&e);
         }
         let log_cp = shared.guc().bool("log_checkpoints");
         let flags = if requested { " wal" } else { " time" };
@@ -1840,16 +1861,27 @@ fn checkpointer(shared: &Shared) {
                 flags
             ));
         }
-        let t0 = Instant::now();
-        match cluster.checkpoint() {
-            Ok(n) => {
+        // CheckpointWriteDelay: a spread checkpoint naps 100 ms at a time
+        // while ahead of schedule, minding archive_timeout; a shutdown
+        // waiting for it ends the naps.
+        let mut nap = || {
+            if shared.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            check_archive_timeout(shared, &cluster, &mut switched);
+            let _w = wait.start(storage::wait_event::CHECKPOINT_WRITE_DELAY);
+            thread::sleep(Duration::from_millis(100));
+        };
+        match cluster.checkpoint_with(Some((every, &mut nap))) {
+            Ok(st) => {
                 if requested {
-                    shared.stats.count_checkpoint(n)
+                    shared.stats.count_checkpoint(st.bufs_written)
                 } else {
-                    shared.stats.count_timed_checkpoint(n)
+                    shared.stats.count_timed_checkpoint(st.bufs_written)
                 }
                 if log_cp {
-                    log_checkpoint_end(shared, &log, flags, n, t0);
+                    let nbuf = shared.guc().int("shared_buffers");
+                    log(&query::checkpoint_complete(&cluster, nbuf, flags, &st));
                 }
             }
             Err(mut e) => {
@@ -1857,6 +1889,7 @@ fn checkpointer(shared: &Shared) {
                 log(&e);
             }
         }
+        pending = cluster.take_checkpoint_request();
     }
 }
 
@@ -1891,24 +1924,6 @@ fn walwriter(shared: &Shared) {
             log_cx.log(&e);
         }
     }
-}
-
-/// xlog.c `LogCheckpointEnd`.
-fn log_checkpoint_end(
-    shared: &Shared,
-    log: &dyn Fn(&PgError),
-    flags: &str,
-    bufs: u64,
-    t0: Instant,
-) {
-    let nbuf = shared.guc().int("shared_buffers");
-    log(&query::checkpoint_complete(
-        &shared.cluster(),
-        nbuf,
-        flags,
-        bufs,
-        t0,
-    ));
 }
 
 /// checkpointer.c `CheckArchiveTimeout`: switch to a new segment when

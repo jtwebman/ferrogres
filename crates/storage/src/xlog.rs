@@ -448,6 +448,10 @@ pub struct Wal {
     pub settings: WalSettings,
     /// `CheckPointDistanceEstimate`: WAL bytes per checkpoint cycle.
     distance_estimate: f64,
+    /// `PrevCheckPointDistance`, and the WAL segments the last checkpoint
+    /// added, removed and recycled (`CheckpointStats`).
+    pub(crate) prev_distance: u64,
+    pub(crate) ckpt_segs: [u32; 3],
     /// Called after each flush (`WalSndWakeupProcessRequests`).
     pub(crate) wakeup: std::sync::Arc<crate::slot::WalSndWakeup>,
     /// `XLogGetReplicationSlotMinimumLSN` as of the running checkpoint:
@@ -911,6 +915,8 @@ impl Wal {
             last: WalUsage::default(),
             settings: WalSettings::default(),
             distance_estimate: 0.0,
+            prev_distance: 0,
+            ckpt_segs: [0; 3],
             wakeup: Default::default(),
             slot_min_lsn: 0,
         };
@@ -1016,7 +1022,7 @@ impl Wal {
     }
 
     /// `CheckPointSegments` (xlog.c `CalculateCheckpointSegments`).
-    fn checkpoint_segments(&self) -> u64 {
+    pub(crate) fn checkpoint_segments(&self) -> u64 {
         let s = &self.settings;
         let target = self.mb_to_segs(s.max_wal_size_mb) as f64 / (1.0 + s.completion_target);
         (target as u64).max(1)
@@ -1404,18 +1410,23 @@ impl Wal {
         self.set_state(smgr, state)?;
         // UpdateCheckPointDistanceEstimate
         if prior_redo != 0 && redo > prior_redo {
-            let n = (redo - prior_redo) as f64;
+            self.prev_distance = redo - prior_redo;
+            let n = self.prev_distance as f64;
             self.distance_estimate = if self.distance_estimate < n {
                 n
             } else {
                 0.90 * self.distance_estimate + 0.10 * n
             };
         }
-        self.remove_before(smgr, redo, recptr);
-        if !shutdown {
-            self.prealloc_segment(smgr, recptr);
-        }
+        let (removed, recycled) = self.remove_before(smgr, redo, recptr);
+        let added = !shutdown && self.prealloc_segment(smgr, recptr);
+        self.ckpt_segs = [added as u32, removed, recycled];
         Ok(())
+    }
+
+    /// `CheckPointDistanceEstimate`, bytes.
+    pub(crate) fn distance_estimate(&self) -> u64 {
+        self.distance_estimate as u64
     }
 
     /// Old segments go: those before the redo point `redo`, less
@@ -1423,10 +1434,12 @@ impl Wal {
     /// without max_slot_wal_keep_size: the slots past it were invalidated
     /// before, [`crate::Cluster::invalidate_obsolete_slots`]; no WAL
     /// summarizer here); `recptr`: the checkpoint (or restartpoint) record.
-    pub(crate) fn remove_before(&self, smgr: &Smgr, redo: Lsn, recptr: Lsn) {
+    /// Returns the segments removed and recycled.
+    pub(crate) fn remove_before(&self, smgr: &Smgr, redo: Lsn, recptr: Lsn) -> (u32, u32) {
         let keep = self.keep_log_seg(recptr, redo / self.seg_size, self.slot_min_lsn, -1);
-        if let Some(last) = keep.checked_sub(1) {
-            self.remove_old_segments(smgr, last, recptr);
+        match keep.checked_sub(1) {
+            Some(last) => self.remove_old_segments(smgr, last, recptr),
+            None => (0, 0),
         }
     }
 
@@ -1535,12 +1548,14 @@ impl Wal {
     /// `last` (any timeline) are recycled into future segment names from
     /// the one holding `endptr` on (`InstallXLogFileSegment`, find_free) up
     /// to [`Self::recycle_limit`], or removed. Failures are left for the
-    /// next checkpoint (upstream LOGs them).
-    fn remove_old_segments(&self, smgr: &Smgr, last: u64, endptr: Lsn) {
+    /// next checkpoint (upstream LOGs them). Returns how many were
+    /// removed and recycled.
+    fn remove_old_segments(&self, smgr: &Smgr, last: u64, endptr: Lsn) -> (u32, u32) {
         let lastoff = self.seg_name(0, last);
         let Ok(mut names) = smgr.list_dir("pg_wal") else {
-            return;
+            return (0, 0);
         };
+        let (mut removed, mut recycled) = (0, 0);
         names.sort();
         let mut endlog = endptr / self.seg_size;
         let recycle = self.recycle_limit();
@@ -1563,14 +1578,16 @@ impl Wal {
                 && self.install_segment(smgr, &path, &mut endlog, recycle)
             {
                 endlog += 1;
-            } else {
-                let _ = smgr.remove_file(&path);
+                recycled += 1;
+            } else if smgr.remove_file(&path).is_ok() {
+                removed += 1;
             }
             xlogarchive::cleanup(smgr, &name);
         }
         if changed {
             let _ = smgr.sync("pg_wal");
         }
+        (removed, recycled)
     }
 
     /// xlog.c `InstallXLogFileSegment` with find_free: rename `from` to
@@ -1589,16 +1606,18 @@ impl Wal {
     }
 
     /// xlog.c `PreallocXlogFiles`: the next segment exists once the
-    /// current one is 75% full.
-    fn prealloc_segment(&self, smgr: &Smgr, endptr: Lsn) {
+    /// current one is 75% full. Whether it made one.
+    fn prealloc_segment(&self, smgr: &Smgr, endptr: Lsn) -> bool {
         let off = (endptr - 1) % self.seg_size;
         if off as f64 >= 0.75 * self.seg_size as f64 {
             let next = ((endptr - 1) / self.seg_size + 1) * self.seg_size;
             let path = self.seg_path(next);
             if !smgr.file_exists(&path) && smgr.extend_file(&path, self.seg_size).is_ok() {
                 let _ = smgr.sync(&path);
+                return true;
             }
         }
+        false
     }
 
     /// Rewrite `pg_control` with a new `state` (`UpdateControlFile`).
@@ -1940,6 +1959,8 @@ mod tests {
                 ..Default::default()
             },
             distance_estimate: 0.0,
+            prev_distance: 0,
+            ckpt_segs: [0; 3],
             wakeup: Default::default(),
             slot_min_lsn: 0,
         };
