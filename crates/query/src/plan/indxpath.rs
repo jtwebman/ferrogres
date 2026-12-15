@@ -582,7 +582,7 @@ pub(crate) fn best_scan_and_partial(
     want: &Want,
     r: &ScanRel,
     partial: bool,
-) -> Result<((Plan, bool, Vec<PathKey>), Option<Plan>)> {
+) -> Result<(Plan, bool, Vec<PathKey>, Option<Plan>)> {
     rel_paths(cat, env, want, r, |rel, paths| {
         let part = if partial {
             rel.partial_paths().first().map(|p| rel.create_plan(p))
@@ -590,7 +590,7 @@ pub(crate) fn best_scan_and_partial(
             None
         };
         let (best, sorted) = rel.choose(&paths);
-        ((rel.create_plan(&best), sorted, best.pathkeys), part)
+        (rel.create_plan(&best), sorted, best.pathkeys, part)
     })
 }
 

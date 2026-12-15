@@ -9721,7 +9721,7 @@ impl Planner<'_, '_> {
                                 self.scan_paths.insert(rti, paths);
                                 plan
                             } else {
-                                let ((plan, sorted, keys), partial) =
+                                let (plan, sorted, keys, partial) =
                                     indxpath::best_scan_and_partial(
                                         self.cat, env, &w, &sr, single,
                                     )?;
