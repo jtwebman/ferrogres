@@ -1,5 +1,5 @@
 # Linux build/check environment for ferrogres (P9-10a). Used by scripts/linux-check.sh.
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential bison flex meson ninja-build pkg-config python3 perl libipc-run-perl \
@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && printf '%s\n' 'en_US.UTF-8 UTF-8' 'de_DE.UTF-8 UTF-8' 'sv_SE.UTF-8 UTF-8' 'fr_FR.UTF-8 UTF-8' \
     'en_US ISO-8859-1' 'en_US.ISO-8859-15 ISO-8859-15' 'cs_CZ ISO-8859-2' > /etc/locale.gen && locale-gen \
  && rm -rf /var/lib/apt/lists/*
+# (26.04 for OpenSSL >= 3.5: the post-quantum TLS tests need it in libpq.)
 # The stock build needs the same Unicode version as ours (ICU 79 = Unicode 18, as on the Mac); distros ship older.
 RUN curl -sSL https://github.com/unicode-org/icu/releases/download/release-79.1/icu4c-79.1-sources.tgz | tar xz -C /tmp \
  && cd /tmp/icu/source && ./configure --prefix=/opt/icu79 -q && make -j"$(nproc)" >/dev/null && make install >/dev/null \
