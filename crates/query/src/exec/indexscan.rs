@@ -84,6 +84,13 @@ impl HeapCols {
         self.fetch_with(cx, tid, true)
     }
 
+    /// The scan ran out of index entries: let go of the block pinned
+    /// (`index_getnext_tid`'s `table_index_fetch_reset`).
+    pub(super) fn done(&self) {
+        self.fetch.borrow_mut().release();
+        self.last_blk.set(None);
+    }
+
     /// The row at exactly `tid`, if visible to the statement's snapshot
     /// (`heap_fetch`, as TID scans read).
     pub(super) fn fetch_tid(&self, cx: &ExecCx, tid: Tid) -> Result<Option<Row>> {
@@ -614,6 +621,7 @@ impl GistNode {
                     return Ok(Some((row, tid)));
                 }
             } else if self.reached_end {
+                heap.done();
                 return Ok(None);
             }
             let Some(mut hit) = self.hits.as_mut().unwrap().next() else {
@@ -800,6 +808,7 @@ impl<'a> IndexScanNode {
             loop {
                 cx.check_cancel()?;
                 let Some(tid) = h.tids.as_mut().unwrap().next() else {
+                    self.heap.done();
                     return Ok(None);
                 };
                 cx.stat(|s, _| s.count_returned(id, 1));
@@ -841,6 +850,7 @@ impl<'a> IndexScanNode {
                     }
                 };
                 let Some(keys) = keys else {
+                    self.heap.done();
                     return Ok(None);
                 };
                 let scan = BtScan::shared(
@@ -1224,6 +1234,7 @@ impl BitmapHeapNode {
                 // (SIREAD-lock, conflict-out check) every visible tuple of
                 // it before returning any row
                 let Some((blk, mut offs)) = self.next_page(cx)? else {
+                    self.heap.done();
                     return Ok(None);
                 };
                 if offs.contains(&0) {
