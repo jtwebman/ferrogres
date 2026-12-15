@@ -2867,6 +2867,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - deps: none
 - owns: crates/catalog
 - done when: DDL statements no longer rebuild the whole catalog snapshot (incremental update of only the changed catalogs/rows). Found by P2-54: isolation spec prepared-transactions needs 180-215 s (stock 10 s) because every permutation runs CREATE/DROP TABLE; it needs ISOLATION_TIMEOUT=300 until then. Speed work (Phase 5), but it blocks that spec under the default 90 s watchdog.
+- P5-3 (2026-12-14, release builds, load ~22): 100× `create table (a int primary key, b text); drop table` 3.78 s vs stock 0.36 s (10.6x, ~19 ms per statement).
 
 ### P5-2 commit WAL flush: Smgr::sync opens and fsyncs the WAL file on every commit
 - status: todo
