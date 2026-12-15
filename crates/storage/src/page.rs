@@ -319,16 +319,21 @@ fn checksum_comp(sum: &mut u32, value: u32) {
 
 /// `pg_checksum_page`: the FNV-1a variant over 32 parallel lanes, with
 /// `pd_checksum` treated as zero and the block number mixed in.
+// matches src/include/storage/checksum_impl.h pg_checksum_block (row by
+// row of N_SUMS words, the form that auto-vectorizes)
 pub fn checksum(page: &[u8], blkno: u32) -> u16 {
-    // ponytail: scalar loop; upstream relies on auto-vectorization here. Check with pgbench in phase 5.
     let mut sums = CHECKSUM_BASE_OFFSETS;
-    // Word k goes to lane k % N_SUMS (upstream's data[i][j] view of the page).
-    for (k, w) in page[..BLCKSZ].as_chunks::<4>().0.iter().enumerate() {
-        let mut v = u32::from_le_bytes(*w);
-        if k == 2 {
-            v &= 0xFFFF_0000; // pd_checksum is the low half of word 2
+    let row = |sums: &mut [u32; N_SUMS], r: &[[u8; 4]; N_SUMS]| {
+        for (s, w) in sums.iter_mut().zip(r) {
+            checksum_comp(s, u32::from_le_bytes(*w));
         }
-        checksum_comp(&mut sums[k % N_SUMS], v);
+    };
+    let rows = page[..BLCKSZ].as_chunks::<4>().0.as_chunks::<N_SUMS>().0;
+    let mut first = rows[0];
+    first[2][..2].fill(0); // pd_checksum, the low half of word 2
+    row(&mut sums, &first);
+    for r in &rows[1..] {
+        row(&mut sums, r);
     }
     for _ in 0..2 {
         for s in &mut sums {
@@ -384,6 +389,29 @@ pub fn verify(page: &[u8], blkno: u32, checksums: bool) -> Result<(), Option<PgE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The row-wise checksum equals the word-by-word definition.
+    #[test]
+    fn checksum_matches_scalar() {
+        let mut p = vec![0u8; BLCKSZ];
+        let mut x = 0x1234_5678u32;
+        for b in &mut p {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        let mut sums = CHECKSUM_BASE_OFFSETS;
+        for (k, w) in p.as_chunks::<4>().0.iter().enumerate() {
+            let v = u32::from_le_bytes(*w) & if k == 2 { 0xFFFF_0000 } else { !0 };
+            checksum_comp(&mut sums[k % N_SUMS], v);
+        }
+        for _ in 0..2 {
+            sums.iter_mut().for_each(|s| checksum_comp(s, 0));
+        }
+        let c = sums.iter().fold(0, |a, s| a ^ s) ^ 77;
+        assert_eq!(checksum(&p, 77), ((c % 65535) + 1) as u16);
+    }
 
     #[test]
     fn add_items_until_full() {
