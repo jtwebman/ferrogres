@@ -508,22 +508,55 @@ pub struct WalUsage {
     pub fpi_bytes: u64,
 }
 
-/// Assemble `rec` and insert it, adding what it took to `io`.
+/// A record assembled outside the WAL lock ([`assemble_for`]).
+pub(crate) struct Assembled {
+    bytes: Vec<u8>,
+    /// CRC (unfinished) of the bytes after the header.
+    crc: u32,
+    /// The `RedoRecPtr` its full-page images were decided by.
+    redo: Lsn,
+    usage: WalUsage,
+}
+
+/// `XLogRecordAssemble` (with the data CRC) outside the WAL lock, by the
+/// redo pointer this session last saw; [`insert_counted`] inserts it.
+pub(crate) fn assemble_for(
+    rec: &Record,
+    pages: &[&[u8]],
+    io: &crate::bufmgr::SessionIo,
+) -> Assembled {
+    let mut usage = WalUsage::default();
+    let redo = io.redo.load(Ordering::Relaxed);
+    let method = io.wal_compression.load(Ordering::Relaxed);
+    let bytes = assemble_counted(rec, pages, redo, method, &mut usage);
+    let crc = crate::crc32c_update(!0, &bytes[RECORD_HEADER..]);
+    Assembled {
+        bytes,
+        crc,
+        redo,
+        usage,
+    }
+}
+
+/// Insert `a` (the assembly of `rec` with `pages`), adding what it took
+/// to `io`; assembled again first if a checkpoint moved the redo pointer
+/// since (`XLogInsertRecord` returning `InvalidXLogRecPtr` when
+/// `RedoRecPtr` changed).
 pub(crate) fn insert_counted(
     w: &mut Wal,
     smgr: &Smgr,
+    mut a: Assembled,
     rec: &Record,
     pages: &[&[u8]],
     io: &crate::bufmgr::SessionIo,
 ) -> Result<Lsn> {
-    let mut u = WalUsage::default();
-    let method = io
-        .wal_compression
-        .load(std::sync::atomic::Ordering::Relaxed);
-    let bytes = assemble_counted(rec, pages, w.redo, method, &mut u);
-    let lsn = w.insert(smgr, bytes)?;
     // XLogInsertRecord: `RedoRecPtr = Insert->RedoRecPtr`
-    io.redo.store(w.redo, std::sync::atomic::Ordering::Relaxed);
+    io.redo.store(w.redo, Ordering::Relaxed);
+    if a.redo != w.redo {
+        a = assemble_for(rec, pages, io);
+    }
+    let lsn = w.insert_crc(smgr, a.bytes, a.crc)?;
+    let mut u = a.usage;
     u.records = w.last.records;
     u.bytes = w.last.bytes;
     io.add_wal(u);
@@ -1022,7 +1055,14 @@ impl Wal {
     /// `XLogInsertRecord`: append an assembled record (see [`assemble`]),
     /// setting `xl_prev` and the CRC. Returns the end LSN (what `PageSetLSN`
     /// gets); [`Wal::prev`] is its start.
-    pub fn insert(&mut self, smgr: &Smgr, mut rec: Vec<u8>) -> Result<Lsn> {
+    pub fn insert(&mut self, smgr: &Smgr, rec: Vec<u8>) -> Result<Lsn> {
+        let crc = crate::crc32c_update(!0, &rec[RECORD_HEADER..]);
+        self.insert_crc(smgr, rec, crc)
+    }
+
+    /// [`Self::insert`] with the CRC of the bytes after the header done
+    /// already (`crc`, unfinished), outside the lock.
+    pub(crate) fn insert_crc(&mut self, smgr: &Smgr, mut rec: Vec<u8>, crc: u32) -> Result<Lsn> {
         self.io.check()?;
         let start = self.insert_lsn();
         self.stats.records += 1;
@@ -1033,7 +1073,7 @@ impl Wal {
             ..Default::default()
         };
         rec[8..16].copy_from_slice(&self.prev.to_le_bytes());
-        let crc = record_crc(&rec);
+        let crc = !crate::crc32c_update(crc, &rec[..20]);
         rec[20..24].copy_from_slice(&crc.to_le_bytes());
         let mut done = 0;
         while done < rec.len() {
