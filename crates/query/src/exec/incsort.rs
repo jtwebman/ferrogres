@@ -54,11 +54,23 @@ pub struct IncSort {
     group_pivot: Option<Row>,
     transfer: Option<Row>,
     outer_done: bool,
+    /// The computed sort keys: evaluated over each row's first `width`
+    /// columns and appended for the sort, cut off on return (as Sort's).
+    exprs: Vec<super::ExprState>,
+    width: usize,
 }
 
 impl IncSort {
-    pub(super) fn new(child: Node, keys: Vec<(SortKey, Support)>, presorted: usize) -> IncSort {
+    pub(super) fn new(
+        child: Node,
+        keys: Vec<(SortKey, Support)>,
+        presorted: usize,
+        exprs: Vec<super::ExprState>,
+        width: usize,
+    ) -> IncSort {
         IncSort {
+            exprs,
+            width,
             child,
             keys,
             presorted,
@@ -199,8 +211,30 @@ impl IncSort {
         Ok(())
     }
 
-    /// `ExecIncrementalSort`.
+    /// The child's next row with the computed keys after its columns.
+    fn fetch(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
+        let mut r = self.child.next(cx)?;
+        if let Some(r) = &mut r {
+            for e in &self.exprs {
+                let v = e.eval(&r[..self.width], cx, None)?;
+                r.push(v);
+            }
+        }
+        Ok(r)
+    }
+
     pub(super) fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
+        let mut r = self.next_sorted(cx)?;
+        if let Some(r) = &mut r
+            && !self.exprs.is_empty()
+        {
+            r.truncate(self.width);
+        }
+        Ok(r)
+    }
+
+    /// `ExecIncrementalSort`.
+    fn next_sorted(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
         cx.check_cancel()?;
         let mut n: i64 = 0;
         if matches!(self.status, Status::ReadFull | Status::ReadPrefix) {
@@ -237,7 +271,7 @@ impl IncSort {
                 }
             }
             loop {
-                let Some(row) = self.child.next(cx)? else {
+                let Some(row) = self.fetch(cx)? else {
                     self.outer_done = true;
                     self.full_out = Some(self.perform(sort, false, cx)?);
                     self.status = Status::ReadFull;
@@ -279,7 +313,7 @@ impl IncSort {
             let mut sort = self.prefix_sort.take().expect("prefix sort");
             let pivot = self.group_pivot.take().expect("group pivot");
             loop {
-                let Some(row) = self.child.next(cx)? else {
+                let Some(row) = self.fetch(cx)? else {
                     self.outer_done = true;
                     break;
                 };

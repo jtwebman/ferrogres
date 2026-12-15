@@ -1503,13 +1503,15 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         Plan::Gather { .. } => Node::Gather(Box::new(parallel::Gather::new(cx, plan)?)),
         Plan::Sort {
             keys,
+            exprs,
             presorted,
             child,
-            ..
         } if *presorted > 0 => Node::IncSort(Box::new(incsort::IncSort::new(
             init(cx, child)?,
             sort_fns(cat, keys)?,
             *presorted,
+            quals(exprs, &layout_of(&child.layout()))?,
+            child.layout().len(),
         ))),
         Plan::Sort {
             keys, exprs, child, ..

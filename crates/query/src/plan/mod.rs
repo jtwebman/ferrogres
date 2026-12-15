@@ -3180,11 +3180,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             }
             // apply_scanjoin_target_to_paths: a parallel-safe final target
             // is computed below the Gather, in the workers (ponytail: not
-            // below a Gather Merge, whose Sort can't project)
+            // below a Gather Merge, whose Sort can't project, unless it
+            // sorts on computed keys the target has)
             if plain
                 && post.is_none()
                 && matches!(&plan, Plan::Result { child: Some(c), .. }
-                    if matches!(&**c, Plan::Gather { merge, .. } if merge.is_empty()))
+                    if matches!(&**c, Plan::Gather { merge, exprs, .. }
+                        if merge.is_empty() || !exprs.is_empty()))
             {
                 plan = project_below_gather(cat, plan);
             }
@@ -5419,6 +5421,17 @@ fn swap_foreign_leaf(p: &Plan, f: &mut dyn FnMut(&Plan) -> Option<Plan>) -> Opti
 // matches pathnode.c apply_projection_to_path
 fn project_below_gather(cat: &CatalogSnapshot, plan: Plan) -> Plan {
     match plan {
+        // (over a Gather Merge on computed keys: under its Sort, the keys
+        // naming the projection's columns)
+        Plan::Result {
+            ref tlist,
+            child: Some(ref c),
+            ..
+        } if matches!(&**c, Plan::Gather { exprs, .. } if !exprs.is_empty())
+            && parallel::safe(cat, tlist) =>
+        {
+            sort_input_below_gather(plan)
+        }
         Plan::Result {
             tlist,
             qual,
