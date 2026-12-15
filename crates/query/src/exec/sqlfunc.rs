@@ -782,6 +782,7 @@ pub(crate) fn as_role<T>(
 
 /// Run `f` in an executor context like `cx` with `io` in place of its own.
 fn with_io<T>(cx: &ExecCx, io: IoCx, f: impl FnOnce(&ExecCx) -> Result<T>) -> Result<T> {
+    // context-free is fine: an empty query reads no tables
     let planned = crate::plan::plan(io.cat, &crate::analyze::empty_query(CmdType::Select))?;
     let mut inner = ExecCx::new(cx.cluster, cx.xact, cx.snapshot, io, cx.cancel, &planned);
     inner.xact_snapshot = cx.xact_snapshot;
@@ -808,6 +809,7 @@ pub(crate) fn call_by_oid(io: &IoCx, funcid: Oid, args: Row) -> Result<Option<Da
         )
     })?;
     let snap = env.snapshot.cloned().unwrap_or_else(|| env.xact.snapshot());
+    // context-free is fine: an empty query reads no tables
     let planned = crate::plan::plan(cat, &crate::analyze::empty_query(CmdType::Select))?;
     let io = IoCx {
         cat,
