@@ -739,12 +739,22 @@ impl Guc {
         if self.custom[i].2.is_some() {
             return;
         }
+        let postmaster = cd.def.context == Context::Postmaster;
         let (_, old, _) = std::mem::replace(&mut self.custom[i], (name.to_string(), var, Some(cd)));
         if let (Val::Str(Some(v)), true) = (&old.val, old.source != Source::Default) {
+            // A session inherits the postmaster's values (stock: fork, or
+            // read_nondefault_variables at PGC_POSTMASTER): a placeholder a
+            // reload touched (PGC_SIGHUP) still sets a postmaster parameter.
+            // ponytail: shared_preload_libraries load per session, so a value
+            // a reload changed applies to new sessions (stock keeps the old)
+            let ctx = match (postmaster, old.scontext) {
+                (true, Context::Sighup) => Context::Postmaster,
+                (_, c) => c,
+            };
             let r = self.set_ext(
                 name,
                 Some(v),
-                old.scontext,
+                ctx,
                 old.source,
                 Action::Set,
                 true,
