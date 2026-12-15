@@ -20,7 +20,7 @@ use crate::xlogarchive;
 use crate::{BLCKSZ, Fork, Oid, RelFileLocator, Smgr, crc32c_parts, u16_at, u32_at, u64_at};
 use errors::{PgError, Result, Severity, error, report, sqlstate};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 pub type Lsn = u64;
 
@@ -549,7 +549,11 @@ pub struct WalStats {
 /// [`flush_upto`].
 #[derive(Debug, Default)]
 pub(crate) struct WalIo {
-    lock: Mutex<Writer>,
+    /// Whether the lock is held, and [`Writer`] while it isn't. The
+    /// mutex is only held briefly: a pthread mutex held across the I/O
+    /// hands itself to waiters one by one (a convoy that idles the disk).
+    state: Mutex<(bool, Writer)>,
+    free: Condvar,
     /// `LogwrtResult.Write`, `.Flush`: written, durable up to here.
     written: AtomicU64,
     flushed: AtomicU64,
@@ -559,6 +563,35 @@ pub(crate) struct WalIo {
     fsyncs: AtomicU64,
     /// A checkpoint is due by WAL volume (`RequestCheckpoint(CHECKPOINT_CAUSE_XLOG)`).
     checkpoint_wanted: AtomicBool,
+}
+
+/// [`WalIo`]'s write lock held; let go (and the waiters woken) on drop.
+pub(crate) struct WriteLock<'a> {
+    io: &'a WalIo,
+    w: Writer,
+}
+
+impl Drop for WriteLock<'_> {
+    fn drop(&mut self) {
+        let mut g = self.io.state();
+        g.1 = std::mem::take(&mut self.w);
+        g.0 = false;
+        drop(g);
+        self.io.free.notify_all();
+    }
+}
+
+impl std::ops::Deref for WriteLock<'_> {
+    type Target = Writer;
+    fn deref(&self) -> &Writer {
+        &self.w
+    }
+}
+
+impl std::ops::DerefMut for WriteLock<'_> {
+    fn deref_mut(&mut self) -> &mut Writer {
+        &mut self.w
+    }
 }
 
 /// What only the holder of [`WalIo`]'s lock touches.
@@ -606,8 +639,10 @@ pub(crate) fn flush_upto(
             return Ok(());
         };
         let io = &c.io;
-        let Some(mut st) = io.try_lock() else {
-            drop(io.lock());
+        let Some(mut st) = io.lock_or_wait() else {
+            if io.flushed() >= c.want {
+                return Ok(());
+            }
             continue;
         };
         if io.flushed() >= c.want {
@@ -630,16 +665,34 @@ impl WalIo {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Writer> {
-        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    fn state(&self) -> MutexGuard<'_, (bool, Writer)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn try_lock(&self) -> Option<MutexGuard<'_, Writer>> {
-        match self.lock.try_lock() {
-            Ok(g) => Some(g),
-            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
+    /// Take the write lock, waiting for it if held.
+    fn lock(&self) -> WriteLock<'_> {
+        let mut g = self.state();
+        while g.0 {
+            g = self.free.wait(g).unwrap_or_else(|e| e.into_inner());
         }
+        g.0 = true;
+        let w = std::mem::take(&mut g.1);
+        WriteLock { io: self, w }
+    }
+
+    /// `LWLockAcquireOrWait`: the write lock if free, else wait until it
+    /// is and return `None` (the writer may have done our work).
+    fn lock_or_wait(&self) -> Option<WriteLock<'_>> {
+        let mut g = self.state();
+        if !g.0 {
+            g.0 = true;
+            let w = std::mem::take(&mut g.1);
+            return Some(WriteLock { io: self, w });
+        }
+        while g.0 {
+            g = self.free.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        None
     }
 
     fn flushed(&self) -> Lsn {
