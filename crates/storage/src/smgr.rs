@@ -138,10 +138,11 @@ const MAX_FILES: usize = 1000;
 /// Files kept open for reuse, by path (fd.c's VFD cache, which md.c's
 /// `MdfdVec` segments sit on): `(file, last use)`. Everything that removes
 /// or replaces a file drops its entry under the same lock that opens and
-/// inserts, so no entry outlives its file.
+/// inserts, so no entry outlives its file. `(file, last use, open flags)`:
+/// the flags are [`Smgr::sync_bit`]'s (WAL opened `O_DSYNC`), else 0.
 #[derive(Debug, Default)]
 struct Fds {
-    files: HashMap<String, (Arc<File>, u64)>,
+    files: HashMap<String, (Arc<File>, u64, i32)>,
     clock: u64,
     /// At most this many kept open.
     max: usize,
@@ -161,7 +162,7 @@ impl Fds {
     /// `ReleaseLruFile`: close the least recently used file.
     fn release_lru(&mut self) -> bool {
         let Some(k) = (self.files.iter())
-            .min_by_key(|(_, (_, used))| *used)
+            .min_by_key(|(_, (_, used, _))| *used)
             .map(|(k, _)| k.clone())
         else {
             return false;
@@ -259,10 +260,20 @@ impl Smgr {
     /// it's there (`FileAccess`/`LruInsert`); on EMFILE/ENFILE close
     /// cached files and retry, as fd.c `BasicOpenFilePerm` does.
     fn file(&self, path: &str, create: bool) -> io::Result<Arc<File>> {
+        self.file_with(path, create, 0)
+    }
+
+    /// [`Smgr::file`] opened with `flags` too ([`Smgr::sync_bit`]); 0 takes
+    /// whatever is cached. A cached file opened with other flags is
+    /// reopened (xlog.c `assign_wal_sync_method` closes `openLogFile`).
+    fn file_with(&self, path: &str, create: bool, flags: i32) -> io::Result<Arc<File>> {
+        use std::os::unix::fs::OpenOptionsExt;
         let mut fds = self.fds();
         fds.clock += 1;
         let now = fds.clock;
-        if let Some((f, used)) = fds.files.get_mut(path) {
+        if let Some((f, used, fl)) = fds.files.get_mut(path)
+            && (flags == 0 || *fl == flags)
+        {
             *used = now;
             return Ok(f.clone());
         }
@@ -273,6 +284,7 @@ impl Smgr {
                 .write(true)
                 .create(create)
                 .truncate(false)
+                .custom_flags(flags)
                 .open(&full)
         };
         let f = loop {
@@ -287,7 +299,7 @@ impl Smgr {
             }
         };
         while fds.files.len() >= fds.max && fds.release_lru() {}
-        fds.files.insert(path.to_string(), (f.clone(), now));
+        fds.files.insert(path.to_string(), (f.clone(), now, flags));
         Ok(f)
     }
 
@@ -350,7 +362,19 @@ impl Smgr {
 
     /// [`Smgr::write_at`] leaving the wording of an error to the caller.
     pub fn try_write_at(&self, path: &str, offset: u64, buf: &[u8]) -> io::Result<()> {
-        let f = self.file(path, true)?;
+        self.try_write_at_with(path, offset, buf, 0)
+    }
+
+    /// [`Smgr::try_write_at`] through the file opened with `flags`
+    /// ([`Smgr::sync_bit`]: with `O_DSYNC` the write is durable on return).
+    pub fn try_write_at_with(
+        &self,
+        path: &str,
+        offset: u64,
+        buf: &[u8],
+        flags: i32,
+    ) -> io::Result<()> {
+        let f = self.file_with(path, true, flags)?;
         self.injected(path, false)?;
         self.space_for(Some(&f), offset + buf.len() as u64)?;
         f.write_all_at(buf, offset)
@@ -448,6 +472,34 @@ impl Smgr {
         std::fs::remove_file(self.root.join(path))
     }
 
+    /// The open flag that makes each write durable for `wal_sync_method`
+    /// `method` (xlog.c `get_sync_bit`): `O_DSYNC` for open_datasync,
+    /// `O_SYNC` for open_sync, else 0, also where the platform has neither
+    /// (the caller then syncs after writing, [`Smgr::sync_by`]).
+    pub fn sync_bit(method: u8) -> i32 {
+        use crate::xlog::{SYNC_METHOD_OPEN, SYNC_METHOD_OPEN_DSYNC};
+        #[cfg(target_os = "macos")]
+        const BITS: (i32, i32) = (0x0080, 0x40_0000);
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        const BITS: (i32, i32) = (0o4010000, 0o10000);
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )))]
+        const BITS: (i32, i32) = (0, 0);
+        match method {
+            SYNC_METHOD_OPEN => BITS.0,
+            SYNC_METHOD_OPEN_DSYNC => BITS.1,
+            _ => 0,
+        }
+    }
+
     /// `fsync` a file (`pg_fsync`). Missing files are fine (already unlinked).
     pub fn sync(&self, path: &str) -> Result<()> {
         self.sync_by(path, crate::xlog::SYNC_METHOD_FSYNC)
@@ -455,9 +507,10 @@ impl Smgr {
 
     /// Make a file durable the `wal_sync_method` way (`issue_xlog_fsync`):
     /// fsync, fdatasync, or `F_FULLFSYNC` for fsync_writethrough (std's
-    /// `sync_all` on macOS). ponytail: open_sync and open_datasync sync
-    /// after the writes (fsync, fdatasync) instead of opening the file
-    /// `O_SYNC`/`O_DSYNC`: durable at the same point, more calls.
+    /// `sync_all` on macOS). open_sync and open_datasync write through
+    /// [`Smgr::sync_bit`]'s flag and need no sync; where that is 0 (or
+    /// for what was written before the method changed) they fsync or
+    /// fdatasync after the writes.
     // matches src/backend/access/transam/xlog.c issue_xlog_fsync
     pub fn sync_by(&self, path: &str, method: u8) -> Result<()> {
         use crate::xlog::{
@@ -471,7 +524,7 @@ impl Smgr {
         // The file's cached descriptor (the one written through: xlog.c
         // keeps openLogFile open across XLogWrite/issue_xlog_fsync), else
         // a fresh open (directories, files written by others).
-        let cached = self.fds().files.get(path).map(|(f, _)| f.clone());
+        let cached = self.fds().files.get(path).map(|(f, ..)| f.clone());
         let f = match cached {
             Some(f) => f,
             None => match File::open(self.root.join(path)) {
@@ -1114,6 +1167,12 @@ mod tests {
         s.write_at("base/5/map", 0, b"x").unwrap();
         assert!(s.fds().files.contains_key("base/5/map"));
         s.sync("base/5/map").unwrap();
+        // An O_DSYNC write reopens it; plain writes keep that handle.
+        let bit = Smgr::sync_bit(crate::xlog::SYNC_METHOD_OPEN_DSYNC);
+        s.try_write_at_with("base/5/map", 1, b"y", bit).unwrap();
+        s.write_at("base/5/map", 2, b"z").unwrap();
+        assert_eq!(s.fds().files["base/5/map"].2, bit);
+        assert_eq!(other.read_file("base/5/map", 3).unwrap(), b"xyz");
         other.remove_file("base/5/map").unwrap();
         s.sync("base/5/map").unwrap();
         s.sync("base/5").unwrap();
