@@ -32,6 +32,7 @@ mod acl;
 mod aclcheck;
 mod altertable;
 mod castagg;
+mod cat;
 mod collation;
 mod constraint;
 mod conversion;
@@ -77,6 +78,7 @@ pub use acl::*;
 pub use aclcheck::*;
 pub use altertable::ConstraintChange;
 pub use castagg::{AggDef, PG_TRANSFORM};
+pub use cat::Cat;
 pub use collation::{NewCollation, PG_COLLATION};
 pub use constraint::{FkSide, IndexConstraint, NewCheck, NewForeignKey};
 pub use conversion::PG_CONVERSION;
@@ -135,63 +137,63 @@ pub const PG_CATALOG_NAMESPACE: Oid = 11;
 /// All the catalog rows a snapshot is built from.
 #[derive(Clone, Debug, Default)]
 pub struct Rows {
-    pub database: Vec<PgDatabase>,
-    pub authid: Vec<PgAuthid>,
-    pub auth_members: Vec<PgAuthMembers>,
+    pub database: Cat<PgDatabase>,
+    pub authid: Cat<PgAuthid>,
+    pub auth_members: Cat<PgAuthMembers>,
     /// The non-NULL ACL columns, by `(classid, objid, objsubid)`.
     pub acls: HashMap<(Oid, Oid, i16), Vec<AclItem>>,
-    pub namespace: Vec<PgNamespace>,
-    pub class: Vec<PgClass>,
-    pub attribute: Vec<PgAttribute>,
-    pub typ: Vec<PgType>,
-    pub proc: Vec<PgProc>,
-    pub aggregate: Vec<PgAggregate>,
-    pub operator: Vec<PgOperator>,
-    pub cast: Vec<PgCast>,
-    pub transform: Vec<PgTransform>,
-    pub attrdef: Vec<PgAttrdef>,
-    pub constraint: Vec<PgConstraint>,
-    pub collation: Vec<PgCollation>,
-    pub conversion: Vec<PgConversion>,
-    pub am: Vec<PgAm>,
-    pub opclass: Vec<PgOpclass>,
-    pub opfamily: Vec<PgOpfamily>,
-    pub amop: Vec<PgAmop>,
-    pub amproc: Vec<PgAmproc>,
-    pub db_role_setting: Vec<PgDbRoleSetting>,
-    pub parameter_acl: Vec<PgParameterAcl>,
-    pub language: Vec<PgLanguage>,
-    pub inherits: Vec<PgInherits>,
-    pub partitioned_table: Vec<PgPartitionedTable>,
-    pub range: Vec<PgRange>,
-    pub enums: Vec<PgEnum>,
-    pub ts_parser: Vec<PgTsParser>,
-    pub ts_template: Vec<PgTsTemplate>,
-    pub ts_dict: Vec<PgTsDict>,
-    pub ts_config: Vec<PgTsConfig>,
-    pub ts_config_map: Vec<PgTsConfigMap>,
-    pub extension: Vec<PgExtension>,
-    pub rewrite: Vec<PgRewrite>,
-    pub policy: Vec<PgPolicy>,
-    pub statistic_ext: Vec<PgStatisticExt>,
+    pub namespace: Cat<PgNamespace>,
+    pub class: Cat<PgClass>,
+    pub attribute: Cat<PgAttribute>,
+    pub typ: Cat<PgType>,
+    pub proc: Cat<PgProc>,
+    pub aggregate: Cat<PgAggregate>,
+    pub operator: Cat<PgOperator>,
+    pub cast: Cat<PgCast>,
+    pub transform: Cat<PgTransform>,
+    pub attrdef: Cat<PgAttrdef>,
+    pub constraint: Cat<PgConstraint>,
+    pub collation: Cat<PgCollation>,
+    pub conversion: Cat<PgConversion>,
+    pub am: Cat<PgAm>,
+    pub opclass: Cat<PgOpclass>,
+    pub opfamily: Cat<PgOpfamily>,
+    pub amop: Cat<PgAmop>,
+    pub amproc: Cat<PgAmproc>,
+    pub db_role_setting: Cat<PgDbRoleSetting>,
+    pub parameter_acl: Cat<PgParameterAcl>,
+    pub language: Cat<PgLanguage>,
+    pub inherits: Cat<PgInherits>,
+    pub partitioned_table: Cat<PgPartitionedTable>,
+    pub range: Cat<PgRange>,
+    pub enums: Cat<PgEnum>,
+    pub ts_parser: Cat<PgTsParser>,
+    pub ts_template: Cat<PgTsTemplate>,
+    pub ts_dict: Cat<PgTsDict>,
+    pub ts_config: Cat<PgTsConfig>,
+    pub ts_config_map: Cat<PgTsConfigMap>,
+    pub extension: Cat<PgExtension>,
+    pub rewrite: Cat<PgRewrite>,
+    pub policy: Cat<PgPolicy>,
+    pub statistic_ext: Cat<PgStatisticExt>,
     /// pg_statistic, by column.
     pub statistic: Statistics,
     /// pg_statistic_ext_data, by object.
     pub statext_data: statistic::StatExtData,
-    pub event_trigger: Vec<PgEventTrigger>,
-    pub default_acl: Vec<PgDefaultAcl>,
-    pub publication: Vec<PgPublication>,
-    pub publication_rel: Vec<PgPublicationRel>,
-    pub publication_namespace: Vec<PgPublicationNamespace>,
+    pub event_trigger: Cat<PgEventTrigger>,
+    pub default_acl: Cat<PgDefaultAcl>,
+    pub publication: Cat<PgPublication>,
+    pub publication_rel: Cat<PgPublicationRel>,
+    pub publication_namespace: Cat<PgPublicationNamespace>,
     /// This database's subscriptions (pg_subscription is shared).
-    pub subscription: Vec<PgSubscription>,
-    pub subscription_rel: Vec<PgSubscriptionRel>,
-    pub fdw: Vec<PgForeignDataWrapper>,
-    pub foreign_server: Vec<PgForeignServer>,
-    pub user_mapping: Vec<PgUserMapping>,
-    pub foreign_table: Vec<PgForeignTable>,
-    pub trigger: Vec<PgTrigger>,
-    pub index: Vec<PgIndex>,
+    pub subscription: Cat<PgSubscription>,
+    pub subscription_rel: Cat<PgSubscriptionRel>,
+    pub fdw: Cat<PgForeignDataWrapper>,
+    pub foreign_server: Cat<PgForeignServer>,
+    pub user_mapping: Cat<PgUserMapping>,
+    pub foreign_table: Cat<PgForeignTable>,
+    pub trigger: Cat<PgTrigger>,
+    pub index: Cat<PgIndex>,
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
     /// if it is stored compressed or out of line (no TOAST reads yet).
     pub sqlbody: HashMap<Oid, Option<String>>,
@@ -217,8 +219,8 @@ pub struct Rows {
     pub class_pin: storage::CatalogPin,
 }
 
-type Ix<K> = HashMap<K, usize>;
-type Multi<K> = HashMap<K, Vec<usize>>;
+type Ix<K> = std::sync::Arc<HashMap<K, usize>>;
+type Multi<K> = std::sync::Arc<HashMap<K, Vec<usize>>>;
 
 /// The catalogs of one database (plus the shared ones), indexed.
 /// Every index maps a syscache key to positions in [`Rows`].
@@ -276,13 +278,13 @@ pub struct CatalogSnapshot {
     amop_strategy: Ix<(Oid, Oid, Oid, i16)>,
     amop_opr: Multi<Oid>,
     amproc_num: Ix<(Oid, Oid, Oid, i16)>,
-    builtins: HashMap<Oid, Builtin>,
+    builtins: std::sync::Arc<HashMap<Oid, Builtin>>,
     /// Strict functions on the extension API (not plain [`Builtin`]s).
-    ext_strict: HashMap<Oid, Support>,
+    ext_strict: std::sync::Arc<HashMap<Oid, Support>>,
     /// Index access method handlers on the extension API, by function OID.
-    ext_am: HashMap<Oid, &'static dyn ext::indexam::IndexAm>,
-    type_io: HashMap<Oid, TypeIo>,
-    io_procs: HashMap<Oid, Oid>,
+    ext_am: std::sync::Arc<HashMap<Oid, &'static dyn ext::indexam::IndexAm>>,
+    type_io: std::sync::Arc<HashMap<Oid, TypeIo>>,
+    io_procs: std::sync::Arc<HashMap<Oid, Oid>>,
     /// Text search dictionaries and configurations, built on first use.
     ts: std::sync::OnceLock<types::tsearch::config::TsCache>,
     /// What comparing records needs without the catalog, built on first use.
@@ -296,15 +298,144 @@ pub struct CatalogSnapshot {
 }
 
 fn ix<R, K: Hash + Eq>(rows: &[R], key: impl Fn(&R) -> K) -> Ix<K> {
-    rows.iter().enumerate().map(|(i, r)| (key(r), i)).collect()
+    std::sync::Arc::new(rows.iter().enumerate().map(|(i, r)| (key(r), i)).collect())
 }
 
 fn multi<R, K: Hash + Eq>(rows: &[R], key: impl Fn(&R) -> K) -> Multi<K> {
-    let mut m: Multi<K> = HashMap::new();
+    let mut m: HashMap<K, Vec<usize>> = HashMap::new();
     for (i, r) in rows.iter().enumerate() {
         m.entry(key(r)).or_default().push(i);
     }
-    m
+    std::sync::Arc::new(m)
+}
+
+/// The last value built for a key, kept with a catalog's indexes ([`Cat`]).
+struct Memo<K, V>(std::sync::Mutex<Option<(K, V)>>);
+
+impl<K, V> Default for Memo<K, V> {
+    fn default() -> Self {
+        Memo(std::sync::Mutex::new(None))
+    }
+}
+
+impl<K, V: Clone> Memo<K, V> {
+    /// The value kept if its key is `same`, else `build()` kept for `key`.
+    fn get(&self, same: impl Fn(&K) -> bool, key: K, build: impl FnOnce() -> V) -> V {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, v)) = &*m
+            && same(k)
+        {
+            return v.clone();
+        }
+        let v = build();
+        *m = Some((key, v.clone()));
+        v
+    }
+}
+
+type Natives = (
+    std::sync::Arc<HashMap<Oid, Builtin>>,
+    std::sync::Arc<HashMap<Oid, Support>>,
+    std::sync::Arc<HashMap<Oid, &'static dyn ext::indexam::IndexAm>>,
+);
+
+/// The functions of `procs` the server runs natively: built-ins, and the
+/// extension API's strict functions and index access method handlers.
+fn natives_of(
+    procs: &[PgProc],
+    ext_db: ext::Database,
+    sql_ascii: bool,
+    libraries: &ext::Libraries,
+) -> Natives {
+    let mut builtins: HashMap<Oid, Builtin> = HashMap::new();
+    let mut ext_strict: HashMap<Oid, Support> = HashMap::new();
+    let mut ext_am: HashMap<Oid, &'static dyn ext::indexam::IndexAm> = HashMap::new();
+    for p in procs {
+        let f = if p.prolang == INTERNAL_LANGUAGE_ID {
+            (types::builtin_sql_ascii(&p.prosrc).filter(|_| sql_ascii))
+                .or_else(|| types::builtin(&p.prosrc))
+        } else if p.prolang == C_LANGUAGE_ID
+            && let Some(probin) = p.probin.as_deref()
+        {
+            // an extension's C symbol (the extension API)
+            match libraries.lookup(ext_db, probin, &p.prosrc) {
+                Some(ext::Function::Strict(f)) => {
+                    ext_strict.insert(p.oid, ext_strict_support(f));
+                    None
+                }
+                Some(ext::Function::IndexAm(a)) => {
+                    ext_am.insert(p.oid, a);
+                    None
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(f) = f {
+            builtins.insert(p.oid, f);
+        }
+    }
+    (builtins.into(), ext_strict.into(), ext_am.into())
+}
+
+type TypeIos = (
+    std::sync::Arc<HashMap<Oid, TypeIo>>,
+    std::sync::Arc<HashMap<Oid, Oid>>,
+);
+
+/// The types of `typs` with native I/O, and those I/O functions' types.
+fn type_ios_of(typs: &[PgType], procs: &[PgProc]) -> TypeIos {
+    let io_key = |t: &PgType| (t.typinput, t.typoutput, t.typreceive, t.typsend);
+    let by_funcs: HashMap<_, TypeIo> = typs
+        .iter()
+        .filter_map(|t| Some((io_key(t), types::type_io(t.oid)?)))
+        .collect();
+    // A user-defined type whose I/O functions are built-ins (citext's
+    // are `textin` and friends) uses that built-in's I/O.
+    let prosrc: HashMap<Oid, &str> = procs
+        .iter()
+        .filter(|p| p.prolang == INTERNAL_LANGUAGE_ID)
+        .map(|p| (p.oid, p.prosrc.as_str()))
+        .collect();
+    let src_key = |t: &PgType| {
+        let s = |f: Oid| prosrc.get(&f).copied().unwrap_or("");
+        (s(t.typinput), s(t.typoutput), s(t.typreceive), s(t.typsend))
+    };
+    let by_src: HashMap<_, TypeIo> = typs
+        .iter()
+        .filter(|t| t.oid < storage::xact::FIRST_NORMAL_OBJECT_ID && t.typtype == b'b')
+        .filter_map(|t| Some((src_key(t), *by_funcs.get(&io_key(t))?)))
+        .filter(|(k, _)| !k.0.is_empty() && !k.0.starts_with("array_"))
+        .collect();
+    // CREATE TYPE without RECEIVE/SEND (foreign_key's ri_ctext, LIKE = text):
+    // match on the text I/O functions alone.
+    let by_text_io: HashMap<_, TypeIo> = by_src.iter().map(|(k, io)| ((k.0, k.1), *io)).collect();
+    let type_io: HashMap<Oid, TypeIo> = typs
+        .iter()
+        .filter_map(|t| {
+            let io = by_funcs.get(&io_key(t)).or_else(|| {
+                (t.oid >= storage::xact::FIRST_NORMAL_OBJECT_ID && t.typtype == b'b')
+                    .then(|| {
+                        let k = src_key(t);
+                        by_src.get(&k).or_else(|| {
+                            (k.2.is_empty() && k.3.is_empty())
+                                .then(|| by_text_io.get(&(k.0, k.1)))
+                                .flatten()
+                        })
+                    })
+                    .flatten()
+            });
+            Some((t.oid, *io?))
+        })
+        .collect();
+    let mut io_procs = HashMap::new();
+    for t in typs.iter().filter(|t| type_io.contains_key(&t.oid)) {
+        for f in [t.typinput, t.typoutput, t.typreceive, t.typsend] {
+            io_procs.insert(f, t.oid);
+        }
+    }
+    (type_io.into(), io_procs.into())
 }
 
 /// Where `R`'s columns are in `desc`, and how many leading columns to
@@ -515,7 +646,7 @@ fn fill_from(
     if only.is_some() && changed!(database) {
         let loc = c.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)?;
         let desc = boot(bootstrap::PG_DATABASE);
-        rows.database = read_from(c, src, shared, loc, &desc, "pg_database")?;
+        rows.database = read_from(c, src, shared, loc, &desc, "pg_database")?.into();
     }
     // pg_class and pg_attribute are mapped and have bootstrap
     // descriptors; every other catalog is found and described by them.
@@ -524,12 +655,12 @@ fn fill_from(
         rows.class_pin = src.pin(c, db.oid);
         let desc = boot(bootstrap::PG_CLASS);
         let loc = loc(bootstrap::PG_CLASS, "pg_class")?;
-        rows.class = read_from(c, src, shared, loc, &desc, "pg_class")?;
+        rows.class = read_from(c, src, shared, loc, &desc, "pg_class")?.into();
     }
     if changed!(attribute) {
         let desc = boot(bootstrap::PG_ATTRIBUTE);
         let loc = loc(bootstrap::PG_ATTRIBUTE, "pg_attribute")?;
-        rows.attribute = read_from(c, src, shared, loc, &desc, "pg_attribute")?;
+        rows.attribute = read_from(c, src, shared, loc, &desc, "pg_attribute")?.into();
     }
     let s = CatalogSnapshot::new(
         db,
@@ -543,7 +674,7 @@ fn fill_from(
     macro_rules! reload {
         ($($f:ident),* $(,)?) => {$(
             if changed!($f) {
-                rows.$f = read_all(c, src, &s)?;
+                rows.$f = read_all(c, src, &s)?.into();
             }
         )*};
     }
@@ -599,7 +730,7 @@ fn fill_from(
         rows.acls = acl::read_acls(c, src, &s, None)?;
     }
     if changed!(subscription) {
-        rows.subscription = read_all(c, src, &s)?;
+        rows.subscription = read_all(c, src, &s)?.into();
         rows.subscription.retain(|s| s.subdbid == db.oid);
     }
     if changed!(proc) || changed!(sqlbody) {
@@ -708,7 +839,7 @@ impl CatalogSnapshot {
             tablespace: me.dattablespace,
         };
         let mut rows = Rows {
-            database,
+            database: database.into(),
             record_types: c.record_types.clone(),
             libraries,
             ..Rows::default()
@@ -740,7 +871,7 @@ impl CatalogSnapshot {
             tablespace: me.dattablespace,
         };
         let mut rows = Rows {
-            database,
+            database: database.into(),
             record_types: c.record_types.clone(),
             libraries,
             ..Rows::default()
@@ -819,7 +950,7 @@ impl CatalogSnapshot {
                     if relid_of(&rows.$f) == PgClass::RELID {
                         rows.class_pin = x.cluster().catalog_pin(self.db.oid, Some(snap.xmin));
                     }
-                    rows.$f = get_in(x, &snap, self, &rows.$f)?;
+                    rows.$f = get_in(x, &snap, self, &rows.$f)?.into();
                     hit = true;
                 }
             )*};
@@ -1009,7 +1140,7 @@ impl CatalogSnapshot {
         }
         let desc = bootstrap::desc(bootstrap::PG_DATABASE).expect("bootstrap catalog");
         let loc = c.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)?;
-        rows.database = read_from(c, &src, self, loc, &desc, "pg_database")?;
+        rows.database = read_from(c, &src, self, loc, &desc, "pg_database")?.into();
         let Some(me) = rows.database.iter().find(|d| d.oid == self.db.oid) else {
             return Ok(None);
         };
@@ -1018,11 +1149,11 @@ impl CatalogSnapshot {
             tablespace: me.dattablespace,
         };
         // shared catalogs: found and described the same in every database
-        rows.authid = read_all(c, &src, self)?;
-        rows.auth_members = read_all(c, &src, self)?;
-        rows.db_role_setting = read_all(c, &src, self)?;
-        rows.parameter_acl = read_all(c, &src, self)?;
-        rows.subscription = read_all(c, &src, self)?;
+        rows.authid = read_all(c, &src, self)?.into();
+        rows.auth_members = read_all(c, &src, self)?.into();
+        rows.db_role_setting = read_all(c, &src, self)?.into();
+        rows.parameter_acl = read_all(c, &src, self)?.into();
+        rows.subscription = read_all(c, &src, self)?.into();
         rows.subscription.retain(|s| s.subdbid == db.oid);
         rows.acls.retain(|k, _| !SHARED_ACLS.contains(&k.0));
         rows.acls
@@ -1030,51 +1161,66 @@ impl CatalogSnapshot {
         Ok(Some(CatalogSnapshot::new(db, rows)))
     }
 
-    /// Index `rows`. Cheap enough (a few ms) to redo after each DDL.
+    /// Index `rows`. The indexes are cached with each catalog's rows
+    /// ([`Cat`]), so only the catalogs changed since the snapshot `rows`
+    /// came from are sorted and indexed again.
     pub fn new(db: Db, mut rows: Rows) -> CatalogSnapshot {
-        // The orders syscache lists come in (their index order).
-        rows.attribute.sort_by_key(|a| (a.attrelid, a.attnum));
+        // The orders syscache lists come in (their index order); a catalog
+        // with cached indexes is sorted already.
+        if !rows.attribute.has_index() {
+            rows.attribute.sort_by_key(|a| (a.attrelid, a.attnum));
+            // two versions of one row read (P1-393)
+            #[cfg(debug_assertions)]
+            {
+                let dup = (rows.attribute.windows(2))
+                    .find(|w| (w[0].attrelid, w[0].attnum) == (w[1].attrelid, w[1].attnum));
+                assert!(
+                    dup.is_none(),
+                    "duplicate pg_attribute row {:?}",
+                    dup.map(|w| (w[0].attrelid, w[0].attnum))
+                );
+            }
+        }
         #[cfg(debug_assertions)]
         {
-            // two versions of one row read (P1-393)
-            let dup = (rows.attribute.windows(2))
-                .find(|w| (w[0].attrelid, w[0].attnum) == (w[1].attrelid, w[1].attnum));
-            assert!(
-                dup.is_none(),
-                "duplicate pg_attribute row {:?}",
-                dup.map(|w| (w[0].attrelid, w[0].attnum))
-            );
             let unique = |oids: Vec<Oid>| {
                 oids.len() == oids.iter().collect::<std::collections::HashSet<_>>().len()
             };
             assert!(
-                unique(rows.class.iter().map(|c| c.oid).collect()),
+                rows.class.has_index() || unique(rows.class.iter().map(|c| c.oid).collect()),
                 "duplicate pg_class row"
             );
             assert!(
-                unique(rows.authid.iter().map(|a| a.oid).collect()),
+                rows.authid.has_index() || unique(rows.authid.iter().map(|a| a.oid).collect()),
                 "duplicate pg_authid row"
             );
         }
-        // oidvector sorts by length first (btoidvectorcmp).
-        rows.proc.sort_by(|a, b| {
-            (a.proname.cmp(&b.proname))
-                .then(a.proargtypes.len().cmp(&b.proargtypes.len()))
-                .then_with(|| a.proargtypes.cmp(&b.proargtypes))
-                .then(a.pronamespace.cmp(&b.pronamespace))
-        });
-        rows.operator.sort_by(|a, b| {
-            let key = |o: &PgOperator| (o.oprleft, o.oprright, o.oprnamespace);
-            a.oprname.cmp(&b.oprname).then(key(a).cmp(&key(b)))
-        });
-        rows.index.sort_by_key(|i| i.indexrelid);
+        if !rows.proc.has_index() {
+            // oidvector sorts by length first (btoidvectorcmp).
+            rows.proc.sort_by(|a, b| {
+                (a.proname.cmp(&b.proname))
+                    .then(a.proargtypes.len().cmp(&b.proargtypes.len()))
+                    .then_with(|| a.proargtypes.cmp(&b.proargtypes))
+                    .then(a.pronamespace.cmp(&b.pronamespace))
+            });
+        }
+        if !rows.operator.has_index() {
+            rows.operator.sort_by(|a, b| {
+                let key = |o: &PgOperator| (o.oprleft, o.oprright, o.oprnamespace);
+                a.oprname.cmp(&b.oprname).then(key(a).cmp(&key(b)))
+            });
+        }
+        if !rows.index.has_index() {
+            rows.index.sort_by_key(|i| i.indexrelid);
+        }
         if !rows.identity_seqs.is_empty() {
             let have: std::collections::HashSet<Oid> = rows.class.iter().map(|c| c.oid).collect();
             rows.identity_seqs.retain(|s| have.contains(&s.0));
         }
         let r = &rows;
 
-        // Built-in function registry.
+        // Built-in function registry, kept with pg_proc's indexes for the
+        // database facts it depends on.
         let this_db = r.database.iter().find(|d| d.oid == db.oid);
         let ext_db = ext::Database {
             case_mode: ext::host::case_mode(this_db.map_or(types::CaseMode::C, db_case_mode)),
@@ -1082,171 +1228,162 @@ impl CatalogSnapshot {
                 d.datlocprovider == b'c' && types::libc_collate::has_collate(&d.datcollate)
             }),
         };
-        let mut builtins: HashMap<Oid, Builtin> = HashMap::new();
-        let mut ext_strict: HashMap<Oid, Support> = HashMap::new();
-        let mut ext_am: HashMap<Oid, &'static dyn ext::indexam::IndexAm> = HashMap::new();
         // SQL_ASCII: a byte is a character (P1-350f)
         let sql_ascii =
             this_db.is_some_and(|d| types::mb::encoding_name(d.encoding) == "SQL_ASCII");
-        for p in &r.proc {
-            let f = if p.prolang == INTERNAL_LANGUAGE_ID {
-                (types::builtin_sql_ascii(&p.prosrc).filter(|_| sql_ascii))
-                    .or_else(|| types::builtin(&p.prosrc))
-            } else if p.prolang == C_LANGUAGE_ID
-                && let Some(probin) = p.probin.as_deref()
-            {
-                // an extension's C symbol (the extension API)
-                match r.libraries.lookup(ext_db, probin, &p.prosrc) {
-                    Some(ext::Function::Strict(f)) => {
-                        ext_strict.insert(p.oid, ext_strict_support(f));
-                        None
-                    }
-                    Some(ext::Function::IndexAm(a)) => {
-                        ext_am.insert(p.oid, a);
-                        None
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(f) = f {
-                builtins.insert(p.oid, f);
+        let (proc_oid, proc_name, natives) = r.proc.indexed(|v| {
+            (
+                ix(v, |p| p.oid),
+                multi(v, |p| p.proname.clone()),
+                std::sync::Arc::new(Memo::default()),
+            )
+        });
+        let (builtins, ext_strict, ext_am) = natives.get(
+            |k: &(ext::Database, bool, std::sync::Arc<ext::Libraries>)| {
+                k.0 == ext_db && k.1 == sql_ascii && std::sync::Arc::ptr_eq(&k.2, &r.libraries)
+            },
+            (ext_db, sql_ascii, r.libraries.clone()),
+            || natives_of(&r.proc, ext_db, sql_ascii, &r.libraries),
+        );
+        let (type_oid, type_name_nsp, type_ios) = r.typ.indexed(|v| {
+            (
+                ix(v, |t| t.oid),
+                ix(v, |t| (t.typname.clone(), t.typnamespace)),
+                std::sync::Arc::new(Memo::default()),
+            )
+        });
+        // type I/O depends on pg_proc too: kept for the pg_proc it was built from
+        let (type_io, io_procs) = type_ios.get(
+            |p: &Cat<PgProc>| p.same(&r.proc),
+            r.proc.clone(),
+            || type_ios_of(&r.typ, &r.proc),
+        );
+        let (database_oid, database_name) =
+            (r.database).indexed(|v| (ix(v, |d| d.oid), ix(v, |d| d.datname.clone())));
+        let (auth_oid, auth_name) =
+            (r.authid).indexed(|v| (ix(v, |a| a.oid), ix(v, |a| a.rolname.clone())));
+        let (nsp_oid, nsp_name) =
+            (r.namespace).indexed(|v| (ix(v, |n| n.oid), ix(v, |n| n.nspname.clone())));
+        let (rel_oid, rel_name_nsp) = r.class.indexed(|v| {
+            (
+                ix(v, |c| c.oid),
+                ix(v, |c| (c.relname.clone(), c.relnamespace)),
+            )
+        });
+        let (oper_oid, oper_name, oper_key) = r.operator.indexed(|v| {
+            (
+                ix(v, |o| o.oid),
+                multi(v, |o| o.oprname.clone()),
+                ix(v, |o| {
+                    (o.oprname.clone(), o.oprleft, o.oprright, o.oprnamespace)
+                }),
+            )
+        });
+        let (con_oid, con_rel) =
+            (r.constraint).indexed(|v| (ix(v, |c| c.oid), multi(v, |c| c.conrelid)));
+        let (inh_parent, inh_rel) =
+            (r.inherits).indexed(|v| (multi(v, |i| i.inhparent), multi(v, |i| i.inhrelid)));
+        let (rng_type, rng_multi) =
+            (r.range).indexed(|v| (ix(v, |g| g.rngtypid), ix(v, |g| g.rngmultitypid)));
+        let (enum_oid, enum_type) = r.enums.indexed(|v| {
+            let mut m = multi(v, |e| e.enumtypid);
+            for l in std::sync::Arc::get_mut(&mut m).expect("new").values_mut() {
+                l.sort_by(|&a, &b| v[a].enumsortorder.total_cmp(&v[b].enumsortorder));
             }
-        }
-        let io_key = |t: &PgType| (t.typinput, t.typoutput, t.typreceive, t.typsend);
-        let by_funcs: HashMap<_, TypeIo> = r
-            .typ
-            .iter()
-            .filter_map(|t| Some((io_key(t), types::type_io(t.oid)?)))
-            .collect();
-        // A user-defined type whose I/O functions are built-ins (citext's
-        // are `textin` and friends) uses that built-in's I/O.
-        let prosrc: HashMap<Oid, &str> = r
-            .proc
-            .iter()
-            .filter(|p| p.prolang == INTERNAL_LANGUAGE_ID)
-            .map(|p| (p.oid, p.prosrc.as_str()))
-            .collect();
-        let src_key = |t: &PgType| {
-            let s = |f: Oid| prosrc.get(&f).copied().unwrap_or("");
-            (s(t.typinput), s(t.typoutput), s(t.typreceive), s(t.typsend))
-        };
-        let by_src: HashMap<_, TypeIo> = r
-            .typ
-            .iter()
-            .filter(|t| t.oid < storage::xact::FIRST_NORMAL_OBJECT_ID && t.typtype == b'b')
-            .filter_map(|t| Some((src_key(t), *by_funcs.get(&io_key(t))?)))
-            .filter(|(k, _)| !k.0.is_empty() && !k.0.starts_with("array_"))
-            .collect();
-        // CREATE TYPE without RECEIVE/SEND (foreign_key's ri_ctext, LIKE = text):
-        // match on the text I/O functions alone.
-        let by_text_io: HashMap<_, TypeIo> =
-            by_src.iter().map(|(k, io)| ((k.0, k.1), *io)).collect();
-        let type_io: HashMap<Oid, TypeIo> = r
-            .typ
-            .iter()
-            .filter_map(|t| {
-                let io = by_funcs.get(&io_key(t)).or_else(|| {
-                    (t.oid >= storage::xact::FIRST_NORMAL_OBJECT_ID && t.typtype == b'b')
-                        .then(|| {
-                            let k = src_key(t);
-                            by_src.get(&k).or_else(|| {
-                                (k.2.is_empty() && k.3.is_empty())
-                                    .then(|| by_text_io.get(&(k.0, k.1)))
-                                    .flatten()
-                            })
-                        })
-                        .flatten()
-                });
-                Some((t.oid, *io?))
-            })
-            .collect();
-        let mut io_procs = HashMap::new();
-        for t in r.typ.iter().filter(|t| type_io.contains_key(&t.oid)) {
-            for f in [t.typinput, t.typoutput, t.typreceive, t.typsend] {
-                io_procs.insert(f, t.oid);
-            }
-        }
+            (ix(v, |e| e.oid), m)
+        });
+        let (trig_oid, trig_rel) =
+            (r.trigger).indexed(|v| (ix(v, |t| t.oid), multi(v, |t| t.tgrelid)));
+        let (ind_oid, ind_rel) =
+            (r.index).indexed(|v| (ix(v, |i| i.indexrelid), multi(v, |i| i.indrelid)));
+        let (coll_oid, coll_key) = r.collation.indexed(|v| {
+            (
+                ix(v, |c| c.oid),
+                ix(v, |c| (c.collname.clone(), c.collencoding, c.collnamespace)),
+            )
+        });
+        let (am_oid, am_name) = (r.am).indexed(|v| (ix(v, |a| a.oid), ix(v, |a| a.amname.clone())));
+        let (opc_oid, opc_key) = r.opclass.indexed(|v| {
+            (
+                ix(v, |o| o.oid),
+                ix(v, |o| (o.opcmethod, o.opcname.clone(), o.opcnamespace)),
+            )
+        });
+        let (opf_oid, opf_key) = r.opfamily.indexed(|v| {
+            (
+                ix(v, |o| o.oid),
+                ix(v, |o| (o.opfmethod, o.opfname.clone(), o.opfnamespace)),
+            )
+        });
+        let (amop_strategy, amop_opr) = r.amop.indexed(|v| {
+            (
+                ix(v, |a| {
+                    (
+                        a.amopfamily,
+                        a.amoplefttype,
+                        a.amoprighttype,
+                        a.amopstrategy,
+                    )
+                }),
+                multi(v, |a| a.amopopr),
+            )
+        });
 
         CatalogSnapshot {
             db,
-            database_oid: ix(&r.database, |d| d.oid),
-            database_name: ix(&r.database, |d| d.datname.clone()),
-            auth_oid: ix(&r.authid, |a| a.oid),
-            auth_name: ix(&r.authid, |a| a.rolname.clone()),
-            nsp_oid: ix(&r.namespace, |n| n.oid),
-            nsp_name: ix(&r.namespace, |n| n.nspname.clone()),
-            rel_oid: ix(&r.class, |c| c.oid),
-            rel_name_nsp: ix(&r.class, |c| (c.relname.clone(), c.relnamespace)),
-            att_rel: multi(&r.attribute, |a| a.attrelid),
-            type_oid: ix(&r.typ, |t| t.oid),
-            type_name_nsp: ix(&r.typ, |t| (t.typname.clone(), t.typnamespace)),
-            proc_oid: ix(&r.proc, |p| p.oid),
-            proc_name: multi(&r.proc, |p| p.proname.clone()),
-            agg_fn: ix(&r.aggregate, |a| a.aggfnoid),
-            oper_oid: ix(&r.operator, |o| o.oid),
-            oper_name: multi(&r.operator, |o| o.oprname.clone()),
-            oper_key: ix(&r.operator, |o| {
-                (o.oprname.clone(), o.oprleft, o.oprright, o.oprnamespace)
-            }),
-            cast_key: ix(&r.cast, |c| (c.castsource, c.casttarget)),
-            attrdef_key: ix(&r.attrdef, |d| (d.adrelid, d.adnum)),
-            con_oid: ix(&r.constraint, |c| c.oid),
-            con_rel: multi(&r.constraint, |c| c.conrelid),
-            inh_parent: multi(&r.inherits, |i| i.inhparent),
-            inh_rel: multi(&r.inherits, |i| i.inhrelid),
-            part_rel: ix(&r.partitioned_table, |p| p.partrelid),
-            rng_type: ix(&r.range, |g| g.rngtypid),
-            rng_multi: ix(&r.range, |g| g.rngmultitypid),
-            enum_oid: ix(&r.enums, |e| e.oid),
-            enum_type: {
-                let mut m = multi(&r.enums, |e| e.enumtypid);
-                for v in m.values_mut() {
-                    v.sort_by(|&a, &b| {
-                        r.enums[a]
-                            .enumsortorder
-                            .total_cmp(&r.enums[b].enumsortorder)
-                    });
-                }
-                m
-            },
-            rule_rel: multi(&r.rewrite, |w| w.ev_class),
-            pol_rel: multi(&r.policy, |p| p.polrelid),
-            trig_oid: ix(&r.trigger, |t| t.oid),
-            trig_rel: multi(&r.trigger, |t| t.tgrelid),
-            ind_oid: ix(&r.index, |i| i.indexrelid),
-            ind_rel: multi(&r.index, |i| i.indrelid),
-            coll_oid: ix(&r.collation, |c| c.oid),
-            coll_key: ix(&r.collation, |c| {
-                (c.collname.clone(), c.collencoding, c.collnamespace)
-            }),
-            am_oid: ix(&r.am, |a| a.oid),
-            am_name: ix(&r.am, |a| a.amname.clone()),
-            opc_oid: ix(&r.opclass, |o| o.oid),
-            opc_key: ix(&r.opclass, |o| {
-                (o.opcmethod, o.opcname.clone(), o.opcnamespace)
-            }),
-            opf_oid: ix(&r.opfamily, |o| o.oid),
-            opf_key: ix(&r.opfamily, |o| {
-                (o.opfmethod, o.opfname.clone(), o.opfnamespace)
-            }),
-            amop_strategy: ix(&r.amop, |a| {
-                (
-                    a.amopfamily,
-                    a.amoplefttype,
-                    a.amoprighttype,
-                    a.amopstrategy,
-                )
-            }),
-            amop_opr: multi(&r.amop, |a| a.amopopr),
-            amproc_num: ix(&r.amproc, |a| {
-                (
-                    a.amprocfamily,
-                    a.amproclefttype,
-                    a.amprocrighttype,
-                    a.amprocnum,
-                )
+            database_oid,
+            database_name,
+            auth_oid,
+            auth_name,
+            nsp_oid,
+            nsp_name,
+            rel_oid,
+            rel_name_nsp,
+            att_rel: r.attribute.indexed(|v| multi(v, |a| a.attrelid)),
+            type_oid,
+            type_name_nsp,
+            proc_oid,
+            proc_name,
+            agg_fn: r.aggregate.indexed(|v| ix(v, |a| a.aggfnoid)),
+            oper_oid,
+            oper_name,
+            oper_key,
+            cast_key: r.cast.indexed(|v| ix(v, |c| (c.castsource, c.casttarget))),
+            attrdef_key: r.attrdef.indexed(|v| ix(v, |d| (d.adrelid, d.adnum))),
+            con_oid,
+            con_rel,
+            inh_parent,
+            inh_rel,
+            part_rel: (r.partitioned_table).indexed(|v| ix(v, |p| p.partrelid)),
+            rng_type,
+            rng_multi,
+            enum_oid,
+            enum_type,
+            rule_rel: r.rewrite.indexed(|v| multi(v, |w| w.ev_class)),
+            pol_rel: r.policy.indexed(|v| multi(v, |p| p.polrelid)),
+            trig_oid,
+            trig_rel,
+            ind_oid,
+            ind_rel,
+            coll_oid,
+            coll_key,
+            am_oid,
+            am_name,
+            opc_oid,
+            opc_key,
+            opf_oid,
+            opf_key,
+            amop_strategy,
+            amop_opr,
+            amproc_num: r.amproc.indexed(|v| {
+                ix(v, |a| {
+                    (
+                        a.amprocfamily,
+                        a.amproclefttype,
+                        a.amprocrighttype,
+                        a.amprocnum,
+                    )
+                })
             }),
             builtins,
             ext_strict,
