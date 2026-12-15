@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P5-7 (Transam lock), P5-1 (DDL catalog snapshot). P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P5-1 (DDL catalog snapshot, finished, merging). P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2934,11 +2934,32 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: TPC-H Q6 <= 2x and Q14 <= 2.5x stock at SF1 with default config on the same machine (P5-10's targets), results unchanged.
 
 ### P5-7 transaction-state mutex (Transam): no WAL lock inside it, shorter/shared critical sections
-- status: doing (p5-7)
+- status: done, half the done-when (p5-7: XidGen/OidGen locks, checkpoints take XidGen; Transam RwLock (ProcArrayLock); per-owner atomic xmin slots (claimed lock-free; owner+xmin double-read); set_in_commit atomic; race argument in Transam doc comment; test snapshots_and_horizons_race_commits. Transam wait tpcb c=32 23.4% -> 0.5%, select-only 5.7% -> 0%. tps (load 22-42): select-only c=32 0.38x (target 0.7x not met: bottlenecks elsewhere -> P5-18, P5-19, P5-9), tpcb c=32 0.48x -> 0.60x, c=8 ~0.5x. No snapshot reuse counter (not needed yet))
 - deps: none (pairs with P5-6)
 - owns: crates/storage/src/xact.rs (Transam, snapshot_for, assign_xid, forget_xmin, set_in_commit)
 - do: found by P5-3. All of GetSnapshotData, xid assignment, xmin registration/reset and commit bookkeeping go through one `Mutex<TransamState>`. tpcb c=32: 39% of session time waiting on it (`snapshot_for` 20%, `reset_xmin` 11%, `set_in_commit` 5%, `assign_xid` 3%); select-only c=32: 52% (`finish_xact` → `forget_xmin`). `assign_xid` holds it while calling `begin_writing()` (takes the WAL mutex, which P5-6 found held across fsyncs) and logging CLOG/commit-ts zero-page records, so snapshots queue behind commit fsyncs. Steps: take `begin_writing` and the zero-page records out of the critical section (stock's GetNewTransactionId does ExtendCLOG under XidGenLock, not ProcArrayLock); then make snapshots cheap (stock: ProcArrayLock shared for GetSnapshotData, xmin in per-backend slots, snapshot reuse via `xactCompletionCount`) — e.g. a RwLock or per-session slots read with atomics.
 - done when: pgbench select-only c=32 ≥ 0.7x stock (2026-12-14: 0.36x) and tpcb c=32 shows < 10% waiting on Transam in a profile; isolation suite unchanged.
+
+### P5-18 checkpoints every ~3 s under load ('distance=0 kB') and checkpoint holding the buffer pool's global writer
+- status: todo
+- deps: none
+- owns: crates/storage (checkpoint trigger/stats, bufmgr checkpoint write path, heap.rs nblocks)
+- do: from P5-7: under tpcb c=32 WAL-triggered checkpoints start about every 3 s (WAL grows ~700 MB/3 s) and log 'distance=0 kB, estimate=0 kB' (stock: checkpoint distance/estimate and CheckPointSegments from max_wal_size, checkpoint_completion_target spreading). Each checkpoint holds the buffer pool's global writer ~0.7 s; HeapScan::with takes that writer just to read nblocks (heap.rs ~1187), and the planner's tablespace_page_costs scans pg_tablespace per query, so every query stalls behind a checkpoint (40% of session time in one window). The global writer is also the top select-only wait (5.8-7.2%). Fix the trigger/stats first (likely a real bug), then make nblocks a lock-free read and spread the checkpoint's buffer writes (BufferSync without a global lock).
+- done when: checkpoint frequency under pgbench tpcb c=32 matches stock's for the same max_wal_size with correct distance/estimate in the log; no query waits on the buffer pool's global writer during a checkpoint (profile); tpcb c=32 >= 0.7x stock.
+
+### P5-19 select-only c=32 mutex waits: LockTable, Catalogs::get_or_load, Smgr::file_with
+- status: todo
+- deps: P5-9 (relmap/tablespace per query first)
+- owns: crates/storage (lmgr.rs lock table, smgr file table), crates/catalog (Catalogs cache)
+- do: from P5-7's select-only c=32 profile after the Transam fix: remaining waits are LockTable (acquire_as, set_pid, release, forget_owner; stock: fast-path relation locks per backend + partitioned lock table), Catalogs::get_or_load, Cluster::locator (relmap file read per query, P5-9), Smgr::file_with.
+- done when: pgbench select-only c=32 >= 0.7x stock (P5-7's target); profile shows no single mutex > 3%.
+
+### P5-20 catalog index scans for delete_where; cheaper relation file create/unlink in DDL
+- status: todo
+- deps: P5-1
+- owns: crates/catalog (delete_where lookups), crates/storage (smgr create/unlink)
+- do: from P5-1's profile after the incremental snapshot (create/drop loop 2.9x of stock): ~20% full sequential scans of pg_depend (3x per DROP), pg_attribute, pg_class, pg_type, pg_description, pg_shdepend in delete_where (no catalog index scans yet); ~35% file create/unlink/open in smgr (check for avoidable reopen/fsync of the directory per file).
+- done when: 100x create/drop table loop within 1.5x of stock (2026-12-14: 1.17 s vs 0.41 s).
 
 ### P5-8 per-statement GUC lookups by name and client-encoding setup
 - status: done (p5-8, squash-merged: Guc::memo::<T> per-Guc cache keyed by type, cleared only on real value changes (SET different value, RESET, end_nest_level restore, set_share_dir); used by Env/Params::from_guc, datetime_config, Session::conv, client_catalog, min_messages. select-only c=1 +13-17% (loaded machine); Guc::lookup ~0.5%, encoding_by_name gone. Stock test guc_memo. Left: other per-statement lookups (track_counts, timeouts, search_path) not visible in profile. Found P1-404)
@@ -4690,6 +4711,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-14 P5-7: Transam RwLock + per-owner xmin slots + XidGen/OidGen locks; tpcb c=32 0.60x of stock; P5-18/19/20 filed.
 - 2026-12-14 P5-10: lazy deform + fewer per-row allocations; TPC-H Q6 3.1x, Q14 2.8x of stock (targets -> P5-17).
 - 2026-12-14 P5-6: WAL insert/write lock split, group commit; tpcb c=32 0.45x, select-only c=32 0.35x of stock.
 - 2026-12-14 P1-404 + P5-14: function-level SET applies to output in the body; CTAS/REFRESH/SQL functions use the costed planner.
