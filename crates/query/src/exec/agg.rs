@@ -1483,6 +1483,12 @@ impl<'a> AggNode {
             {
                 continue;
             }
+            if a.order.is_empty() && a.args.len() == 1 {
+                // The common one-argument case: no Vec per row.
+                let v = [a.args[0].eval(r, cx, None)?];
+                a.advance(cx, g.state.as_mut().unwrap(), &v[..a.nargs])?;
+                continue;
+            }
             let vals: Row = a
                 .args
                 .iter()
