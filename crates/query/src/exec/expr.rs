@@ -1282,7 +1282,12 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 "variable not found in subplan target list"
             )
         })?),
-        Expr::Const(k) => ExprState::Const(k.value.clone()),
+        // a copy of its own: the plan's is shared with parallel workers,
+        // whose per-row clones would contend on one reference count
+        Expr::Const(k) => ExprState::Const(match &k.value {
+            Some(Datum::ByRef(b)) => Some(Datum::from_bytes(&b[..])),
+            v => v.clone(),
+        }),
         Expr::NamedArg(n) => c(&n.arg)?,
         Expr::Func(f) if f.inputcollid == 0 && collation_checked(cat, f.funcid) => {
             let mut f = f.clone();
@@ -1986,11 +1991,20 @@ impl ExprState {
         cx: &ExecCx,
         case: Option<&Option<Datum>>,
     ) -> Result<Option<Datum>> {
-        // leaves first: no recursion to guard
-        match self {
-            ExprState::Slot(i) => return Ok(row[*i].clone()),
-            ExprState::Const(v) => return Ok(v.clone()),
-            _ => {}
+        // leaves, and a function of leaves: no recursion to guard
+        let leaf = |e: &ExprState| match e {
+            ExprState::Slot(i) => Some(row[*i].clone()),
+            ExprState::Const(v) => Some(v.clone()),
+            _ => None,
+        };
+        if let Some(v) = leaf(self) {
+            return Ok(v);
+        }
+        if let ExprState::Func { f, strict, args } = self
+            && args.len() <= 2
+            && args.iter().all(|a| matches!(a, ExprState::Slot(_) | ExprState::Const(_)))
+        {
+            return call_strict(args, *strict, |a| Ok(leaf(a).flatten()), |v| f(v));
         }
         errors::check_stack_depth()?;
         let io = &cx.io;
