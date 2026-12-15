@@ -14326,11 +14326,18 @@ fn waldump(bin: &Path, data: &Path, start: &str) -> String {
     let (hi, lo) = start.split_once('/').unwrap();
     let lsn = u64::from_str_radix(hi, 16).unwrap() << 32 | u64::from_str_radix(lo, 16).unwrap();
     let seg = lsn >> 24;
+    let last = std::fs::read_dir(data.join("pg_wal"))
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().into_string().ok())
+        .filter(|n| n.len() == 24 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+        .max()
+        .unwrap();
     let out = Command::new(bin.join("pg_waldump"))
         .arg("-p")
         .arg(data.join("pg_wal"))
         .args(["-s", start])
         .arg(format!("{:08X}{:08X}{:08X}", 1, seg >> 8, seg & 0xff))
+        .arg(last)
         .output_l()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
