@@ -28401,8 +28401,28 @@ fn temp_cleanup() {
                 out.extend(until_ready(&mut ra).into_iter().map(comparable));
             }
             drop((a, ra));
-            // backend exit runs the cleanup; let it finish
-            std::thread::sleep(std::time::Duration::from_millis(1000));
+            // backend exit runs the cleanup; wait until it has finished
+            // (a fixed sleep flaked on a loaded machine)
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                let (mut c, mut rc) = srv.connect();
+                until_ready(&mut rc);
+                F::Query(
+                    "select count(*) from pg_class where relnamespace in \
+                     (select oid from pg_namespace where nspname like 'pg\\_temp\\_%')"
+                        .into(),
+                )
+                .write(&mut c)
+                .unwrap();
+                let left = until_ready(&mut rc);
+                let done = left
+                    .iter()
+                    .any(|m| matches!(m, B::DataRow(r) if r[0].as_deref() == Some(&b"0"[..])));
+                if done || std::time::Instant::now() > deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
         }
         out
     };
