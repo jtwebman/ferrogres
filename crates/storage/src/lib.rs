@@ -227,6 +227,12 @@ pub struct ClusterState {
     /// What text a type holds, by (database, type) ([`dbenc::types`]).
     type_shapes:
         std::sync::RwLock<std::collections::HashMap<(Oid, Oid), std::sync::Arc<dbenc::Shape>>>,
+    /// Btree heights for the planner ([`nbtree::scan::tree_height`], stock's
+    /// `rd_amcache`): (metapage generation, index blocks, height).
+    pub(crate) bt_heights:
+        std::sync::RwLock<std::collections::HashMap<RelFileLocator, (u64, u32, u32)>>,
+    /// Bumped by every btree metapage write: older `bt_heights` are stale.
+    pub(crate) bt_meta_gen: std::sync::atomic::AtomicU64,
 }
 
 /// A session's handle on the [`ClusterState`] everyone shares, plus its own
@@ -296,6 +302,8 @@ impl Cluster {
                 record_types: Default::default(),
                 target_blocks: Default::default(),
                 target_gens: Default::default(),
+                bt_heights: Default::default(),
+                bt_meta_gen: Default::default(),
                 dropped_files: Default::default(),
                 catalog_files: Default::default(),
                 pins: Default::default(),

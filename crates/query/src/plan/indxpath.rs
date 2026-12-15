@@ -570,6 +570,26 @@ pub(crate) fn best_scan(
     })
 }
 
+/// [`best_scan`] and, with `partial`, [`cheapest_partial`] from one pass
+/// over the relation (its index list and paths made once).
+pub(crate) fn best_scan_and_partial(
+    cat: &CatalogSnapshot,
+    env: &Env,
+    want: &Want,
+    r: &ScanRel,
+    partial: bool,
+) -> Result<((Plan, bool, Vec<PathKey>), Option<Plan>)> {
+    rel_paths(cat, env, want, r, |rel, paths| {
+        let part = if partial {
+            rel.partial_paths().first().map(|p| rel.create_plan(p))
+        } else {
+            None
+        };
+        let (best, sorted) = rel.choose(&paths);
+        ((rel.create_plan(&best), sorted, best.pathkeys), part)
+    })
+}
+
 /// The cheapest partial path of `r` (`want.partial_workers` > 0), for
 /// partial aggregation.
 pub(crate) fn cheapest_partial(
@@ -1283,22 +1303,18 @@ impl<'a> Rel<'a, '_> {
         let mut out = Vec::new();
         for id in ids {
             let Some(ind) = cat.index(id) else { continue };
-            let is_gin = cat.rel_am(id) == crate::ginutil::GIN_AM_OID;
-            let is_spgist = cat.rel_am(id) == storage::spgist::SPGIST_AM_OID;
+            let am = cat.rel_am(id);
+            let is_gin = am == crate::ginutil::GIN_AM_OID;
+            let is_spgist = am == storage::spgist::SPGIST_AM_OID;
             // SP-GiST takes GiST's paths (unordered, amcanorderbyop, NULL
             // tests); only its cost estimate differs
-            let is_gist = is_spgist || cat.rel_am(id) == crate::gistutil::GIST_AM_OID;
-            let is_hash = cat.rel_am(id) == storage::hash::HASH_AM_OID;
-            let is_brin = cat.rel_am(id) == crate::brinutil::BRIN_AM_OID;
-            let is_bloom = cat.rel_am(id) == catalog::EXT_AM_KIND;
+            let is_gist = is_spgist || am == crate::gistutil::GIST_AM_OID;
+            let is_hash = am == storage::hash::HASH_AM_OID;
+            let is_brin = am == crate::brinutil::BRIN_AM_OID;
+            let is_bloom = am == catalog::EXT_AM_KIND;
             if !ind.indisvalid
                 || cat.rel(id).is_none_or(|_| {
-                    cat.rel_am(id) != BTREE_AM_OID
-                        && !is_gin
-                        && !is_gist
-                        && !is_hash
-                        && !is_brin
-                        && !is_bloom
+                    am != BTREE_AM_OID && !is_gin && !is_gist && !is_hash && !is_brin && !is_bloom
                 })
             {
                 continue;
@@ -1376,7 +1392,9 @@ impl<'a> Rel<'a, '_> {
                 )
             };
             let tree_height = match &bt {
-                Some(bt) => storage::nbtree::scan::tree_height(env.cluster, bt)? as f64,
+                Some(bt) => {
+                    storage::nbtree::scan::tree_height(env.cluster, bt, ipages as u32)? as f64
+                }
                 // gistcostestimate
                 None if is_gist && pages > 1.0 => (pages.ln() / 100f64.ln()).trunc(),
                 None => 0.0,

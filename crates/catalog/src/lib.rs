@@ -222,8 +222,46 @@ pub struct Rows {
     pub class_pin: storage::CatalogPin,
 }
 
-type Ix<K> = std::sync::Arc<HashMap<K, usize>>;
-type Multi<K> = std::sync::Arc<HashMap<K, Vec<usize>>>;
+type Ix<K> = std::sync::Arc<HashMap<K, usize, FastHash>>;
+type Multi<K> = std::sync::Arc<HashMap<K, Vec<usize>, FastHash>>;
+
+/// The syscache indexes' hasher: keys are OIDs and names, hashed on every
+/// catalog lookup; SipHash cost several percent of a one-row query.
+type FastHash = std::hash::BuildHasherDefault<FxHasher>;
+
+/// rustc's FxHash: multiply-rotate per word.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.write_u64(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+        for &b in chunks.remainder() {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(i as u64);
+    }
+    fn write_u16(&mut self, i: u16) {
+        self.write_u64(i as u64);
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
 
 /// The catalogs of one database (plus the shared ones), indexed.
 /// Every index maps a syscache key to positions in [`Rows`].
@@ -314,7 +352,7 @@ fn ix<R, K: Hash + Eq>(rows: &[R], key: impl Fn(&R) -> K) -> Ix<K> {
 }
 
 fn multi<R, K: Hash + Eq>(rows: &[R], key: impl Fn(&R) -> K) -> Multi<K> {
-    let mut m: HashMap<K, Vec<usize>> = HashMap::new();
+    let mut m: HashMap<K, Vec<usize>, FastHash> = HashMap::default();
     for (i, r) in rows.iter().enumerate() {
         m.entry(key(r)).or_default().push(i);
     }

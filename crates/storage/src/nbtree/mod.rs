@@ -1035,6 +1035,10 @@ impl Rel<'_> {
             blk,
         )?;
         dst.copy_from_slice(p);
+        if blk == BTREE_METAPAGE {
+            // the planner's cached heights may be stale now
+            (self.c.bt_meta_gen).fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         Ok(())
     }
     /// `_bt_allocbuf`: an initialized page, held for change: a

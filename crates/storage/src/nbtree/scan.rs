@@ -131,11 +131,33 @@ impl BtParallel {
 }
 
 /// `_bt_getrootheight`: the level of the fast root (0 with no root yet),
-/// for the planner's descent costs.
-pub fn tree_height(c: &Cluster, ix: &BtIndex) -> Result<u32> {
+/// for the planner's descent costs. Cached per index (stock's
+/// `rd_amcache`) until a metapage write or a change of the index's size
+/// (`nblocks`: an in-place rebuild); not during recovery.
+// matches src/backend/access/nbtree/nbtpage.c _bt_getrootheight
+pub fn tree_height(c: &Cluster, ix: &BtIndex, nblocks: u32) -> Result<u32> {
+    use std::sync::atomic::Ordering;
+    let cache = !c.in_recovery();
+    let generation = c.bt_meta_gen.load(Ordering::Acquire);
+    let read = || c.bt_heights.read().unwrap_or_else(|e| e.into_inner());
+    if cache
+        && let Some(&(g, n, h)) = read().get(&ix.loc)
+        && (g, n) == (generation, nblocks)
+    {
+        return Ok(h);
+    }
     let p = read_page(&c.buffers.share(&c.io), c, ix, BTREE_METAPAGE)?;
     let m = read_meta(&p[..], &ix.name)?;
-    Ok(if m.root == P_NONE { 0 } else { m.fastlevel })
+    let h = if m.root == P_NONE { 0 } else { m.fastlevel };
+    if cache {
+        let mut w = c.bt_heights.write().unwrap_or_else(|e| e.into_inner());
+        // ponytail: dropped indexes' entries go only when it fills
+        if w.len() >= 4096 {
+            w.clear();
+        }
+        w.insert(ix.loc, (generation, nblocks, h));
+    }
+    Ok(h)
 }
 
 fn commute(s: u16) -> u16 {

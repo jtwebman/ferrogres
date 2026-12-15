@@ -9696,14 +9696,15 @@ impl Planner<'_, '_> {
                             w.partial_workers = workers;
                             w.parallel = consider;
                             w.advice_deny = deny;
-                            if consider
-                                && matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti)
-                            {
-                                self.partial = indxpath::cheapest_partial(self.cat, env, &w, &sr)?;
-                            }
+                            let single = consider
+                                && matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti);
                             if let Some(jw) = self.join_wants.get(&rti)
                                 && want.is_none()
                             {
+                                if single {
+                                    self.partial =
+                                        indxpath::cheapest_partial(self.cat, env, &w, &sr)?;
+                                }
                                 let mut jw = jw.clone();
                                 jw.partial_workers = workers;
                                 jw.parallel = consider;
@@ -9715,8 +9716,13 @@ impl Planner<'_, '_> {
                                 self.scan_paths.insert(rti, paths);
                                 plan
                             } else {
-                                let (plan, sorted, keys) =
-                                    indxpath::best_scan(self.cat, env, &w, &sr)?;
+                                let ((plan, sorted, keys), partial) =
+                                    indxpath::best_scan_and_partial(
+                                        self.cat, env, &w, &sr, single,
+                                    )?;
+                                if single {
+                                    self.partial = partial;
+                                }
                                 self.presorted = want.is_some() && sorted;
                                 if want.is_some() {
                                     self.scan_order = self.clauses_of(&keys);
