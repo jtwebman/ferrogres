@@ -1259,7 +1259,7 @@ impl<'a> HeapScan<'a> {
 
     fn with(cluster: crate::ClusterRef<'a>, rel: RelFileLocator, vis: Vis<'a>) -> Result<Self> {
         // before the length: what it sees committed is in those blocks
-        let latest = matches!(vis, Vis::Latest).then(|| cluster.scan_snapshot());
+        let latest = matches!(vis, Vis::Latest).then(|| cluster.scan_snapshot(rel.db));
         let forget = |o| cluster.forget_scan_snapshot(o);
         let nblocks = (cluster.buffers)
             .nblocks(&cluster.smgr, rel, Fork::Main)

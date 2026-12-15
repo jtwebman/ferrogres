@@ -972,11 +972,13 @@ impl Cluster {
     /// A snapshot for a scan outside any transaction ([`Cluster::scan`]:
     /// catalog loads), registered under a new lock owner so that pruning
     /// keeps what it sees; [`Self::forget_scan_snapshot`] with that owner.
+    /// Its xmin holds back database `db`'s horizons (0, a shared catalog:
+    /// all), as a backend's catalog snapshot does only its own database's.
     // matches src/backend/utils/time/snapmgr.c GetCatalogSnapshot
-    pub(crate) fn scan_snapshot(&self) -> (Snapshot, u64) {
+    pub(crate) fn scan_snapshot(&self, db: Oid) -> (Snapshot, u64) {
         let owner = self.locks.new_owner();
         let slot = self.transam.claim(owner);
-        (self.snapshot_for(None, Some((&slot, 0))), owner)
+        (self.snapshot_for(None, Some((&slot, db))), owner)
     }
 
     pub(crate) fn forget_scan_snapshot(&self, owner: u64) {
