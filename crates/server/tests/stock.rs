@@ -10634,6 +10634,36 @@ fn fk_audit() {
     assert!(sum.statements > 600, "{sum:?}");
 }
 
+/// ALTER TABLE ADD FOREIGN KEY over 300k never-analyzed rows (P5-5): the
+/// RI initial check is planned with costs like stock's SPI query (a hash
+/// anti join), not as a nested loop, which ran for hours on TPC-H.
+#[test]
+fn fk_add_large() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(
+        "set statement_timeout = '60s';\n\
+         create table rip (k int primary key, v text);\n\
+         create table rif (id int, k int);\n\
+         insert into rip select g, 'x' from generate_series(1, 10000) g;\n\
+         insert into rif select g, g % 10001 + 1 from generate_series(1, 300000) g;\n\
+         alter table rif add foreign key (k) references rip;\n\
+         delete from rif where k > 10000;\n\
+         alter table rif add foreign key (k) references rip;\n",
+    );
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let t = Instant::now();
+    let sum = difftest::compare(&mut a, &mut b, &script, "fk_add_large", &opts, &mut out).unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
+}
+
 /// `sql/extension.sql` (P1-85: CREATE/ALTER/DROP EXTENSION, membership,
 /// errors) and `sql/citext.sql` (contrib/citext's own regression script)
 /// through `difftest`, simple protocol: zero differences.
