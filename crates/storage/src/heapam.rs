@@ -164,13 +164,18 @@ pub fn hot_search(
 /// far as the page links them (visibility decides how far
 /// [`hot_search_chain`] goes).
 /// (A tuple that doesn't parse ends it, its error raised only if reached.)
-fn hot_chain(p: &[u8], (blk, off): Tid) -> Vec<Result<HeapTuple>> {
+/// The first member apart, so the usual one-tuple chain allocates no Vec.
+fn hot_chain(p: &[u8], (blk, off): Tid) -> Chain {
     let max = if page::is_new(p) {
         0
     } else {
         page::max_offset(p)
     };
-    let mut out = Vec::new();
+    let mut out = Chain::default();
+    let mut push = |t| match out.0 {
+        None => out.0 = Some(t),
+        Some(_) => out.1.push(t),
+    };
     let mut off = off;
     let mut at_chain_start = true;
     // (a chain can't be longer than the page's line pointers)
@@ -191,7 +196,7 @@ fn hot_chain(p: &[u8], (blk, off): Tid) -> Vec<Result<HeapTuple>> {
         let t = match HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off) {
             Ok(t) => t,
             Err(e) => {
-                out.push(Err(e));
+                push(Err(e));
                 break;
             }
         };
@@ -199,7 +204,7 @@ fn hot_chain(p: &[u8], (blk, off): Tid) -> Vec<Result<HeapTuple>> {
             break;
         }
         let next = (t.infomask2 & HEAP_HOT_UPDATED != 0 && t.ctid.0 == blk).then_some(t.ctid.1);
-        out.push(Ok(t));
+        push(Ok(t));
         let Some(n) = next else { break };
         off = n;
         at_chain_start = false;
@@ -207,17 +212,19 @@ fn hot_chain(p: &[u8], (blk, off): Tid) -> Vec<Result<HeapTuple>> {
     out
 }
 
+type Chain = (Option<Result<HeapTuple>>, Vec<Result<HeapTuple>>);
+
 /// `heap_hot_search_buffer`'s walk over [`hot_chain`]'s tuples: the first
 /// visible one whose xmin matches its predecessor's updater.
 fn hot_search_chain(
     c: &Cluster,
     rel: RelFileLocator,
-    chain: Vec<Result<HeapTuple>>,
+    (first, rest): Chain,
     mut visible: impl FnMut(&HeapTuple) -> Result<bool>,
 ) -> Result<Option<HeapTuple>> {
     let mut prev_xmax: Option<TransactionId> = None;
-    let n = chain.len();
-    for (i, t) in chain.into_iter().enumerate() {
+    let n = first.is_some() as usize + rest.len();
+    for (i, t) in first.into_iter().chain(rest).enumerate() {
         let mut t = t?;
         t.rel = Some(rel);
         if prev_xmax.is_some_and(|x| x != t.xmin) {

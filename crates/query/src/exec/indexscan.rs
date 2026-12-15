@@ -33,6 +33,10 @@ pub struct HeapCols {
     loc: RelFileLocator,
     relid: Oid,
     desc: Vec<Attr>,
+    /// The columns `cols` reads: only those are deformed.
+    need: Vec<bool>,
+    /// The deform buffer, reused across rows.
+    vals: std::cell::RefCell<Row>,
     cols: Vec<i16>,
     missing: Vec<Option<Datum>>,
     /// The last block an index entry led to, and how to prune a new one
@@ -52,6 +56,8 @@ impl HeapCols {
             loc: cat.locator(cx.cluster, relid)?,
             relid,
             desc: attrs[..maxatt].iter().map(|a| a.attr()).collect(),
+            need: (1..=maxatt as i16).map(|a| cols.contains(&a)).collect(),
+            vals: Default::default(),
             cols: cols.to_vec(),
             missing: attrs[..maxatt].iter().map(|a| a.missing_value()).collect(),
             last_blk: Default::default(),
@@ -113,7 +119,15 @@ impl HeapCols {
 
     /// The scan's columns of tuple `t`.
     pub fn row(&self, cx: &ExecCx, t: &storage::HeapTuple) -> Result<Row> {
-        let vals = t.deform(cx.cluster, cx.io.cat, &self.desc)?;
+        let vals = &mut *self.vals.borrow_mut();
+        t.deform_some(
+            cx.cluster,
+            cx.io.cat,
+            &self.desc,
+            Some(&self.need),
+            true,
+            vals,
+        )?;
         let natts = t.natts();
         Ok(self
             .cols

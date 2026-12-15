@@ -175,6 +175,48 @@ fn wr<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     m.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// An FxHash-style hasher for the buffer tables: their keys are our own
+/// tags, so SipHash's flood resistance buys nothing, and it cost ~13% of
+/// an index scan's heap fetches.
+#[derive(Default, Clone, Copy)]
+struct TagHasher(u64);
+
+impl TagHasher {
+    fn add(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for TagHasher {
+    fn write(&mut self, b: &[u8]) {
+        for c in b.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            self.add(u64::from_le_bytes(w));
+        }
+    }
+    fn write_u8(&mut self, x: u8) {
+        self.add(x.into())
+    }
+    fn write_u16(&mut self, x: u16) {
+        self.add(x.into())
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.add(x.into())
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.add(x)
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.add(x as u64)
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type TagMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<TagHasher>>;
+
 /// `BufTableHashPartition`.
 fn partition(t: &Tag) -> usize {
     let h = (t.0.rel ^ t.0.db.rotate_left(11) ^ (t.1 as u32).rotate_left(29))
@@ -226,7 +268,7 @@ struct Shared {
     state: Vec<AtomicU32>,
     slots: Vec<RwLock<Slot>>,
     /// The buffer mapping table (buf_table.c), by partition.
-    parts: Vec<RwLock<HashMap<Tag, usize>>>,
+    parts: Vec<RwLock<TagMap<Tag, usize>>>,
     /// The clock hand (`nextVictimBuffer`).
     next_victim: AtomicUsize,
     /// Waiting for a held frame to come back (`WaitIO`).
@@ -256,9 +298,9 @@ struct Shared {
     /// (changed for a tag under the tag's partition lock, then read there).
     frameless_n: AtomicUsize,
     /// Each fork's size, counting blocks not yet written.
-    nblocks: RwLock<HashMap<(RelFileLocator, Fork), u32>>,
+    nblocks: RwLock<TagMap<(RelFileLocator, Fork), u32>>,
     /// `RelationNeedsWAL` by relation: not temp, no init fork (unlogged).
-    logged: RwLock<HashMap<RelFileLocator, bool>>,
+    logged: RwLock<TagMap<RelFileLocator, bool>>,
     /// Fork files written since the last checkpoint, which fsyncs them
     /// (md.c `register_dirty_segment`).
     unsynced: Mutex<HashSet<(RelFileLocator, Fork)>>,
