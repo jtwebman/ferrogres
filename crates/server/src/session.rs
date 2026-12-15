@@ -137,6 +137,15 @@ impl Session {
             if sig == query::Sig::RotateLog {
                 return sh.logger.rotate();
             }
+            if let query::Sig::Kill(signo) = sig {
+                // a killed backend: the postmaster's HandleChildCrash
+                let found = cfg!(feature = "injection-points")
+                    && sh.sessions.lock().unwrap().contains_key(&pid);
+                if found {
+                    crate::crash_by(&sh, "server process", pid, signo);
+                }
+                return found;
+            }
             let s = sh.sessions.lock().unwrap();
             let Some(h) = s.get(&pid) else {
                 // a physical walsender (not a session): SIGTERM ends it

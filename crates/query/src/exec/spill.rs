@@ -64,7 +64,7 @@ impl Spill {
         let t = slot.get_or_insert_with(|| {
             let r = report.clone();
             TempFiles::new(
-                cx.cluster.smgr.root(),
+                &cx.cluster.smgr,
                 s.backend_pid,
                 Box::new(move |path, size, log_kb| r(path, size, log_kb)),
             )

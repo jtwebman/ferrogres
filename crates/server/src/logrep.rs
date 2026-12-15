@@ -103,6 +103,8 @@ pub fn launcher(shared: Arc<Shared>) {
     let starts: Arc<Mutex<Starts>> = Default::default();
     // the launcher owns the slot (its `MyReplicationSlot`)
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
+    // its pg_stat_activity row (stock: a background worker's)
+    shared.stats.set_backend(pid, |b| b.aux = LAUNCHER);
     let slot = storage::slot::CONFLICT_DETECTION_SLOT;
     // databases with actively retaining subscriptions in the last round
     let mut retained: HashSet<Oid> = HashSet::new();
@@ -2332,8 +2334,8 @@ impl Apply<'_> {
     /// Where spool files go.
     fn temp(&mut self) -> &Rc<storage::buffile::TempFiles> {
         self.temp.get_or_insert_with(|| {
-            let root = self.shared.cluster().smgr.root().to_path_buf();
-            storage::buffile::TempFiles::new(root, self.pid, Box::new(|_, _, _| {}))
+            let smgr = self.shared.cluster().smgr.clone();
+            storage::buffile::TempFiles::new(&smgr, self.pid, Box::new(|_, _, _| {}))
         })
     }
 

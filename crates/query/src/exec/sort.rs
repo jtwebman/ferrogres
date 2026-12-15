@@ -1316,7 +1316,8 @@ mod tests {
         let text = types::builtin("bttextcmp").unwrap();
         let root = std::env::temp_dir().join(format!("extsort-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let space = storage::buffile::TempFiles::new(&root, 7, Box::new(|_, _, _| {}));
+        let space =
+            storage::buffile::TempFiles::new(&storage::Smgr::new(&root), 7, Box::new(|_, _, _| {}));
         let key = |col, cmp_proc, f, reverse| {
             let k = SortKey {
                 col,

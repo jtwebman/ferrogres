@@ -26,6 +26,19 @@ fn register(r: &mut Registry) {
     r.add("injection_points_detach", Function::WithCx(detach));
     r.add("injection_points_list", Function::WithCxSet(list));
     r.add("removable_cutoff", Function::WithCx(removable_cutoff));
+    r.add(
+        "injection_points_kill_backend",
+        Function::WithCx(kill_backend),
+    );
+}
+
+/// Ours, not stock's: `pg_ctl kill QUIT|KILL <pid>` (signal 3 or 9) for a
+/// backend. Sessions are threads, so a TAP test can't signal one; this
+/// makes the server treat backend `pid` as dead of that signal (crash
+/// restart). See DEVIATIONS.md.
+fn kill_backend(cx: &dyn Cx, a: Args) -> Result<Option<Datum>> {
+    let int = |i: usize| a.get(i).and_then(|d| d.as_ref()).map_or(0, |d| d.as_i32());
+    Ok(Some(Datum::from_bool(cx.kill_backend(int(0), int(1))?)))
 }
 
 /// `removable_cutoff` (regress_injection.c): `GetOldestNonRemovableTransactionId(rel)`.

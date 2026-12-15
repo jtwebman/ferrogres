@@ -15,7 +15,7 @@
 
 use crate::Oid;
 use crate::smgr::{
-    DEFAULT_TABLESPACE, GLOBAL_TABLESPACE, TABLESPACE_VERSION_DIRECTORY, file_error,
+    DEFAULT_TABLESPACE, GLOBAL_TABLESPACE, Smgr, TABLESPACE_VERSION_DIRECTORY, file_error,
 };
 use errors::{PgError, Result, error, sqlstate};
 use std::cell::Cell;
@@ -55,12 +55,17 @@ pub struct TempFiles {
     /// Called with a deleted file's path and size
     /// (`ReportTemporaryFileUsage`: statistics and `log_temp_files`).
     on_close: OnClose,
+    /// The cluster's [`Smgr::stop`]: after a crash the files stay (a
+    /// backend killed or quickdie()d doesn't clean up), for
+    /// `remove_temp_files_after_crash` to decide.
+    stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TempFiles {
-    pub fn new(root: impl Into<PathBuf>, pid: i32, on_close: OnClose) -> Rc<Self> {
+    pub fn new(smgr: &Smgr, pid: i32, on_close: OnClose) -> Rc<Self> {
         Rc::new(TempFiles {
-            root: root.into(),
+            root: smgr.root().into(),
+            stopped: smgr.stopped.clone(),
             pid,
             counter: Cell::new(0),
             used: Cell::new(0),
@@ -329,6 +334,9 @@ impl Drop for BufFile {
     fn drop(&mut self) {
         self.file = None;
         self.space.alive.set(self.space.alive.get() - 1);
+        if self.space.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let _ = fs::remove_file(self.space.root.join(&self.path));
         let used = &self.space.used;
         used.set(used.get().saturating_sub(self.size));
@@ -521,7 +529,7 @@ mod tests {
         let closed = Rc::new(RefCell::new(Vec::new()));
         let c = closed.clone();
         let t = TempFiles::new(
-            &root,
+            &Smgr::new(&root),
             42,
             Box::new(move |p, n, _| c.borrow_mut().push((p.to_string(), n))),
         );
@@ -610,7 +618,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("buffile-shared-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let t = TempFiles::new(&root, 7, Box::new(|_, _, _| {}));
+        let t = TempFiles::new(&Smgr::new(&root), 7, Box::new(|_, _, _| {}));
         let closed = Arc::new(Mutex::new(0u64));
         let c = closed.clone();
         let f = Arc::new(
