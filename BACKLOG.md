@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: none (batch check running). Batch check 2026-12-15 on a093a281: check ok, regress 243/243, isolation 139/139, modules 8/8, ecpg 66/66, contrib 197/197 (on 6575db0c). Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P5-17 (multi-block reads). Owner 2026-12-15: machine ran low on memory; run at most one agent while a batch check or full stock run is going. Batch check 2026-12-15 on 43b00715 (after P5-11/21/22, P9-10a/b, P9-53/54): check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2927,7 +2927,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: CRC throughput >= 4 GB/s on this machine (bench in a unit test or criterion-free timing), WAL bytes unchanged (stock reads our WAL).
 
 ### P5-17 multi-block reads (read stream) and cheaper block reads in bufmgr
-- status: todo
+- status: doing (p5-17)
 - deps: P5-7 (touches bufmgr; wait for no overlap)
 - owns: crates/storage (bufmgr read path, smgr::read_block)
 - do: from P5-10's Q6 profile: block reads 43% of a parallel worker: one 8 KB pread per block 19%, checksum verify 5%, frame allocation/lookup ~7%, `format!` of the path string per read in smgr::read_block 2%; page copy in Shared::read ~11% when cached; per-row pgstat table lookup 2%. Stock 19/20: read streams with io_combine_limit=128kB combined reads (io_method=worker), ring buffer for big seq scans. Add sequential read-ahead/combined reads for seq scans (vectored pread of up to io_combine_limit into consecutive frames), no per-read path formatting (cache the segment fd/path), avoid the page copy for pinned pages. Also cache fixed-width leading column offsets in deform (attcacheoff, deform 16%).
@@ -4769,6 +4769,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-15 batch check green on 43b00715: regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66.
 - 2026-12-15 P5-23: disabled nodes counted through Gather and upper paths; crashtest plan check fixed.
 - 2026-12-15 P9-54: brin_wal_recovery flake was async commit of the final VACUUM (stock same); test flushes first.
 - 2026-12-15 P5-22: heap fetch keeps its pin, btree reads in place; TPC-H Q18 2.8x of stock.
