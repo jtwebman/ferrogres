@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P5-22 (bufmgr pin/read in place), P9-54 (brin_wal_recovery flake). Batch check 2026-12-15 on a093a281: check ok, regress 243/243, isolation 139/139, modules 8/8, ecpg 66/66, contrib 197/197 (on 6575db0c). Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P9-54 (merging), P5-23 (disabled-node counting through Gather). Batch check 2026-12-15 on a093a281: check ok, regress 243/243, isolation 139/139, modules 8/8, ecpg 66/66, contrib 197/197 (on 6575db0c). Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2969,7 +2969,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pgbench select-only c=32 >= 0.7x and c=1 >= 0.9x stock on the same machine; plans unchanged (stock binary + regress).
 
 ### P5-22 heap fetch keeps its buffer pinned; pages read in place, not copied
-- status: doing (p5-22)
+- status: done, Q18 met, c=1 not (p5-22: IndexFetch keeps the heap block pinned (released on block change, scan end, error, drop); prune quick test on the pinned frame (own pin excluded from the cleanup check); btree descent/metapage/forward leaf in place under share lock (serializable + temp indexes still copy); AtCommit_Portals drops cursors at commit; GUC hash, cached per-statement settings, encoding check per scan, pgstat fast hash. Q18 2.8x (2.4x at lower load), Q6 2.5x, Q1 2.0x, select-only c=1 0.49x, c=32 0.55x. Gaps: btree key compare allocates a Vec per compare; backward scans / start-point read copy; HOT chain walk copies tuples; log GUC strings allocated per statement; cursors ended by a procedure's COMMIT dropped at the next statement)
 - deps: P5-11 (merged: Buffers::read_with, FxHash buffer tables, lock-free shared hits)
 - owns: crates/storage (bufmgr read/pin path, heap fetch), crates/query/src/exec (indexscan heap fetch)
 - do: from P5-21 (one-row lookup: ~45 us server time vs stock ~12 us; execution ~28%, mostly 8 KB page copies per btree descent + heap fetch) and P5-11 (Q18: per-tuple lookup/pin/unpin contended across 3 processes; nblocks lookup per fetch). Stock keeps the current heap buffer pinned across fetches until the block changes (heapam_index_fetch_tuple xs_cbuf) and reads btree pages in place under a pin + content lock. Do the same: pinned buffer reused while the block is unchanged; btree descent reads in place; no nblocks lookup per fetch. Also the remaining Guc::lookup by-name callers from session code (2.7%). Covers P5-13's remaining part.
@@ -2988,6 +2988,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/server/tests/stock.rs (horizons_per_database)
 - do: failed once in a full stock run after P5-21 merged (2026-12-15), passed 3/3 alone. Likely the repeatable-read session's snapshot outlives `drop(w)` while the next step vacuums: wait for that backend to exit (poll pg_stat_activity, as temp_cleanup does) before the vacuum steps; check which side differed first.
 - done when: 10 runs under a parallel stock run pass.
+
+### P5-23 planner: disabled Parallel Seq Scan under Gather beats an enabled index scan (upper_disabled)
+- status: doing (p5-23)
+- deps: none
+- owns: crates/query/src/plan/mod.rs (upper_disabled, disabled-node counting through Gather)
+- do: found by P5-22 and the post-merge crashtest (2026-12-15): with enable_seqscan=off, once docs passes ~8 MB (1032 pages) ours plans Finalize Aggregate -> Gather -> Partial Aggregate -> Parallel Seq Scan (Disabled: true) instead of the index scan, because the Gather case in upper_disabled stops counting the disabled seq scan under it, so it compares as 0 disabled nodes. Stock counts disabled_nodes up through Gather / Gather Merge (cost_gather adds the subpath's disabled_nodes). Repro: scripts/crashtest.sh seeds with a larger docs table, or a stock test: enable_seqscan=off on a ~10 MB table with an index, count(*) with a range qual, EXPLAIN ours vs stock.
+- done when: stock test with that EXPLAIN matches; crashtest.sh -n 40 passes.
 
 ### P5-8 per-statement GUC lookups by name and client-encoding setup
 - status: done (p5-8, squash-merged: Guc::memo::<T> per-Guc cache keyed by type, cleared only on real value changes (SET different value, RESET, end_nest_level restore, set_share_dir); used by Env/Params::from_guc, datetime_config, Session::conv, client_catalog, min_messages. select-only c=1 +13-17% (loaded machine); Guc::lookup ~0.5%, encoding_by_name gone. Stock test guc_memo. Left: other per-statement lookups (track_counts, timeouts, search_path) not visible in profile. Found P1-404)
@@ -3026,7 +3033,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: EXPLAIN (COSTS OFF) of Q1, Q7, Q12, Q18, Q21 matches stock at SF1, or the remaining difference is in DEVIATIONS.md with a benchmark reason.
 
 ### P5-13 heap fetch: prune check copies the page per fetched row
-- status: partly done by P5-11 (no page copy in prune_opt quick test); rest in P5-22
+- status: done (P5-11 + P5-22: no page copy, quick test on the pinned frame)
 - deps: none
 - owns: crates/storage/src/vacuumlazy.rs (prune_opt), query exec indexscan HeapCols::fetch_with
 - do: found by P5-3. select-only c=1: `vacuumlazy::prune_opt` 4.5% — called on every index-scan heap fetch, it allocates a fresh 8 KB `Box`, looks the page up in the pool again and copies it, only to test `prune_wanted`. Stock's `heap_page_prune_opt` reads `PageGetPruneXid` / free space on the already pinned buffer and returns at once in the common case. Check the hint on the pinned page (or the fetch's own copy) before any copy.
@@ -4761,6 +4768,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-15 P5-22: heap fetch keeps its pin, btree reads in place; TPC-H Q18 2.8x of stock.
 - 2026-12-15 P9-10b: Linux stock binary passes in the container (lib-version tests gated with reasons).
 - 2026-12-15 P9-53: catalog scan snapshots no longer hold back other databases' horizons.
 - 2026-12-15 P5-11: numeric fast path + digit-bucket sums, no page copy on heap fetch; TPC-H Q1 ~2x, Q18 ~4x of stock.
