@@ -2312,7 +2312,15 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     // (the sublinks pulled up are folded again below, like stock's
     // preprocess_expression after pull_up_sublinks)
     let fold = g.env.and_then(|e| e.fold);
-    let before = fold.map(|_| (q.rtable.clone(), q.jointree.clone()));
+    // (plain tables only, no sublinks in the quals: nothing below pulls
+    // anything up, so skip the copy)
+    let plain = q.set_operations.is_none()
+        && (q.jointree.fromlist.iter()).all(|n| matches!(n, JoinNode::Rel(_)))
+        && (q.rtable.iter()).all(|r| matches!(r.kind, RteKind::Relation { .. }))
+        && !q.jointree.quals.as_ref().is_some_and(has_sublink);
+    let before = fold
+        .filter(|_| !plain)
+        .map(|_| (q.rtable.clone(), q.jointree.clone()));
     if g.env.is_some() {
         sublinks::pull_up_sublinks(g.cat, &mut q);
     }
