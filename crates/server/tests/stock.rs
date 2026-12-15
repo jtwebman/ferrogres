@@ -21101,7 +21101,11 @@ fn brin_wal_records_match_stock() {
 /// (`sql/brin_oracle.sql`, then `sql/brin_oracle_more.sql`) after a
 /// checkpoint, then a crash: stock recovers ferrogres's WAL and ferrogres
 /// stock's (`-m immediate`), and both scan (`sql/brin_oracle_check.sql`)
-/// as a stock that ran cleanly.
+/// as a stock that ran cleanly. The work ends with a commit that logged
+/// WAL under an xid, so it flushes: VACUUM's (its summarizing) commits
+/// without one, left to the WAL writer's next few `wal_writer_delay`
+/// rounds, and a crash before them loses its tail, stock's too (P9-54:
+/// under load, stock's last WAL page went).
 #[test]
 fn brin_wal_recovery() {
     let Some(bin) = bindir() else {
@@ -21124,6 +21128,8 @@ fn brin_wal_recovery() {
             "brin_oracle.sql",
             "-f",
             "brin_oracle_more.sql",
+            "-c",
+            "select pg_logical_emit_message(true, 'p9-54', 'flush') > '0/0'",
         ]);
         assert!(!out.contains("ERROR"), "{out}");
     }
