@@ -71,7 +71,7 @@ the ratios below are far outside the noise. Results of all 22 queries are identi
 | Q20 | 0.173 | 0.406 | 2.3x | |
 | Q21 | 0.284 | 2.814 | 9.9x | different join order (P5-10) |
 | Q22 | 0.080 | error | | `index out of bounds: the len is 3 but the index is 3`; 1.01 s parallel off (13x) (P5-4) |
-| total (18 that ran) | 6.3 | 34.0 | 5.4x | |
+| total (18 that ran) | 6.30 | 31.83 | 5.1x | |
 
 **Load.** Stock: 40 s for the whole load. Ours did not finish: `ALTER TABLE PARTSUPP ADD
 FOREIGN KEY (PS_SUPPKEY)` ran its validation query as a nested loop over a materialized
