@@ -37,7 +37,12 @@ impl RelMap {
     /// replaced). A miss reads the file under the write lock, so a
     /// concurrent replace cannot leave a stale copy behind.
     pub fn cached(smgr: &Smgr, dir: &str) -> Result<Arc<RelMap>> {
-        if let Some(m) = smgr.relmaps.read().unwrap_or_else(|e| e.into_inner()).get(dir) {
+        if let Some(m) = smgr
+            .relmaps
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+        {
             return Ok(m.clone());
         }
         let mut w = smgr.relmaps.write().unwrap_or_else(|e| e.into_inner());

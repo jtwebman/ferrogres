@@ -21095,7 +21095,10 @@ fn relmap_cached_sees_vacuum_full() {
         return;
     };
     let mut s = Server::start(&bin, false, next_tag());
-    let out = s.psql(&["-c", "create table rm_t (id int); insert into rm_t values (1)"]);
+    let out = s.psql(&[
+        "-c",
+        "create table rm_t (id int); insert into rm_t values (1)",
+    ]);
     assert!(!out.contains("ERROR"), "{out}");
     let q = "select pg_relation_filenode('pg_class'), pg_relation_filenode('pg_attribute'), (select count(*) from pg_class where relname = 'rm_t')";
     let mut last = s.psql(&["-Atc", q]);
@@ -21132,8 +21135,14 @@ fn tablespace_cost_alter_replans() {
         "create tablespace spc_c location ''",
     ]);
     assert!(!out.contains("ERROR"), "{out}");
-    sql(&s, "create table spc_t (a int primary key, b int) tablespace spc_c");
-    sql(&s, "insert into spc_t select g, g from generate_series(1, 20000) g");
+    sql(
+        &s,
+        "create table spc_t (a int primary key, b int) tablespace spc_c",
+    );
+    sql(
+        &s,
+        "insert into spc_t select g, g from generate_series(1, 20000) g",
+    );
     sql(&s, "analyze spc_t");
     let plan = |s: &Server| sql(s, "explain (costs off) select * from spc_t where a < 3000");
     let base = plan(&s);
@@ -21142,10 +21151,7 @@ fn tablespace_cost_alter_replans() {
     assert_ne!(base, dear, "random_page_cost = 1000 kept the plan");
     sql(&s, "alter tablespace spc_c reset (random_page_cost)");
     assert_eq!(plan(&s), base);
-    let out = sql(
-        &s,
-        "alter tablespace spc_c set (random_page_cost = 1000)",
-    );
+    let out = sql(&s, "alter tablespace spc_c set (random_page_cost = 1000)");
     assert!(out.contains("ALTER") || out.is_empty(), "{out}");
     // inside one transaction: own change seen at once, gone after ROLLBACK
     let out = s.psql(&[

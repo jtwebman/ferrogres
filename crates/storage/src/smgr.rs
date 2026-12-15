@@ -185,7 +185,8 @@ pub struct Smgr {
     pub(crate) stopped: Arc<std::sync::atomic::AtomicBool>,
     /// Parsed `pg_filenode.map` files by directory ([`crate::relmap`]);
     /// cleared whenever one is replaced or a directory is copied/removed.
-    pub(crate) relmaps: Arc<std::sync::RwLock<std::collections::HashMap<String, Arc<crate::relmap::RelMap>>>>,
+    pub(crate) relmaps:
+        Arc<std::sync::RwLock<std::collections::HashMap<String, Arc<crate::relmap::RelMap>>>>,
 }
 
 impl Smgr {
@@ -419,7 +420,10 @@ impl Smgr {
     pub fn replace_file(&self, tmp: &str, path: &str, buf: &[u8]) -> Result<()> {
         let r = self.replace_file_inner(tmp, path, buf);
         if path.ends_with("pg_filenode.map") {
-            self.relmaps.write().unwrap_or_else(|e| e.into_inner()).clear();
+            self.relmaps
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
         r
     }
@@ -922,7 +926,10 @@ impl Smgr {
     /// out, as the default WAL_LOG strategy leaves it out: it is rebuilt on
     /// connect.
     pub fn copy_dir(&self, src: &str, dst: &str) -> Result<()> {
-        self.relmaps.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.relmaps
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let io = |what: &'static str, path: &str, e: &io::Error| {
             let (code, m) = file_error(e);
             PgError::new(errors::Severity::Error, code, what, errors::args![path, m])
@@ -971,7 +978,10 @@ impl Smgr {
     /// `remove_dbtablespaces`, failure is only a WARNING upstream; the
     /// caller decides.
     pub fn remove_dir(&self, path: &str) -> io::Result<()> {
-        self.relmaps.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.relmaps
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let mut fds = self.fds();
         fds.forget_dir(path);
         match std::fs::remove_dir_all(self.root.join(path)) {

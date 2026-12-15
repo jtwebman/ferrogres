@@ -26,7 +26,8 @@ pub type SpcCosts = (Oid, Option<f64>, Option<f64>);
 impl CatalogSnapshot {
     /// Before writing pg_tablespace: stop serving the cached costs.
     fn note_spc_write(&self) {
-        self.spc_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.spc_dirty
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// `get_tablespace_oid` / TABLESPACEOID lookups by name.
