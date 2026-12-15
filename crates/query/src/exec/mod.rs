@@ -590,6 +590,43 @@ fn lock_row(
     }
 }
 
+/// A seq scan's deforming in stages, lazily like `slot_getsomeattrs`
+/// before each qual: stage `k` (before qual `k`; the last one before the
+/// row is returned) deforms the columns `need` marks (of the first
+/// `maxatt`) and fills the row positions `fill` (of `cols`) that qual `k`
+/// is the first to read. A qual reading the row in ways
+/// [`ExprState::slots`] doesn't follow, or a text encoding conversion
+/// (which converts the whole buffer), gets all the rest at once.
+fn scan_stages(
+    cols: &[i16],
+    maxatt: usize,
+    qual: &[ExprState],
+    convert: bool,
+) -> Vec<(Vec<bool>, Vec<usize>)> {
+    let mut stage = vec![qual.len(); cols.len()];
+    for (k, q) in qual.iter().enumerate().rev() {
+        let mut read = Vec::new();
+        if convert || !q.slots(&mut read) {
+            read = (0..cols.len()).collect();
+        }
+        for j in read {
+            stage[j] = k;
+        }
+    }
+    (0..=qual.len())
+        .map(|k| {
+            let fill: Vec<usize> = (0..cols.len()).filter(|&j| stage[j] == k).collect();
+            let mut need = vec![false; maxatt];
+            for &j in &fill {
+                if cols[j] > 0 {
+                    need[cols[j] as usize - 1] = true;
+                }
+            }
+            (need, fill)
+        })
+        .collect()
+}
+
 /// A plan node's run-time state (`PlanState`).
 pub enum Node {
     Result {
@@ -605,10 +642,9 @@ pub enum Node {
         cols: Vec<i16>,
         missing: Vec<Option<Datum>>,
         qual: Vec<ExprState>,
-        /// The columns of `desc` that `cols` reads (only those are
-        /// deformed, `slot_getsomeattrs`), and whether text needs an
-        /// encoding conversion ([`storage::dbenc::converts`]).
-        need: Vec<bool>,
+        /// What to deform before each qual (and, last, before returning
+        /// the row): see [`scan_stages`].
+        stages: Vec<(Vec<bool>, Vec<usize>)>,
         convert: bool,
         /// The deformed tuple and the row built from it, reused across
         /// tuples (a row leaves as a copy once it passes the quals).
@@ -1379,9 +1415,10 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let attrs = cat.columns(*relid);
             let desc: Vec<Attr> = attrs[..maxatt].iter().map(|a| a.attr()).collect();
             let missing = attrs[..maxatt].iter().map(|a| a.missing_value()).collect();
-            let need = (1..=maxatt as i16).map(|a| cols.contains(&a)).collect();
             let loc = cat.locator(cx.cluster, *relid)?;
             let convert = storage::dbenc::converts(cx.cluster, loc.db);
+            let qual = quals(qual, &layout_of(&plan.layout()))?;
+            let stages = scan_stages(cols, maxatt, &qual, convert);
             let mut scan = HeapScan::shared(cx.xact.cluster().clone(), loc)?;
             scan.prune_on_access(cx.prune_opt(*relid));
             if let Some(parallel::Shared::Blocks(b)) = cx.shared(plan) {
@@ -1393,8 +1430,8 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 desc,
                 cols: cols.clone(),
                 missing,
-                qual: quals(qual, &layout_of(&plan.layout()))?,
-                need,
+                qual,
+                stages,
                 convert,
                 vals: Vec::new(),
                 row: Vec::new(),
@@ -2229,7 +2266,7 @@ impl<'a> Node {
                 cols,
                 missing,
                 qual: q,
-                need,
+                stages,
                 convert,
                 vals,
                 row,
@@ -2287,27 +2324,39 @@ impl<'a> Node {
                     continue;
                 }
                 cx.stat(|s, _| s.count_returned(*relid, 1));
-                t.deform_some(cx.cluster, cx.io.cat, desc, Some(need), *convert, vals)?;
                 let natts = t.natts();
                 row.clear();
-                row.extend(cols.iter().map(|&a| match a {
-                    a if a > 0 => {
-                        let i = a as usize - 1;
-                        if i >= natts {
-                            missing[i].clone()
-                        } else {
-                            vals[i].clone()
+                row.resize(cols.len(), None);
+                let mut pass = true;
+                for (k, (need, fill)) in stages.iter().enumerate() {
+                    if !fill.is_empty() {
+                        t.deform_some(cx.cluster, cx.io.cat, desc, Some(need), *convert, vals)?;
+                        for &j in fill {
+                            row[j] = match cols[j] {
+                                a if a > 0 => {
+                                    let i = a as usize - 1;
+                                    if i >= natts {
+                                        missing[i].clone()
+                                    } else {
+                                        vals[i].clone()
+                                    }
+                                }
+                                -1 => Some(modify::tid_datum(t.tid)),
+                                -2 => Some(Datum::from_oid(t.xmin)),
+                                -3 | -5 => Some(Datum::from_oid(t.cid)),
+                                -4 => Some(Datum::from_oid(t.xmax)),
+                                _ => Some(Datum::from_oid(*relid)),
+                            };
                         }
                     }
-                    -1 => Some(modify::tid_datum(t.tid)),
-                    -2 => Some(Datum::from_oid(t.xmin)),
-                    -3 | -5 => Some(Datum::from_oid(t.cid)),
-                    -4 => Some(Datum::from_oid(t.xmax)),
-                    _ => Some(Datum::from_oid(*relid)),
-                }));
-                if qual(q, row, cx)? {
+                    if k < q.len() && !expr::qual_n(&q[k..=k], row, cx, 1)? {
+                        pass = false;
+                        break;
+                    }
+                }
+                if pass {
                     *last = Some(t.tid);
-                    return Ok(Some(row.clone()));
+                    return Ok(Some(std::mem::take(row)));
                 }
             },
             Node::IndexScan(n) => n.next(cx),

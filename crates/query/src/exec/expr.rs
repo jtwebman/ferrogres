@@ -1939,6 +1939,46 @@ fn call_strict(
 }
 
 impl ExprState {
+    /// Add the row slots this reads to `out`. `false` if it might read the
+    /// row some other way than through the slots of the nodes walked here.
+    pub fn slots(&self, out: &mut Vec<usize>) -> bool {
+        let all = |es: &[ExprState], out: &mut Vec<usize>| es.iter().all(|e| e.slots(out));
+        match self {
+            ExprState::Slot(i) => {
+                out.push(*i);
+                true
+            }
+            ExprState::Const(_)
+            | ExprState::Param(_)
+            | ExprState::ExtParam(_)
+            | ExprState::CaseTest => true,
+            ExprState::Func { args, .. }
+            | ExprState::Collated { args, .. }
+            | ExprState::FuncCx { args, .. }
+            | ExprState::FuncFull { args, .. }
+            | ExprState::MinMax { args, .. }
+            | ExprState::And(args)
+            | ExprState::Or(args)
+            | ExprState::Coalesce(args) => all(args, out),
+            ExprState::Not(e) | ExprState::NullTest(e, _) | ExprState::BoolTest(e, _) => {
+                e.slots(out)
+            }
+            ExprState::Distinct(_, p) | ExprState::NullIf(_, p) => all(&p[..], out),
+            ExprState::ScalarArrayOp {
+                sql: None,
+                scalar,
+                array,
+                ..
+            } => scalar.slots(out) && array.slots(out),
+            ExprState::Case { arg, whens, def } => {
+                arg.as_ref().is_none_or(|a| a.slots(out))
+                    && whens.iter().all(|(w, t)| w.slots(out) && t.slots(out))
+                    && def.slots(out)
+            }
+            _ => false,
+        }
+    }
+
     /// Evaluate against `row`; `case` is the innermost CASE's test value.
     pub fn eval(
         &self,

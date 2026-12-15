@@ -344,12 +344,13 @@ impl HeapTuple {
         Ok(v)
     }
 
-    /// [`HeapTuple::deform`] into `out` (cleared first, so a scan reuses it
-    /// across tuples), materializing only the columns `need` marks (all
-    /// if `None`; the others read as NULL, like the attributes
-    /// `slot_getsomeattrs` leaves alone). `convert`: the relation's
-    /// database stores text in another encoding ([`crate::dbenc::converts`],
-    /// asked once per scan).
+    /// [`HeapTuple::deform`] into `out`, a scan's buffer reused across
+    /// tuples. `need`: only the columns it marks are deformed, into their
+    /// places in `out` (sized to `desc`); the others keep what they had,
+    /// like the attributes `slot_getsomeattrs` leaves alone. `None`: all,
+    /// `out` replaced. `convert`: the relation's database stores text in
+    /// another encoding ([`crate::dbenc::converts`], asked once per scan;
+    /// it converts every value in `out`, so deform all columns at once).
     pub fn deform_some(
         &self,
         c: &Cluster,
@@ -389,8 +390,9 @@ impl HeapTuple {
         Ok(out)
     }
 
-    /// `heap_deform_tuple` into `out`; columns `need` doesn't mark are
-    /// stepped over (their length read, nothing parsed or copied).
+    /// `heap_deform_tuple` into `out` (see [`Self::deform_some`] for
+    /// `need`); columns it doesn't mark are stepped over (their length
+    /// read, nothing parsed or copied), the walk stops after the last.
     fn deform_into(
         &self,
         desc: &[Attr],
@@ -402,11 +404,24 @@ impl HeapTuple {
         let corrupt = || corrupted(self.lp_off, self.data.len());
         let tp = &self.data[self.hoff as usize..];
         let mut off = 0usize;
-        out.clear();
+        let end = match need {
+            Some(n) => {
+                out.resize(desc.len(), None);
+                n.iter().rposition(|&b| b).map_or(0, |i| i + 1)
+            }
+            None => {
+                out.clear();
+                desc.len()
+            }
+        };
         let natts = self.natts();
-        for (i, a) in desc.iter().enumerate() {
+        let put = |out: &mut Vec<Option<Datum>>, i: usize, v| match need {
+            Some(_) => out[i] = v,
+            None => out.push(v),
+        };
+        for (i, a) in desc[..end].iter().enumerate() {
             if i >= natts || self.is_null(i) {
-                out.push(None);
+                put(out, i, None);
                 continue;
             }
             if need.is_some_and(|n| !n[i]) {
@@ -426,7 +441,6 @@ impl HeapTuple {
                 } else {
                     return Err(corrupt());
                 }
-                out.push(None);
                 continue;
             }
             let v = if a.len > 0 {
@@ -489,7 +503,7 @@ impl HeapTuple {
             } else {
                 return Err(corrupt());
             };
-            out.push(Some(v));
+            put(out, i, Some(v));
         }
         Ok(())
     }
