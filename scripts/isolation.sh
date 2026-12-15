@@ -121,10 +121,10 @@ done
 mv "$out/all.diffs" "$out/regression.diffs"
 passed=$(grep -cE '^ok ' "$out/run.log")
 echo "isolation${module:+ $module}: $passed/$total passed (log: $out/run.log, diffs: $out/regression.diffs)"
-sed -nE 's/^ok +[0-9]+ +[-+] +([^ ]+).*/\1/p' "$out/run.log" | sort > "$out/passed.txt"
+sed -nE 's/^ok +[0-9]+ +[-+] +([^ ]+).*/\1/p' "$out/run.log" | LC_ALL=C sort > "$out/passed.txt"
 if [ "$mode" = --check ]; then
   want=$(cut -d/ -f1 "$counts-passcount.txt" 2>/dev/null || echo 0)
-  [ -f "$counts-passlist.txt" ] && comm -23 "$counts-passlist.txt" "$out/passed.txt" | sed 's/^/isolation: no longer passes: /'
+  [ -f "$counts-passlist.txt" ] && LC_ALL=C comm -23 "$counts-passlist.txt" "$out/passed.txt" | sed 's/^/isolation: no longer passes: /'
   [ "$passed" -ge "$want" ] || { echo "isolation: pass count dropped: $passed < $want"; exit 1; }
 elif [ "$mode" = --save ]; then
   mkdir -p "$root/tests" && echo "$passed/$total" > "$counts-passcount.txt"

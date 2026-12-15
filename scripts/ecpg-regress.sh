@@ -59,13 +59,13 @@ mtimeout=${FERRO_ECPG_TIMEOUT:-900}
 rp=$!
 ( sleep "$mtimeout"; kill $rp 2>/dev/null ) >/dev/null 2>&1 & tp=$!
 wait $rp; kill $tp 2>/dev/null
-LC_ALL=C sed -nE 's/^ok +[0-9]+ +[-+] +([^ ]+).*/\1/p' "$out/run.log" | sort > "$out/passed.txt"
+LC_ALL=C sed -nE 's/^ok +[0-9]+ +[-+] +([^ ]+).*/\1/p' "$out/run.log" | LC_ALL=C sort > "$out/passed.txt"
 passed=$(wc -l < "$out/passed.txt" | tr -d ' ')
 total=$(grep -cE '^(ok|not ok) ' "$out/run.log")
 echo "ecpg: $passed/$total passed (log: $out/run.log, diffs: $out/regression.diffs)"
 if [ "$mode" = --check ]; then
   want=$(cut -d/ -f1 "$root/tests/ecpg-passcount.txt" 2>/dev/null || echo 0)
-  [ -f "$root/tests/ecpg-passlist.txt" ] && comm -23 "$root/tests/ecpg-passlist.txt" "$out/passed.txt" | sed 's/^/ecpg: no longer passes: /'
+  [ -f "$root/tests/ecpg-passlist.txt" ] && LC_ALL=C comm -23 "$root/tests/ecpg-passlist.txt" "$out/passed.txt" | sed 's/^/ecpg: no longer passes: /'
   [ "$passed" -ge "$want" ] || { echo "ecpg: pass count dropped: $passed < $want"; exit 1; }
 elif [ "$mode" = --save ]; then
   mkdir -p "$root/tests" && echo "$passed/$total" > "$root/tests/ecpg-passcount.txt"

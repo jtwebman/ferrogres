@@ -892,6 +892,10 @@ fn next_char_len(s: &[u8], bytes: bool) -> usize {
 /// macOS libc reports it (difference of the first differing bytes).
 pub fn memcmp(a: &[u8], b: &[u8]) -> i32 {
     match a.iter().zip(b).find(|(x, y)| x != y) {
+        // glibc's aarch64 memcmp returns just the sign
+        Some((&x, &y)) if cfg!(all(target_os = "linux", target_arch = "aarch64")) => {
+            (x as i32 - y as i32).signum()
+        }
         Some((&x, &y)) => x as i32 - y as i32,
         None => (a.len() as i32 - b.len() as i32).signum(),
     }

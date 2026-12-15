@@ -4215,6 +4215,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: owner 2026-12-14: Docker (linux/arm64, 29.x) is installed on the dev Mac. A Dockerfile/script that builds ferrogres + stock Postgres (scripts/build-upstream.sh) in a Linux container and runs check.sh --regress --isolation and contrib-regress.sh there, data dirs on the container's own filesystem (not a bind mount: fsync semantics differ). Fix what breaks on Linux (signals.rs linux cfg, O_DSYNC flag values from P5-2, SysV shm, socket paths, fdatasync). Then pgbench ours vs stock inside the same container as a relative check (absolute numbers are a VM on a Mac, not bare metal). x86_64 later (emulated under Docker on arm64 = slow; real hardware or CI).
 - done when: in the container, check.sh --regress --isolation and contrib pass; pgbench ours/stock ratios recorded in baseline/pgbench.md (Linux section).
 
+### P9-10b Linux stock-test gaps (found by P9-10a)
+- status: todo
+- deps: P9-10a
+- owns: crates/server/tests (stock.rs), crates/types, crates/catalog (shared_memory_size_in_huge_pages)
+- do: in the Linux container (`scripts/linux-check.sh cmd` with `cargo test -p server --test stock`), these stock tests still fail: libc_collation_order, case_mapping_single_byte, multibyte_server_encoding (glibc collation/case tables: P9-12), databases (stock says `invalid LC_COLLATE locale name` for LOCALE 'nope' with provider builtin on glibc), matches_stock (`shared_memory_size_in_huge_pages` is 77 on Linux stock, -1 ours), initdb_with_ours / own_initdb (first pg_class oid after pg_statio_user_indexes is one higher than stock's, line 55 of the catalog dump), xml_exec / extension_xml2 (libxml2 2.14 error text chain and attribute escaping differ from our expectations: decide which libxml2 the tests target), toast_writes / stock_reads_our_toast_writes (pg_column_size of an lz4 value 9531 stock vs 9529 ours: liblz4 version), gin_gist_incomplete_split (pg_waldump finds a 0-byte WAL segment on the running stock server; test helper race). Also: "char" is unsigned on aarch64 Linux (hashchar, charlt...), ours is signed everywhere; x86_64 Linux not run.
+- done when: the stock binary passes in the container, or each remaining failure is masked on Linux with a reason.
+
 ### P9-11 long crash/soak run
 - status: todo
 - deps: P0-6, P5-1, P5-2, P5-3 and the P5 tasks it files (owner 2026-12-14: performance tuning before the soak run)

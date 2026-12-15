@@ -157,12 +157,12 @@ grep -E "^(${FERRO_CONTRIB_ONLY:-[a-z_0-9-]+})	" "$out/modules.tsv" | while IFS=
   echo "$mod $(grep -cE '^ok ' "$d/run.log")/$n"
 done | tee "$out/summary.txt"
 total=$(grep -E "^(${FERRO_CONTRIB_ONLY:-[a-z_0-9-]+})	" "$out/modules.tsv" | awk -F'\t' '{n += split($2, a, " ")} END {print n+0}')
-sort -o "$out/passed.txt" "$out/passed.txt"
+LC_ALL=C sort -o "$out/passed.txt" "$out/passed.txt"
 passed=$(wc -l < "$out/passed.txt" | tr -d ' ')
 echo "$suite: $passed/$total passed (logs: $out/<module>/run.log, diffs: regression.diffs)"
 if [ "$mode" = --check ]; then
   want=$(cut -d/ -f1 "$root/tests/$suite-passcount.txt" 2>/dev/null || echo 0)
-  [ -f "$root/tests/$suite-passlist.txt" ] && comm -23 "$root/tests/$suite-passlist.txt" "$out/passed.txt" | sed 's/^/$suite: no longer passes: /'
+  [ -f "$root/tests/$suite-passlist.txt" ] && LC_ALL=C comm -23 "$root/tests/$suite-passlist.txt" "$out/passed.txt" | sed 's/^/$suite: no longer passes: /'
   [ "$passed" -ge "$want" ] || { echo "$suite: pass count dropped: $passed < $want"; exit 1; }
 elif [ "$mode" = --save ]; then
   mkdir -p "$root/tests" && echo "$passed/$total" > "$root/tests/$suite-passcount.txt"

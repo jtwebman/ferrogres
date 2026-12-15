@@ -61,3 +61,23 @@ tpcb set hint bits and prune pages, which logs WAL, and our read-only commits th
   scanning `pg_tablespace` per query 6%; `Cluster::locator` re-reading `pg_filenode.map`
   from disk (`RelMap::read`) 4.6%; `prune_opt` copying the heap page into a fresh 8 KB box
   per fetched row 4.5%; buffer misses (`pread`) 7.5% (P5-8, P5-9, P5-13).
+
+## Linux (Docker on M4 Mac, arm64) 2026-12-15
+
+`scripts/linux-check.sh bench` (`scripts/linux-bench.sh`): both servers in the same container
+(Ubuntu 26.04, linux/arm64, `--cpus 6`, Docker VM on the Mac; data dirs on the container's own
+filesystem), stock initdb data dirs with the default config, scale 100, 30-second runs, Unix
+socket, alternating stock/ours, two rounds, best run of each; ours is a release build. **Absolute
+numbers are a VM on a shared Mac** (fsync goes to the VM's virtual disk, other work was running):
+read the ratios, not the tps.
+
+| mode | clients | stock tps | ours tps | ours/stock |
+|---|---|---|---|---|
+| tpcb | 1 | 1507 | 1213 | 0.80 |
+| tpcb | 8 | 6544 | 3186 | 0.49 |
+| select-only | 8 | 257220 | 75813 | 0.29 |
+
+Compared with the macOS ratios above (tpcb c=1 0.40, c=8 0.22, select-only c=8 0.24, from a busy
+machine, ±2x): tpcb c=1 is closer on Linux (0.80), tpcb c=8 about 2x better (0.49), select-only
+about the same (0.29). Not profiled on Linux; the macOS profiles (WAL and transaction-state
+mutexes) are the likely limits.

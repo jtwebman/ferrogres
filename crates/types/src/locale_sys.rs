@@ -165,6 +165,7 @@ pub fn time_names_of(name: &str) -> Option<Names> {
         let f = [fmt, b"\0"].concat();
         // SAFETY: buf and f are valid for the lengths given; f is NUL-terminated
         let n = unsafe { strftime_l(buf.as_mut_ptr(), buf.len(), f.as_ptr().cast(), &tm, l) };
+        #[allow(clippy::unnecessary_cast)] // c_char is u8 on aarch64 Linux, i8 on macOS
         (n > 0).then(|| buf[..n].iter().map(|&c| c as u8).collect())
     };
     let r = (|| {

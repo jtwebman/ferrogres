@@ -131,7 +131,7 @@ PY
 if [ "$mode" = --check ]; then
   passed=$(wc -l < "$out/passed.txt" | tr -d ' ')
   want=$(cut -d/ -f1 "$root/tests/tap-passcount.txt" 2>/dev/null || echo 0)
-  [ -f "$root/tests/tap-passlist.txt" ] && sort "$root/tests/tap-passlist.txt" | comm -23 - "$out/passed.txt" | sed 's/^/tap: no longer passes: /'
+  [ -f "$root/tests/tap-passlist.txt" ] && LC_ALL=C sort "$root/tests/tap-passlist.txt" | LC_ALL=C comm -23 - "$out/passed.txt" | sed 's/^/tap: no longer passes: /'
   [ "$passed" -ge "$want" ] || { echo "tap: pass count dropped: $passed < $want"; exit 1; }
 elif [ "$mode" = --save ]; then
   mkdir -p "$root/tests" && cp "$out/total.txt" "$root/tests/tap-passcount.txt"

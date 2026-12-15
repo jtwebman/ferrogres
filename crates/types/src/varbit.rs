@@ -225,6 +225,10 @@ pub fn bitcmp(a: &[u8], b: &[u8]) -> i32 {
     let (x, y) = (bits(a), bits(b));
     let n = x.len().min(y.len());
     match x[..n].iter().zip(&y[..n]).find(|(p, q)| p != q) {
+        // glibc's aarch64 memcmp returns just the sign
+        Some((&p, &q)) if cfg!(all(target_os = "linux", target_arch = "aarch64")) => {
+            (p as i32 - q as i32).signum()
+        }
         Some((&p, &q)) => p as i32 - q as i32,
         None => (bitlen(a).cmp(&bitlen(b))) as i32,
     }

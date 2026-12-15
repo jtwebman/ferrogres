@@ -41,8 +41,8 @@ fn strtoul10(s: &[u8]) -> (u64, usize, bool) {
         i += 1;
     }
     if i == first {
-        // nothing converted: errno is set (EINVAL) on the platforms tested
-        return (0, 0, true);
+        // nothing converted: macOS sets errno (EINVAL), glibc does not
+        return (0, 0, cfg!(not(target_os = "linux")));
     }
     if erange {
         return (u64::MAX, i, true);
