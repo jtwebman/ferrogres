@@ -1376,8 +1376,9 @@ pub fn crash_by(shared: &Shared, proc: &str, pid: i32, signo: i32) {
     // commit after a PANIC, no old page written over a replayed one.
     shared.cluster().smgr.stop();
     if !shared.crashed.swap(true, Ordering::SeqCst) {
+        // pgstat_get_crashed_backend_activity: its last query, idle or not
         let running = (shared.stats.backends().into_iter())
-            .find(|(p, b)| *p == pid && b.state == "active")
+            .find(|(p, b)| *p == pid && !b.query.is_empty())
             .map(|(_, b)| b.query);
         let mut e = report!(
             Log,
