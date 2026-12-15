@@ -153,6 +153,9 @@ fn locale_exists(name: &str) -> bool {
     if name.eq_ignore_ascii_case("C") || name.eq_ignore_ascii_case("POSIX") {
         return true;
     }
+    if cfg!(target_os = "linux") {
+        return glibc_locale_exists(name);
+    }
     if !cfg!(target_os = "macos") {
         return true;
     }
@@ -161,6 +164,31 @@ fn locale_exists(name: &str) -> bool {
         && std::path::Path::new("/usr/share/locale")
             .join(name)
             .is_dir()
+}
+
+/// glibc's setlocale() accepts a name listed by `locale -a`, ignoring case and
+/// punctuation in the codeset (en_US.UTF-8 = en_US.utf8).
+// ponytail: spawns `locale -a` per call (CREATE DATABASE only); accepts every
+// name if it can't run.
+fn glibc_locale_exists(name: &str) -> bool {
+    let norm = |n: &str| match n.split_once('.') {
+        Some((l, c)) => {
+            let (c, m) = c.split_once('@').map_or((c, ""), |(c, m)| (c, m));
+            let c: String = c.chars().filter(char::is_ascii_alphanumeric).collect();
+            format!("{l}.{}@{m}", c.to_ascii_lowercase())
+        }
+        None => n.to_string(),
+    };
+    if name.is_empty() || name.contains('/') {
+        return false;
+    }
+    let Ok(out) = std::process::Command::new("locale").arg("-a").output() else {
+        return true;
+    };
+    let want = norm(name);
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|l| norm(l) == want)
 }
 
 /// pg_collation.c `collprovider_name`.
