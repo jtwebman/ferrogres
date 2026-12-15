@@ -1904,6 +1904,40 @@ fn hashed_keys(
     Ok(Some(keys))
 }
 
+/// A strict function's call: `f` on the values of `args`, NULL if one is
+/// NULL (one or two arguments stay on the stack).
+fn call_strict(
+    args: &[ExprState],
+    strict: bool,
+    ev: impl Fn(&ExprState) -> Result<Option<Datum>>,
+    f: impl FnOnce(&[Datum]) -> Result<Datum>,
+) -> Result<Option<Datum>> {
+    let arg = |a| match ev(a)? {
+        Some(v) => Ok(Some(v)),
+        None if strict => Ok(None),
+        None => Err(crate::analyze::not_supported("non-strict functions")),
+    };
+    Ok(Some(match args {
+        [a] => {
+            let Some(x) = arg(a)? else { return Ok(None) };
+            f(&[x])?
+        }
+        [a, b] => {
+            let Some(x) = arg(a)? else { return Ok(None) };
+            let Some(y) = arg(b)? else { return Ok(None) };
+            f(&[x, y])?
+        }
+        _ => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                let Some(v) = arg(a)? else { return Ok(None) };
+                vals.push(v);
+            }
+            f(&vals)?
+        }
+    }))
+}
+
 impl ExprState {
     /// Evaluate against `row`; `case` is the innermost CASE's test value.
     pub fn eval(
@@ -1912,44 +1946,23 @@ impl ExprState {
         cx: &ExecCx,
         case: Option<&Option<Datum>>,
     ) -> Result<Option<Datum>> {
+        // leaves first: no recursion to guard
+        match self {
+            ExprState::Slot(i) => return Ok(row[*i].clone()),
+            ExprState::Const(v) => return Ok(v.clone()),
+            _ => {}
+        }
         errors::check_stack_depth()?;
         let io = &cx.io;
         let ev = |e: &ExprState| e.eval(row, cx, case);
         Ok(match self {
-            ExprState::Slot(i) => row[*i].clone(),
-            ExprState::Const(v) => v.clone(),
-            ExprState::Func { f, strict, args } => {
-                let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    match ev(a)? {
-                        Some(v) => vals.push(v),
-                        None if *strict => return Ok(None),
-                        None => return Err(crate::analyze::not_supported("non-strict functions")),
-                    }
-                }
-                Some(f(&vals)?)
-            }
+            ExprState::Slot(_) | ExprState::Const(_) => unreachable!(),
+            ExprState::Func { f, strict, args } => call_strict(args, *strict, ev, |v| f(v))?,
             ExprState::Collated { f, strict, args } => {
-                let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    match ev(a)? {
-                        Some(v) => vals.push(v),
-                        None if *strict => return Ok(None),
-                        None => return Err(crate::analyze::not_supported("non-strict functions")),
-                    }
-                }
-                Some(f.call(&vals)?)
+                call_strict(args, *strict, ev, |v| f.call(v))?
             }
             ExprState::FuncCx { f, strict, args } => {
-                let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    match ev(a)? {
-                        Some(v) => vals.push(v),
-                        None if *strict => return Ok(None),
-                        None => return Err(crate::analyze::not_supported("non-strict functions")),
-                    }
-                }
-                Some(f(&vals, io.dt)?)
+                call_strict(args, *strict, ev, |v| f(v, io.dt))?
             }
             ExprState::FuncFull { f, strict, args } => {
                 let mut vals = Vec::with_capacity(args.len());

@@ -109,6 +109,19 @@ impl<'a> Num<'a> {
     fn digit_bytes(self) -> &'a [u8] {
         &self.0[if self.header_is_short() { 2 } else { 4 }..]
     }
+    /// `f` on the digits, decoded on the stack when there are few (a
+    /// comparison allocates nothing).
+    fn with_digits<R>(self, f: impl FnOnce(&[i16]) -> R) -> R {
+        let b = self.digit_bytes().as_chunks::<2>().0;
+        let mut buf = [0i16; 32];
+        if b.len() > buf.len() {
+            return f(&self.digits());
+        }
+        for (d, c) in buf.iter_mut().zip(b) {
+            *d = i16::from_le_bytes(*c);
+        }
+        f(&buf[..b.len()])
+    }
     fn digits(self) -> Vec<i16> {
         self.digit_bytes()
             .as_chunks::<2>()
@@ -871,14 +884,9 @@ pub fn numeric_cmp(a: &[u8], b: &[u8]) -> Ordering {
     } else if y.is_special() {
         if y.is_ninf() { 1 } else { -1 }
     } else {
-        cmp_var_common(
-            &x.digits(),
-            x.weight(),
-            x.sign(),
-            &y.digits(),
-            y.weight(),
-            y.sign(),
-        )
+        x.with_digits(|dx| {
+            y.with_digits(|dy| cmp_var_common(dx, x.weight(), x.sign(), dy, y.weight(), y.sign()))
+        })
     };
     r.cmp(&0)
 }
