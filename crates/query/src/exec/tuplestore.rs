@@ -325,7 +325,8 @@ mod tests {
     fn spills_and_reads_anywhere() {
         let root = std::env::temp_dir().join(format!("tstore-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let space = storage::buffile::TempFiles::new(&storage::Smgr::new(&root), 9, Box::new(|_, _, _| {}));
+        let space =
+            storage::buffile::TempFiles::new(&storage::Smgr::new(&root), 9, Box::new(|_, _, _| {}));
         let row = |i: usize| -> Row {
             vec![
                 Some(Datum::from_i32(i as i32)),

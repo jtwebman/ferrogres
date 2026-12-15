@@ -527,3 +527,22 @@ pid), so the signal reaches nothing. The patched copy
 the injection point `walsender-loop` (attached `wait`, then woken) instead;
 everything else in the test is stock's. The point exists only in builds
 with the `injection-points` feature (`test-libs`).
+
+## Sessions are threads: TAP tests can't kill one backend (P9-52c)
+
+TAP recovery/013_crash_restart and 022_crash_temp_files kill one backend
+(`pg_ctl kill QUIT|KILL` with the pid from `pg_backend_pid()`) and expect
+the postmaster to end every session, run crash recovery and accept
+connections again. Here that pid names a session thread (deliberately above
+any real pid, so the signal reaches nothing). The patched copies
+`tests/overrides/recovery/t/013_crash_restart.pl` and
+`022_crash_temp_files.pl` call `injection_points_kill_backend(pid, signo)`
+(ours, in the injection_points extension; it does nothing in builds without
+the `injection-points` feature) instead: the server treats that backend as
+dead of the signal (log "server process (PID %d) was terminated by signal
+%d", then the same crash restart a PANIC starts). The session asking ends in
+that restart too, possibly before psql reads its result; the override
+counts that as sent. Every other assertion is stock's. Client-visible
+difference: the killed session's client gets "terminating connection
+because of crash of another server process" (stock: nothing after SIGKILL,
+"unexpected SIGQUIT signal" after SIGQUIT); both tests accept either.
