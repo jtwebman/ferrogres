@@ -870,7 +870,9 @@ impl Xact {
         #[derive(Clone)]
         struct Defaults(Chars);
         let mut chars = chars.unwrap_or_else(|| {
-            let d = |g: &Guc| Defaults(CHARS.map(|n| g.get(&format!("default_{n}")).unwrap_or_default()));
+            let d = |g: &Guc| {
+                Defaults(CHARS.map(|n| g.get(&format!("default_{n}")).unwrap_or_default()))
+            };
             guc.memo(d).0
         });
         // XactReadOnly = DefaultXactReadOnly || RecoveryInProgress()

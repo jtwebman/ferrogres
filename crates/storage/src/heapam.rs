@@ -189,7 +189,10 @@ impl IndexFetch {
         }
         let (pin, hit) = self.c.pin_hit(self.rel, blk);
         let pin = self.pin.insert(pin);
-        Ok((hit, crate::vacuumlazy::prune_opt_pinned(&self.c, pin, prune)?))
+        Ok((
+            hit,
+            crate::vacuumlazy::prune_opt_pinned(&self.c, pin, prune)?,
+        ))
     }
 
     /// Let go of the block pinned (`heapam_index_fetch_reset`).

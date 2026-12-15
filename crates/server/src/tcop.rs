@@ -976,8 +976,15 @@ impl Session {
             self.ddl_done(c)?;
         }
         if self.xact_started {
+            let generation = self.xact.generation;
             self.xact.commit_command(&mut self.guc)?;
             self.xact_started = false;
+            if self.xact.generation != generation {
+                // AtCommit_Portals: the ended transaction's cursors let
+                // go of their executors (buffer pins) now, not at the
+                // next statement
+                query::portalcmds::drop_failed_cursors(&self.query, None);
+            }
             // snapmgr.c SnapshotResetXmin: an idle READ COMMITTED
             // transaction block keeps no snapshot (unless a cursor or a
             // protocol portal still reads with one)
@@ -1014,9 +1021,8 @@ impl Session {
                 "SJIS" | "BIG5" | "GBK" | "UHC" | "GB18030"
             ),
             server_encoding: {
-                let name = catalog::encoding_name(catalog::encoding_by_name(
-                    g.str("server_encoding"),
-                ));
+                let name =
+                    catalog::encoding_name(catalog::encoding_by_name(g.str("server_encoding")));
                 // pg_unicode_to_server: no UTF8 to SQL_ASCII conversion
                 fn none(enc: &str, _: &[u8]) -> Result<Vec<u8>, PgError> {
                     Err(error!(

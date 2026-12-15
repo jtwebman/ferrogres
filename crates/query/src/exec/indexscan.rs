@@ -520,7 +520,8 @@ impl IndexKeys {
         let (sets, _) = self.key_sets(cx, false)?;
         let n = self.searches(cx, sets.len());
         for keys in sets {
-            for r in (BtScan::new(cx.cluster, &self.bt, keys, false).tids_only()).predicate(cx.xact) {
+            for r in (BtScan::new(cx.cluster, &self.bt, keys, false).tids_only()).predicate(cx.xact)
+            {
                 cx.check_cancel()?;
                 out.insert(r?.0);
             }
