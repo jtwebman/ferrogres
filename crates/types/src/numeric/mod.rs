@@ -220,29 +220,33 @@ fn pack<T: for<'b> From<&'b [u8]>>(
 /// A finite value as `m * NBASE^e` when its digits fit an i128: the fast
 /// path of add/sub/mul, whose exact results equal the var routines'.
 fn small(n: Num) -> Option<(i128, i32)> {
-    let d = n.digit_bytes();
-    if d.len() > 2 * 9 {
-        return None;
-    }
-    let mut m = 0i64;
-    let (hi, lo) = d
-        .as_chunks::<2>()
-        .0
-        .split_at((d.len() / 2).saturating_sub(4));
-    let mut big = 0i128;
-    for c in hi {
-        big = big * NBASE as i128 + i16::from_le_bytes(*c) as i128;
-    }
-    for c in lo {
-        m = m * NBASE as i64 + i16::from_le_bytes(*c) as i64;
-    }
-    let m = if hi.is_empty() {
-        m as i128
+    // (one header read: this runs for every operand)
+    let h = n.header();
+    let (weight, neg, d) = if h & 0x8000 != 0 {
+        let w = (h & NUMERIC_SHORT_WEIGHT_MASK) as i32;
+        let w = if h & NUMERIC_SHORT_WEIGHT_SIGN_MASK != 0 {
+            w | !(NUMERIC_SHORT_WEIGHT_MASK as i32)
+        } else {
+            w
+        };
+        (w, h & NUMERIC_SHORT_SIGN_MASK != 0, &n.0[2..])
     } else {
-        big * (NBASE as i128).pow(lo.len() as u32) + m as i128
+        let w = i16::from_le_bytes([n.0[2], n.0[3]]) as i32;
+        (w, h & 0xC000 == NUMERIC_NEG, &n.0[4..])
     };
-    let e = n.weight() + 1 - (d.len() / 2) as i32;
-    Some((if n.sign() == NUMERIC_NEG { -m } else { m }, e))
+    let ch = d.as_chunks::<2>().0;
+    let m = if ch.len() <= 4 {
+        (ch.iter()).fold(0u64, |m, c| {
+            m * NBASE as u64 + u16::from_le_bytes(*c) as u64
+        }) as i128
+    } else if ch.len() <= 9 {
+        (ch.iter()).fold(0i128, |m, c| {
+            m * NBASE as i128 + i16::from_le_bytes(*c) as i128
+        })
+    } else {
+        return None;
+    };
+    Some((if neg { -m } else { m }, weight + 1 - ch.len() as i32))
 }
 
 /// `x + y` of two [`small`] values, None on overflow.

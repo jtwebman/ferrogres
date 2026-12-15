@@ -452,7 +452,9 @@ pub struct SessionIo {
     pub(crate) redo: std::sync::atomic::AtomicU64,
     /// The shared heap blocks a scan of ours holds pinned
     /// ([`crate::Cluster::pin`]: `PrivateRefCount`), once per pin.
-    pins: Mutex<Vec<Tag>>,
+    /// (Sharded by [`partition`]: a parallel scan's threads pin
+    /// different blocks at once.)
+    pins: [Mutex<Vec<Tag>>; 16],
     /// The running statement's `zero_damaged_pages` and
     /// `ignore_checksum_failure` (the session sets them as it starts one).
     pub zero_damaged_pages: AtomicBool,
@@ -469,11 +471,12 @@ impl SessionIo {
     /// `HoldingBufferPinThatDelaysRecovery` for block `blk` of `rel`'s
     /// `fork`.
     pub fn holds_pin(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
-        lk(&self.pins).contains(&(rel, fork, blk))
+        let tag = (rel, fork, blk);
+        lk(&self.pins[partition(&tag) % 16]).contains(&tag)
     }
 
     pub(crate) fn note_pin(&self, tag: Tag, pinned: bool) {
-        let mut v = lk(&self.pins);
+        let mut v = lk(&self.pins[partition(&tag) % 16]);
         if pinned {
             v.push(tag);
         } else if let Some(i) = v.iter().position(|t| *t == tag) {
