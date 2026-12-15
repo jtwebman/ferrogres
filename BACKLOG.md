@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-10a (Linux in Docker), P5-19 (select-only mutex waits). Batch check 2026-12-15 on a093a281: check ok, regress 243/243, isolation 139/139, modules 8/8, ecpg 66/66, contrib 197/197 (on 6575db0c). Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P9-10a (Linux in Docker), P5-21 (planner CPU). Batch check 2026-12-15 on a093a281: check ok, regress 243/243, isolation 139/139, modules 8/8, ecpg 66/66, contrib 197/197 (on 6575db0c). Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2948,7 +2948,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: checkpoint frequency under pgbench tpcb c=32 matches stock's for the same max_wal_size with correct distance/estimate in the log; no query waits on the buffer pool's global writer during a checkpoint (profile); tpcb c=32 >= 0.7x stock.
 
 ### P5-19 select-only c=32 mutex waits: LockTable, Catalogs::get_or_load, Smgr::file_with
-- status: doing (p5-19)
+- status: done, mutex part met (p5-19: guc::raw_string was misattributed (0.1%); real: GUC name lookup ~7% -> hashed map, end_nest_level fast exit. Lock fast path like stock (weak modes in per-transaction slots, 1024 strong-lock partition counters, transfer on strong lock/wait/PREPARE/2PC recovery/standby AEL/wait_for_lockers), owner pid map 32 shards; Cluster::locator dropped-files check ~22% -> lock-free bit filter; atomic I/O counters; multixact counter lock-free; per-session pgstat slots; RwLock Catalogs/Smgr file cache (atomic LRU clock); virtual-gen-column flag per snapshot. Test fast_path_locks_exclude_strong. Load 25-42: select-only c=32 0.44x -> 0.53x (target 0.7x not met: CPU per statement), c=8 0.49x -> 0.72x, c=1 0.79x; tpcb c=32 0.63x -> 0.92x. Top wait after 0.5%. Next: P5-21 planner, P5-13 prune_opt 8%, result sending ~9%)
 - deps: P5-9 (done) (relmap/tablespace per query first)
 - owns: crates/storage (lmgr.rs lock table, smgr file table), crates/catalog (Catalogs cache)
 - do: from P5-7's select-only c=32 profile after the Transam fix: remaining waits are LockTable (acquire_as, set_pid, release, forget_owner; stock: fast-path relation locks per backend + partitioned lock table), Catalogs::get_or_load, Cluster::locator (relmap file read per query, P5-9), Smgr::file_with.
@@ -2960,6 +2960,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/catalog (delete_where lookups), crates/storage (smgr create/unlink)
 - do: from P5-1's profile after the incremental snapshot (create/drop loop 2.9x of stock): ~20% full sequential scans of pg_depend (3x per DROP), pg_attribute, pg_class, pg_type, pg_description, pg_shdepend in delete_where (no catalog index scans yet); ~35% file create/unlink/open in smgr (check for avoidable reopen/fsync of the directory per file).
 - done when: 100x create/drop table loop within 1.5x of stock (2026-12-14: 1.17 s vs 0.41 s).
+
+### P5-21 planner per-statement CPU: index paths / relation info computed twice, btree metapage read per plan
+- status: doing (p5-21)
+- deps: none
+- owns: crates/query/src/plan (indxpath best_scan / cheapest_partial, relation_info, tree_height)
+- do: from P5-19's select-only c=32 profile (no lock waits left): planning ~42% of session time, execution ~28%, sending results ~9%. The planner computes index paths and relation info twice per scan (best_scan and cheapest_partial) and tree_height reads the btree metapage on every plan (stock caches it in the relcache: rd_amcache / _bt_getrootheight). Compute once per rel, cache btree height per index (invalidated on root split / REINDEX), then re-profile a one-row PK lookup and take the next planner hot spot.
+- done when: pgbench select-only c=32 >= 0.7x and c=1 >= 0.9x stock on the same machine; plans unchanged (stock binary + regress).
 
 ### P5-8 per-statement GUC lookups by name and client-encoding setup
 - status: done (p5-8, squash-merged: Guc::memo::<T> per-Guc cache keyed by type, cleared only on real value changes (SET different value, RESET, end_nest_level restore, set_share_dir); used by Env/Params::from_guc, datetime_config, Session::conv, client_catalog, min_messages. select-only c=1 +13-17% (loaded machine); Guc::lookup ~0.5%, encoding_by_name gone. Stock test guc_memo. Left: other per-statement lookups (track_counts, timeouts, search_path) not visible in profile. Found P1-404)
@@ -4726,6 +4733,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-15 P5-19: lock fast path + lock-free locator/counters/caches; tpcb c=32 0.92x, select-only c=8 0.72x of stock.
 - 2026-12-15 batch check green (a093a281): regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66; temp_cleanup stock test made load-proof.
 - 2026-12-15 P1-405: FK validation after rewrite, SQL/PL operator recheck in btree scans; regress foreign_key/alter_table fixed.
 - 2026-12-15 P5-18: spread checkpoints, no global buffer lock during checkpoints, real checkpoint log figures.
