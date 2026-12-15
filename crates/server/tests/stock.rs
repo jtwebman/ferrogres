@@ -29356,6 +29356,18 @@ fn guc_memo() {
     difftest_file("guc_memo.sql", include_str!("sql/guc_memo.sql"), 10);
 }
 
+/// `sql/func_set_config.sql` (P1-404): function-level SET datestyle,
+/// timezone, extra_float_digits and search_path apply inside SQL and
+/// plpgsql bodies.
+#[test]
+fn func_set_config() {
+    difftest_file(
+        "func_set_config.sql",
+        include_str!("sql/func_set_config.sql"),
+        10,
+    );
+}
+
 /// `sql/parallel_eager_nestloop.sql` (P5-4, TPC-H Q3): an eagerly grouped
 /// inner side of a partial nested loop keeps its Partial Aggregate.
 #[test]
