@@ -19,6 +19,9 @@
 //! them. There is no global state and nothing is invalidated in place. After
 //! DDL, build a new snapshot, either by reloading from disk or with
 //! `CatalogSnapshot::new(db, rows)` from edited rows, and swap the `Arc`.
+//! Each catalog's rows ([`Cat`]) and the indexes over them are shared with
+//! the snapshot they came from until edited, so that costs only the
+//! catalogs a statement changed.
 //! A [`SearchPath`] holds OIDs, so recompute it against the new snapshot.
 //!
 //! # Not here yet
