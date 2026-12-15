@@ -26827,17 +26827,25 @@ fn connection_slot_limits() {
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
-/// (threads, open fds) of process `pid` (macOS `ps -M`, `lsof`).
+/// (threads, open fds) of process `pid` (macOS `ps -M`, `lsof`; Linux /proc).
 fn thread_fd_count(pid: u32) -> (usize, usize) {
-    let lines = |cmd: &str, args: &[&str]| {
-        let o = Command::new(cmd).args(args).output_l().unwrap();
-        String::from_utf8_lossy(&o.stdout).lines().count()
-    };
-    let p = pid.to_string();
-    (
-        lines("ps", &["-M", "-p", &p]).saturating_sub(1),
-        lines("lsof", &["-n", "-P", "-p", &p]).saturating_sub(1),
-    )
+    #[cfg(target_os = "linux")]
+    {
+        let n = |d: &str| std::fs::read_dir(format!("/proc/{pid}/{d}")).map_or(0, |r| r.count());
+        (n("task"), n("fd"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let lines = |cmd: &str, args: &[&str]| {
+            let o = Command::new(cmd).args(args).output_l().unwrap();
+            String::from_utf8_lossy(&o.stdout).lines().count()
+        };
+        let p = pid.to_string();
+        (
+            lines("ps", &["-M", "-p", &p]).saturating_sub(1),
+            lines("lsof", &["-n", "-P", "-p", &p]).saturating_sub(1),
+        )
+    }
 }
 
 /// Waits up to 15 s for `pid`'s threads and fds to drop back to `base`
