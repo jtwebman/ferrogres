@@ -848,6 +848,9 @@ impl Wal {
         let mut data = std::mem::take(&mut self.tail);
         let keep = data[full..].to_vec();
         data.resize(upto, 0);
+        // matches xlog.c get_sync_bit: open_datasync/open_sync write
+        // through an O_DSYNC/O_SYNC descriptor, durable on return
+        let bit = Smgr::sync_bit(self.settings.sync_method);
         let mut off = 0;
         while off < upto {
             let pos = self.tail_start + off as u64;
@@ -857,14 +860,19 @@ impl Wal {
             // matches xlog.c XLogWrite: failing to make or write a
             // segment is a PANIC (in a critical section)
             if self.ready_seg != Some(seg) {
-                smgr.extend_file(&path, self.seg_size).map_err(|mut e| {
-                    e.severity = Severity::Panic;
-                    e
-                })?;
+                // XLogFileInit: zero-filled, then the file and pg_wal
+                // fsynced, so the segment survives a crash as a whole
+                (smgr.extend_file(&path, self.seg_size))
+                    .and_then(|()| smgr.sync(&path))
+                    .and_then(|()| smgr.sync("pg_wal"))
+                    .map_err(|mut e| {
+                        e.severity = Severity::Panic;
+                        e
+                    })?;
                 self.ready_seg = Some(seg);
             }
             let at = pos % self.seg_size;
-            (smgr.try_write_at(&path, at, &data[off..off + n])).map_err(|e| {
+            (smgr.try_write_at_with(&path, at, &data[off..off + n], bit)).map_err(|e| {
                 let (code, m) = crate::smgr::file_error(&e);
                 report!(
                     Panic,
@@ -876,7 +884,7 @@ impl Wal {
                     m
                 )
             })?;
-            if !self.unsynced.contains(&path) {
+            if bit == 0 && !self.unsynced.contains(&path) {
                 self.unsynced.push(path.clone());
             }
             off += n;
