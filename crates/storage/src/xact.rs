@@ -416,7 +416,7 @@ impl Transam {
     /// lock at least. Returns the serial.
     fn publish(&self, c: &Cluster, slot: &XminSlot, xmin: TransactionId, db: Oid) -> u64 {
         let serial = self.xmin_serial.fetch_add(1, SeqCst) + 1;
-        slot.publish(xmin, serial, db, c.multixact.counters().next);
+        slot.publish(xmin, serial, db, c.multixact.next());
         serial
     }
 

@@ -252,6 +252,9 @@ struct Shared {
     /// Blocks a pool holds with no frame (every frame was pinned): others
     /// wait for them to be written out.
     frameless: Mutex<HashSet<Tag>>,
+    /// `frameless`'s size, so a miss skips its lock when it's empty
+    /// (changed for a tag under the tag's partition lock, then read there).
+    frameless_n: AtomicUsize,
     /// Each fork's size, counting blocks not yet written.
     nblocks: RwLock<HashMap<(RelFileLocator, Fork), u32>>,
     /// `RelationNeedsWAL` by relation: not temp, no init fork (unlogged).
@@ -260,6 +263,9 @@ struct Shared {
     /// (md.c `register_dirty_segment`).
     unsynced: Mutex<HashSet<(RelFileLocator, Fork)>>,
     counters: Mutex<IoCounters>,
+    /// The clock sweep's evictions and evict writes, counted apart from
+    /// `counters`: every buffer miss makes one.
+    sweep_evictions: [AtomicU64; 2],
     wal: SharedWal,
     checksums: bool,
     smgr: Smgr,
@@ -616,10 +622,12 @@ impl Shared {
             page_locks: Mutex::default(),
             page_cv: Condvar::new(),
             frameless: Mutex::default(),
+            frameless_n: AtomicUsize::new(0),
             nblocks: RwLock::default(),
             logged: RwLock::default(),
             unsynced: Mutex::default(),
             counters: Mutex::default(),
+            sweep_evictions: Default::default(),
             wal,
             checksums,
             smgr,
@@ -849,6 +857,7 @@ impl Shared {
     /// A block held without a frame is let go.
     fn forget_frameless(&self, tag: &Tag) {
         if lk(&self.frameless).remove(tag) {
+            self.frameless_n.fetch_sub(1, Ordering::SeqCst);
             self.wake();
         }
     }
@@ -1054,10 +1063,9 @@ impl Shared {
             let Some(ev) = ev else {
                 continue;
             };
-            let mut cn = lk(&self.counters);
             match ring {
                 Some((ctx, slot, _)) => {
-                    let c = &mut cn.ctx[ctx];
+                    let c = &mut lk(&self.counters).ctx[ctx];
                     c.evictions += ev.is_some() as u64;
                     c.writes += (ev == Some(true)) as u64;
                     if let Some(r) = lk(&io.ring).as_mut() {
@@ -1065,8 +1073,9 @@ impl Shared {
                     }
                 }
                 None => {
-                    cn.evictions += ev.is_some() as u64;
-                    cn.evict_writes += (ev == Some(true)) as u64;
+                    let [e, w] = &self.sweep_evictions;
+                    e.fetch_add(ev.is_some() as u64, Ordering::Relaxed);
+                    w.fetch_add((ev == Some(true)) as u64, Ordering::Relaxed);
                 }
             }
             if ev == Some(true) {
@@ -1101,9 +1110,7 @@ impl Shared {
                 }
                 return Ok(Err(j));
             }
-            let mut fl = lk(&self.frameless);
-            if fl.contains(&tag) {
-                drop(fl);
+            if self.frameless_n.load(Ordering::SeqCst) != 0 && lk(&self.frameless).contains(&tag) {
                 drop(part);
                 if let Some(v) = v {
                     self.unpin(v);
@@ -1114,8 +1121,8 @@ impl Shared {
             match v {
                 Some(v) => break (v, part),
                 None => {
-                    if register {
-                        fl.insert(tag);
+                    if register && lk(&self.frameless).insert(tag) {
+                        self.frameless_n.fetch_add(1, Ordering::SeqCst);
                     }
                     return Ok(Ok(None));
                 }
@@ -1326,6 +1333,7 @@ impl Shared {
         }
         *self.next_victim.get_mut() = 0;
         *self.counters.get_mut().unwrap_or_else(|e| e.into_inner()) = IoCounters::default();
+        self.sweep_evictions = Default::default();
         self.nblocks
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
@@ -2279,10 +2287,12 @@ impl Buffers {
     /// The block I/O counts and the WAL's (zeros if it isn't open).
     pub fn io_counters(&self) -> (IoCounters, xlog::WalStats) {
         let sh = self.shared();
-        let io = IoCounters {
+        let mut io = IoCounters {
             local: *lk(&sh.local_counters),
             ..*lk(&sh.counters)
         };
+        io.evictions += sh.sweep_evictions[0].load(Ordering::Relaxed);
+        io.evict_writes += sh.sweep_evictions[1].load(Ordering::Relaxed);
         let wal = lk(&self.wal).as_ref().map(|w| w.stats());
         (io, wal.unwrap_or_default())
     }
@@ -3010,7 +3020,8 @@ mod tests {
             pool.touched.clear();
             pool.return_held();
         }
-        assert!(lk(&pool.sh.counters).evict_writes >= 24);
+        let w = lk(&pool.sh.counters).evict_writes;
+        assert!(w + pool.sh.sweep_evictions[1].load(Ordering::Relaxed) >= 24);
         let mut buf = [0u8; BLCKSZ];
         for b in 0..40u32 {
             pool.get(&smgr, false, rel(1), Fork::Main, b, &mut buf)

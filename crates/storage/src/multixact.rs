@@ -19,6 +19,7 @@ use crate::xlogreader::Rec;
 use crate::{BLCKSZ, Cluster, Smgr, TransactionId, u32_at, u64_at};
 use errors::{Result, error, sqlstate};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard};
 
 const SLRU_PAGES_PER_SEGMENT: u64 = 32;
@@ -346,6 +347,34 @@ impl Limits {
 pub(crate) struct MultiXact {
     inner: Mutex<(Pages, Counters)>,
     limits: Mutex<Limits>,
+    /// `inner`'s `next`, stored before each unlock: every snapshot reads
+    /// it ([`MultiXact::next`]).
+    next: AtomicU32,
+}
+
+/// [`MultiXact::lock`]'s guard.
+pub(crate) struct Guard<'a> {
+    g: MutexGuard<'a, (Pages, Counters)>,
+    next: &'a AtomicU32,
+}
+
+impl std::ops::Deref for Guard<'_> {
+    type Target = (Pages, Counters);
+    fn deref(&self) -> &Self::Target {
+        &self.g
+    }
+}
+
+impl std::ops::DerefMut for Guard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.g
+    }
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        self.next.store(self.g.1.next, SeqCst);
+    }
 }
 
 impl std::fmt::Debug for MultiXact {
@@ -365,11 +394,20 @@ impl MultiXact {
         MultiXact {
             inner: Mutex::new((Pages::default(), c)),
             limits: Mutex::new(Limits::new(c.oldest, c.oldest_db, None)),
+            next: AtomicU32::new(c.next),
         }
     }
 
-    pub(crate) fn lock(&self) -> MutexGuard<'_, (Pages, Counters)> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn lock(&self) -> Guard<'_> {
+        Guard {
+            g: self.inner.lock().unwrap_or_else(|e| e.into_inner()),
+            next: &self.next,
+        }
+    }
+
+    /// `nextMXact`, without the lock.
+    pub fn next(&self) -> u32 {
+        self.next.load(SeqCst)
     }
 
     /// `MultiXactGetCheckptMulti`.
