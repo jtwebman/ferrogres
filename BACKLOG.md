@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P5-11 (merging), P5-22 (bufmgr pin/read in place). Batch check 2026-12-15 on a093a281: check ok, regress 243/243, isolation 139/139, modules 8/8, ecpg 66/66, contrib 197/197 (on 6575db0c). Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P5-22 (bufmgr pin/read in place), P9-10b (Linux stock-test gaps). P9-53 horizons_per_database fails in full stock runs since P5-21/P9-10a merged (passes alone): investigating. Batch check 2026-12-15 on a093a281: check ok, regress 243/243, isolation 139/139, modules 8/8, ecpg 66/66, contrib 197/197 (on 6575db0c). Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2969,7 +2969,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pgbench select-only c=32 >= 0.7x and c=1 >= 0.9x stock on the same machine; plans unchanged (stock binary + regress).
 
 ### P5-22 heap fetch keeps its buffer pinned; pages read in place, not copied
-- status: todo
+- status: doing (p5-22)
 - deps: P5-11 (merged: Buffers::read_with, FxHash buffer tables, lock-free shared hits)
 - owns: crates/storage (bufmgr read/pin path, heap fetch), crates/query/src/exec (indexscan heap fetch)
 - do: from P5-21 (one-row lookup: ~45 us server time vs stock ~12 us; execution ~28%, mostly 8 KB page copies per btree descent + heap fetch) and P5-11 (Q18: per-tuple lookup/pin/unpin contended across 3 processes; nblocks lookup per fetch). Stock keeps the current heap buffer pinned across fetches until the block changes (heapam_index_fetch_tuple xs_cbuf) and reads btree pages in place under a pin + content lock. Do the same: pinned buffer reused while the block is unchanged; btree descent reads in place; no nblocks lookup per fetch. Also the remaining Guc::lookup by-name callers from session code (2.7%). Covers P5-13's remaining part.
@@ -3004,7 +3004,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: TPC-H Q6 ≤ 2x stock and Q14 ≤ 2.5x stock at SF1 on the same machine (2026-12-14: 6.3x, 6.9x), results unchanged.
 
 ### P5-11 numeric arithmetic and aggregate transitions
-- status: doing (p5-11)
+- status: done, Q1 borderline, Q18 not met (p5-11: numeric i128 fast path for <= 9 digits, digit-bucket sum/avg like NumericSumAccum, no per-row Vec in agg transitions; also bufmgr: Buffers::read_with (no page copy for heap fetch / prune_opt quick test), lock-free shared hits, sharded pins, FxHash buffer tables, index heap fetch deforms only needed columns; pg_statio heap blocks counted per block change like stock. Q1 2.0-2.2x, Q18 3.7-4.9x, Q6 unchanged 2.6x (load 7-30). Results byte-identical. Gaps: per-tuple pin/unpin (P5-22), each varlena its own Arc at deform (~45% of Q1's remaining malloc), physical tlist deforms all 16 lineitem columns, Arc clones in expression args; a faster allocator would need a dependency (ask))
 - deps: none
 - owns: crates/types/src/numeric, crates/query/src/exec/agg.rs (advance)
 - do: found by P5-3. TPC-H Q1 5.6x stock (4.2 s vs 0.76 s). Profile: numeric arithmetic ~30% (`numeric_sub`, `numeric_mul` ~10% each, `Num::var` converting between the stored and the var form for each operation, `add_abs`, `make_result`), `NumericAggState::accum` 10%, `AggNode::advance` collecting each row's arguments into a new `Vec` (44% inclusive with evaluation), malloc/free 10%+. Stock keeps sum/avg state as `NumericSumAccum` (int64 buckets) and evaluates aggregate arguments into a reused slot.
@@ -3019,7 +3019,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: EXPLAIN (COSTS OFF) of Q1, Q7, Q12, Q18, Q21 matches stock at SF1, or the remaining difference is in DEVIATIONS.md with a benchmark reason.
 
 ### P5-13 heap fetch: prune check copies the page per fetched row
-- status: todo
+- status: partly done by P5-11 (no page copy in prune_opt quick test); rest in P5-22
 - deps: none
 - owns: crates/storage/src/vacuumlazy.rs (prune_opt), query exec indexscan HeapCols::fetch_with
 - do: found by P5-3. select-only c=1: `vacuumlazy::prune_opt` 4.5% — called on every index-scan heap fetch, it allocates a fresh 8 KB `Box`, looks the page up in the pool again and copies it, only to test `prune_wanted`. Stock's `heap_page_prune_opt` reads `PageGetPruneXid` / free space on the already pinned buffer and returns at once in the common case. Check the hint on the pinned page (or the fetch's own copy) before any copy.
@@ -4230,7 +4230,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: in the container, check.sh --regress --isolation and contrib pass; pgbench ours/stock ratios recorded in baseline/pgbench.md (Linux section).
 
 ### P9-10b Linux stock-test gaps (found by P9-10a)
-- status: todo
+- status: doing (p9-10b)
 - deps: P9-10a
 - owns: crates/server/tests (stock.rs), crates/types, crates/catalog (shared_memory_size_in_huge_pages)
 - do: in the Linux container (`scripts/linux-check.sh cmd` with `cargo test -p server --test stock`), these stock tests still fail: libc_collation_order, case_mapping_single_byte, multibyte_server_encoding (glibc collation/case tables: P9-12), databases (stock says `invalid LC_COLLATE locale name` for LOCALE 'nope' with provider builtin on glibc), matches_stock (`shared_memory_size_in_huge_pages` is 77 on Linux stock, -1 ours), initdb_with_ours / own_initdb (first pg_class oid after pg_statio_user_indexes is one higher than stock's, line 55 of the catalog dump), xml_exec / extension_xml2 (libxml2 2.14 error text chain and attribute escaping differ from our expectations: decide which libxml2 the tests target), toast_writes / stock_reads_our_toast_writes (pg_column_size of an lz4 value 9531 stock vs 9529 ours: liblz4 version), gin_gist_incomplete_split (pg_waldump finds a 0-byte WAL segment on the running stock server; test helper race). Also: "char" is unsigned on aarch64 Linux (hashchar, charlt...), ours is signed everywhere; x86_64 Linux not run.
@@ -4754,6 +4754,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-15 P5-11: numeric fast path + digit-bucket sums, no page copy on heap fetch; TPC-H Q1 ~2x, Q18 ~4x of stock.
 - 2026-12-15 P5-21: planner one pass per rel, cached btree height, memos; planning per lookup 16 -> 11 us.
 - 2026-12-15 P9-10a: Linux arm64 in Docker; regress/isolation/contrib/modules/ecpg all pass in the container; stock-test gaps -> P9-10b.
 - 2026-12-15 P5-19: lock fast path + lock-free locator/counters/caches; tpcb c=32 0.92x, select-only c=8 0.72x of stock.
