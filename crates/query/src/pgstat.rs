@@ -1145,6 +1145,14 @@ impl Local {
         self.tab(rel).counts.tuples_returned += n;
     }
 
+    /// An index entry returned and, if `fetched`, its heap row fetched
+    /// ([`Self::count_returned`] + [`Self::count_fetched`], one lookup).
+    pub fn count_index_tuple(&mut self, rel: Oid, fetched: bool) {
+        let c = &mut self.tab(rel).counts;
+        c.tuples_returned += 1;
+        c.tuples_fetched += fetched as Counter;
+    }
+
     /// `pgstat_count_heap_fetch`.
     pub fn count_fetched(&mut self, rel: Oid, n: Counter) {
         self.tab(rel).counts.tuples_fetched += n;

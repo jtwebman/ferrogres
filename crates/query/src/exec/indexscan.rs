@@ -47,6 +47,9 @@ pub struct HeapCols {
     prune: storage::vacuumlazy::PruneOpt,
     /// An index-only scan's heap: count `Heap Fetches`.
     ios: bool,
+    /// The database stores text in another encoding than UTF8
+    /// ([`storage::dbenc::converts`], asked once).
+    convert: bool,
 }
 
 impl HeapCols {
@@ -67,6 +70,7 @@ impl HeapCols {
             last_blk: Default::default(),
             prune: cx.prune_opt(relid),
             ios: false,
+            convert: storage::dbenc::converts(cx.cluster, loc.db),
         })
     }
 
@@ -137,7 +141,7 @@ impl HeapCols {
             cx.io.cat,
             &self.desc,
             Some(&self.need),
-            true,
+            self.convert,
             vals,
         )?;
         let natts = t.natts();
@@ -868,12 +872,7 @@ impl<'a> IndexScanNode {
             };
             let (tid, _) = r?;
             let fetched = self.heap.fetch(cx, tid);
-            cx.stat(|s, _| {
-                s.count_returned(id, 1);
-                if let Ok(Some(_)) = fetched {
-                    s.count_fetched(id, 1);
-                }
-            });
+            cx.stat(|s, _| s.count_index_tuple(id, matches!(fetched, Ok(Some(_)))));
             let Some((row, tid)) = fetched? else {
                 // kill_prior_tuple (index_fetch_heap's all_dead)
                 if cx.xact.surely_dead(self.heap.loc, tid)? {
