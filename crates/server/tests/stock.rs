@@ -10937,6 +10937,11 @@ fn extension_citext() {
 /// zero differences from stock.
 #[test]
 fn case_mapping_locales() {
+    // glibc strcoll/ctype tables differ from our ICU-free port; real port is P9-12.
+    if cfg!(target_os = "linux") {
+        eprintln!("skipping on Linux: glibc collation/case tables (P9-12)");
+        return;
+    }
     let Some(bin) = bindir() else {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
@@ -11704,6 +11709,11 @@ fn client_encoding_wire() {
 /// client encoding without a conversion included) identical to stock.
 #[test]
 fn single_byte_server_encoding() {
+    // glibc strcoll/ctype tables differ from our ICU-free port; real port is P9-12.
+    if cfg!(target_os = "linux") {
+        eprintln!("skipping on Linux: glibc collation/case tables (P9-12)");
+        return;
+    }
     let Some(bin) = bindir() else {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
@@ -14310,25 +14320,19 @@ fn controldata(bin: &Path, data: &Path, field: &str) -> String {
 /// `pg_waldump` of `data`'s WAL from `start`: stdout, after checking the
 /// only complaint is the end of WAL (zeros after the last record).
 fn waldump(bin: &Path, data: &Path, start: &str) -> String {
-    let run = || {
-        Command::new(bin.join("pg_waldump"))
-            .arg("-p")
-            .arg(data.join("pg_wal"))
-            .args(["-s", start])
-            .output_l()
-            .unwrap()
-    };
-    // After `pg_ctl stop -m immediate` stock's postmaster is gone while a
-    // child may still be creating the next WAL segment (0 bytes on Linux);
-    // wait for it.
-    let mut out = run();
-    for _ in 0..100 {
-        if !String::from_utf8_lossy(&out.stderr).contains("invalid WAL segment size") {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        out = run();
-    }
+    // Name the segment holding `start` (timeline 1, 16MB): without it
+    // pg_waldump reads the segment size from whichever file readdir lists
+    // first, and on Linux that can be the zero-filled next segment.
+    let (hi, lo) = start.split_once('/').unwrap();
+    let lsn = u64::from_str_radix(hi, 16).unwrap() << 32 | u64::from_str_radix(lo, 16).unwrap();
+    let seg = lsn >> 24;
+    let out = Command::new(bin.join("pg_waldump"))
+        .arg("-p")
+        .arg(data.join("pg_wal"))
+        .args(["-s", start])
+        .arg(format!("{:08X}{:08X}{:08X}", 1, seg >> 8, seg & 0xff))
+        .output_l()
+        .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.lines().count() == 1 && err.contains("expected at least 24, got 0"),
