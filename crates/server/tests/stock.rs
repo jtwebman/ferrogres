@@ -3599,6 +3599,16 @@ fn extstats_estimates() {
     );
 }
 
+/// `sql/disabled_gather.sql` (P5-23: disabled nodes under a Gather count).
+#[test]
+fn disabled_gather() {
+    difftest_file(
+        "disabled_gather.sql",
+        include_str!("sql/disabled_gather.sql"),
+        25,
+    );
+}
+
 /// `sql/actual_range.sql` (P1-389: range estimates beyond a stale
 /// histogram read the actual min/max from a btree index).
 #[test]

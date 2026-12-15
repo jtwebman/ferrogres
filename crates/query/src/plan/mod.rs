@@ -5932,7 +5932,11 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
                     child
                 } else {
                     n += (matches!(**child, Plan::Sort { .. }) && !en.sort) as u32;
-                    return n;
+                    let input = match &**child {
+                        Plan::Sort { child, .. } => child,
+                        c => c,
+                    };
+                    return n + tree_disabled(input, en);
                 }
             }
             Plan::Limit { child, .. }
@@ -5971,13 +5975,10 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
                 }
                 return n;
             }
-            // the partial plan's disabled nodes but its scan (a partial
-            // seq scan, made only when it's no worse than the others)
-            Plan::Gather { child, .. } => {
-                n += crate::explain::node_disabled(p, en) as u32;
-                return n + tree_disabled(child, en).saturating_sub(!en.seqscan as u32);
-            }
-            _ => return n,
+            // a Gather (create_gather_path / create_gather_merge_path: its
+            // own plus every disabled node of the partial plan below), a
+            // scan or a join: the whole subtree's
+            _ => return n + tree_disabled(p, en),
         }
     }
 }
