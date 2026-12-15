@@ -248,6 +248,8 @@ pub struct CatalogSnapshot {
     rel_name_nsp: Ix<(String, Oid)>,
     /// `attrelid` → attributes sorted by `attnum` (system columns first).
     att_rel: Multi<Oid>,
+    /// Some column is a VIRTUAL generated one (every query's rewrite asks).
+    pub has_virtual: bool,
     type_oid: Ix<Oid>,
     type_name_nsp: Ix<(String, Oid)>,
     proc_oid: Ix<Oid>,
@@ -1339,6 +1341,10 @@ impl CatalogSnapshot {
             )
         });
 
+        let att_rel = r.attribute.indexed(|v| {
+            let virt = v.iter().any(|a| a.attgenerated == b'v');
+            (multi(v, |a| a.attrelid), virt)
+        });
         CatalogSnapshot {
             db,
             spc_costs: std::sync::OnceLock::new(),
@@ -1351,7 +1357,8 @@ impl CatalogSnapshot {
             nsp_name,
             rel_oid,
             rel_name_nsp,
-            att_rel: r.attribute.indexed(|v| multi(v, |a| a.attrelid)),
+            att_rel: att_rel.0,
+            has_virtual: att_rel.1,
             type_oid,
             type_name_nsp,
             proc_oid,
