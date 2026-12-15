@@ -3,10 +3,16 @@ FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential bison flex meson ninja-build pkg-config python3 perl libipc-run-perl \
-    libicu-dev libssl-dev libreadline-dev zlib1g-dev liblz4-dev libzstd-dev \
+    libssl-dev libreadline-dev zlib1g-dev liblz4-dev libzstd-dev \
     git curl ca-certificates rsync procps locales psmisc iproute2 \
- && sed -i 's/^# *\(en_US.UTF-8\)/\1/' /etc/locale.gen && locale-gen \
+ && printf '%s\n' 'en_US.UTF-8 UTF-8' 'de_DE.UTF-8 UTF-8' 'sv_SE.UTF-8 UTF-8' 'fr_FR.UTF-8 UTF-8' \
+    'en_US ISO-8859-1' 'en_US.ISO-8859-15 ISO-8859-15' 'cs_CZ ISO-8859-2' > /etc/locale.gen && locale-gen \
  && rm -rf /var/lib/apt/lists/*
+# The stock build needs the same Unicode version as ours (ICU 79 = Unicode 18, as on the Mac); distros ship older.
+RUN curl -sSL https://github.com/unicode-org/icu/releases/download/release-79.1/icu4c-79.1-sources.tgz | tar xz -C /tmp \
+ && cd /tmp/icu/source && ./configure --prefix=/opt/icu79 -q && make -j"$(nproc)" >/dev/null && make install >/dev/null \
+ && rm -rf /tmp/icu
+ENV PKG_CONFIG_PATH=/opt/icu79/lib/pkgconfig LD_LIBRARY_PATH=/opt/icu79/lib LANG=en_US.UTF-8
 # Postgres refuses to run as root.
 RUN userdel -r ubuntu 2>/dev/null; useradd -m -u 1000 -s /bin/bash dev && mkdir /work && chown dev /work
 USER dev
