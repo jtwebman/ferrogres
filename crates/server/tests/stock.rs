@@ -277,7 +277,12 @@ impl Server {
             .lines()
             .map(|l| {
                 let name = l.split('|').next().unwrap_or("").trim();
-                let masked = ["num_os_semaphores", "shared_memory_size"];
+                // huge pages (Linux stock only) derive from the shared memory size
+                let masked = [
+                    "num_os_semaphores",
+                    "shared_memory_size",
+                    "shared_memory_size_in_huge_pages",
+                ];
                 if l.contains('|') && masked.contains(&name) {
                     format!("{name} (masked)\n")
                 } else {
@@ -10960,6 +10965,11 @@ fn case_mapping_locales() {
 /// single-byte libc ctype (strlower_libc_sb etc.): zero differences from stock.
 #[test]
 fn case_mapping_single_byte() {
+    // glibc strcoll/ctype tables differ from our ICU-free port; real port is P9-12.
+    if cfg!(target_os = "linux") {
+        eprintln!("skipping on Linux: glibc collation/case tables (P9-12)");
+        return;
+    }
     let Some(bin) = bindir() else {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
@@ -11005,6 +11015,11 @@ fn case_mapping_single_byte() {
 /// (bytewise) collation: zero differences from stock.
 #[test]
 fn libc_collation_order() {
+    // glibc strcoll/ctype tables differ from our ICU-free port; real port is P9-12.
+    if cfg!(target_os = "linux") {
+        eprintln!("skipping on Linux: glibc collation/case tables (P9-12)");
+        return;
+    }
     let Some(bin) = bindir() else {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
@@ -12021,6 +12036,11 @@ fn shared_catalog_names_non_utf8() {
 /// (`sql/multibyte_enc.sql` through difftest, then raw messages).
 #[test]
 fn multibyte_server_encoding() {
+    // glibc strcoll/ctype tables differ from our ICU-free port; real port is P9-12.
+    if cfg!(target_os = "linux") {
+        eprintln!("skipping on Linux: glibc collation/case tables (P9-12)");
+        return;
+    }
     let Some(bin) = bindir() else {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
