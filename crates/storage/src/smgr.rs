@@ -468,13 +468,21 @@ impl Smgr {
             SYNC_METHOD_WRITETHROUGH => f.sync_all(),
             _ => crate::fsync::fsync_file(f),
         };
-        match File::open(self.root.join(path)) {
-            Ok(f) => (self.injected(path, true))
-                .and_then(|()| sync(&f))
-                .map_err(|e| fsync_error(path, &e)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(open_error(path, &e)),
-        }
+        // The file's cached descriptor (the one written through: xlog.c
+        // keeps openLogFile open across XLogWrite/issue_xlog_fsync), else
+        // a fresh open (directories, files written by others).
+        let cached = self.fds().files.get(path).map(|(f, _)| f.clone());
+        let f = match cached {
+            Some(f) => f,
+            None => match File::open(self.root.join(path)) {
+                Ok(f) => Arc::new(f),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(open_error(path, &e)),
+            },
+        };
+        (self.injected(path, true))
+            .and_then(|()| sync(&f))
+            .map_err(|e| fsync_error(path, &e))
     }
 
     /// Create an empty fork (`smgrcreate` / `mdcreate`). An existing file is
@@ -1102,6 +1110,13 @@ mod tests {
         s.replace_file("base/5/map.tmp", "base/5/map", b"new")
             .unwrap();
         assert_eq!(other.read_file("base/5/map", 3).unwrap(), b"new");
+        // sync uses the cached handle; a removed file or a directory too.
+        s.write_at("base/5/map", 0, b"x").unwrap();
+        assert!(s.fds().files.contains_key("base/5/map"));
+        s.sync("base/5/map").unwrap();
+        other.remove_file("base/5/map").unwrap();
+        s.sync("base/5/map").unwrap();
+        s.sync("base/5").unwrap();
         // Bounded like max_files_per_process.
         for i in 0..MAX_FILES + 5 {
             s.write_at(&format!("base/5/f{i}"), 0, b"x").unwrap();
