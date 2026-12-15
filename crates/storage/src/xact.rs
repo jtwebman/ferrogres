@@ -88,7 +88,10 @@ pub fn xid_precedes(a: TransactionId, b: TransactionId) -> bool {
 /// `latestCompletedXid + 1 <= nextXid`) is no newer than the snapshot's xmin
 /// whether or not the slot was seen in time. Running xids only leave under
 /// the exclusive lock, and new ones are past `latestCompletedXid`. Clearing a
-/// slot can only make horizons newer, for a snapshot no longer used.
+/// slot can only make horizons newer, for a snapshot no longer used. An
+/// imported xmin isn't computed from the running set: its source holds one
+/// no newer meanwhile (a parallel leader; for `ImportSnapshot` checked under
+/// the exclusive lock, so no horizon is computed in between).
 /// `OldestVisibleMXactId` is read with `nextMXact` under the same shared hold;
 /// [`Cluster::oldest_multixact`] takes `inner` exclusively instead, since
 /// multixacts are created without it.
