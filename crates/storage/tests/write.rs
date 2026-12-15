@@ -971,6 +971,77 @@ fn snapshots_and_horizons_race_commits() {
     });
 }
 
+/// P5-19: weak relation locks taken on the fast path (lock.c
+/// `FastPathGrantRelationLock`) never coexist with another transaction's
+/// AccessExclusiveLock: strong lockers move them to the shared table first
+/// (`FastPathTransferRelationLocks`), and pg_locks shows them.
+#[test]
+fn fast_path_locks_exclude_strong() {
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
+    use storage::lmgr::{ACCESS_EXCLUSIVE, ACCESS_SHARE, ROW_EXCLUSIVE};
+    let Some(s) = Stock::init("fastlock") else {
+        return;
+    };
+    let c = Arc::new(Cluster::open(&s.dir).unwrap());
+    let (weak, strong, stop) = (
+        AtomicI32::new(0),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+    );
+    let rel = |x: &Transaction, mode| x.lock_relation(5, 16384, mode).unwrap();
+    {
+        let x = Transaction::start(&c);
+        x.set_pid(4242);
+        rel(&x, ROW_EXCLUSIVE);
+        let mine = |l: &&storage::lmgr::LockInstance| l.pid == 4242;
+        assert_eq!(c.lock_status().iter().filter(mine).count(), 1);
+        let y = Transaction::start(&c);
+        assert_eq!(
+            y.try_lock_relation(5, 16384, ACCESS_EXCLUSIVE).unwrap(),
+            storage::lmgr::Got::No
+        );
+        x.commit().unwrap();
+        assert_eq!(
+            y.try_lock_relation(5, 16384, ACCESS_EXCLUSIVE).unwrap(),
+            storage::lmgr::Got::Now
+        );
+        y.commit().unwrap();
+    }
+    std::thread::scope(|sc| {
+        let (c, weak, strong, stop) = (&c, &weak, &strong, &stop);
+        for i in 0..4 {
+            sc.spawn(move || {
+                while !stop.load(SeqCst) {
+                    let x = Transaction::start(c);
+                    rel(
+                        &x,
+                        if i % 2 == 0 {
+                            ACCESS_SHARE
+                        } else {
+                            ROW_EXCLUSIVE
+                        },
+                    );
+                    weak.fetch_add(1, SeqCst);
+                    assert!(!strong.load(SeqCst), "weak lock granted under a strong one");
+                    std::thread::yield_now();
+                    weak.fetch_sub(1, SeqCst);
+                    x.commit().unwrap();
+                }
+            });
+        }
+        for _ in 0..300 {
+            let x = Transaction::start(c);
+            rel(&x, ACCESS_EXCLUSIVE);
+            strong.store(true, SeqCst);
+            assert_eq!(weak.load(SeqCst), 0, "strong lock granted under weak ones");
+            std::thread::yield_now();
+            strong.store(false, SeqCst);
+            x.commit().unwrap();
+        }
+        stop.store(true, SeqCst);
+    });
+}
+
 /// P2-72: a failed write keeps what it was writing for the next checkpoint;
 /// a failed fsync is a PANIC: no later checkpoint (shutdown's included)
 /// succeeds, so crash recovery replays what the kernel may have dropped.

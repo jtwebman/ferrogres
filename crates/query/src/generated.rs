@@ -373,7 +373,7 @@ pub(crate) fn with_collation(e: Expr, attcollation: Oid) -> Expr {
 /// the VIRTUAL column and the planner computes that column at the scan
 /// (`Planner::virtual_scan`), so the outer join's NULL row nulls it too.
 pub(crate) fn expand_virtual(cat: &CatalogSnapshot, q: &mut Query) {
-    if !cat.rows.attribute.iter().any(|a| a.attgenerated == b'v') {
+    if !cat.has_virtual {
         return;
     }
     expand_query(cat, q, &mut Vec::new());

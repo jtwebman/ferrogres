@@ -216,7 +216,7 @@ pub struct Catalogs {
     cluster: Arc<Cluster>,
     /// The extension libraries every snapshot gets ([`Shared::libraries`]).
     libraries: Arc<ext::Libraries>,
-    map: Mutex<HashMap<Oid, Arc<CatalogSnapshot>>>,
+    map: RwLock<HashMap<Oid, Arc<CatalogSnapshot>>>,
     /// Bumped, under `map`'s lock, by every change of the catalogs on
     /// disk that `map` takes up: a snapshot loaded without the lock is
     /// published only if this didn't move meanwhile.
@@ -250,7 +250,7 @@ impl Catalogs {
             None => m.values().next().cloned(),
         };
         let start = {
-            let m = self.map.lock().unwrap();
+            let m = self.map.read().unwrap();
             if let Some(c) = pick(&m) {
                 return Ok(c);
             }
@@ -258,7 +258,7 @@ impl Catalogs {
         };
         let load = || CatalogSnapshot::load_with(&self.cluster, name, self.libraries.clone());
         let c = Arc::new(load()?);
-        let mut m = self.map.lock().unwrap();
+        let mut m = self.map.write().unwrap();
         if let Some(c) = pick(&m) {
             return Ok(c);
         }
@@ -274,7 +274,7 @@ impl Catalogs {
     /// transaction's DDL committed).
     pub fn invalidate_all(&self) {
         let _one = self.committing.lock().unwrap();
-        let mut m = self.map.lock().unwrap();
+        let mut m = self.map.write().unwrap();
         self.generation.fetch_add(1, Ordering::Relaxed);
         m.clear();
     }
@@ -288,7 +288,7 @@ impl Catalogs {
         rows: &[(Oid, Oid)],
     ) -> Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)> {
         let _one = self.committing.lock().unwrap();
-        let mut m = self.map.lock().unwrap();
+        let mut m = self.map.write().unwrap();
         self.generation.fetch_add(1, Ordering::Relaxed);
         let mut out = None;
         let mut failed = Vec::new();
@@ -384,7 +384,7 @@ impl Catalogs {
             return tx.eoxact_inval_point();
         }
         let c = &self.cluster;
-        let mut m = self.map.lock().unwrap();
+        let mut m = self.map.write().unwrap();
         self.generation.fetch_add(1, Ordering::Relaxed);
         end()?;
         // The rest (loaded or replaced meanwhile, failed, or this
@@ -421,7 +421,7 @@ impl Catalogs {
         ddl: &Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
     ) -> HashMap<Oid, (Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)> {
         let _one = self.committing.lock().unwrap();
-        let have: Vec<_> = (self.map.lock().unwrap().iter())
+        let have: Vec<_> = (self.map.read().unwrap().iter())
             .map(|(&d, s)| (d, s.clone()))
             .collect();
         let mut next = HashMap::new();
@@ -447,7 +447,7 @@ impl Catalogs {
         db: Oid,
         ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
     ) -> Result<(), PgError> {
-        let mut m = self.map.lock().unwrap();
+        let mut m = self.map.write().unwrap();
         self.generation.fetch_add(1, Ordering::Relaxed);
         commit()?;
         if let Some((base, ours)) = ddl {
@@ -1221,7 +1221,7 @@ fn startup(
     Ok(Arc::new(Catalogs {
         cluster,
         libraries: libraries.clone(),
-        map: Mutex::new(HashMap::from([(template1.db.oid, template1)])),
+        map: RwLock::new(HashMap::from([(template1.db.oid, template1)])),
         generation: AtomicU64::new(0),
         committing: Mutex::new(()),
     }))

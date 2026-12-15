@@ -200,7 +200,7 @@ impl Cluster {
     /// error if it is on a cycle of waits that reordering wait queues
     /// can't break.
     pub(super) fn check_deadlock(&self, owner: u64) -> Result<()> {
-        let procs = self.locks.procs().clone();
+        let procs = self.locks.procs();
         let Some(&(me, _)) = procs.get(&owner) else {
             return Ok(());
         };
@@ -246,7 +246,7 @@ impl Cluster {
 
     /// The waits-for graph now.
     pub(super) fn waits_for(&self) -> Graph {
-        let procs = self.locks.procs().clone();
+        let procs = self.locks.procs();
         let xids = xid_waits(self, &procs);
         let lockers = self.locks.lockers_waits().clone();
         graph(&procs, &self.locks.lock(), &xids, &lockers)

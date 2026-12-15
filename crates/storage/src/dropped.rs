@@ -4,7 +4,7 @@
 
 use crate::{Cluster, Oid, RelFileLocator, TransactionId};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Removed files (`backend` cleared) by database, each with the next full
@@ -22,10 +22,45 @@ pub(crate) struct DroppedFiles {
     pruned: HashMap<Oid, u64>,
 }
 
-pub(crate) type Registry = Arc<Mutex<DroppedFiles>>;
+pub(crate) type Registry = Arc<Reg>;
+
+/// [`DroppedFiles`] and a bit filter of its files, read without the lock:
+/// every relation open asks ([`Cluster::locator`]), and the answer is
+/// almost always no.
+#[derive(Default, Debug)]
+pub(crate) struct Reg {
+    m: Mutex<DroppedFiles>,
+    filter: [AtomicU64; 32],
+}
+
+impl Reg {
+    fn bit(l: &RelFileLocator) -> (usize, u64) {
+        let h = (l.rel ^ l.db.wrapping_mul(0x9E37_79B1) ^ l.spc.wrapping_mul(0x85EB_CA6B))
+            .wrapping_mul(0x2545_F491);
+        ((h >> 27) as usize, 1 << ((h >> 20) & 63))
+    }
+
+    /// The filter after a change of `d` (under its lock). Each word is
+    /// stored whole, so a file still in `d` never reads as absent.
+    fn refresh(&self, d: &DroppedFiles) {
+        let mut words = [0u64; 32];
+        for l in d.files.values().flat_map(|f| f.keys()) {
+            let (w, b) = Reg::bit(l);
+            words[w] |= b;
+        }
+        for (f, w) in self.filter.iter().zip(words) {
+            f.store(w, SeqCst);
+        }
+    }
+
+    fn may_contain(&self, l: &RelFileLocator) -> bool {
+        let (w, b) = Reg::bit(l);
+        self.filter[w].load(SeqCst) & b != 0
+    }
+}
 
 fn lock(r: &Registry) -> MutexGuard<'_, DroppedFiles> {
-    r.lock().unwrap_or_else(|e| e.into_inner())
+    r.m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl DroppedFiles {
@@ -158,7 +193,9 @@ impl Cluster {
             backend: None,
             ..rel
         };
-        lock(&self.dropped_files).insert(rel, at, global);
+        let mut d = lock(&self.dropped_files);
+        d.insert(rel, at, global);
+        self.dropped_files.refresh(&d);
     }
 
     /// Database `db` is gone: so are its removed files' entries.
@@ -166,14 +203,17 @@ impl Cluster {
         let mut d = lock(&self.dropped_files);
         d.files.remove(&db);
         d.pruned.remove(&db);
+        self.dropped_files.refresh(&d);
     }
 
     /// Whether an ended transaction removed `rel`'s files.
     pub(crate) fn file_dropped(&self, rel: RelFileLocator) -> bool {
-        lock(&self.dropped_files).contains(&RelFileLocator {
+        let rel = RelFileLocator {
             backend: None,
             ..rel
-        })
+        };
+        // (a removal racing this read is the same race as under the lock)
+        self.dropped_files.may_contain(&rel) && lock(&self.dropped_files).contains(&rel)
     }
 
     /// How many removed files are remembered (tests, soak checks).
@@ -217,6 +257,11 @@ mod tests {
         assert!(!d.contains(&file(1)));
         assert!(d.contains(&file(2)) && d.contains(&file(1000 + 69_999)));
         assert_eq!(d.len(), 51);
+        // the lock-free filter: every file in, nearly nothing else
+        reg.refresh(&d);
+        assert!((1000 + 69_950..1000 + 70_000).all(|r| reg.may_contain(&file(r))));
+        assert!(reg.may_contain(&file(2)));
+        assert!((1..100).filter(|&r| reg.may_contain(&file(r))).count() < 10);
         drop(d);
         drop(other);
         assert!(lock(&reg).pins.is_empty());

@@ -24,6 +24,8 @@ pub use value::{parse_int, parse_real, unit_name};
 
 use errors::{Msg, PgError, Severity, args, error, sqlstate};
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -317,6 +319,9 @@ pub struct Guc {
     /// EXPLAIN options are active.
     libraries: Vec<String>,
     nest_level: u32,
+    /// Some variable may have a stack entry (stock's `guc_stack_list`
+    /// not empty): else ending a level scans nothing.
+    stacked: bool,
     reserved_prefixes: Vec<String>,
     /// Variables to report, pushed in order; reported newest first.
     report_list: Vec<usize>,
@@ -487,6 +492,7 @@ impl Guc {
             custom: Vec::new(),
             libraries: Vec::new(),
             nest_level: 0,
+            stacked: false,
             reserved_prefixes: Vec::new(),
             report_list: Vec::new(),
             reporting: false,
@@ -594,10 +600,10 @@ impl Guc {
     /// Index of a built-in or placeholder parameter, by case-insensitive
     /// name or obsolete alias.
     fn lookup(&self, name: &str) -> Option<usize> {
-        // exact spelling first: a plain byte compare, much cheaper than
-        // case folding (in debug builds); DEFS is sorted case-folded, so a
-        // miss here proves nothing
-        if let Ok(i) = DEFS.binary_search_by(|d| d.name.cmp(name)) {
+        // exact spelling first, hashed (sessions look up dozens of names
+        // per statement); DEFS is sorted case-folded, so a miss here
+        // proves nothing
+        if let Some(&i) = exact_names().get(name) {
             return Some(i);
         }
         if let Ok(i) = DEFS.binary_search_by(|d| name_cmp(d.name, name)) {
@@ -1239,6 +1245,8 @@ impl Guc {
             }
             return;
         }
+        self.stacked = true;
+        let var = self.var_mut(id);
         var.stack.push(Stack {
             nest_level: level,
             state: match action {
@@ -1282,6 +1290,10 @@ impl Guc {
     /// `AtEOXact_GUC`: leave nest levels `>= level` (1 = the main
     /// transaction), keeping or undoing their settings.
     pub fn end_nest_level(&mut self, commit: bool, level: u32) {
+        if !self.stacked {
+            self.nest_level = level.saturating_sub(1);
+            return;
+        }
         let mut val_changed = false;
         for id in 0..self.vars.len() + self.custom.len() {
             let mut changed = false;
@@ -1354,6 +1366,8 @@ impl Guc {
             self.memo.0.get_mut().unwrap().clear();
         }
         self.nest_level = level.saturating_sub(1);
+        self.stacked =
+            (0..self.vars.len() + self.custom.len()).any(|id| !self.var(id).stack.is_empty());
     }
 
     /// `set_guc_source`'s list upkeep: remember when a variable leaves its
@@ -1871,6 +1885,34 @@ fn raw_string(def: &Def, v: &Val) -> String {
         Val::Real(r) => errors::fmt_g(*r, 6),
         Val::Str(s) => s.clone().unwrap_or_default(),
         Val::Enum(e) => enum_name(def, *e).into(),
+    }
+}
+
+/// [`DEFS`]' positions by exact name.
+fn exact_names() -> &'static HashMap<&'static str, usize, BuildHasherDefault<NameHasher>> {
+    static M: std::sync::OnceLock<HashMap<&str, usize, BuildHasherDefault<NameHasher>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(|| DEFS.iter().enumerate().map(|(i, d)| (d.name, i)).collect())
+}
+
+/// FNV-1a: GUC names are short and trusted.
+struct NameHasher(u64);
+
+impl Default for NameHasher {
+    fn default() -> Self {
+        NameHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for NameHasher {
+    fn write(&mut self, b: &[u8]) {
+        for &c in b {
+            self.0 = (self.0 ^ u64::from(c)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
     }
 }
 
