@@ -12,6 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// `GLOBALTABLESPACE_OID` (pg_global) and `DEFAULTTABLESPACE_OID` (pg_default).
@@ -142,8 +143,9 @@ const MAX_FILES: usize = 1000;
 /// opens and inserts, so no entry outlives its file.
 #[derive(Debug, Default)]
 struct Fds {
-    files: HashMap<String, (Arc<File>, u64, i32)>,
-    clock: u64,
+    /// File, last use (by `clock`), open flags.
+    files: HashMap<String, (Arc<File>, AtomicU64, i32)>,
+    clock: AtomicU64,
     /// At most this many kept open.
     max: usize,
 }
@@ -162,7 +164,7 @@ impl Fds {
     /// `ReleaseLruFile`: close the least recently used file.
     fn release_lru(&mut self) -> bool {
         let Some(k) = (self.files.iter())
-            .min_by_key(|(_, (_, used, _))| *used)
+            .min_by_key(|(_, (_, used, _))| used.load(Relaxed))
             .map(|(k, _)| k.clone())
         else {
             return false;
@@ -176,7 +178,8 @@ impl Fds {
 #[derive(Clone, Debug)]
 pub struct Smgr {
     root: PathBuf,
-    fds: Arc<Mutex<Fds>>,
+    /// Read-locked for a hit (most reads), write-locked to change.
+    fds: Arc<std::sync::RwLock<Fds>>,
     /// Tests' fault injection ([`Smgr::fail_once`]).
     fault: Arc<Mutex<Option<(String, bool)>>>,
     /// Tests' disk full ([`Smgr::disk_full_while`]).
@@ -193,7 +196,7 @@ impl Smgr {
     pub fn new(root: impl Into<PathBuf>) -> Smgr {
         Smgr {
             root: root.into(),
-            fds: Arc::new(Mutex::new(Fds {
+            fds: Arc::new(std::sync::RwLock::new(Fds {
                 max: MAX_FILES,
                 ..Default::default()
             })),
@@ -257,8 +260,8 @@ impl Smgr {
         Ok(())
     }
 
-    fn fds(&self) -> std::sync::MutexGuard<'_, Fds> {
-        self.fds.lock().unwrap_or_else(|e| e.into_inner())
+    fn fds(&self) -> std::sync::RwLockWriteGuard<'_, Fds> {
+        self.fds.write().unwrap_or_else(|e| e.into_inner())
     }
 
     /// `path` opened read-write (created if `create`), from the cache if
@@ -273,15 +276,22 @@ impl Smgr {
     /// reopened (xlog.c `assign_wal_sync_method` closes `openLogFile`).
     fn file_with(&self, path: &str, create: bool, flags: i32) -> io::Result<Arc<File>> {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut fds = self.fds();
-        fds.clock += 1;
-        let now = fds.clock;
-        if let Some((f, used, fl)) = fds.files.get_mut(path)
-            && (flags == 0 || *fl == flags)
-        {
-            *used = now;
-            return Ok(f.clone());
+        let hit = |fds: &Fds| {
+            let now = fds.clock.fetch_add(1, Relaxed) + 1;
+            let (f, used, fl) = fds.files.get(path)?;
+            (flags == 0 || *fl == flags).then(|| {
+                used.store(now, Relaxed);
+                f.clone()
+            })
+        };
+        if let Some(f) = hit(&self.fds.read().unwrap_or_else(|e| e.into_inner())) {
+            return Ok(f);
         }
+        let mut fds = self.fds();
+        if let Some(f) = hit(&fds) {
+            return Ok(f);
+        }
+        let now = fds.clock.load(Relaxed);
         let full = self.root.join(path);
         let open = || {
             OpenOptions::new()
@@ -304,7 +314,7 @@ impl Smgr {
             }
         };
         while fds.files.len() >= fds.max && fds.release_lru() {}
-        fds.files.insert(path.to_string(), (f.clone(), now, flags));
+        (fds.files).insert(path.to_string(), (f.clone(), AtomicU64::new(now), flags));
         Ok(f)
     }
 

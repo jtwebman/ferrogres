@@ -4,7 +4,7 @@
 
 use crate::{Cluster, Oid, RelFileLocator, TransactionId};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Removed files (`backend` cleared) by database, each with the next full
@@ -22,10 +22,19 @@ pub(crate) struct DroppedFiles {
     pruned: HashMap<Oid, u64>,
 }
 
-pub(crate) type Registry = Arc<Mutex<DroppedFiles>>;
+pub(crate) type Registry = Arc<Reg>;
+
+/// [`DroppedFiles`] and how many files it holds, read without the lock:
+/// every relation open asks ([`Cluster::locator`]), and there's usually
+/// none.
+#[derive(Default, Debug)]
+pub(crate) struct Reg {
+    m: Mutex<DroppedFiles>,
+    files: AtomicUsize,
+}
 
 fn lock(r: &Registry) -> MutexGuard<'_, DroppedFiles> {
-    r.lock().unwrap_or_else(|e| e.into_inner())
+    r.m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl DroppedFiles {
@@ -158,7 +167,9 @@ impl Cluster {
             backend: None,
             ..rel
         };
-        lock(&self.dropped_files).insert(rel, at, global);
+        let mut d = lock(&self.dropped_files);
+        d.insert(rel, at, global);
+        self.dropped_files.files.store(d.len(), Relaxed);
     }
 
     /// Database `db` is gone: so are its removed files' entries.
@@ -166,10 +177,15 @@ impl Cluster {
         let mut d = lock(&self.dropped_files);
         d.files.remove(&db);
         d.pruned.remove(&db);
+        self.dropped_files.files.store(d.len(), Relaxed);
     }
 
     /// Whether an ended transaction removed `rel`'s files.
     pub(crate) fn file_dropped(&self, rel: RelFileLocator) -> bool {
+        // (a removal racing this read is the same race as under the lock)
+        if self.dropped_files.files.load(Relaxed) == 0 {
+            return false;
+        }
         lock(&self.dropped_files).contains(&RelFileLocator {
             backend: None,
             ..rel

@@ -19,7 +19,7 @@
 //! (`pgstat_file.rs`).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use storage::Oid;
 
 pub type Counter = i64;
@@ -557,7 +557,9 @@ impl std::fmt::Debug for StatsHub {
 #[derive(Default)]
 pub struct StatsHub {
     store: Mutex<Store>,
-    backends: Mutex<HashMap<i32, Backend>>,
+    /// Each session's own slot, so sessions don't queue on each other
+    /// (stock: one `PgBackendStatus` per backend).
+    backends: std::sync::RwLock<HashMap<i32, Arc<Mutex<Backend>>>>,
     /// Committed-dropped relations and functions (db, oid, is_func): other
     /// sessions' pending counts for them are discarded at flush (stock marks
     /// the shared entry dropped, `pgstat_drop_entry`, and a flush of a
@@ -594,24 +596,31 @@ impl StatsHub {
 
     /// `pgstat_bestart` / `pgstat_report_activity`.
     pub fn set_backend(&self, pid: i32, f: impl FnOnce(&mut Backend)) {
-        f(self.backends.lock().unwrap().entry(pid).or_default());
+        f(&mut self.backend(pid).lock().unwrap());
+    }
+
+    fn backend(&self, pid: i32) -> Arc<Mutex<Backend>> {
+        if let Some(b) = self.backends.read().unwrap().get(&pid) {
+            return b.clone();
+        }
+        (self.backends.write().unwrap().entry(pid).or_default()).clone()
     }
 
     /// Process `pid`'s wait event slot, for a process without a session
     /// cluster handle (an auxiliary process's `my_wait_event_info`).
     pub fn wait_slot(&self, pid: i32) -> storage::wait_event::WaitSlot {
-        (self.backends.lock().unwrap().entry(pid).or_default().wait).clone()
+        self.backend(pid).lock().unwrap().wait.clone()
     }
 
     /// The session ended (`pgstat_beshutdown_hook`).
     pub fn remove_backend(&self, pid: i32) {
-        self.backends.lock().unwrap().remove(&pid);
+        self.backends.write().unwrap().remove(&pid);
     }
 
     /// The sessions, by pid.
     pub fn backends(&self) -> Vec<(i32, Backend)> {
-        let mut v: Vec<_> = (self.backends.lock().unwrap().iter())
-            .map(|(p, b)| (*p, b.clone()))
+        let mut v: Vec<_> = (self.backends.read().unwrap().iter())
+            .map(|(p, b)| (*p, b.lock().unwrap().clone()))
             .collect();
         v.sort_by_key(|b| b.0);
         v

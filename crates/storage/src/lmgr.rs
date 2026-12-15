@@ -123,7 +123,7 @@ impl Transaction {
         let mut told = false;
         let mut wl = WaitLog::new(self);
         let lw = self.lock_wait.borrow().clone();
-        let me = c.locks.procs().get(&self.lock_owner).map_or(0, |p| p.0);
+        let me = c.locks.pid_of(self.lock_owner);
         let what = (SHARE, LockTag::Xid(xid));
         loop {
             if !c.xid_in_progress(xid) {
@@ -148,7 +148,7 @@ impl Transaction {
             }
             if check_at.take_if(|t| Instant::now() >= *t).is_some() {
                 let lists = || {
-                    let procs = c.locks.procs().clone();
+                    let procs = c.locks.procs();
                     let held: Vec<u64> = (c.running_xids().into_iter())
                         .filter(|r| r.1 == xid)
                         .map(|r| r.0)
@@ -190,7 +190,7 @@ struct XidWait<'a>(&'a LockTable, u64);
 
 impl<'a> XidWait<'a> {
     fn new(lt: &'a LockTable, owner: u64, xid: TransactionId) -> XidWait<'a> {
-        if let Some(p) = lt.procs().get_mut(&owner) {
+        if let Some(p) = lt.proc(owner).get_mut(&owner) {
             p.1 = Some(xid);
         }
         XidWait(lt, owner)
@@ -199,7 +199,7 @@ impl<'a> XidWait<'a> {
 
 impl Drop for XidWait<'_> {
     fn drop(&mut self) {
-        if let Some(p) = self.0.procs().get_mut(&self.1) {
+        if let Some(p) = self.0.proc(self.1).get_mut(&self.1) {
             p.1 = None;
         }
     }
@@ -334,9 +334,26 @@ pub const APPLY_STREAM: u16 = 5;
 pub const APPLY_XACT: u16 = 6;
 
 /// The shared lock table (`LockMethodLockHash` for relation tags).
+///
+/// Fast path (lock.c `FastPathGrantRelationLock`): a transaction's weak
+/// relation locks (AccessShare, RowShare, RowExclusive) go to its own
+/// [`FastSlot`] instead of `map`, unless a strong lock (Share or above) on
+/// a relation of the same `strong` partition is held or being taken. A
+/// strong locker counts itself in `strong` under `map`'s lock, then moves
+/// every slot's locks on its relation into `map`
+/// (`FastPathTransferRelationLocks`); a weak locker reads the count under
+/// its slot's lock, so either it sees the count or its lock gets moved.
+/// Lock order: `map`, then a slot. Whoever needs every lock (pg_locks)
+/// reads the slots too; the rest only care about locks that conflict with
+/// a strong one, which are in `map` by then.
 #[derive(Default, Debug)]
 pub(crate) struct LockTable {
     map: Mutex<HashMap<RelTag, Entry>>,
+    /// Per partition of relation tags: strong modes granted in `map`, plus
+    /// strong acquisitions under way (`FastPathStrongRelationLocks`).
+    strong: StrongCounts,
+    /// The transactions' fast-path slots, claimed per lock owner.
+    fast: std::sync::RwLock<Vec<std::sync::Arc<FastSlot>>>,
     changed: Condvar,
     next_owner: AtomicU64,
     /// The last speculative insertion token handed out.
@@ -347,13 +364,70 @@ pub(crate) struct LockTable {
     pub(crate) fp_groups: AtomicU32,
     /// Lock owners' backend pids (`PGPROC.pid`) and the xid each waits
     /// for in [`Transaction::xact_wait`], if any.
-    procs: Mutex<HashMap<u64, (i32, Option<TransactionId>)>>,
+    /// Sharded by owner: every transaction names its pid.
+    procs: [Mutex<Procs>; PROC_SHARDS],
     /// The owners in [`Transaction::wait_for_lockers`].
     lockers_waits: Mutex<LockersWaits>,
     /// The owners in [`Transaction::wait_for_older_snapshots`] and the
     /// snapshot holders they wait for.
     snapshot_waits: Mutex<HashMap<u64, Vec<u64>>>,
 }
+
+type Procs = HashMap<u64, (i32, Option<TransactionId>)>;
+
+const PROC_SHARDS: usize = 32;
+
+/// `FAST_PATH_STRONG_LOCK_HASH_PARTITIONS`
+const STRONG_PARTS: usize = 1024;
+
+#[derive(Debug)]
+struct StrongCounts(Box<[AtomicU32]>);
+
+impl Default for StrongCounts {
+    fn default() -> Self {
+        StrongCounts((0..STRONG_PARTS).map(|_| AtomicU32::new(0)).collect())
+    }
+}
+
+/// A transaction's fast-path relation locks (`PGPROC.fpRelId`,
+/// `fpLockBits`): (tag, held modes' bits).
+#[derive(Debug, Default)]
+pub(crate) struct FastSlot {
+    /// The lock owner using the slot (0: free).
+    owner: AtomicU64,
+    locks: Mutex<Vec<(RelTag, u16)>>,
+}
+
+impl FastSlot {
+    fn locks(&self) -> MutexGuard<'_, Vec<(RelTag, u16)>> {
+        self.locks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Drop `mode` of `tag` if held here.
+    fn ungrant(&self, tag: RelTag, mode: i32) -> bool {
+        let mut l = self.locks();
+        let Some(i) = l.iter().position(|e| e.0 == tag && e.1 & bit(mode) != 0) else {
+            return false;
+        };
+        l[i].1 &= !bit(mode);
+        if l[i].1 == 0 {
+            l.swap_remove(i);
+        }
+        true
+    }
+}
+
+const fn is_rel(tag: RelTag) -> bool {
+    tag.2 == 0 && tag.3 == 0
+}
+
+/// `EligibleForRelationFastPath`'s mode test.
+const fn weak(mode: i32) -> bool {
+    mode <= ROW_EXCLUSIVE
+}
+
+/// `ConflictsWithRelationFastPath`'s modes.
+const STRONG: u16 = bit(SHARE) | bit(SHARE_ROW_EXCLUSIVE) | bit(EXCLUSIVE) | bit(ACCESS_EXCLUSIVE);
 
 /// Per waiting owner: the relation tags, the mode, the holders awaited.
 type LockersWaits = HashMap<u64, (Vec<RelTag>, i32, Vec<u64>)>;
@@ -393,10 +467,18 @@ impl Entry {
                     .any(|(o, m)| others(o) && bit(*m) & c != 0))
     }
 
-    fn grant(&mut self, owner: u64, mode: i32) {
+    /// Whether `owner` didn't hold `mode` yet.
+    fn grant(&mut self, owner: u64, mode: i32) -> bool {
         match self.granted.iter_mut().find(|g| g.0 == owner) {
-            Some(g) => g.1 |= bit(mode),
-            None => self.granted.push((owner, bit(mode))),
+            Some(g) => {
+                let new = g.1 & bit(mode) == 0;
+                g.1 |= bit(mode);
+                new
+            }
+            None => {
+                self.granted.push((owner, bit(mode)));
+                true
+            }
         }
     }
 
@@ -414,8 +496,111 @@ impl LockTable {
         self.next_owner.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    fn procs(&self) -> MutexGuard<'_, HashMap<u64, (i32, Option<TransactionId>)>> {
-        self.procs.lock().unwrap_or_else(PoisonError::into_inner)
+    /// `owner`'s shard of the owners' pids.
+    fn proc(&self, owner: u64) -> MutexGuard<'_, Procs> {
+        (self.procs[owner as usize % PROC_SHARDS])
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every owner's pid and awaited xid.
+    fn procs(&self) -> Procs {
+        let mut all = HashMap::new();
+        for p in &self.procs {
+            all.extend(p.lock().unwrap_or_else(PoisonError::into_inner).iter());
+        }
+        all
+    }
+
+    fn strong_count(&self, tag: RelTag) -> &AtomicU32 {
+        let h = (tag.0.wrapping_mul(0x9E37_79B1) ^ tag.1).wrapping_mul(0x85EB_CA6B);
+        &self.strong.0[(h >> 22) as usize % STRONG_PARTS]
+    }
+
+    /// Count the strong modes of `mask` on `tag` as granted (`n` 1) or
+    /// gone (`n` -1).
+    fn count_strong(&self, tag: RelTag, mask: u16, n: i32) {
+        if is_rel(tag) && mask & STRONG != 0 {
+            let k = (mask & STRONG).count_ones();
+            let c = self.strong_count(tag);
+            match n > 0 {
+                true => c.fetch_add(k, Ordering::SeqCst),
+                false => c.fetch_sub(k, Ordering::SeqCst),
+            };
+        }
+    }
+
+    /// [`Entry::grant`] in `map`, counted if strong.
+    fn grant_in(&self, e: &mut Entry, tag: RelTag, owner: u64, mode: i32) {
+        if e.grant(owner, mode) {
+            self.count_strong(tag, bit(mode), 1);
+        }
+    }
+
+    /// `owner`'s slot, claimed if it has none yet.
+    fn claim_fast(&self, owner: u64) -> std::sync::Arc<FastSlot> {
+        let free = |s: &&std::sync::Arc<FastSlot>| {
+            (s.owner
+                .compare_exchange(0, owner, Ordering::SeqCst, Ordering::Relaxed))
+            .is_ok()
+        };
+        if let Some(s) = self
+            .fast
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(free)
+        {
+            return s.clone();
+        }
+        let s = std::sync::Arc::new(FastSlot {
+            owner: AtomicU64::new(owner),
+            locks: Default::default(),
+        });
+        (self.fast.write().unwrap_or_else(PoisonError::into_inner)).push(s.clone());
+        s
+    }
+
+    /// The slot is free again (its owner is gone; anything left in it goes).
+    pub(crate) fn free_fast(&self, s: &FastSlot) {
+        s.locks().clear();
+        s.owner.store(0, Ordering::SeqCst);
+    }
+
+    /// `FastPathTransferRelationLocks`: every slot's locks on `tag` move to
+    /// `map` (whose lock the caller holds).
+    fn transfer_fast(&self, m: &mut HashMap<RelTag, Entry>, tag: RelTag) {
+        for s in self
+            .fast
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            let mut l = s.locks();
+            let Some(i) = l.iter().position(|e| e.0 == tag) else {
+                continue;
+            };
+            let (_, mask) = l.swap_remove(i);
+            let owner = s.owner.load(Ordering::SeqCst);
+            let e = m.entry(tag).or_default();
+            for mode in (ACCESS_SHARE..=ROW_EXCLUSIVE).filter(|&md| mask & bit(md) != 0) {
+                e.grant(owner, mode);
+            }
+        }
+    }
+
+    /// The fast-path locks: (owner, tag, modes' bits).
+    fn fast_locks(&self) -> Vec<(u64, RelTag, u16)> {
+        let slots = self.fast.read().unwrap_or_else(PoisonError::into_inner);
+        (slots.iter())
+            .flat_map(|s| {
+                let owner = s.owner.load(Ordering::SeqCst);
+                s.locks()
+                    .iter()
+                    .map(move |l| (owner, l.0, l.1))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     fn snapshot_waits(&self) -> MutexGuard<'_, HashMap<u64, Vec<u64>>> {
@@ -431,17 +616,19 @@ impl LockTable {
     }
 
     fn set_pid(&self, owner: u64, pid: i32) {
-        self.procs().insert(owner, (pid, None));
+        self.proc(owner).insert(owner, (pid, None));
     }
 
     /// The owners of `owner`'s backend: itself, `peer` (0: none) and every
     /// owner with the same pid (its session locks, its transaction).
     fn own(&self, owner: u64, peer: u64) -> Vec<u64> {
-        let procs = self.procs();
-        let pid = procs.get(&owner).map_or(0, |p| p.0);
+        let pid = self.pid_of(owner);
         let mut v = vec![owner, peer];
         if pid != 0 {
-            v.extend((procs.iter()).filter(|p| p.1.0 == pid).map(|p| *p.0));
+            for p in &self.procs {
+                let p = p.lock().unwrap_or_else(PoisonError::into_inner);
+                v.extend((p.iter()).filter(|p| p.1.0 == pid).map(|p| *p.0));
+            }
         }
         v
     }
@@ -461,38 +648,66 @@ impl LockTable {
 
     /// The pid `owner` runs in (0 if not named).
     pub(crate) fn pid_of(&self, owner: u64) -> i32 {
-        self.procs().get(&owner).map_or(0, |p| p.0)
+        self.proc(owner).get(&owner).map_or(0, |p| p.0)
     }
 
     /// The owner is gone: its pid is no longer shown.
     pub(crate) fn forget_owner(&self, owner: u64) {
-        self.procs().remove(&owner);
+        self.proc(owner).remove(&owner);
     }
 
     /// `PostPrepare_Locks`: `from`'s `locks` become `to`'s.
-    pub(crate) fn transfer(&self, from: u64, to: u64, locks: &[(RelTag, i32)]) {
+    /// `from`'s fast-path locks (`fast`) move to `map` first.
+    pub(crate) fn transfer(
+        &self,
+        from: u64,
+        fast: Option<&FastSlot>,
+        to: u64,
+        locks: &[(RelTag, i32)],
+    ) {
         let mut m = self.lock();
+        for (tag, mask) in fast
+            .map(|s| std::mem::take(&mut *s.locks()))
+            .unwrap_or_default()
+        {
+            let e = m.entry(tag).or_default();
+            for mode in (ACCESS_SHARE..=ROW_EXCLUSIVE).filter(|&md| mask & bit(md) != 0) {
+                e.grant(from, mode);
+            }
+        }
         for &(tag, mode) in locks {
             let Some(e) = m.get_mut(&tag) else { continue };
-            if let Some(g) = e.granted.iter_mut().find(|g| g.0 == from) {
+            if let Some(g) = e.granted.iter_mut().find(|g| g.0 == from)
+                && g.1 & bit(mode) != 0
+            {
                 g.1 &= !bit(mode);
+                self.count_strong(tag, bit(mode), -1);
             }
             e.granted.retain(|g| g.1 != 0);
-            e.grant(to, mode);
+            self.grant_in(e, tag, to, mode);
         }
     }
 
     /// `lock_twophase_recover`: grant at startup, before anyone else can
     /// hold a conflicting lock.
     pub(crate) fn grant_now(&self, owner: u64, tag: RelTag, mode: i32) {
-        self.lock().entry(tag).or_default().grant(owner, mode);
+        let mut m = self.lock();
+        if is_rel(tag) && bit(mode) & STRONG != 0 {
+            self.transfer_fast(&mut m, tag);
+        }
+        self.grant_in(m.entry(tag).or_default(), tag, owner, mode);
     }
 
     /// `lock_twophase_postcommit`: everything `owner` holds goes.
     pub(crate) fn release_all(&self, owner: u64) {
         let mut m = self.lock();
-        m.retain(|_, e| {
-            e.granted.retain(|g| g.0 != owner);
+        m.retain(|&tag, e| {
+            e.granted.retain(|g| {
+                if g.0 == owner {
+                    self.count_strong(tag, g.1, -1);
+                }
+                g.0 != owner
+            });
             !e.unused()
         });
         drop(m);
@@ -528,9 +743,10 @@ impl LockTable {
     ) {
         let mode = ACCESS_EXCLUSIVE;
         let mut m = self.lock();
+        let _strong = StrongTry::new(self, &mut m, tag, mode);
         let e = m.entry(tag).or_default();
         if !e.blocked(own, mode, e.waiting.len()) {
-            e.grant(owner, mode);
+            self.grant_in(e, tag, owner, mode);
             return;
         }
         e.waiting.push((owner, mode));
@@ -539,7 +755,7 @@ impl LockTable {
             let pos = e.waiting.iter().position(|q| q.0 == owner).unwrap();
             if !e.blocked(own, mode, pos) {
                 e.waiting.remove(pos);
-                e.grant(owner, mode);
+                self.grant_in(e, tag, owner, mode);
                 return;
             }
             let holders: Vec<u64> = (e.granted.iter())
@@ -547,7 +763,7 @@ impl LockTable {
                 .map(|g| g.0)
                 .collect();
             drop(m);
-            let procs = self.procs().clone();
+            let procs = self.procs();
             let pids = pid_list(holders.into_iter(), &procs, 0);
             let go_on = resolve(&pids);
             m = self.lock();
@@ -567,12 +783,25 @@ impl LockTable {
         }
     }
 
-    fn release(&self, owner: u64, locks: &[(RelTag, i32)]) {
+    /// `owner`'s `locks` go, from its fast-path slot `fast` if there.
+    fn release(&self, owner: u64, fast: Option<&FastSlot>, locks: &[(RelTag, i32)]) {
+        let rest: Vec<(RelTag, i32)> = match fast {
+            Some(s) => (locks.iter().copied())
+                .filter(|&(tag, mode)| !(is_rel(tag) && weak(mode) && s.ungrant(tag, mode)))
+                .collect(),
+            None => locks.to_vec(),
+        };
+        if rest.is_empty() {
+            return;
+        }
         let mut m = self.lock();
-        for &(tag, mode) in locks {
+        for &(tag, mode) in &rest {
             let Some(e) = m.get_mut(&tag) else { continue };
-            if let Some(g) = e.granted.iter_mut().find(|g| g.0 == owner) {
+            if let Some(g) = e.granted.iter_mut().find(|g| g.0 == owner)
+                && g.1 & bit(mode) != 0
+            {
                 g.1 &= !bit(mode);
+                self.count_strong(tag, bit(mode), -1);
             }
             e.granted.retain(|g| g.1 != 0);
             if e.unused() {
@@ -581,6 +810,37 @@ impl LockTable {
         }
         drop(m);
         self.changed.notify_all();
+    }
+}
+
+/// A strong relation lock being taken: counted in [`LockTable`]'s
+/// `strong` until dropped (a grant counts on its own), the fast-path locks
+/// on its relation moved to `map` (lock.c `BeginStrongLockAcquire`,
+/// `FastPathTransferRelationLocks`).
+struct StrongTry<'a>(Option<&'a AtomicU32>);
+
+impl<'a> StrongTry<'a> {
+    fn new(
+        lt: &'a LockTable,
+        m: &mut HashMap<RelTag, Entry>,
+        tag: RelTag,
+        mode: i32,
+    ) -> StrongTry<'a> {
+        if !is_rel(tag) || bit(mode) & STRONG == 0 {
+            return StrongTry(None);
+        }
+        let c = lt.strong_count(tag);
+        c.fetch_add(1, Ordering::SeqCst);
+        lt.transfer_fast(m, tag);
+        StrongTry(Some(c))
+    }
+}
+
+impl Drop for StrongTry<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.0 {
+            c.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -808,7 +1068,7 @@ impl Cluster {
     /// running xid held in ExclusiveLock by its backend, and
     /// `XactLockTableWait`'s waiters wanting ShareLock on the xid.
     pub fn lock_status(&self) -> Vec<LockInstance> {
-        let procs = self.locks.procs().clone();
+        let procs = self.locks.procs();
         let prepared = self.prepared_lock_owners();
         // (pid, prepared xid) of a lock owner
         let who = |o: &u64| match procs.get(o) {
@@ -816,6 +1076,21 @@ impl Cluster {
             None => prepared.get(o).map(|&x| (0, Some(x))),
         };
         let mut out = Vec::new();
+        for (o, tag, mask) in self.locks.fast_locks() {
+            let Some((pid, prepared)) = who(&o) else {
+                continue;
+            };
+            for mode in (ACCESS_SHARE..=ROW_EXCLUSIVE).filter(|&m| mask & bit(m) != 0) {
+                let tag = LockTag::Rel(tag);
+                out.push(LockInstance {
+                    pid,
+                    tag,
+                    mode,
+                    granted: true,
+                    prepared,
+                });
+            }
+        }
         for (tag, e) in self.locks.lock().iter() {
             let tag = LockTag::Rel(*tag);
             for &(o, mask) in &e.granted {
@@ -888,7 +1163,7 @@ impl Cluster {
             }
         }
         // WaitForOlderSnapshots' VirtualXactLock waits
-        let procs = self.locks.procs().clone();
+        let procs = self.locks.procs();
         for (o, holders) in self.locks.snapshot_waits().iter() {
             if procs.get(o).is_some_and(|p| p.0 == pid) {
                 for to in holders.iter().filter_map(|h| procs.get(h).map(|p| p.0)) {
@@ -975,7 +1250,7 @@ impl Transaction {
                     .collect()
             })
             .unwrap_or_default();
-        let procs = lt.procs().clone();
+        let procs = lt.procs();
         for o in holders {
             if let Some(&(pid, _)) = procs.get(&o)
                 && !c.vacuum_for_wraparound(o)
@@ -1153,11 +1428,25 @@ impl Transaction {
     fn acquire_as(&self, owner: u64, peer: u64, tag: RelTag, mode: i32, wait: bool) -> Result<Got> {
         assert!((ACCESS_SHARE..=ACCESS_EXCLUSIVE).contains(&mode));
         let lt = &self.cluster().locks;
+        // lock.c LockAcquireExtended: the fast path, unless a strong lock
+        // in the relation's partition is held or under way
+        if owner == self.lock_owner && is_rel(tag) && weak(mode) {
+            let slot = self.fast_slot.get_or_init(|| lt.claim_fast(owner));
+            let mut l = slot.locks();
+            if lt.strong_count(tag).load(Ordering::SeqCst) == 0 {
+                match l.iter_mut().find(|e| e.0 == tag) {
+                    Some(e) => e.1 |= bit(mode),
+                    None => l.push((tag, bit(mode))),
+                }
+                return Ok(Got::Now);
+            }
+        }
         let own = lt.own(owner, peer);
         let mut m = lt.lock();
+        let _strong = StrongTry::new(lt, &mut m, tag, mode);
         let e = m.entry(tag).or_default();
         let got = if !e.blocked(&own, mode, e.waiting.len()) {
-            e.grant(owner, mode);
+            lt.grant_in(e, tag, owner, mode);
             Got::Now
         } else if !wait {
             if e.unused() {
@@ -1181,14 +1470,14 @@ impl Transaction {
             let deadline = (w.lock_timeout > 0)
                 .then(|| Instant::now() + Duration::from_millis(w.lock_timeout.into()));
             let mut wl = WaitLog::new(self);
-            let me = lt.procs().get(&owner).map_or(0, |p| p.0);
+            let me = lt.pid_of(owner);
             let what = (mode, LockTag::Rel(tag));
             loop {
                 let e = m.get_mut(&tag).unwrap();
                 let pos = e.waiting.iter().position(|q| q.0 == owner).unwrap();
                 if !e.blocked(&own, mode, pos) {
                     e.waiting.remove(pos);
-                    e.grant(owner, mode);
+                    lt.grant_in(e, tag, owner, mode);
                     break;
                 }
                 let err = if w.cancel.as_ref().is_some_and(|c| c()) {
@@ -1211,7 +1500,7 @@ impl Transaction {
                     {
                         self.cancel_blocking_autovacuum(tag, mode, &own, &**f);
                     }
-                    let procs = lt.procs().clone();
+                    let procs = lt.procs();
                     m = lt.lock();
                     let lists = || {
                         let e = m.get(&tag);
@@ -1313,7 +1602,14 @@ impl Transaction {
             v.dedup();
             v
         };
-        let mut left = holding(&lt.lock(), None);
+        let mut left = {
+            // GetLockConflicts reads the fast-path slots too
+            let mut m = lt.lock();
+            if c & (bit(ACCESS_SHARE) | bit(ROW_SHARE) | bit(ROW_EXCLUSIVE)) != 0 {
+                tags.iter().for_each(|&t| lt.transfer_fast(&mut m, t));
+            }
+            holding(&m, None)
+        };
         if left.is_empty() {
             return Ok(Got::Now);
         }
@@ -1429,7 +1725,8 @@ impl Transaction {
             l.2 < depth
         });
         if !mine.is_empty() {
-            self.cluster().locks.release(self.lock_owner, &mine);
+            let fast = self.fast_slot.get().map(|s| &**s);
+            self.cluster().locks.release(self.lock_owner, fast, &mine);
         }
     }
 
@@ -1465,7 +1762,7 @@ impl Transaction {
         (self.rel_locks.borrow_mut()).retain(|l| (l.0, l.1) != (tag, EXCLUSIVE));
         self.cluster()
             .locks
-            .release(self.lock_owner, &[(tag, EXCLUSIVE)]);
+            .release(self.lock_owner, None, &[(tag, EXCLUSIVE)]);
         Ok(())
     }
 
@@ -1476,7 +1773,7 @@ impl Transaction {
         self.acquire_as(self.lock_owner, 0, tag, SHARE, true)?;
         self.cluster()
             .locks
-            .release(self.lock_owner, &[(tag, SHARE)]);
+            .release(self.lock_owner, None, &[(tag, SHARE)]);
         Ok(())
     }
 
@@ -1541,7 +1838,7 @@ impl Transaction {
             drop(held);
             self.cluster()
                 .locks
-                .release(self.lock_owner, &[(tag, mode)]);
+                .release(self.lock_owner, None, &[(tag, mode)]);
         }
     }
 
@@ -1628,7 +1925,7 @@ impl SessionLocks {
         held[i].2 -= 1;
         if held[i].2 == 0 {
             held.remove(i);
-            self.cluster.locks.release(self.owner, &[(tag, mode)]);
+            self.cluster.locks.release(self.owner, None, &[(tag, mode)]);
         }
         true
     }
@@ -1637,7 +1934,7 @@ impl SessionLocks {
     pub fn unlock_all(&self) {
         let all: Vec<_> = self.held.take().into_iter().map(|h| (h.0, h.1)).collect();
         if !all.is_empty() {
-            self.cluster.locks.release(self.owner, &all);
+            self.cluster.locks.release(self.owner, None, &all);
         }
     }
 

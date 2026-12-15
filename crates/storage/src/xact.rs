@@ -1554,6 +1554,8 @@ pub struct Transaction {
     pub(crate) lock_owner: u64,
     /// Where its snapshots' xmin is held ([`Transaction::xmin_slot`]).
     xmin_slot: std::cell::OnceCell<Arc<XminSlot>>,
+    /// The fast-path relation locks' slot, claimed on first use.
+    pub(crate) fast_slot: std::cell::OnceCell<Arc<crate::lmgr::FastSlot>>,
     /// The relation locks held (`LOCALLOCK`s): tag, mode, the nest level
     /// that took it.
     pub(crate) rel_locks: RefCell<Vec<(crate::lmgr::RelTag, i32, usize)>>,
@@ -1709,6 +1711,7 @@ impl Transaction {
             start_time: Cell::new(start_time),
             lock_owner: cluster.locks.new_owner(),
             xmin_slot: Default::default(),
+            fast_slot: Default::default(),
             rel_locks: RefCell::default(),
             lock_wait: RefCell::default(),
             wait_position: Cell::new(None),
@@ -3182,7 +3185,8 @@ impl Transaction {
             // MarkAsPrepared + PostPrepare_Locks: the dummy owner runs the
             // xid and holds the locks.
             let dummy = c.locks.new_owner();
-            c.locks.transfer(self.lock_owner, dummy, &locks);
+            let fast = self.fast_slot.get().map(|s| &**s);
+            c.locks.transfer(self.lock_owner, fast, dummy, &locks);
             let mut st = c.transam.write();
             let fxid = crate::twophase::full_xid(st.next_xid, top);
             if let Some(p) = st.running.iter_mut().find(|p| p.xid == top) {
@@ -3362,6 +3366,9 @@ impl Drop for Transaction {
         }
         if let Some(s) = self.xmin_slot.get() {
             self.cluster.transam.release(s);
+        }
+        if let Some(s) = self.fast_slot.get() {
+            self.cluster.locks.free_fast(s);
         }
         self.cluster.locks.forget_owner(self.lock_owner);
     }
