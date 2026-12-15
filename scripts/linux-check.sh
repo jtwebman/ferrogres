@@ -32,8 +32,8 @@ for step in "$@"; do
     regress) run 'scripts/ferro-regress.sh --check' ;;
     isolation) run 'scripts/isolation.sh --check' ;;
     contrib) run 'scripts/contrib-regress.sh --check' ;;
-    modules) run 'scripts/modules-regress.sh --check' ;;
-    ecpg) run 'scripts/ecpg-regress.sh --check' ;;
+    modules) run '[ -d build/pg/tmp_install ] || meson test -C build/pg --suite setup -q >/dev/null; scripts/modules-regress.sh --check' ;;
+    ecpg) run 'ninja -C build/pg testprep >/dev/null; scripts/ecpg-regress.sh --check' ;;
     bench) run 'scripts/linux-bench.sh' ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
   esac
