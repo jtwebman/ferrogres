@@ -187,8 +187,11 @@ impl IndexFetch {
         if blk >= self.c.buffers.nblocks(&self.c.smgr, self.rel, Fork::Main)? {
             return Ok((false, None));
         }
+        // (a temporary relation's block: whether in its local buffers)
+        let local_hit = self.rel.backend.is_some() && self.c.block_cached(self.rel, blk);
         let (pin, hit) = self.c.pin_hit(self.rel, blk);
         let pin = self.pin.insert(pin);
+        let hit = hit || local_hit;
         Ok((
             hit,
             crate::vacuumlazy::prune_opt_pinned(&self.c, pin, prune)?,
