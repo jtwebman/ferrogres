@@ -1895,19 +1895,18 @@ fn exact_names() -> &'static HashMap<&'static str, usize, BuildHasherDefault<Nam
     M.get_or_init(|| DEFS.iter().enumerate().map(|(i, d)| (d.name, i)).collect())
 }
 
-/// FNV-1a: GUC names are short and trusted.
+/// FxHash a word at a time: GUC names are short and trusted.
+#[derive(Default)]
 struct NameHasher(u64);
-
-impl Default for NameHasher {
-    fn default() -> Self {
-        NameHasher(0xcbf2_9ce4_8422_2325)
-    }
-}
 
 impl std::hash::Hasher for NameHasher {
     fn write(&mut self, b: &[u8]) {
-        for &c in b {
-            self.0 = (self.0 ^ u64::from(c)).wrapping_mul(0x100_0000_01b3);
+        let (words, rest) = b.as_chunks::<8>();
+        let mut last = [0u8; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        for w in words.iter().chain([&last]) {
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(*w))
+                .wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
         }
     }
 
