@@ -10678,14 +10678,28 @@ fn seqscan_lazy_deform() {
     let mut b = difftest::Session::connect(config(&ours)).unwrap();
     let mut out = Vec::new();
     let opts = difftest::Options::default();
-    let sum = difftest::compare(&mut a, &mut b, &script, "seqscan_lazy_deform", &opts, &mut out);
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "seqscan_lazy_deform",
+        &opts,
+        &mut out,
+    );
     assert_eq!(sum.unwrap().differ, 0, "{}", String::from_utf8_lossy(&out));
     drop((a, b, stock, ours));
     let (stock, ours) = both_enc(&bin, "LATIN1");
     let mut a = difftest::Session::connect(config(&stock)).unwrap();
     let mut b = difftest::Session::connect(config(&ours)).unwrap();
     let mut out = Vec::new();
-    let sum = difftest::compare(&mut a, &mut b, &script, "seqscan_lazy_deform", &opts, &mut out);
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "seqscan_lazy_deform",
+        &opts,
+        &mut out,
+    );
     assert_eq!(sum.unwrap().differ, 0, "{}", String::from_utf8_lossy(&out));
 }
 

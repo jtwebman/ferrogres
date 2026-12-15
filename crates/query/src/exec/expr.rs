@@ -2002,16 +2002,18 @@ impl ExprState {
         }
         if let ExprState::Func { f, strict, args } = self
             && args.len() <= 2
-            && args.iter().all(|a| matches!(a, ExprState::Slot(_) | ExprState::Const(_)))
+            && args
+                .iter()
+                .all(|a| matches!(a, ExprState::Slot(_) | ExprState::Const(_)))
         {
-            return call_strict(args, *strict, |a| Ok(leaf(a).flatten()), |v| f(v));
+            return call_strict(args, *strict, |a| Ok(leaf(a).flatten()), f);
         }
         errors::check_stack_depth()?;
         let io = &cx.io;
         let ev = |e: &ExprState| e.eval(row, cx, case);
         Ok(match self {
             ExprState::Slot(_) | ExprState::Const(_) => unreachable!(),
-            ExprState::Func { f, strict, args } => call_strict(args, *strict, ev, |v| f(v))?,
+            ExprState::Func { f, strict, args } => call_strict(args, *strict, ev, f)?,
             ExprState::Collated { f, strict, args } => {
                 call_strict(args, *strict, ev, |v| f.call(v))?
             }
