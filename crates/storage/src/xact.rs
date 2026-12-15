@@ -291,23 +291,21 @@ impl Cluster {
 
     /// Insert a record without block references (and maybe flush).
     pub(crate) fn log(&self, rec: &Record, flush: bool) -> Result<xlog::Lsn> {
-        self.buffers.with_wal(true, |w, smgr| {
+        let end = self.buffers.with_wal(true, |w, smgr| {
             let end = w.insert_simple(smgr, rec)?;
             self.io.add_wal(w.last);
-            if flush {
-                w.flush(smgr)?;
-            }
             Ok(end)
-        })
+        })?;
+        if flush {
+            self.buffers.flush_wal_to(false, end)?;
+        }
+        Ok(end)
     }
 
     /// `CheckPointCLOG`: pages with asynchronous commits wait for their
     /// WAL to be flushed.
     fn flush_clog(&self) -> Result<()> {
-        (self.clog).flush_after_wal(&self.smgr, |lsn| {
-            self.buffers
-                .with_wal(false, |w, smgr| w.flush_to(smgr, lsn))
-        })
+        (self.clog).flush_after_wal(&self.smgr, |lsn| self.buffers.flush_wal_to(false, lsn))
     }
 
     /// Insert a commit or abort record: a commit (`Some((sync, wait))`)
@@ -326,8 +324,7 @@ impl Cluster {
         }
         // ponytail: the write and the fsync both show as WalSync
         let _w = self.io.wait.start(we::WAL_SYNC);
-        self.buffers
-            .with_wal(false, |w, smgr| w.flush_to(smgr, end))?;
+        self.buffers.flush_wal_to(false, end)?;
         Ok(end)
     }
 
@@ -2711,13 +2708,10 @@ impl Transaction {
             }
             ending.xids = Some((top, xids));
             ending.r = r;
-        } else if commit && c.buffers.wal_open() && self.commit_wait.get().sync {
-            // A commit without an xid flushes what was logged (VACUUM's
-            // records, in-place updates) when synchronous_commit is on,
-            // where stock leaves it to the WAL writer; costs an fsync only
-            // when something is unflushed.
-            ending.r = c.buffers.with_wal(false, |w, s| w.flush(s));
         }
+        // matches xact.c RecordTransactionCommit: a commit without an xid
+        // flushes nothing; what it logged (pruning, hint FPIs, in-place
+        // updates) is the WAL writer's within wal_writer_delay
         ending
     }
 

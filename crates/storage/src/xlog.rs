@@ -7,9 +7,11 @@
 //!
 //! WAL continues stock's: [`Wal::open`] finds the end of WAL after stock's
 //! (or our) clean shutdown, the last record being that shutdown checkpoint.
-//! Records are appended to an in-memory tail; complete pages go to the
-//! segment files (`pg_wal/<tli><log><seg>`, `wal_segment_size` from
-//! `pg_control`) when the tail grows, everything at [`Wal::flush`]. File
+//! Records are appended to an in-memory tail under the WAL lock; complete
+//! pages go to the segment files (`pg_wal/<tli><log><seg>`,
+//! `wal_segment_size` from `pg_control`) when the tail grows, everything
+//! at a flush, written under a separate write lock ([`WalIo`]) so inserts
+//! go on during a commit's write and fsync. File
 //! I/O goes through [`Smgr`]'s path-based calls, like `pg_control`.
 //!
 //! Reading it back and replaying it is [`crate::xlogreader`] and
@@ -19,6 +21,8 @@ use crate::control::{self, CONTROL_DATA_SIZE, CRC_OFFSET};
 use crate::xlogarchive;
 use crate::{BLCKSZ, Fork, Oid, RelFileLocator, Smgr, crc32c_parts, u16_at, u32_at, u64_at};
 use errors::{PgError, Result, Severity, error, report, sqlstate};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 pub type Lsn = u64;
 
@@ -426,16 +430,12 @@ pub struct Wal {
     /// `RedoRecPtr`: blocks whose LSN is at most this get a full-page image.
     pub redo: Lsn,
     /// WAL bytes from `tail_start` (a page start) to the insert position,
-    /// page headers included; written up to `written`.
+    /// page headers included; pages before the one `io.written` is in
+    /// go at the next [`Wal::take_chunk`].
     tail: Vec<u8>,
     tail_start: u64,
-    /// Durable (fsynced) up to here.
-    flushed: u64,
-    /// Segments written since the last fsync, and the one last made full size.
-    unsynced: Vec<String>,
-    ready_seg: Option<u64>,
-    /// A failed write: WAL is unusable from then on (stock PANICs).
-    failed: Option<PgError>,
+    /// Writing and fsyncing, done outside the lock this `Wal` is under.
+    io: Arc<WalIo>,
     /// `pg_control` as last written.
     pub control: Vec<u8>,
     /// `pg_control` says "in production" (we wrote since the last shutdown).
@@ -448,8 +448,6 @@ pub struct Wal {
     pub settings: WalSettings,
     /// `CheckPointDistanceEstimate`: WAL bytes per checkpoint cycle.
     distance_estimate: f64,
-    /// A checkpoint is due by WAL volume (`RequestCheckpoint(CHECKPOINT_CAUSE_XLOG)`).
-    pub checkpoint_wanted: bool,
     /// Called after each flush (`WalSndWakeupProcessRequests`).
     pub(crate) wakeup: std::sync::Arc<crate::slot::WalSndWakeup>,
     /// `XLogGetReplicationSlotMinimumLSN` as of the running checkpoint:
@@ -512,22 +510,55 @@ pub struct WalUsage {
     pub fpi_bytes: u64,
 }
 
-/// Assemble `rec` and insert it, adding what it took to `io`.
+/// A record assembled outside the WAL lock ([`assemble_for`]).
+pub(crate) struct Assembled {
+    bytes: Vec<u8>,
+    /// CRC (unfinished) of the bytes after the header.
+    crc: u32,
+    /// The `RedoRecPtr` its full-page images were decided by.
+    redo: Lsn,
+    usage: WalUsage,
+}
+
+/// `XLogRecordAssemble` (with the data CRC) outside the WAL lock, by the
+/// redo pointer this session last saw; [`insert_counted`] inserts it.
+pub(crate) fn assemble_for(
+    rec: &Record,
+    pages: &[&[u8]],
+    io: &crate::bufmgr::SessionIo,
+) -> Assembled {
+    let mut usage = WalUsage::default();
+    let redo = io.redo.load(Ordering::Relaxed);
+    let method = io.wal_compression.load(Ordering::Relaxed);
+    let bytes = assemble_counted(rec, pages, redo, method, &mut usage);
+    let crc = crate::crc32c_update(!0, &bytes[RECORD_HEADER..]);
+    Assembled {
+        bytes,
+        crc,
+        redo,
+        usage,
+    }
+}
+
+/// Insert `a` (the assembly of `rec` with `pages`), adding what it took
+/// to `io`; assembled again first if a checkpoint moved the redo pointer
+/// since (`XLogInsertRecord` returning `InvalidXLogRecPtr` when
+/// `RedoRecPtr` changed).
 pub(crate) fn insert_counted(
     w: &mut Wal,
     smgr: &Smgr,
+    mut a: Assembled,
     rec: &Record,
     pages: &[&[u8]],
     io: &crate::bufmgr::SessionIo,
 ) -> Result<Lsn> {
-    let mut u = WalUsage::default();
-    let method = io
-        .wal_compression
-        .load(std::sync::atomic::Ordering::Relaxed);
-    let bytes = assemble_counted(rec, pages, w.redo, method, &mut u);
-    let lsn = w.insert(smgr, bytes)?;
     // XLogInsertRecord: `RedoRecPtr = Insert->RedoRecPtr`
-    io.redo.store(w.redo, std::sync::atomic::Ordering::Relaxed);
+    io.redo.store(w.redo, Ordering::Relaxed);
+    if a.redo != w.redo {
+        a = assemble_for(rec, pages, io);
+    }
+    let lsn = w.insert_crc(smgr, a.bytes, a.crc)?;
+    let mut u = a.usage;
     u.records = w.last.records;
     u.bytes = w.last.bytes;
     io.add_wal(u);
@@ -541,6 +572,278 @@ pub struct WalStats {
     pub bytes: u64,
     pub writes: u64,
     pub fsyncs: u64,
+}
+
+/// `WALWriteLock` and `LogwrtResult` (xlog.c `XLogCtlData`): WAL is
+/// written and fsynced under `lock`, while inserts go on under the WAL's
+/// own lock. Order: the WAL lock may be held when taking `lock` (rare
+/// paths: checkpoints, segment switch, a full tail); the commit path
+/// copies the unwritten tail under the WAL lock ([`Wal::take_chunk`]),
+/// lets go of it, then only tries `lock` and on contention waits for it
+/// to be free and looks again (`LWLockAcquireOrWait`): see
+/// [`flush_upto`].
+#[derive(Debug, Default)]
+pub(crate) struct WalIo {
+    /// Whether the lock is held, and [`Writer`] while it isn't. The
+    /// mutex is only held briefly: a pthread mutex held across the I/O
+    /// hands itself to waiters one by one (a convoy that idles the disk).
+    state: Mutex<(bool, Writer)>,
+    free: Condvar,
+    /// `LogwrtResult.Write`, `.Flush`: written, durable up to here.
+    written: AtomicU64,
+    flushed: AtomicU64,
+    /// A failed write: WAL is unusable from then on (stock PANICs).
+    failed: OnceLock<PgError>,
+    writes: AtomicU64,
+    fsyncs: AtomicU64,
+    /// A checkpoint is due by WAL volume (`RequestCheckpoint(CHECKPOINT_CAUSE_XLOG)`).
+    checkpoint_wanted: AtomicBool,
+}
+
+/// [`WalIo`]'s write lock held; let go (and the waiters woken) on drop.
+pub(crate) struct WriteLock<'a> {
+    io: &'a WalIo,
+    w: Writer,
+}
+
+impl Drop for WriteLock<'_> {
+    fn drop(&mut self) {
+        let mut g = self.io.state();
+        g.1 = std::mem::take(&mut self.w);
+        g.0 = false;
+        drop(g);
+        self.io.free.notify_all();
+    }
+}
+
+impl std::ops::Deref for WriteLock<'_> {
+    type Target = Writer;
+    fn deref(&self) -> &Writer {
+        &self.w
+    }
+}
+
+impl std::ops::DerefMut for WriteLock<'_> {
+    fn deref_mut(&mut self) -> &mut Writer {
+        &mut self.w
+    }
+}
+
+/// What only the holder of [`WalIo`]'s lock touches.
+#[derive(Debug, Default)]
+pub(crate) struct Writer {
+    /// Segments written since the last fsync, and the one last made full size.
+    unsynced: Vec<String>,
+    ready_seg: Option<u64>,
+}
+
+/// WAL inserted but not yet written, copied out under the WAL lock
+/// (complete: copying a record into the tail happens under that lock, so
+/// no insertion is in progress up to `end`; stock's
+/// `WaitXLogInsertionsToFinish`), with what writing it needs.
+pub(crate) struct Chunk {
+    io: Arc<WalIo>,
+    /// `data` starts at this page start; whole pages, the last zero-padded.
+    start: u64,
+    data: Vec<u8>,
+    /// The WAL position it covers (`XLogwrtRqst.Write`).
+    end: u64,
+    seg_size: u64,
+    tli: u32,
+    sync_method: u8,
+    archive_mode: u8,
+    /// A segment finished from this one on calls for a checkpoint.
+    ckpt_seg: u64,
+    /// What the caller needs flushed (at most `end`).
+    want: u64,
+    wakeup: std::sync::Arc<crate::slot::WalSndWakeup>,
+}
+
+/// `XLogFlush`'s loop: `take` copies out what is unflushed up to some
+/// LSN (`None`: nothing is) under the WAL lock; the write and fsync
+/// happen without it, under [`WalIo`]'s lock, which is only tried: if
+/// busy, wait for it to be free, then look again (`LWLockAcquireOrWait`),
+/// as the writer most likely flushed ours too (group commit).
+// matches src/backend/access/transam/xlog.c XLogFlush
+pub(crate) fn flush_upto(
+    smgr: &Smgr,
+    mut take: impl FnMut() -> Result<Option<Chunk>>,
+) -> Result<()> {
+    loop {
+        let Some(c) = take()? else {
+            return Ok(());
+        };
+        let io = &c.io;
+        let Some(mut st) = io.lock_or_wait() else {
+            if io.flushed() >= c.want {
+                return Ok(());
+            }
+            continue;
+        };
+        if io.flushed() >= c.want {
+            return Ok(());
+        }
+        io.write(&mut st, smgr, &c)?;
+        io.sync(&mut st, smgr, c.sync_method, &c.wakeup)?;
+        drop(st);
+        c.wakeup.wake();
+        return Ok(());
+    }
+}
+
+impl WalIo {
+    fn at(pos: u64) -> WalIo {
+        WalIo {
+            written: AtomicU64::new(pos),
+            flushed: AtomicU64::new(pos),
+            ..Default::default()
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, (bool, Writer)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Take the write lock, waiting for it if held.
+    fn lock(&self) -> WriteLock<'_> {
+        let mut g = self.state();
+        while g.0 {
+            g = self.free.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.0 = true;
+        let w = std::mem::take(&mut g.1);
+        WriteLock { io: self, w }
+    }
+
+    /// `LWLockAcquireOrWait`: the write lock if free, else wait until it
+    /// is and return `None` (the writer may have done our work).
+    fn lock_or_wait(&self) -> Option<WriteLock<'_>> {
+        let mut g = self.state();
+        if !g.0 {
+            g.0 = true;
+            let w = std::mem::take(&mut g.1);
+            return Some(WriteLock { io: self, w });
+        }
+        while g.0 {
+            g = self.free.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        None
+    }
+
+    fn flushed(&self) -> Lsn {
+        self.flushed.load(Ordering::Acquire)
+    }
+
+    fn check(&self) -> Result<()> {
+        self.failed.get().map_or(Ok(()), |e| Err(e.clone()))
+    }
+
+    /// `XLogWrite`'s write part: `c` to its segments unless WAL past it
+    /// was written already (a newer chunk got the lock first); pages
+    /// before the one `written` is in are skipped, they are on disk.
+    fn write(&self, st: &mut Writer, smgr: &Smgr, c: &Chunk) -> Result<()> {
+        self.check()?;
+        let r = self.write_inner(st, smgr, c);
+        if let Err(e) = &r {
+            let _ = self.failed.set(e.clone());
+        }
+        r
+    }
+
+    fn write_inner(&self, st: &mut Writer, smgr: &Smgr, c: &Chunk) -> Result<()> {
+        let written = self.written.load(Ordering::Acquire);
+        if c.end <= written {
+            return Ok(());
+        }
+        // matches xlog.c get_sync_bit: open_datasync/open_sync write
+        // through an O_DSYNC/O_SYNC descriptor, durable on return
+        let bit = Smgr::sync_bit(c.sync_method);
+        let stop = c.start + c.data.len() as u64;
+        let mut pos = c.start.max(written - written % XLOG_BLCKSZ);
+        while pos < stop {
+            let seg = pos / c.seg_size;
+            let n = (c.seg_size - pos % c.seg_size).min(stop - pos);
+            let name = seg_file_name(c.tli, seg, c.seg_size);
+            let path = format!("pg_wal/{name}");
+            // matches xlog.c XLogWrite: failing to make or write a
+            // segment is a PANIC (in a critical section)
+            if st.ready_seg != Some(seg) {
+                // XLogFileInit: zero-filled, then the file and pg_wal
+                // fsynced, so the segment survives a crash as a whole
+                (smgr.extend_file(&path, c.seg_size))
+                    .and_then(|()| smgr.sync(&path))
+                    .and_then(|()| smgr.sync("pg_wal"))
+                    .map_err(|mut e| {
+                        e.severity = Severity::Panic;
+                        e
+                    })?;
+                st.ready_seg = Some(seg);
+            }
+            let at = pos % c.seg_size;
+            let off = (pos - c.start) as usize;
+            let bytes = &c.data[off..off + n as usize];
+            (smgr.try_write_at_with(&path, at, bytes, bit)).map_err(|e| {
+                let (code, m) = crate::smgr::file_error(&e);
+                report!(
+                    Panic,
+                    code,
+                    "could not write to log file \"%s\" at offset %u, length %zu: %m",
+                    &name,
+                    at as u32,
+                    n as usize,
+                    m
+                )
+            })?;
+            if bit == 0 && !st.unsynced.contains(&path) {
+                st.unsynced.push(path.clone());
+            }
+            pos += n;
+            // (a zero-padded last page doesn't finish its segment)
+            if !pos.is_multiple_of(c.seg_size) || c.end < pos {
+                continue;
+            }
+            // matches xlog.c XLogWrite: a finished segment is fsynced at
+            // once, marked for the archiver (XLogArchiveNotifySeg) and may
+            // call for a checkpoint (XLogCheckpointNeeded).
+            if c.archive_mode != xlogarchive::ARCHIVE_MODE_OFF {
+                smgr.sync(&path)?;
+                st.unsynced.retain(|p| *p != path);
+                xlogarchive::notify(smgr, &name);
+            }
+            if seg + 1 >= c.ckpt_seg {
+                self.checkpoint_wanted.store(true, Ordering::Relaxed);
+            }
+        }
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.written.store(c.end, Ordering::Release);
+        Ok(())
+    }
+
+    /// `XLogWrite`'s flush part: fsync what was written (nothing to do
+    /// for `open_datasync`/`open_sync`), then it's durable; published for
+    /// lock-free readers in `wakeup` (whose walsenders the caller wakes
+    /// once it let go of the lock).
+    fn sync(
+        &self,
+        st: &mut Writer,
+        smgr: &Smgr,
+        method: u8,
+        wakeup: &crate::slot::WalSndWakeup,
+    ) -> Result<()> {
+        self.check()?;
+        let upto = self.written.load(Ordering::Acquire);
+        self.fsyncs
+            .fetch_add(st.unsynced.len() as u64, Ordering::Relaxed);
+        for p in std::mem::take(&mut st.unsynced) {
+            if let Err(e) = smgr.sync_by(&p, method) {
+                let _ = self.failed.set(e.clone());
+                return Err(e);
+            }
+        }
+        self.flushed.fetch_max(upto, Ordering::AcqRel);
+        (wakeup.flushed).fetch_max(upto, Ordering::AcqRel);
+        Ok(())
+    }
 }
 
 impl Wal {
@@ -601,17 +904,13 @@ impl Wal {
             redo: u64_at(cp, 0),
             tail: Vec::new(),
             tail_start: 0,
-            flushed: 0,
-            unsynced: Vec::new(),
-            ready_seg: None,
-            failed: None,
+            io: Default::default(),
             control: control[..CONTROL_DATA_SIZE].to_vec(),
             writing: false,
             stats: WalStats::default(),
             last: WalUsage::default(),
             settings: WalSettings::default(),
             distance_estimate: 0.0,
-            checkpoint_wanted: false,
             wakeup: Default::default(),
             slot_min_lsn: 0,
         };
@@ -636,7 +935,7 @@ impl Wal {
             let p = self.read_page(smgr, self.tail_start)?;
             self.tail = p[..(insert - self.tail_start) as usize].to_vec();
         }
-        self.flushed = insert;
+        self.io = Arc::new(WalIo::at(insert));
         Ok(self)
     }
 
@@ -662,7 +961,7 @@ impl Wal {
 
     /// `GetFlushRecPtr`: durable up to here.
     pub fn flushed(&self) -> Lsn {
-        self.flushed
+        self.io.flushed()
     }
 
     /// `wal_segment_size` in bytes.
@@ -759,10 +1058,15 @@ impl Wal {
     /// `XLogInsertRecord`: append an assembled record (see [`assemble`]),
     /// setting `xl_prev` and the CRC. Returns the end LSN (what `PageSetLSN`
     /// gets); [`Wal::prev`] is its start.
-    pub fn insert(&mut self, smgr: &Smgr, mut rec: Vec<u8>) -> Result<Lsn> {
-        if let Some(e) = &self.failed {
-            return Err(e.clone());
-        }
+    pub fn insert(&mut self, smgr: &Smgr, rec: Vec<u8>) -> Result<Lsn> {
+        let crc = crate::crc32c_update(!0, &rec[RECORD_HEADER..]);
+        self.insert_crc(smgr, rec, crc)
+    }
+
+    /// [`Self::insert`] with the CRC of the bytes after the header done
+    /// already (`crc`, unfinished), outside the lock.
+    pub(crate) fn insert_crc(&mut self, smgr: &Smgr, mut rec: Vec<u8>, crc: u32) -> Result<Lsn> {
+        self.io.check()?;
         let start = self.insert_lsn();
         self.stats.records += 1;
         self.stats.bytes += rec.len() as u64;
@@ -772,7 +1076,7 @@ impl Wal {
             ..Default::default()
         };
         rec[8..16].copy_from_slice(&self.prev.to_le_bytes());
-        let crc = record_crc(&rec);
+        let crc = !crate::crc32c_update(crc, &rec[..20]);
         rec[20..24].copy_from_slice(&crc.to_le_bytes());
         let mut done = 0;
         while done < rec.len() {
@@ -805,8 +1109,13 @@ impl Wal {
         let end = self.insert_pos().next_multiple_of(8);
         self.tail.resize((end - self.tail_start) as usize, 0);
         self.prev = start;
-        if self.tail.len() > TAIL_LIMIT {
-            self.write_out(smgr, false)?;
+        if end - self.io.written.load(Ordering::Acquire) > TAIL_LIMIT as u64 {
+            // AdvanceXLInsertBuffer: write complete pages (stock does so
+            // holding its insertion lock too)
+            let io = self.io.clone();
+            let mut st = io.lock();
+            let c = self.take_chunk(false)?;
+            io.write(&mut st, smgr, &c)?;
         }
         Ok(end)
     }
@@ -815,12 +1124,26 @@ impl Wal {
     /// so no checkpoint (shutdown's included) passes data that may not be
     /// on disk, and the next start replays it from the last redo point.
     pub(crate) fn fail(&mut self, e: PgError) {
-        self.failed.get_or_insert(e);
+        let _ = self.io.failed.set(e);
     }
 
     /// Stopped by a PANIC or a failed WAL write ([`Wal::fail`]).
     pub fn failed(&self) -> bool {
-        self.failed.is_some()
+        self.io.failed.get().is_some()
+    }
+
+    /// `pg_stat_wal`'s counts.
+    pub fn stats(&self) -> WalStats {
+        WalStats {
+            writes: self.io.writes.load(Ordering::Relaxed),
+            fsyncs: self.io.fsyncs.load(Ordering::Relaxed),
+            ..self.stats
+        }
+    }
+
+    /// Whether WAL volume called for a checkpoint since last asked.
+    pub fn take_checkpoint_wanted(&self) -> bool {
+        self.io.checkpoint_wanted.swap(false, Ordering::Relaxed)
     }
 
     /// Start of the last record inserted (`ProcLastRecPtr`).
@@ -828,105 +1151,67 @@ impl Wal {
         self.prev
     }
 
-    /// Write the tail to its segments: complete pages (then forget them),
-    /// and with `partial` the last, incomplete page too (zero-padded).
-    fn write_out(&mut self, smgr: &Smgr, partial: bool) -> Result<()> {
-        let r = self.write_out_inner(smgr, partial);
-        if let Err(e) = &r {
-            self.failed = Some(e.clone());
+    /// The unwritten tail, copied out for [`WalIo::write`]: up to the
+    /// insert position (the last page zero-padded) with `partial`, else
+    /// complete pages only. Pages written already are dropped first.
+    pub(crate) fn take_chunk(&mut self, partial: bool) -> Result<Chunk> {
+        self.io.check()?;
+        let written = self.io.written.load(Ordering::Acquire);
+        let floor = written - written % XLOG_BLCKSZ;
+        if floor > self.tail_start {
+            self.tail.drain(..(floor - self.tail_start) as usize);
+            self.tail_start = floor;
         }
-        r
-    }
-
-    fn write_out_inner(&mut self, smgr: &Smgr, partial: bool) -> Result<()> {
-        let full = self.tail.len() - self.tail.len() % XLOG_BLCKSZ as usize;
-        let upto = if partial && full < self.tail.len() {
-            full + XLOG_BLCKSZ as usize
+        let end = self.insert_pos();
+        let upto = if partial {
+            end
         } else {
-            full
+            end - end % XLOG_BLCKSZ
         };
-        let mut data = std::mem::take(&mut self.tail);
-        let keep = data[full..].to_vec();
-        data.resize(upto, 0);
-        // matches xlog.c get_sync_bit: open_datasync/open_sync write
-        // through an O_DSYNC/O_SYNC descriptor, durable on return
-        let bit = Smgr::sync_bit(self.settings.sync_method);
-        let mut off = 0;
-        while off < upto {
-            let pos = self.tail_start + off as u64;
-            let seg = pos / self.seg_size;
-            let n = ((self.seg_size - pos % self.seg_size) as usize).min(upto - off);
-            let path = self.seg_path(pos);
-            // matches xlog.c XLogWrite: failing to make or write a
-            // segment is a PANIC (in a critical section)
-            if self.ready_seg != Some(seg) {
-                // XLogFileInit: zero-filled, then the file and pg_wal
-                // fsynced, so the segment survives a crash as a whole
-                (smgr.extend_file(&path, self.seg_size))
-                    .and_then(|()| smgr.sync(&path))
-                    .and_then(|()| smgr.sync("pg_wal"))
-                    .map_err(|mut e| {
-                        e.severity = Severity::Panic;
-                        e
-                    })?;
-                self.ready_seg = Some(seg);
-            }
-            let at = pos % self.seg_size;
-            (smgr.try_write_at_with(&path, at, &data[off..off + n], bit)).map_err(|e| {
-                let (code, m) = crate::smgr::file_error(&e);
-                report!(
-                    Panic,
-                    code,
-                    "could not write to log file \"%s\" at offset %u, length %zu: %m",
-                    path.rsplit('/').next().unwrap_or(&path),
-                    at as u32,
-                    n,
-                    m
-                )
-            })?;
-            if bit == 0 && !self.unsynced.contains(&path) {
-                self.unsynced.push(path.clone());
-            }
-            off += n;
-            if !(pos + n as u64).is_multiple_of(self.seg_size) {
-                continue;
-            }
-            // matches xlog.c XLogWrite: a finished segment is fsynced at
-            // once, marked for the archiver (XLogArchiveNotifySeg) and may
-            // call for a checkpoint (XLogCheckpointNeeded).
-            if self.settings.archive_mode != xlogarchive::ARCHIVE_MODE_OFF {
-                smgr.sync(&path)?;
-                self.unsynced.retain(|p| *p != path);
-                xlogarchive::notify(smgr, &self.seg_name(self.tli, seg));
-            }
-            if seg + 1 >= self.redo / self.seg_size + self.checkpoint_segments() {
-                self.checkpoint_wanted = true;
-            }
-        }
-        self.tail_start += full as u64;
-        self.tail = keep;
-        Ok(())
+        let n = upto.saturating_sub(self.tail_start) as usize;
+        let mut data = self.tail[..n].to_vec();
+        data.resize(n.next_multiple_of(XLOG_BLCKSZ as usize), 0);
+        Ok(Chunk {
+            io: self.io.clone(),
+            start: self.tail_start,
+            data,
+            end: upto,
+            seg_size: self.seg_size,
+            tli: self.tli,
+            sync_method: self.settings.sync_method,
+            archive_mode: self.settings.archive_mode,
+            ckpt_seg: self.redo / self.seg_size + self.checkpoint_segments(),
+            want: upto,
+            wakeup: self.wakeup.clone(),
+        })
     }
 
-    /// `XLogFlush`: make everything inserted so far durable.
-    pub fn flush(&mut self, smgr: &Smgr) -> Result<()> {
-        if let Some(e) = &self.failed {
-            return Err(e.clone());
+    /// [`flush_upto`]'s copy of the WAL to write to make it durable up to
+    /// `lsn` (all of it if that's past the end: an unlogged page's fake
+    /// LSN); `None` if it is already.
+    pub(crate) fn chunk_unless_flushed(&mut self, lsn: Lsn) -> Result<Option<Chunk>> {
+        if !self.failed() && self.flushed() >= lsn {
+            return Ok(None);
         }
-        if self.flushed >= self.insert_pos() {
+        let mut c = self.take_chunk(true)?;
+        c.want = c.want.min(lsn);
+        Ok(Some(c))
+    }
+
+    /// `XLogFlush`: make everything inserted so far durable, holding the
+    /// WAL lock throughout (checkpoints, segment switch); commits use
+    /// [`crate::bufmgr::Buffers::flush_wal_to`].
+    pub fn flush(&mut self, smgr: &Smgr) -> Result<()> {
+        self.io.check()?;
+        if self.flushed() >= self.insert_pos() {
             return Ok(());
         }
-        self.write_out(smgr, true)?;
-        self.stats.writes += 1;
-        self.stats.fsyncs += self.unsynced.len() as u64;
-        for p in std::mem::take(&mut self.unsynced) {
-            if let Err(e) = smgr.sync_by(&p, self.settings.sync_method) {
-                self.failed = Some(e.clone());
-                return Err(e);
-            }
-        }
-        self.flushed = self.insert_pos();
-        self.publish_flushed();
+        let io = self.io.clone();
+        let mut st = io.lock();
+        let c = self.take_chunk(true)?;
+        io.write(&mut st, smgr, &c)?;
+        io.sync(&mut st, smgr, c.sync_method, &self.wakeup)?;
+        drop(st);
         self.wakeup.wake();
         Ok(())
     }
@@ -934,13 +1219,13 @@ impl Wal {
     /// Let lock-free readers ([`crate::slot::WalSndWakeup::flushed`]) see
     /// how far WAL is durable.
     pub(crate) fn publish_flushed(&self) {
-        (self.wakeup.flushed).fetch_max(self.flushed, std::sync::atomic::Ordering::AcqRel);
+        (self.wakeup.flushed).fetch_max(self.flushed(), Ordering::AcqRel);
     }
 
     /// `XLogFlush(lsn)`: make WAL durable at least up to `lsn` (all of it
     /// if that's past the end: an unlogged page's fake LSN never fails).
     pub fn flush_to(&mut self, smgr: &Smgr, lsn: Lsn) -> Result<()> {
-        if self.failed.is_none() && self.flushed >= lsn {
+        if !self.failed() && self.flushed() >= lsn {
             return Ok(());
         }
         self.flush(smgr)
@@ -995,7 +1280,7 @@ impl Wal {
         self.redo = self.prev;
         // this checkpoint serves the WAL-volume requests made so far (the
         // checkpointer absorbs pending requests into the one it starts)
-        self.checkpoint_wanted = false;
+        (self.io.checkpoint_wanted).store(false, Ordering::Relaxed);
         Ok(self.redo)
     }
 
@@ -1644,10 +1929,7 @@ mod tests {
             redo: 4 * seg + 100,
             tail: Vec::new(),
             tail_start: 0,
-            flushed: 0,
-            unsynced: Vec::new(),
-            ready_seg: None,
-            failed: None,
+            io: Default::default(),
             control,
             writing: false,
             stats: WalStats::default(),
@@ -1658,7 +1940,6 @@ mod tests {
                 ..Default::default()
             },
             distance_estimate: 0.0,
-            checkpoint_wanted: false,
             wakeup: Default::default(),
             slot_min_lsn: 0,
         };

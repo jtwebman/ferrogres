@@ -243,6 +243,8 @@ struct Shared {
     jitter: AtomicU32,
     jitter_seq: AtomicU64,
     min_recovery: Arc<MinRecovery>,
+    /// [`Buffers::wakeup`]: how far WAL is durable, read without a lock.
+    wal_flushed: Arc<crate::slot::WalSndWakeup>,
 }
 
 /// `minRecoveryPoint` upkeep during archive recovery (xlog.c
@@ -599,6 +601,7 @@ impl Shared {
             jitter: AtomicU32::new(0),
             jitter_seq: AtomicU64::new(0),
             min_recovery: Default::default(),
+            wal_flushed: Default::default(),
         }
     }
 
@@ -828,8 +831,22 @@ impl Shared {
     /// `XLogFlush(lsn)` before a page write; during recovery (no WAL to
     /// write) `minRecoveryPoint` moves past `lsn` instead.
     fn flush_wal(&self, smgr: &Smgr, lsn: Lsn) -> Result<()> {
-        if let Some(w) = lk(&self.wal).as_mut() {
-            return w.flush_to(smgr, lsn);
+        // XLogFlush's `record <= LogwrtResult.Flush` without a lock (0
+        // until WAL was written: never during recovery)
+        if lsn <= self.wal_flushed.flushed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut open = true;
+        xlog::flush_upto(smgr, || {
+            let mut g = lk(&self.wal);
+            let Some(w) = g.as_mut() else {
+                open = false;
+                return Ok(None);
+            };
+            w.chunk_unless_flushed(lsn)
+        })?;
+        if open {
+            return Ok(());
         }
         self.min_recovery.update(smgr, lsn)
     }
@@ -2180,6 +2197,7 @@ impl Buffers {
     fn make_shared(&self, n: usize) -> Shared {
         let mut sh = Shared::new(n, self.wal.clone(), self.checksums, self.smgr.clone());
         sh.min_recovery = self.min_recovery.clone();
+        sh.wal_flushed = self.wakeup.clone();
         sh
     }
 
@@ -2198,6 +2216,7 @@ impl Buffers {
             Ok(mut sh) => {
                 sh.reset(self.wal.clone());
                 sh.min_recovery = self.min_recovery.clone();
+                sh.wal_flushed = self.wakeup.clone();
                 sh
             }
             Err(sh) => self.make_shared(sh.nbuffers()),
@@ -2212,7 +2231,7 @@ impl Buffers {
             local: *lk(&sh.local_counters),
             ..*lk(&sh.counters)
         };
-        let wal = lk(&self.wal).as_ref().map(|w| w.stats);
+        let wal = lk(&self.wal).as_ref().map(|w| w.stats());
         (io, wal.unwrap_or_default())
     }
 
@@ -2305,11 +2324,26 @@ impl Buffers {
         f(w, &self.smgr)
     }
 
+    /// `XLogFlush(upto)` (everything inserted with `Lsn::MAX`; `begin` as
+    /// in [`Self::with_wal`]) with the write and fsync outside the WAL
+    /// lock, so inserts go on meanwhile. The writer takes all WAL inserted
+    /// by the time it got the write lock: commits waiting for that lock
+    /// find theirs flushed when they get it (group commit).
+    // matches src/backend/access/transam/xlog.c XLogFlush
+    pub fn flush_wal_to(&self, begin: bool, upto: Lsn) -> Result<()> {
+        if upto <= self.wakeup.flushed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        xlog::flush_upto(&self.smgr, || {
+            self.with_wal(begin, |w, _| w.chunk_unless_flushed(upto))
+        })
+    }
+
     /// [`crate::Cluster::take_checkpoint_request`].
     pub fn take_checkpoint_request(&self) -> bool {
-        let mut g = lk(&self.wal);
-        g.as_mut()
-            .is_some_and(|w| std::mem::take(&mut w.checkpoint_wanted))
+        lk(&self.wal)
+            .as_ref()
+            .is_some_and(|w| w.take_checkpoint_wanted())
     }
 
     /// Whether the WAL was opened (something was written).
@@ -2362,8 +2396,9 @@ impl Buffers {
                     }
                 })
                 .collect();
+            let a = xlog::assemble_for(rec, &pages, &pool.io);
             self.with_wal(true, |w, smgr| {
-                xlog::insert_counted(w, smgr, rec, &pages, &pool.io)
+                xlog::insert_counted(w, smgr, a, rec, &pages, &pool.io)
             })?
         };
         for b in &rec.blocks {
@@ -2826,11 +2861,12 @@ impl Buffers {
         let mut r = Record::new(xlog::RM_XLOG_ID, xlog::XLOG_FPI_FOR_HINT, 0);
         let flags = if std { xlog::REGBUF_STANDARD } else { 0 };
         r.block(0, tag.0, tag.1, tag.2, flags);
+        let a = xlog::assemble_for(&r, &[&p[..]], io);
         let lsn = self.with_wal(true, |w, smgr| {
             if xlog::page_lsn(&p[..]) > w.redo {
                 return Ok(0);
             }
-            xlog::insert_counted(w, smgr, &r, &[&p[..]], io)
+            xlog::insert_counted(w, smgr, a, &r, &[&p[..]], io)
         })?;
         if lsn != 0 {
             xlog::set_page_lsn(&mut p[..], lsn);
@@ -2864,7 +2900,7 @@ impl Buffers {
         let mut pool = self.lock(&Default::default());
         // WAL before data.
         if self.wal_open() {
-            self.with_wal(false, |w, smgr| w.flush(smgr))?;
+            self.flush_wal_to(false, Lsn::MAX)?;
         }
         pool.write_dirty(smgr)
     }

@@ -640,7 +640,10 @@ fn concurrent_writers() {
         std::thread::spawn(move || {
             let _done = done;
             let mut removed = 0.0;
-            while !stop.load(Ordering::Relaxed) {
+            // a pass's horizon is its start: with fast writers every
+            // pass may start before their deletes commit, so go on past
+            // the stop until one removed something
+            while !stop.load(Ordering::Relaxed) || removed == 0.0 {
                 removed += vacuum(&c, &[&ixf, &ixd]);
                 // leave the pending list to grow and the inserts to clean it
                 std::thread::sleep(Duration::from_millis(20));
