@@ -26,6 +26,7 @@ const VARTAG_ONDISK: u8 = 18;
 /// Total size in bytes (header included) of the varlena at the start of
 /// `buf`, whatever its kind; for skipping over attributes. `None` if the
 /// header is malformed or claims more bytes than `buf` has.
+#[inline]
 pub fn total_size(buf: &[u8]) -> Option<usize> {
     let &h = buf.first()?;
     let n = if h == 0x01 {

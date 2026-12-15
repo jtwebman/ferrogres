@@ -509,6 +509,12 @@ pub fn of(c: &Cluster, db: Oid) -> &'static str {
     c.db_encoding(db)
 }
 
+/// Text of relations in database `db` is stored in another encoding than
+/// UTF8 ([`from_disk`] has work to do): a scan asks once.
+pub fn converts(c: &Cluster, db: Oid) -> bool {
+    types::mb::stored_differently(of(c, db))
+}
+
 /// `values` with text in encoding `enc()`, for forming a tuple (`enc` is
 /// only asked when some text value isn't ASCII).
 pub fn to_disk<'a>(

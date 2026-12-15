@@ -339,17 +339,43 @@ impl HeapTuple {
         toast: &dyn crate::toast::ToastRels,
         desc: &[Attr],
     ) -> Result<Vec<Option<Datum>>> {
-        let mut v = self.deform_with(desc, &mut |ptr| crate::toast::detoast(c, toast, ptr))?;
-        if let Some(rel) = self.rel {
+        let mut v = Vec::with_capacity(desc.len());
+        self.deform_some(c, toast, desc, None, true, &mut v)?;
+        Ok(v)
+    }
+
+    /// [`HeapTuple::deform`] into `out`, a scan's buffer reused across
+    /// tuples. `need`: only the columns it marks are deformed, into their
+    /// places in `out` (sized to `desc`); the others keep what they had,
+    /// like the attributes `slot_getsomeattrs` leaves alone. `None`: all,
+    /// `out` replaced. `convert`: the relation's database stores text in
+    /// another encoding ([`crate::dbenc::converts`], asked once per scan;
+    /// it converts every value in `out`, so deform all columns at once).
+    pub fn deform_some(
+        &self,
+        c: &Cluster,
+        toast: &dyn crate::toast::ToastRels,
+        desc: &[Attr],
+        need: Option<&[bool]>,
+        convert: bool,
+        out: &mut Vec<Option<Datum>>,
+    ) -> Result<()> {
+        self.deform_into(
+            desc,
+            need,
+            &mut |ptr| crate::toast::detoast(c, toast, ptr),
+            out,
+        )?;
+        if convert && let Some(rel) = self.rel {
             crate::dbenc::from_disk(
                 || crate::dbenc::of(c, rel.db),
                 Some(c),
                 &crate::dbenc::types(c, rel.db),
                 desc,
-                &mut v,
+                out,
             )?;
         }
-        Ok(v)
+        Ok(())
     }
 
     /// [`HeapTuple::deform`] with external TOAST pointers handed to
@@ -359,14 +385,62 @@ impl HeapTuple {
         desc: &[Attr],
         detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
     ) -> Result<Vec<Option<Datum>>> {
+        let mut out = Vec::with_capacity(desc.len());
+        self.deform_into(desc, None, detoast, &mut out)?;
+        Ok(out)
+    }
+
+    /// `heap_deform_tuple` into `out` (see [`Self::deform_some`] for
+    /// `need`); columns it doesn't mark are stepped over (their length
+    /// read, nothing parsed or copied), the walk stops after the last.
+    fn deform_into(
+        &self,
+        desc: &[Attr],
+        need: Option<&[bool]>,
+        detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
+        out: &mut Vec<Option<Datum>>,
+    ) -> Result<()> {
         use types::varlena::Varlena;
         let corrupt = || corrupted(self.lp_off, self.data.len());
         let tp = &self.data[self.hoff as usize..];
         let mut off = 0usize;
-        let mut out = Vec::with_capacity(desc.len());
-        for (i, a) in desc.iter().enumerate() {
-            if i >= self.natts() || self.is_null(i) {
-                out.push(None);
+        let end = match need {
+            Some(n) => {
+                out.resize(desc.len(), None);
+                n.iter().rposition(|&b| b).map_or(0, |i| i + 1)
+            }
+            None => {
+                out.clear();
+                desc.len()
+            }
+        };
+        let natts = self.natts();
+        let put = |out: &mut Vec<Option<Datum>>, i: usize, v| match need {
+            Some(_) => out[i] = v,
+            None => out.push(v),
+        };
+        for (i, a) in desc[..end].iter().enumerate() {
+            if i >= natts || self.is_null(i) {
+                put(out, i, None);
+                continue;
+            }
+            if need.is_some_and(|n| !n[i]) {
+                // att_addlength_pointer only
+                if a.len > 0 {
+                    off = off.next_multiple_of(alignby(a.align)) + a.len as usize;
+                } else if a.len == -1 {
+                    if tp.get(off).ok_or_else(corrupt)? & 1 == 0 {
+                        off = off.next_multiple_of(alignby(a.align));
+                    }
+                    let rest = tp.get(off..).ok_or_else(corrupt)?;
+                    off += types::varlena::total_size(rest).ok_or_else(corrupt)?;
+                } else if a.len == -2 {
+                    off = off.next_multiple_of(alignby(a.align));
+                    let rest = tp.get(off..).ok_or_else(corrupt)?;
+                    off += rest.iter().position(|&c| c == 0).ok_or_else(corrupt)? + 1;
+                } else {
+                    return Err(corrupt());
+                }
                 continue;
             }
             let v = if a.len > 0 {
@@ -429,9 +503,9 @@ impl HeapTuple {
             } else {
                 return Err(corrupt());
             };
-            out.push(Some(v));
+            put(out, i, Some(v));
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -1116,6 +1190,9 @@ pub struct HeapScan<'a> {
     /// [`Vis::Latest`]'s snapshot and the lock owner it is registered
     /// under ([`Cluster::scan_snapshot`]).
     latest: Option<(Snapshot, u64)>,
+    /// The tuple [`Self::advance`] reached; its buffer is reused for the
+    /// next one.
+    cur: Option<HeapTuple>,
 }
 
 /// A parallel heap scan's shared state (`ParallelBlockTableScanDescData`):
@@ -1207,6 +1284,7 @@ impl<'a> HeapScan<'a> {
             pinned: None,
             parallel: None,
             latest,
+            cur: None,
         })
     }
 
@@ -1335,6 +1413,11 @@ impl<'a> HeapScan<'a> {
     /// The tuple at line pointer `off` of the current page (no visibility
     /// check), `None` if it is not a normal one.
     pub fn tuple_at(&self, off: u16) -> Result<Option<HeapTuple>> {
+        self.tuple_into(off, Vec::new())
+    }
+
+    /// [`Self::tuple_at`] copying into `buf` (its allocation reused).
+    fn tuple_into(&self, off: u16, mut buf: Vec<u8>) -> Result<Option<HeapTuple>> {
         let lp = page::item_id(&self.page[..], off);
         if lp.flags != LP_NORMAL {
             return Ok(None);
@@ -1343,16 +1426,33 @@ impl<'a> HeapScan<'a> {
         if start < HEADER_SIZE || start + len > BLCKSZ || len < HEADER_LEN {
             return Err(corrupted(lp.off, len));
         }
-        let mut t = HeapTuple::parse(
-            self.page[start..start + len].to_vec(),
-            (self.next_block - 1, off),
-            lp.off,
-        )?;
+        buf.clear();
+        buf.extend_from_slice(&self.page[start..start + len]);
+        let mut t = HeapTuple::parse(buf, (self.next_block - 1, off), lp.off)?;
         t.rel = Some(self.rel);
         Ok(Some(t))
     }
 
-    fn step(&mut self) -> Result<Option<HeapTuple>> {
+    /// Move to the next visible tuple ([`Self::current`]); `false` at
+    /// the end. After an `Err` the scan is finished.
+    pub fn advance(&mut self) -> Result<bool> {
+        if self.done {
+            return Ok(false);
+        }
+        let r = self.step();
+        if !matches!(r, Ok(true)) {
+            self.done = true;
+            self.cur = None;
+        }
+        r
+    }
+
+    /// The tuple the last successful [`Self::advance`] reached.
+    pub fn current(&self) -> &HeapTuple {
+        self.cur.as_ref().expect("HeapScan::current before advance")
+    }
+
+    fn step(&mut self) -> Result<bool> {
         loop {
             if self.off >= self.max_off {
                 let next = match &mut self.parallel {
@@ -1362,28 +1462,30 @@ impl<'a> HeapScan<'a> {
                 let Some(blk) = next else {
                     self.release();
                     self.unpin();
-                    return Ok(None);
+                    return Ok(false);
                 };
                 self.next_block = blk + 1;
                 self.load(blk)?;
                 continue;
             }
             self.off += 1;
-            let Some(t) = self.tuple_at(self.off)? else {
+            let buf = self.cur.take().map(|t| t.data).unwrap_or_default();
+            self.cur = self.tuple_into(self.off, buf)?;
+            let Some(t) = &self.cur else {
                 continue;
             };
             let ok = match &self.vis {
                 Vis::Latest => {
                     let snap = &self.latest.as_ref().expect("Latest scan snapshot").0;
-                    visible(&t, snap, &self.cluster)?
+                    visible(t, snap, &self.cluster)?
                 }
                 Vis::Raw => true,
-                Vis::Mvcc(x, snap) => satisfies_mvcc(&t, snap, x)?,
-                Vis::Toast => satisfies_toast(&t),
-                Vis::Historic(h) => satisfies_historic(&t, self.rel, h, &self.cluster)?,
+                Vis::Mvcc(x, snap) => satisfies_mvcc(t, snap, x)?,
+                Vis::Toast => satisfies_toast(t),
+                Vis::Historic(h) => satisfies_historic(t, self.rel, h, &self.cluster)?,
             };
             if ok {
-                return Ok(Some(t));
+                return Ok(true);
             }
         }
     }
@@ -1412,14 +1514,11 @@ impl Iterator for HeapScan<'_> {
     type Item = Result<HeapTuple>;
 
     fn next(&mut self) -> Option<Result<HeapTuple>> {
-        if self.done {
-            return None;
+        match self.advance() {
+            Ok(true) => self.cur.take().map(Ok),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
         }
-        let r = self.step().transpose();
-        if !matches!(r, Some(Ok(_))) {
-            self.done = true;
-        }
-        r
     }
 }
 
