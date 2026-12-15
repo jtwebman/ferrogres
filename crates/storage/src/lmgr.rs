@@ -594,11 +594,10 @@ impl LockTable {
         let slots = self.fast.read().unwrap_or_else(PoisonError::into_inner);
         (slots.iter())
             .flat_map(|s| {
+                // (the owner read under the slot's lock: it holds these)
+                let l = s.locks();
                 let owner = s.owner.load(Ordering::SeqCst);
-                s.locks()
-                    .iter()
-                    .map(move |l| (owner, l.0, l.1))
-                    .collect::<Vec<_>>()
+                l.iter().map(|l| (owner, l.0, l.1)).collect::<Vec<_>>()
             })
             .collect()
     }

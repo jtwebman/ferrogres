@@ -1366,7 +1366,8 @@ impl Guc {
             self.memo.0.get_mut().unwrap().clear();
         }
         self.nest_level = level.saturating_sub(1);
-        self.stacked = (0..self.vars.len() + self.custom.len()).any(|id| !self.var(id).stack.is_empty());
+        self.stacked =
+            (0..self.vars.len() + self.custom.len()).any(|id| !self.var(id).stack.is_empty());
     }
 
     /// `set_guc_source`'s list upkeep: remember when a variable leaves its
