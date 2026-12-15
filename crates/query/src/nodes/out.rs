@@ -218,6 +218,10 @@ fn datum(s: &mut Out, c: &Const, d: &Datum) {
     };
     let _ = write!(s, "{len} [ ");
     for x in bytes {
+        // outDatum prints plain `char`s: unsigned on aarch64 Linux, signed on macOS and x86_64
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let _ = write!(s, "{x} ");
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = write!(s, "{} ", x as i8);
     }
     s.push(']');
