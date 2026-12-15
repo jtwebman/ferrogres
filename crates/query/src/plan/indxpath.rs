@@ -1649,7 +1649,7 @@ impl<'a> Rel<'a, '_> {
                     Some(layout.len() + exprs.len() - 1)
                 }
             };
-            let t = k.expr.typ();
+            let t = super::joinpath::family_type(self.cat, k.opfamily, k.expr.typ());
             sk.push(SortKey {
                 col: col.unwrap_or(0),
                 cmp_proc: self.cat.amproc(k.opfamily, t, t, 1).map_or(0, |p| p.amproc),
@@ -3948,6 +3948,7 @@ impl<'a> Rel<'a, '_> {
                 single_copy: false,
                 invisible: false,
                 merge: Vec::new(),
+                exprs: Vec::new(),
             },
             Kind::GatherMerge(sub) => {
                 let mut child = self.create_plan(sub);
@@ -3964,17 +3965,19 @@ impl<'a> Rel<'a, '_> {
                         c => c,
                     };
                 }
-                let merge = match &child {
-                    Plan::Sort { keys, .. } => keys.clone(),
-                    // a sorted partial path (a parallel index scan): its
-                    // pathkeys as sort keys over its columns
+                // (a sorted partial path, a parallel index scan: its
+                // pathkeys as sort keys over its columns; computed ones the
+                // merge computes again)
+                let (merge, exprs) = match &child {
+                    Plan::Sort { keys, exprs, .. } => (keys.clone(), exprs.clone()),
                     c => match self.sort_on(c.clone(), &p.pathkeys) {
-                        Plan::Sort { keys, exprs, .. } if exprs.is_empty() => keys,
-                        _ => Vec::new(),
+                        Plan::Sort { keys, exprs, .. } => (keys, exprs),
+                        _ => unreachable!(),
                     },
                 };
                 Plan::Gather {
                     merge,
+                    exprs,
                     child: Box::new(child),
                     workers: sub.workers,
                     single_copy: false,

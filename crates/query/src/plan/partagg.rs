@@ -591,6 +591,7 @@ impl super::Planner<'_, '_> {
                     single_copy: false,
                     invisible: false,
                     merge,
+                    exprs: Vec::new(),
                 };
                 // create_ordered_paths: the partial path sorted by the
                 // ORDER BY in the workers, Gather Merged
@@ -1003,6 +1004,7 @@ fn gather_final(
         single_copy: false,
         invisible: false,
         merge,
+        exprs: Vec::new(),
     };
     let group = shape.group.clone();
     if group.is_empty() {

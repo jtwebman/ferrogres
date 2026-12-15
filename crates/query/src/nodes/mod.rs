@@ -2806,12 +2806,16 @@ pub enum Plan {
     /// nodeGatherMerge.c, `child` sorted on them). `workers` planned;
     /// `single_copy`: one copy of `child` runs (debug_parallel_query);
     /// `invisible`: EXPLAIN hides it (debug_parallel_query = regress).
+    /// `exprs`: the computed `merge` keys (over `child`'s columns; keys
+    /// past them name these), prepare_sort_from_pathkeys's resjunk
+    /// columns: computed per row for the merge, not returned.
     Gather {
         child: Box<Plan>,
         workers: u32,
         single_copy: bool,
         invisible: bool,
         merge: Vec<SortKey>,
+        exprs: Vec<Expr>,
     },
     /// The window functions of one window (`WindowAgg`, nodeWindowAgg.c).
     /// The child's rows come sorted on `partition` then `order`; each

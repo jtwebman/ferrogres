@@ -413,6 +413,7 @@ impl super::Planner<'_, '_> {
             single_copy: false,
             invisible: false,
             merge: Vec::new(),
+            exprs: Vec::new(),
         })
     }
 }
@@ -626,6 +627,7 @@ impl super::Planner<'_, '_> {
             single_copy: false,
             invisible: false,
             merge,
+            exprs: Vec::new(),
         };
         let sort = |child: Plan| Plan::Sort {
             keys: group.clone(),
@@ -811,6 +813,7 @@ pub(crate) fn debug_gather(cat: &CatalogSnapshot, env: Option<&Env>, ok: bool, p
             single_copy: true,
             invisible: e.par.debug == 2,
             merge: Vec::new(),
+            exprs: Vec::new(),
         },
         _ => plan,
     }

@@ -839,6 +839,10 @@ pub struct MergeAppend {
     slots: Vec<Option<Row>>,
     heap: Vec<usize>,
     initialized: bool,
+    /// Gather Merge's computed keys: evaluated over each row's first
+    /// `width` columns and appended for the merge, cut off on return.
+    exprs: Vec<ExprState>,
+    width: usize,
 }
 
 /// `RecursiveUnionState`.
@@ -1499,13 +1503,15 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         Plan::Gather { .. } => Node::Gather(Box::new(parallel::Gather::new(cx, plan)?)),
         Plan::Sort {
             keys,
+            exprs,
             presorted,
             child,
-            ..
         } if *presorted > 0 => Node::IncSort(Box::new(incsort::IncSort::new(
             init(cx, child)?,
             sort_fns(cat, keys)?,
             *presorted,
+            quals(exprs, &layout_of(&child.layout()))?,
+            child.layout().len(),
         ))),
         Plan::Sort {
             keys, exprs, child, ..
@@ -1905,13 +1911,12 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     begin,
                 }
             } else {
-                Node::MergeAppend(Box::new(MergeAppend {
-                    slots: vec![None; children.len()],
+                Node::MergeAppend(Box::new(MergeAppend::new(
                     children,
-                    keys: sort_fns(cat, merge)?,
-                    heap: Vec::new(),
-                    initialized: false,
-                }))
+                    sort_fns(cat, merge)?,
+                    Vec::new(),
+                    0,
+                )))
             }
         }
         Plan::SetOp {
@@ -2687,10 +2692,27 @@ impl<'a> Node {
 // src/common/binaryheap.c (the same heap moves, so rows that compare equal
 // come out in stock's order)
 impl MergeAppend {
+    pub(super) fn new(
+        children: Vec<Node>,
+        keys: Vec<(SortKey, Support)>,
+        exprs: Vec<ExprState>,
+        width: usize,
+    ) -> MergeAppend {
+        MergeAppend {
+            slots: vec![None; children.len()],
+            children,
+            keys,
+            heap: Vec::new(),
+            initialized: false,
+            exprs,
+            width,
+        }
+    }
+
     fn next(&mut self, cx: &ExecCx<'_>) -> Result<Option<Row>> {
         if !self.initialized {
             for i in 0..self.children.len() {
-                self.slots[i] = self.children[i].next(cx)?;
+                self.slots[i] = self.fetch(i, cx)?;
                 if self.slots[i].is_some() {
                     self.heap.push(i);
                 }
@@ -2703,7 +2725,7 @@ impl MergeAppend {
             }
             self.initialized = true;
         } else if let Some(&i) = self.heap.first() {
-            self.slots[i] = self.children[i].next(cx)?;
+            self.slots[i] = self.fetch(i, cx)?;
             if self.slots[i].is_some() {
                 // binaryheap_replace_first
                 if self.heap.len() > 1 {
@@ -2718,7 +2740,25 @@ impl MergeAppend {
                 }
             }
         }
-        Ok(self.heap.first().and_then(|&i| self.slots[i].clone()))
+        let mut r = self.heap.first().and_then(|&i| self.slots[i].clone());
+        if let Some(r) = &mut r
+            && !self.exprs.is_empty()
+        {
+            r.truncate(self.width);
+        }
+        Ok(r)
+    }
+
+    /// Child `i`'s next row, with the computed keys after its columns.
+    fn fetch(&mut self, i: usize, cx: &ExecCx<'_>) -> Result<Option<Row>> {
+        let mut r = self.children[i].next(cx)?;
+        if let Some(r) = &mut r {
+            for e in &self.exprs {
+                let v = e.eval(&r[..self.width], cx, None)?;
+                r.push(v);
+            }
+        }
+        Ok(r)
     }
 
     /// `heap_compare_slots`: inverted, so the heap's largest is the
