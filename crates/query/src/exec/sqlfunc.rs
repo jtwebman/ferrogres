@@ -554,7 +554,7 @@ impl Body {
             // (moved, not cloned: a derived Clone of a deeply nested
             // query has no stack depth check)
             steps.push(Step {
-                planned: crate::plan::plan(cat, &q)?,
+                planned: crate::ri_triggers::plan_in_session(cat, io.env, &q)?,
                 perms: crate::aclchk::perms_of(&q),
                 command: q.command_type,
                 query: q,

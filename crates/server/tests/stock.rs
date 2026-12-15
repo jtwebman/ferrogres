@@ -10664,6 +10664,50 @@ fn fk_add_large() {
     assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
 }
 
+/// CREATE TABLE AS and REFRESH MATERIALIZED VIEW over a 200k x 10k join of
+/// never-analyzed tables (P5-14): planned with the session's costs (hash
+/// join), not context-free (nested loop).
+#[test]
+fn ctas_refresh_large() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(
+        "set statement_timeout = '30s';\n\
+         create table cp (k int primary key, v text);\n\
+         create table cf (id int, k int);\n\
+         insert into cp select g, 'x' || g from generate_series(1, 10000) g;\n\
+         insert into cf select g, g % 10000 + 1 from generate_series(1, 200000) g;\n\
+         create table cj as select cf.id, cp.v from cf join cp on cf.k = cp.k;\n\
+         select count(*), count(distinct v), sum(id) from cj;\n\
+         create materialized view mj as select cf.id, cp.v from cf join cp on cf.k = cp.k with no data;\n\
+         refresh materialized view mj;\n\
+         select count(*), count(distinct v), sum(id) from mj;\n\
+         create unique index mj_id on mj (id);\n\
+         update cf set k = 1 where id % 2 = 0;\n\
+         refresh materialized view concurrently mj;\n\
+         select count(*), count(distinct v), sum(id) from mj;\n",
+    );
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let t = Instant::now();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "ctas_refresh_large",
+        &opts,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
+}
+
 /// `sql/extension.sql` (P1-85: CREATE/ALTER/DROP EXTENSION, membership,
 /// errors) and `sql/citext.sql` (contrib/citext's own regression script)
 /// through `difftest`, simple protocol: zero differences.

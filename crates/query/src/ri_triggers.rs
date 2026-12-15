@@ -410,6 +410,26 @@ fn analyze(cx: &ExecCx, text: &str, types: &[Oid]) -> Result<(crate::nodes::Quer
     Ok((q, raw.stmt))
 }
 
+/// Plan `q` costed with the session's planner settings (index scans, hash
+/// joins, the tables' current sizes), as SPI_prepare does. `None` (no
+/// session) falls back to the context-free planner.
+pub(crate) fn plan_in_session(
+    cat: &CatalogSnapshot,
+    env: Option<crate::exec::typeio::Env>,
+    q: &crate::nodes::Query,
+) -> Result<crate::plan::Planned> {
+    match env {
+        Some(e) => {
+            let mut pe = crate::plan::indxpath::Env::from_guc(e.xact.cluster(), &e.guc.guc());
+            (pe.role, pe.superuser) = (e.role, e.superuser);
+            pe.temp_nsp = e.session.temp_namespace(e.xact);
+            pe.spc_costs = cat.tablespace_page_costs(e.xact)?;
+            crate::plan::plan_with(cat, q, Some(&pe))
+        }
+        None => crate::plan::plan(cat, q),
+    }
+}
+
 fn execute(
     cx: &ExecCx,
     mut q: crate::nodes::Query,
@@ -429,18 +449,7 @@ fn execute(
     // (find_inheritance_children_extended with the pushed snapshot)
     let cat = (cx.io.cat.nodetached_for(cx.cluster, &snap)).map_or(cx.io.cat, |c| &**c);
     crate::rewrite::rewrite(cat, cx.io.sp, cx.io.dt, None, &mut q)?;
-    // SPI_prepare: costed with the session's planner settings (index
-    // scans, hash joins, the tables' current sizes)
-    let planned = match cx.io.env {
-        Some(e) => {
-            let mut env = crate::plan::indxpath::Env::from_guc(cx.cluster, &e.guc.guc());
-            (env.role, env.superuser) = (e.role, e.superuser);
-            env.temp_nsp = e.session.temp_namespace(cx.xact);
-            env.spc_costs = cat.tablespace_page_costs(cx.xact)?;
-            crate::plan::plan_with(cat, &q, Some(&env))?
-        }
-        None => crate::plan::plan(cat, &q)?,
-    };
+    let planned = plan_in_session(cat, cx.io.env, &q)?;
     let io = IoCx {
         cat,
         sp: cx.io.sp,
