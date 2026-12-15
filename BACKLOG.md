@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P5-10 (heap deform), P5-7 (Transam lock). P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P5-7 (Transam lock). P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2926,6 +2926,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P5-6: record CRC is a bytewise table, now outside the insert lock but still CPU per record (8 KB FPIs). Slicing-by-8 in safe Rust first; hardware CRC32C (aarch64 crc32c / x86 sse4.2) needs unsafe + a fuzz target (CLAUDE.md). Check the crc32c crate isn't already in Cargo.lock.
 - done when: CRC throughput >= 4 GB/s on this machine (bench in a unit test or criterion-free timing), WAL bytes unchanged (stock reads our WAL).
 
+### P5-17 multi-block reads (read stream) and cheaper block reads in bufmgr
+- status: todo
+- deps: P5-7 (touches bufmgr; wait for no overlap)
+- owns: crates/storage (bufmgr read path, smgr::read_block)
+- do: from P5-10's Q6 profile: block reads 43% of a parallel worker: one 8 KB pread per block 19%, checksum verify 5%, frame allocation/lookup ~7%, `format!` of the path string per read in smgr::read_block 2%; page copy in Shared::read ~11% when cached; per-row pgstat table lookup 2%. Stock 19/20: read streams with io_combine_limit=128kB combined reads (io_method=worker), ring buffer for big seq scans. Add sequential read-ahead/combined reads for seq scans (vectored pread of up to io_combine_limit into consecutive frames), no per-read path formatting (cache the segment fd/path), avoid the page copy for pinned pages. Also cache fixed-width leading column offsets in deform (attcacheoff, deform 16%).
+- done when: TPC-H Q6 <= 2x and Q14 <= 2.5x stock at SF1 with default config on the same machine (P5-10's targets), results unchanged.
+
 ### P5-7 transaction-state mutex (Transam): no WAL lock inside it, shorter/shared critical sections
 - status: doing (p5-7)
 - deps: none (pairs with P5-6)
@@ -2948,7 +2955,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a select-only c=1 profile shows no `RelMap::read` or `tablespace_page_costs` scan per query; pgbench select-only c=1 +10% or better vs before.
 
 ### P5-10 heap scan: deform only needed columns, no per-row allocations
-- status: doing (p5-10)
+- status: done, targets not met (p5-10: lazy deform per qual (ExprState::slots), HeapScan::advance/current buffer reuse, row copied only when quals pass, dbenc::converts once per scan, strict 1-2 arg calls without Vec, stack check skipped for plain args, per-expression by-ref consts; numeric_cmp alloc-free. TPC-H SF1 (load 16-24): Q6 4.7x->3.1x, Q14 5.2x->2.8x, Q12 5.3x->3.5x, Q1 5.6x->4.1x of stock; results identical; with shared_buffers=2GB Q6 2.1x. Rest -> P5-17 (block reads 43% of Q6 worker), attcacheoff (deform 16%), qual interpreter 15%. Idea: thin LTO in release profile, measure later)
 - deps: none
 - owns: crates/storage/src/heap.rs (HeapTuple::deform/deform_with, HeapScan), query executor scan/qual row handling
 - do: found by P5-3 (baseline/tpch.md). TPC-H Q6 has stock's plan and runs 6.3x slower (Q14 6.9x, Q12 6.1x). Q6 profile: `HeapTuple::deform` 31% of executor time (all 16 lineitem columns deformed; each varlena goes through `dbenc::from_disk` and `varlena::parse` and gets its own allocation; stock's `slot_getsomeattrs` stops at the last needed attribute and points into the page), qual evaluation 25%, a `Vec<Option<Datum>>` built and dropped per row (drop alone 8%), malloc/free about a quarter of busy samples, per-tuple `Arc<[u8]>` copies. Deform lazily up to the highest referenced attno, skip the encoding check for columns not needed (or once per relation), reuse the row buffer across tuples.
@@ -4683,6 +4690,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-14 P5-10: lazy deform + fewer per-row allocations; TPC-H Q6 3.1x, Q14 2.8x of stock (targets -> P5-17).
 - 2026-12-14 P5-6: WAL insert/write lock split, group commit; tpcb c=32 0.45x, select-only c=32 0.35x of stock.
 - 2026-12-14 P1-404 + P5-14: function-level SET applies to output in the body; CTAS/REFRESH/SQL functions use the costed planner.
 - 2026-12-14 P5-8: per-statement GUC reads memoized; select-only c=1 +13-17%. (brin_wal_recovery flaked once in the full stock run under benchmark load; passes alone 3/3.)
