@@ -429,7 +429,18 @@ fn execute(
     // (find_inheritance_children_extended with the pushed snapshot)
     let cat = (cx.io.cat.nodetached_for(cx.cluster, &snap)).map_or(cx.io.cat, |c| &**c);
     crate::rewrite::rewrite(cat, cx.io.sp, cx.io.dt, None, &mut q)?;
-    let planned = crate::plan::plan(cat, &q)?;
+    // SPI_prepare: costed with the session's planner settings (index
+    // scans, hash joins, the tables' current sizes)
+    let planned = match cx.io.env {
+        Some(e) => {
+            let mut env = crate::plan::indxpath::Env::from_guc(cx.cluster, &e.guc.guc());
+            (env.role, env.superuser) = (e.role, e.superuser);
+            env.temp_nsp = e.session.temp_namespace(cx.xact);
+            env.spc_costs = cat.tablespace_page_costs(cx.xact)?;
+            crate::plan::plan_with(cat, &q, Some(&env))?
+        }
+        None => crate::plan::plan(cat, &q)?,
+    };
     let io = IoCx {
         cat,
         sp: cx.io.sp,
