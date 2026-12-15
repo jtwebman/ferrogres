@@ -83,8 +83,13 @@ impl HeapCols {
     }
 
     fn fetch_with(&self, cx: &ExecCx, tid: Tid, hot: bool) -> Result<Option<(Row, Tid)>> {
-        let hit = cx.cluster.block_cached(self.loc, tid.0);
-        cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
+        // heapam_index_fetch_tuple reads (and counts) a block only when it
+        // changes; a TID fetch reads each time.
+        let new_blk = !hot || self.last_blk.replace(Some(tid.0)) != Some(tid.0);
+        if new_blk {
+            let hit = cx.cluster.block_cached(self.loc, tid.0);
+            cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
+        }
         let t = if hot {
             // nodeIndexonlyscan.c IndexOnlyNext: a block not all-visible
             // is a heap fetch (InstrCountTuples2). ponytail: we read the
@@ -95,7 +100,7 @@ impl HeapCols {
             {
                 cx.instr(|i| i.heap_fetches += 1.0);
             }
-            if self.last_blk.replace(Some(tid.0)) != Some(tid.0)
+            if new_blk
                 && let Some(n) =
                     storage::vacuumlazy::prune_opt(cx.cluster, self.loc, tid.0, &self.prune)?
                 && n > 0
