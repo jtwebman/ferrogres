@@ -29348,6 +29348,14 @@ fn parallel_varchar_sort() {
     );
 }
 
+/// `sql/guc_memo.sql` (P5-8): settings memoized per GUC generation (planner
+/// `enable_*`, DateStyle, client_encoding) follow SET LOCAL, rollback,
+/// function SET and RESET at once.
+#[test]
+fn guc_memo() {
+    difftest_file("guc_memo.sql", include_str!("sql/guc_memo.sql"), 10);
+}
+
 /// `sql/parallel_eager_nestloop.sql` (P5-4, TPC-H Q3): an eagerly grouped
 /// inner side of a partial nested loop keeps its Partial Aggregate.
 #[test]

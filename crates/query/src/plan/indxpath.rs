@@ -196,11 +196,29 @@ pub struct Parallel {
 
 impl<'a> Env<'a> {
     pub fn from_guc(cluster: &'a storage::Cluster, g: &guc::Guc) -> Env<'a> {
+        let (cp, enable, par) =
+            g.memo(|g| (Params::from_guc(g), Self::enable_guc(g), Self::par_guc(g)));
         Env {
             cluster,
-            cp: Params::from_guc(g),
+            cp,
             spc_costs: Vec::new(),
-            enable: Enable {
+            enable,
+            par,
+            role: 0,
+            superuser: true,
+            expr_stats_denied: Vec::new(),
+            fold: None,
+            temp_nsp: None,
+            inh_pins: Default::default(),
+            planner_hooks: Default::default(),
+            fdw: None,
+            tuple_fraction: 0.0,
+        }
+    }
+
+    fn enable_guc(g: &guc::Guc) -> Enable {
+        {
+            Enable {
                 seqscan: g.bool("enable_seqscan"),
                 indexscan: g.bool("enable_indexscan"),
                 indexonlyscan: g.bool("enable_indexonlyscan"),
@@ -237,8 +255,13 @@ impl<'a> Env<'a> {
                     true => g.int("geqo_threshold").max(2) as usize,
                     false => 0,
                 },
-            },
-            par: Parallel {
+            }
+        }
+    }
+
+    fn par_guc(g: &guc::Guc) -> Parallel {
+        {
+            Parallel {
                 max_workers_per_gather: g.int("max_parallel_workers_per_gather").max(0) as u32,
                 min_table_pages: g.int("min_parallel_table_scan_size") as f64,
                 min_index_pages: g.int("min_parallel_index_scan_size") as f64,
@@ -249,16 +272,7 @@ impl<'a> Env<'a> {
                 },
                 append: g.bool("enable_parallel_append"),
                 hash: g.bool("enable_parallel_hash"),
-            },
-            role: 0,
-            superuser: true,
-            expr_stats_denied: Vec::new(),
-            fold: None,
-            temp_nsp: None,
-            inh_pins: Default::default(),
-            planner_hooks: Default::default(),
-            fdw: None,
-            tuple_fraction: 0.0,
+            }
         }
     }
 

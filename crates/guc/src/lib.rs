@@ -342,6 +342,25 @@ pub struct Guc {
     /// `effective_wal_level` is logical (rather than replica) as of the
     /// statement's start, kept current by the server (None: as `wal_level`).
     pub effective_wal_logical: Option<bool>,
+    /// Values derived from settings (see [`Guc::memo`]), dropped whenever
+    /// a value changes.
+    memo: Memo,
+}
+
+/// [`Guc::memo`]'s cache; a clone starts empty.
+#[derive(Default)]
+struct Memo(std::sync::Mutex<Vec<(std::any::TypeId, Box<dyn std::any::Any + Send>)>>);
+
+impl Clone for Memo {
+    fn clone(&self) -> Memo {
+        Memo::default()
+    }
+}
+
+impl std::fmt::Debug for Memo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Memo")
+    }
 }
 
 /// `guc_name_compare`: ASCII-only case folding.
@@ -480,6 +499,7 @@ impl Guc {
             nloc_buffer: 0,
             ka_shown: [0; 4],
             effective_wal_logical: None,
+            memo: Memo::default(),
         };
         for (n, v) in [
             ("transaction_isolation", "read committed"),
@@ -503,6 +523,7 @@ impl Guc {
     /// Where the time zone files are (`PGSHAREDIR`); clones of this
     /// `Guc` share the zone cache.
     pub fn set_share_dir(&mut self, dir: PathBuf) {
+        self.memo.0.get_mut().unwrap().clear();
         self.tzdb = Some(std::sync::Arc::new(types::datetime::TzDb::new(
             dir.join("timezone"),
         )));
@@ -1140,6 +1161,9 @@ impl Guc {
                 self.push_old_value(id, action);
             }
             let old = self.var(id).source;
+            if self.var(id).val != newval {
+                self.memo.0.get_mut().unwrap().clear();
+            }
             let var = self.var_mut(id);
             var.val = newval.clone();
             var.source = source;
@@ -1258,6 +1282,7 @@ impl Guc {
     /// `AtEOXact_GUC`: leave nest levels `>= level` (1 = the main
     /// transaction), keeping or undoing their settings.
     pub fn end_nest_level(&mut self, commit: bool, level: u32) {
+        let mut val_changed = false;
         for id in 0..self.vars.len() + self.custom.len() {
             let mut changed = false;
             loop {
@@ -1312,6 +1337,7 @@ impl Guc {
                     };
                     if var.val != v {
                         var.val = v;
+                        val_changed = true;
                         changed = true;
                     }
                     var.source = src;
@@ -1323,6 +1349,9 @@ impl Guc {
             if changed {
                 self.mark_report(id);
             }
+        }
+        if val_changed {
+            self.memo.0.get_mut().unwrap().clear();
         }
         self.nest_level = level.saturating_sub(1);
     }
@@ -1357,6 +1386,9 @@ impl Guc {
             }
             self.push_old_value(id, Action::Set);
             let old = self.var(id).source;
+            if self.var(id).val != self.var(id).reset {
+                self.memo.0.get_mut().unwrap().clear();
+            }
             let var = self.var_mut(id);
             var.val = var.reset.clone();
             var.source = var.reset_source;
@@ -1584,6 +1616,21 @@ impl Guc {
     /// that is a bug in the caller.
     pub fn value(&self, name: &str) -> &Val {
         &self.var(self.lookup(name).expect("unknown GUC")).val
+    }
+
+    /// `f(self)`, computed once and kept until some value changes: for
+    /// settings structs the per-statement code would otherwise rebuild
+    /// from many by-name lookups.
+    pub fn memo<T: Clone + Send + 'static>(&self, f: impl FnOnce(&Guc) -> T) -> T {
+        let id = std::any::TypeId::of::<T>();
+        let m = self.memo.0.lock().unwrap();
+        if let Some((_, v)) = m.iter().find(|(t, _)| *t == id) {
+            return v.downcast_ref::<T>().unwrap().clone();
+        }
+        drop(m);
+        let v = f(self);
+        self.memo.0.lock().unwrap().push((id, Box::new(v.clone())));
+        v
     }
 
     /// A built-in bool parameter's value.

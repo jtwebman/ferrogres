@@ -62,6 +62,10 @@ impl Default for Params {
 
 impl Params {
     pub fn from_guc(g: &guc::Guc) -> Params {
+        g.memo(Self::read_guc)
+    }
+
+    fn read_guc(g: &guc::Guc) -> Params {
         Params {
             seq_page_cost: g.real("seq_page_cost"),
             random_page_cost: g.real("random_page_cost"),

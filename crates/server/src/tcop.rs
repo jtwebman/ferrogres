@@ -489,24 +489,28 @@ impl Session {
     /// (ferrogres-only, any user), else `lc_messages`; `None` is English.
     /// The client encoding conversion in effect.
     pub fn conv(&self) -> Conv {
-        Conv::new(
-            self.guc.str("client_encoding"),
-            self.guc.str("server_encoding"),
-        )
+        self.guc
+            .memo(|g| Conv::new(g.str("client_encoding"), g.str("server_encoding")))
     }
 
     pub fn client_catalog(&self) -> Option<Arc<errors::Catalog>> {
-        let own = self.guc.str("client_lc_messages");
-        errors::catalog_for(if own.is_empty() {
-            self.guc.str("lc_messages")
-        } else {
-            own
+        self.guc.memo(|g| {
+            let own = g.str("client_lc_messages");
+            errors::catalog_for(if own.is_empty() {
+                g.str("lc_messages")
+            } else {
+                own
+            })
         })
     }
 
     /// `client_min_messages` as a severity.
     fn min_messages(&self) -> Severity {
-        match self.guc.enum_str("client_min_messages") {
+        self.guc.memo(Self::read_min_messages)
+    }
+
+    fn read_min_messages(g: &guc::Guc) -> Severity {
+        match g.enum_str("client_min_messages") {
             "debug5" => Severity::Debug5,
             "debug4" => Severity::Debug4,
             "debug3" => Severity::Debug3,
@@ -1276,48 +1280,55 @@ impl Session {
     /// IntervalStyle, TimeZone and timezone_abbreviations as set now, and
     /// the transaction and statement clocks.
     fn datetime_config(&mut self) -> types::DateTimeConfig {
-        let tzdb = match self.guc.tzdb() {
-            Some(d) => d.clone(),
-            None => Arc::new(types::datetime::TzDb::builtin_only()),
-        };
-        let name = self.guc.str("timezone_abbreviations");
-        let abbrevs = match &self.abbrevs {
-            Some((n, a)) if n == name => a.clone(),
-            _ => {
-                let dir = self.guc.share_dir().map(|d| d.join("timezonesets"));
-                let a = types::datetime::AbbrevTable::load(name, dir.as_deref())
-                    .map(Arc::new)
-                    .unwrap_or_else(|_| types::datetime::AbbrevTable::default_set());
-                self.abbrevs = Some((name.to_string(), a.clone()));
-                a
-            }
-        };
-        let mut dt = types::DateTimeConfig::from_gucs(
-            tzdb,
-            abbrevs,
-            self.guc.str("DateStyle"),
-            self.guc.enum_str("IntervalStyle"),
-            self.guc.str("TimeZone"),
-        );
-        let names = ["lc_monetary", "lc_numeric", "lc_time"].map(|n| self.guc.str(n).to_string());
-        dt.locale = match &self.locale {
-            Some((n, l)) if *n == names => l.clone(),
-            _ => {
-                let l = if names.iter().all(|n| n == "C") {
-                    types::locale::c_locale()
-                } else {
-                    Arc::new(types::locale::Locale::load(&names[0], &names[1], &names[2]))
-                };
-                self.locale = Some((names, l.clone()));
-                l
-            }
-        };
-        dt.max_stack_depth_kb = self.guc.int("max_stack_depth");
-        dt.custom_gucs = self.guc.custom_values();
+        let (guc, abbrevs_cache, locale_cache) = (&self.guc, &mut self.abbrevs, &mut self.locale);
+        // rebuilt only when a setting changes (Guc::memo)
+        let mut dt = guc.memo(|g| {
+            let tzdb = match g.tzdb() {
+                Some(d) => d.clone(),
+                None => Arc::new(types::datetime::TzDb::builtin_only()),
+            };
+            let name = g.str("timezone_abbreviations");
+            let abbrevs = match abbrevs_cache {
+                Some((n, a)) if n == name => a.clone(),
+                _ => {
+                    let dir = g.share_dir().map(|d| d.join("timezonesets"));
+                    let a = types::datetime::AbbrevTable::load(name, dir.as_deref())
+                        .map(Arc::new)
+                        .unwrap_or_else(|_| types::datetime::AbbrevTable::default_set());
+                    *abbrevs_cache = Some((name.to_string(), a.clone()));
+                    a
+                }
+            };
+            let mut dt = types::DateTimeConfig::from_gucs(
+                tzdb,
+                abbrevs,
+                g.str("DateStyle"),
+                g.enum_str("IntervalStyle"),
+                g.str("TimeZone"),
+            );
+            let names = ["lc_monetary", "lc_numeric", "lc_time"].map(|n| g.str(n).to_string());
+            dt.locale = match locale_cache {
+                Some((n, l)) if *n == names => l.clone(),
+                _ => {
+                    let l = if names.iter().all(|n| n == "C") {
+                        types::locale::c_locale()
+                    } else {
+                        Arc::new(types::locale::Locale::load(&names[0], &names[1], &names[2]))
+                    };
+                    *locale_cache = Some((names, l.clone()));
+                    l
+                }
+            };
+            dt.max_stack_depth_kb = g.int("max_stack_depth");
+            dt.custom_gucs = g.custom_values();
+            dt.xmloption_document = g.enum_str("xmloption") == "document";
+            dt.xmlbinary_hex = g.enum_str("xmlbinary") == "hex";
+            dt
+        });
+        // the memoized copy shares its warnings sink
+        dt.warnings = Default::default();
         dt.case_mode = self.catalog.case_mode(100);
         dt.encoding = self.catalog.encoding();
-        dt.xmloption_document = self.guc.enum_str("xmloption") == "document";
-        dt.xmlbinary_hex = self.guc.enum_str("xmlbinary") == "hex";
         errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);
         dt.stmt_start = self.xact.stmt_start;
         dt.xact_start = self
