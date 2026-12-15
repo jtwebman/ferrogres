@@ -39,8 +39,10 @@ pub struct HeapCols {
     vals: std::cell::RefCell<Row>,
     cols: Vec<i16>,
     missing: Vec<Option<Datum>>,
-    /// The last block an index entry led to, and how to prune a new one
-    /// (`heapam_index_fetch_tuple`'s `heap_page_prune_opt`).
+    /// The block the last index entry led to, kept pinned, and how to
+    /// prune a new one (`heapam_index_fetch_tuple`'s `xs_cbuf` and
+    /// `heap_page_prune_opt`).
+    fetch: std::cell::RefCell<storage::heapam::IndexFetch>,
     last_blk: std::cell::Cell<Option<u32>>,
     prune: storage::vacuumlazy::PruneOpt,
     /// An index-only scan's heap: count `Heap Fetches`.
@@ -52,14 +54,16 @@ impl HeapCols {
         let cat = cx.io.cat;
         let maxatt = cols.iter().copied().max().unwrap_or(0).max(0) as usize;
         let attrs = cat.columns(relid);
+        let loc = cat.locator(cx.cluster, relid)?;
         Ok(HeapCols {
-            loc: cat.locator(cx.cluster, relid)?,
+            loc,
             relid,
             desc: attrs[..maxatt].iter().map(|a| a.attr()).collect(),
             need: (1..=maxatt as i16).map(|a| cols.contains(&a)).collect(),
             vals: Default::default(),
             cols: cols.to_vec(),
             missing: attrs[..maxatt].iter().map(|a| a.missing_value()).collect(),
+            fetch: storage::heapam::IndexFetch::new(cx.xact.cluster().clone(), loc).into(),
             last_blk: Default::default(),
             prune: cx.prune_opt(relid),
             ios: false,
@@ -86,7 +90,7 @@ impl HeapCols {
         // heapam_index_fetch_tuple reads (and counts) a block only when it
         // changes; a TID fetch reads each time.
         let new_blk = !hot || self.last_blk.replace(Some(tid.0)) != Some(tid.0);
-        if new_blk {
+        if !hot {
             let hit = cx.cluster.block_cached(self.loc, tid.0);
             cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
         }
@@ -100,14 +104,17 @@ impl HeapCols {
             {
                 cx.instr(|i| i.heap_fetches += 1.0);
             }
-            if new_blk
-                && let Some(n) =
-                    storage::vacuumlazy::prune_opt(cx.cluster, self.loc, tid.0, &self.prune)?
-                && n > 0
-            {
-                cx.stat(|s, _| s.count_pruned(self.relid, n));
+            let mut fetch = self.fetch.borrow_mut();
+            if new_blk {
+                let (hit, pruned) = fetch.move_to(tid.0, &self.prune)?;
+                cx.stat(|s, _| {
+                    s.count_blocks(self.relid, hit as u32, !hit as u32);
+                    if let Some(n) = pruned.filter(|&n| n > 0) {
+                        s.count_pruned(self.relid, n);
+                    }
+                });
             }
-            cx.xact.fetch_hot(self.loc, tid, cx.snapshot)?
+            cx.xact.fetch_hot(&fetch, tid, cx.snapshot)?
         } else {
             cx.xact.fetch(self.loc, tid, cx.snapshot)?
         };

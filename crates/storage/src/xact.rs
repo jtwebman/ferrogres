@@ -2511,11 +2511,12 @@ impl Transaction {
     /// [`Transaction::fetch`]).
     pub fn fetch_hot(
         &self,
-        rel: RelFileLocator,
+        f: &crate::heapam::IndexFetch,
         tid: heap::Tid,
         snapshot: &Snapshot,
     ) -> Result<Option<heap::HeapTuple>> {
-        let t = crate::heapam::hot_search(&self.cluster, rel, tid, |t| {
+        let rel = f.rel();
+        let t = f.hot_search(tid, |t| {
             let valid = heap::satisfies_mvcc(t, snapshot, self)?;
             crate::predicate::check_conflict_out(self, valid, t)?;
             Ok(valid)

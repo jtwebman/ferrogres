@@ -1267,7 +1267,18 @@ fn prune_wanted_page(p: &[u8], o: &PruneOpt) -> Option<TransactionId> {
 /// copies.) `None` if the page wasn't [`prune_wanted`], else the number
 /// of dead tuples removed for good (for `n_dead_tup`).
 pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Result<Option<u64>> {
-    const XLOG_HEAP2_PRUNE_ON_ACCESS: u8 = 0x10;
+    prune_opt_ours(c, rel, blk, o, 0)
+}
+
+/// [`prune_opt`]; `ours`: the pins of ours on the block, which don't
+/// count against the cleanup lock.
+fn prune_opt_ours(
+    c: &Cluster,
+    rel: RelFileLocator,
+    blk: u32,
+    o: &PruneOpt,
+    ours: u32,
+) -> Result<Option<u64>> {
     // a hot standby doesn't prune (RecoveryInProgress)
     if c.in_recovery() || blk >= c.buffers.nblocks(&c.smgr, rel, Fork::Main)? {
         return Ok(None);
@@ -1279,6 +1290,39 @@ pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Re
         .read_with(&c.io, &c.smgr, rel, Fork::Main, blk, |p| {
             prune_wanted_page(p, o)
         })?;
+    prune_opt_then(c, rel, blk, o, prune_xid, ours)
+}
+
+/// [`prune_opt`] of the block `pin` holds, as an index scan calls it
+/// (`heapam_index_fetch_tuple`, with the block pinned): the quick test
+/// reads the pinned frame in place.
+pub(crate) fn prune_opt_pinned(
+    c: &Cluster,
+    pin: &crate::BufPin,
+    o: &PruneOpt,
+) -> Result<Option<u64>> {
+    let (rel, blk) = (pin.rel, pin.blk);
+    let quick = |i| (c.buffers).read_frame(i, rel, Fork::Main, blk, |p| prune_wanted_page(p, o));
+    if c.in_recovery() {
+        return Ok(None);
+    }
+    match pin.frame.and_then(quick) {
+        Some(prune_xid) => prune_opt_then(c, rel, blk, o, prune_xid, 1),
+        None => prune_opt_ours(c, rel, blk, o, 1),
+    }
+}
+
+/// [`prune_opt`] once the quick test on the page gave `prune_xid`; `ours`:
+/// the pins of ours on the block.
+fn prune_opt_then(
+    c: &Cluster,
+    rel: RelFileLocator,
+    blk: u32,
+    o: &PruneOpt,
+    prune_xid: Option<TransactionId>,
+    ours: u32,
+) -> Result<Option<u64>> {
+    const XLOG_HEAP2_PRUNE_ON_ACCESS: u8 = 0x10;
     if !prune_xid.is_some_and(|x| xid_precedes(x, c.removable_horizon(rel, o.top_xid))) {
         return Ok(None);
     }
@@ -1292,7 +1336,7 @@ pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Re
     // makes the next insert ask the FSM)
     vm_pin(&mut pool, c, rel, blk)?;
     // ConditionalLockBufferForCleanup: someone else has it pinned
-    if c.pinned(rel, blk) {
+    if c.pinned(rel, blk, ours) {
         return Ok(Some(0));
     }
     let horizon = c.removable_horizon(rel, o.top_xid);

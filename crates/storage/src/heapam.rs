@@ -160,6 +160,74 @@ pub fn hot_search(
     hot_search_chain(c, rel, chain, visible)
 }
 
+/// An index scan's heap buffer (`IndexFetchHeapData.xs_cbuf`): the block
+/// the last index entry led to stays pinned until one leads elsewhere
+/// ([`Self::move_to`]), [`Self::release`] or the drop, so fetches from it
+/// read its frame in place with no lookup.
+pub struct IndexFetch {
+    c: std::sync::Arc<Cluster>,
+    rel: RelFileLocator,
+    pin: Option<crate::BufPin>,
+}
+
+impl IndexFetch {
+    pub fn new(c: std::sync::Arc<Cluster>, rel: RelFileLocator) -> IndexFetch {
+        IndexFetch { c, rel, pin: None }
+    }
+
+    /// `ReleaseAndReadBuffer` + `heap_page_prune_opt`: pin block `blk`
+    /// instead, and prune it as `prune` says. Whether it was a buffer
+    /// hit, and what pruning removed ([`crate::vacuumlazy::prune_opt`]).
+    pub fn move_to(
+        &mut self,
+        blk: u32,
+        prune: &crate::vacuumlazy::PruneOpt,
+    ) -> Result<(bool, Option<u64>)> {
+        self.release();
+        if blk >= self.c.buffers.nblocks(&self.c.smgr, self.rel, Fork::Main)? {
+            return Ok((false, None));
+        }
+        let (pin, hit) = self.c.pin_hit(self.rel, blk);
+        let pin = self.pin.insert(pin);
+        Ok((hit, crate::vacuumlazy::prune_opt_pinned(&self.c, pin, prune)?))
+    }
+
+    /// Let go of the block pinned (`heapam_index_fetch_reset`).
+    pub fn release(&mut self) {
+        if let Some(p) = self.pin.take() {
+            self.c.unpin(p);
+        }
+    }
+
+    /// [`hot_search`], on the pinned frame if `tid` is on its block.
+    pub(crate) fn hot_search(
+        &self,
+        tid: Tid,
+        visible: impl FnMut(&HeapTuple) -> Result<bool>,
+    ) -> Result<Option<HeapTuple>> {
+        let chain = match &self.pin {
+            Some(p) if p.blk == tid.0 => p.frame.and_then(|i| {
+                (self.c.buffers).read_frame(i, self.rel, Fork::Main, tid.0, |p| hot_chain(p, tid))
+            }),
+            _ => None,
+        };
+        match chain {
+            Some(chain) => hot_search_chain(&self.c, self.rel, chain, visible),
+            None => hot_search(&self.c, self.rel, tid, visible),
+        }
+    }
+
+    pub fn rel(&self) -> RelFileLocator {
+        self.rel
+    }
+}
+
+impl Drop for IndexFetch {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// The tuples of the HOT chain starting at `(blk, off)` on page `p`, as
 /// far as the page links them (visibility decides how far
 /// [`hot_search_chain`] goes).
