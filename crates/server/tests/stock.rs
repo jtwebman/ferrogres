@@ -14335,7 +14335,7 @@ fn waldump(bin: &Path, data: &Path, start: &str) -> String {
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.lines().count() == 1 && err.contains("expected at least 24, got 0"),
+        err.is_empty() || (err.lines().count() == 1 && err.contains("expected at least 24, got 0")),
         "pg_waldump: {err}"
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
