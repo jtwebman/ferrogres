@@ -230,6 +230,13 @@ type Multi<K> = std::sync::Arc<HashMap<K, Vec<usize>>>;
 pub struct CatalogSnapshot {
     /// The database this snapshot is for.
     pub db: Db,
+    /// [`CatalogSnapshot::tablespace_page_costs`], scanned once per
+    /// snapshot (spccache.c); a commit that changed pg_tablespace
+    /// rereads the shared catalogs into a new snapshot.
+    pub(crate) spc_costs: std::sync::OnceLock<Vec<SpcCosts>>,
+    /// Some transaction wrote pg_tablespace through this snapshot: its
+    /// uncommitted rows are not in the cache, so scan every time.
+    pub(crate) spc_dirty: std::sync::atomic::AtomicBool,
     pub rows: Rows,
     database_oid: Ix<Oid>,
     database_name: Ix<String>,
@@ -1334,6 +1341,8 @@ impl CatalogSnapshot {
 
         CatalogSnapshot {
             db,
+            spc_costs: std::sync::OnceLock::new(),
+            spc_dirty: false.into(),
             database_oid,
             database_name,
             auth_oid,
