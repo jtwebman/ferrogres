@@ -12,6 +12,7 @@
 use crate::xlog::{self, Put, Record};
 use crate::{Cluster, Db, Oid, Smgr, TransactionId, crc32c, u32_at};
 use errors::{Result, error, sqlstate};
+use std::sync::Arc;
 
 const FILENAME: &str = "pg_filenode.map";
 const TEMP_FILENAME: &str = "pg_filenode.map.tmp";
@@ -28,8 +29,25 @@ pub struct RelMap(pub Vec<(Oid, Oid)>);
 impl RelMap {
     /// Read `<dir>/pg_filenode.map`; `dir` is `global` or a database path.
     pub fn read(smgr: &Smgr, dir: &str) -> Result<RelMap> {
+        Ok((*RelMap::cached(smgr, dir)?).clone())
+    }
+
+    /// The map from the in-memory copy (`load_relmap_file` once, then
+    /// reused; [`Smgr::replace_file`] drops the copies when a map file is
+    /// replaced). A miss reads the file under the write lock, so a
+    /// concurrent replace cannot leave a stale copy behind.
+    pub fn cached(smgr: &Smgr, dir: &str) -> Result<Arc<RelMap>> {
+        if let Some(m) = smgr.relmaps.read().unwrap_or_else(|e| e.into_inner()).get(dir) {
+            return Ok(m.clone());
+        }
+        let mut w = smgr.relmaps.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = w.get(dir) {
+            return Ok(m.clone());
+        }
         let path = format!("{dir}/{FILENAME}");
-        RelMap::parse(&smgr.read_file(&path, FILE_SIZE)?, &path)
+        let m = Arc::new(RelMap::parse(&smgr.read_file(&path, FILE_SIZE)?, &path)?);
+        w.insert(dir.to_string(), m.clone());
+        Ok(m)
     }
 
     pub fn parse(b: &[u8], path: &str) -> Result<RelMap> {

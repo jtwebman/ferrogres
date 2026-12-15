@@ -597,12 +597,8 @@ impl Cluster {
     }
 
     /// The relation map of a database, or the shared one for `None`.
-    pub fn relmap(&self, db: Option<Db>) -> Result<relmap::RelMap> {
-        let dir = match db {
-            None => "global".to_string(),
-            Some(d) => smgr::db_path(d.tablespace, d.oid),
-        };
-        relmap::RelMap::read(&self.smgr, &dir)
+    pub fn relmap(&self, db: Option<Db>) -> Result<std::sync::Arc<relmap::RelMap>> {
+        relmap::RelMap::cached(&self.smgr, &relmap::dir(db))
     }
 
     /// Where a relation's files are, from its `pg_class` row: `db = None`

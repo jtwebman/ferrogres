@@ -183,6 +183,9 @@ pub struct Smgr {
     full_switch: Arc<std::sync::OnceLock<PathBuf>>,
     /// [`Smgr::stop`] was called.
     pub(crate) stopped: Arc<std::sync::atomic::AtomicBool>,
+    /// Parsed `pg_filenode.map` files by directory ([`crate::relmap`]);
+    /// cleared whenever one is replaced or a directory is copied/removed.
+    pub(crate) relmaps: Arc<std::sync::RwLock<std::collections::HashMap<String, Arc<crate::relmap::RelMap>>>>,
 }
 
 impl Smgr {
@@ -196,6 +199,7 @@ impl Smgr {
             fault: Arc::default(),
             full_switch: Arc::default(),
             stopped: Arc::default(),
+            relmaps: Arc::default(),
         }
     }
 
@@ -413,6 +417,14 @@ impl Smgr {
     /// Replace the small file `path` by `buf`, crash-safely: write and
     /// fsync `tmp`, then `durable_rename` it over `path` (fd.c).
     pub fn replace_file(&self, tmp: &str, path: &str, buf: &[u8]) -> Result<()> {
+        let r = self.replace_file_inner(tmp, path, buf);
+        if path.ends_with("pg_filenode.map") {
+            self.relmaps.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        r
+    }
+
+    fn replace_file_inner(&self, tmp: &str, path: &str, buf: &[u8]) -> Result<()> {
         self.injected("", false).map_err(|e| write_error(tmp, &e))?;
         let f = File::create(self.root.join(tmp)).map_err(|e| open_error(tmp, &e))?;
         (self.space_for(None, 0))
@@ -910,6 +922,7 @@ impl Smgr {
     /// out, as the default WAL_LOG strategy leaves it out: it is rebuilt on
     /// connect.
     pub fn copy_dir(&self, src: &str, dst: &str) -> Result<()> {
+        self.relmaps.write().unwrap_or_else(|e| e.into_inner()).clear();
         let io = |what: &'static str, path: &str, e: &io::Error| {
             let (code, m) = file_error(e);
             PgError::new(errors::Severity::Error, code, what, errors::args![path, m])
@@ -958,6 +971,7 @@ impl Smgr {
     /// `remove_dbtablespaces`, failure is only a WARNING upstream; the
     /// caller decides.
     pub fn remove_dir(&self, path: &str) -> io::Result<()> {
+        self.relmaps.write().unwrap_or_else(|e| e.into_inner()).clear();
         let mut fds = self.fds();
         fds.forget_dir(path);
         match std::fs::remove_dir_all(self.root.join(path)) {
