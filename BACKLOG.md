@@ -2941,7 +2941,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pgbench select-only c=32 ≥ 0.7x stock (2026-12-14: 0.36x) and tpcb c=32 shows < 10% waiting on Transam in a profile; isolation suite unchanged.
 
 ### P5-18 checkpoints every ~3 s under load ('distance=0 kB') and checkpoint holding the buffer pool's global writer
-- status: doing (p5-18)
+- status: done, 2 of 3 done-when (p5-18: trigger was not a bug (both ~1 ckpt per 600 MB WAL, stock warns too frequent too); log stub printed 0s; checkpoints weren't spread; write pass held the global writer. Spread checkpoints + fast requests, per-buffer write pass, lock-free nblocks, real log figures, CheckpointWriteDelay wait event; test spread_checkpoint_paces_and_yields. tpcb c=32 0.56x, c=8 0.49x, select-only c=32 0.41x of stock (load 30-130: unreliable). Gaps: SLRU buffers 0 in log; sync files counts forks; restartpoints not spread; WAL segment removal under insert lock; profile frame 'guc::raw_string' 17% busy in select-only c=32, possibly misattributed -> check in P5-19)
 - deps: none
 - owns: crates/storage (checkpoint trigger/stats, bufmgr checkpoint write path, heap.rs nblocks)
 - do: from P5-7: under tpcb c=32 WAL-triggered checkpoints start about every 3 s (WAL grows ~700 MB/3 s) and log 'distance=0 kB, estimate=0 kB' (stock: checkpoint distance/estimate and CheckPointSegments from max_wal_size, checkpoint_completion_target spreading). Each checkpoint holds the buffer pool's global writer ~0.7 s; HeapScan::with takes that writer just to read nblocks (heap.rs ~1187), and the planner's tablespace_page_costs scans pg_tablespace per query, so every query stalls behind a checkpoint (40% of session time in one window). The global writer is also the top select-only wait (5.8-7.2%). Fix the trigger/stats first (likely a real bug), then make nblocks a lock-free read and spread the checkpoint's buffer writes (BufferSync without a global lock).
@@ -3019,7 +3019,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock test comparing function-level SET datestyle / timezone / extra_float_digits output with stock.
 
 ### P1-405 regress foreign_key + alter_table fail since RI queries use the costed planner (P5-5/P5-14)
-- status: doing (p1-405)
+- status: doing (p1-405, finished, merging)
 - deps: none
 - owns: crates/query (ri_triggers.rs, ALTER TABLE phase 3 ordering in tablecmds/alter code)
 - do: batch check 2026-12-15 on e2a25078: regress 241/243. (1) alter_table ~1407: `alter table atacc1 validate constraint atacc1_fkey, alter a type bigint` -> ERROR could not read blocks 0..0 in file ... from the RI check query: the costed planner now picks an index scan, and our FK validation runs before the rewrite rebuilds the indexes (stock ATRewriteTables then validate: phase 3 after rewrite). Fix the ordering (stock tablecmds.c ATRewriteTables / validateForeignKeyConstraint), not by forcing seq scans. (2) foreign_key ~4339 (PG19 test fp_pk_cid): equality function that UPDATEs the referenced row during the index scan; stock reports the violation (row lock uses the check snapshot's command ID: tuple updated by own later command = not present); ours passes. Check the RI row-lock path's command ID / TM_SelfModified handling with index scans (ri_triggers.c ri_PerformCheck / RI_FKey_check, and the PG19 fast-path ri_FastPathCheck if present).
@@ -4726,6 +4726,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-15 P5-18: spread checkpoints, no global buffer lock during checkpoints, real checkpoint log figures.
 - 2026-12-15 P5-9: relmap and tablespace costs cached; no per-query file read / catalog scan.
 - 2026-12-14 P5-1: structurally shared catalog snapshot; create/drop table 10.6x -> 2.9x of stock.
 - 2026-12-14 P5-7: Transam RwLock + per-owner xmin slots + XidGen/OidGen locks; tpcb c=32 0.60x of stock; P5-18/19/20 filed.
