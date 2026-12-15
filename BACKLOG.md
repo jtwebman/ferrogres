@@ -4193,6 +4193,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: development is on macOS; production is Linux. Build and run the full local checks on Linux (x86_64 + aarch64): fsync/fdatasync/O_DIRECT semantics, huge pages, shm limits, signals (signals.rs has a linux cfg). Release profile, a static-ish binary + Docker image, a minimal deploy doc (what is supported, DEVIATIONS.md).
 - done when: check.sh --regress --isolation and contrib pass on Linux; an image runs pgbench.
 
+### P9-10a Linux in Docker: build, checks, relative perf (aarch64 first)
+- status: todo
+- deps: none
+- owns: scripts/ (docker/linux runner), new docker/ dir; fixes for Linux-only breakage anywhere (small, say why)
+- do: owner 2026-12-14: Docker (linux/arm64, 29.x) is installed on the dev Mac. A Dockerfile/script that builds ferrogres + stock Postgres (scripts/build-upstream.sh) in a Linux container and runs check.sh --regress --isolation and contrib-regress.sh there, data dirs on the container's own filesystem (not a bind mount: fsync semantics differ). Fix what breaks on Linux (signals.rs linux cfg, O_DSYNC flag values from P5-2, SysV shm, socket paths, fdatasync). Then pgbench ours vs stock inside the same container as a relative check (absolute numbers are a VM on a Mac, not bare metal). x86_64 later (emulated under Docker on arm64 = slow; real hardware or CI).
+- done when: in the container, check.sh --regress --isolation and contrib pass; pgbench ours/stock ratios recorded in baseline/pgbench.md (Linux section).
+
 ### P9-11 long crash/soak run
 - status: todo
 - deps: P0-6, P5-1, P5-2, P5-3 and the P5 tasks it files (owner 2026-12-14: performance tuning before the soak run)
