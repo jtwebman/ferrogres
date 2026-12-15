@@ -103,6 +103,11 @@ pub fn launcher(shared: Arc<Shared>) {
     let starts: Arc<Mutex<Starts>> = Default::default();
     // the launcher owns the slot (its `MyReplicationSlot`)
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
+    // its pg_stat_activity row (stock: a background worker's)
+    shared.stats.set_backend(pid, |b| {
+        b.aux = LAUNCHER;
+        b.backend_start = query::pgstat::now();
+    });
     let slot = storage::slot::CONFLICT_DETECTION_SLOT;
     // databases with actively retaining subscriptions in the last round
     let mut retained: HashSet<Oid> = HashSet::new();
