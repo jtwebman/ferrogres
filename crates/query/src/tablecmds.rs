@@ -2117,7 +2117,7 @@ fn exec_cmd<'a>(
                         relid,
                         &con.conname,
                         flags,
-                        &mut tab.verify,
+                        (&mut tab.verify, &mut tab.verify_fks),
                     )?;
                     return Ok(());
                 }
@@ -3185,7 +3185,7 @@ fn exec_cmd<'a>(
                 relid,
                 name,
                 (tab.recurse, tab.recursing),
-                &mut tab.verify,
+                (&mut tab.verify, &mut tab.verify_fks),
             )?;
         }
     }

@@ -1221,13 +1221,15 @@ pub(crate) fn drop_dependent_fks(
 }
 
 /// VALIDATE CONSTRAINT of foreign key `con` (`QueueFKConstraintValidation`):
-/// the rows of each referencing leaf are checked, the copies not yet
+/// the constraint of each referencing leaf is queued in `verify` for phase 3
+/// (checked after any rewrite rebuilt the indexes), the copies not yet
 /// valid are validated too.
 pub(crate) fn validate_rec(
     ctx: &QueryCtx,
     mut cat: CatalogSnapshot,
     con: &PgConstraint,
     pkrel: Oid,
+    verify: &mut Vec<Oid>,
 ) -> Result<CatalogSnapshot> {
     let kind = |cat: &CatalogSnapshot, r: Oid| cat.rel(r).map_or(0, |r| r.relkind);
     // QueueFKConstraintValidation opens each referencing table in the
@@ -1235,7 +1237,7 @@ pub(crate) fn validate_rec(
     crate::lockcmds::lock_rel(ctx, con.conrelid, storage::lmgr::SHARE_UPDATE_EXCLUSIVE)?;
     crate::lockcmds::lock_rel(ctx, con.confrelid, storage::lmgr::ROW_SHARE)?;
     if kind(&cat, con.conrelid) == b'r' && con.confrelid == pkrel {
-        validate(ctx, &cat, con.oid)?;
+        verify.push(con.oid);
     }
     if kind(&cat, con.conrelid) == b'p' || kind(&cat, con.confrelid) == b'p' {
         let kids: Vec<PgConstraint> = (cat.rows.constraint.iter())
@@ -1243,7 +1245,7 @@ pub(crate) fn validate_rec(
             .cloned()
             .collect();
         for k in &kids {
-            cat = validate_rec(ctx, cat, k, pkrel)?;
+            cat = validate_rec(ctx, cat, k, pkrel, verify)?;
         }
     }
     let next = cat.validate_constraint(ctx.xact, con.oid)?;
