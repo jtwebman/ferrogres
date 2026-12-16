@@ -385,19 +385,22 @@ impl Cx<'_> {
                 location,
             ));
         }
+        // (the argument types on the stack)
         let (mut args, actual, mut declared) = match ltree {
-            None => (vec![rtree], vec![rtype], vec![o.oprright]),
+            None => (vec![rtree], [rtype, 0], [o.oprright, 0]),
             Some(l) => (
                 vec![l, rtree],
-                vec![ltype.unwrap(), rtype],
-                vec![o.oprleft, o.oprright],
+                [ltype.unwrap(), rtype],
+                [o.oprleft, o.oprright],
             ),
         };
+        let n = args.len();
+        let (actual, declared) = (&actual[..n], &mut declared[..n]);
         let rettype = self
-            .enforce_generic_type_consistency(&actual, &mut declared, o.oprresult)
+            .enforce_generic_type_consistency(actual, declared, o.oprresult)
             .map_err(|e| self.pos(e, -1))?;
-        self.check_internal(&declared, rettype, location)?;
-        self.make_fn_arguments(&mut args, &actual, &declared)?;
+        self.check_internal(declared, rettype, location)?;
+        self.make_fn_arguments(&mut args, actual, declared)?;
         let retset = self.cat.proc(o.oprcode).is_some_and(|p| p.proretset);
         Ok(OpExpr {
             kind: OpKind::Op,
