@@ -396,6 +396,11 @@ fn prune_freeze(redo: &mut Redo, r: &Rec) -> Result<()> {
     };
     let b = r.block(0).ok_or_else(|| panic("no heap block"))?;
     let (blk, d) = (b.blk, &b.data[..]);
+    if flags & (1 << 7) != 0 {
+        // items made unused: a hot standby's index-only scans
+        // (Buffers::tids_recycled)
+        redo.pool.note_tids_recycled();
+    }
     if let Some(p) = redo.page(r, 0)? {
         // heap_xlog_deserialize_prune_and_freeze
         let mut at = 0;

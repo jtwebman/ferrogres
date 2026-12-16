@@ -40,6 +40,23 @@ struct Key {
     req_bkwd: bool,
 }
 
+/// An index tuple a scan matched ([`BtScan`]): a piece of the copy of
+/// its leaf page that the page's matches share (one copy per page read,
+/// not one per match).
+#[derive(Clone, Debug, Default)]
+pub struct Itup {
+    page: Arc<[u8]>,
+    at: u16,
+    len: u16,
+}
+
+impl std::ops::Deref for Itup {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.page[self.at as usize..][..self.len as usize]
+    }
+}
+
 /// An open scan. Iterating gives each matching heap TID with its index
 /// tuple (for index-only scans: [`deform`] it with [`BtIndex::atts`]).
 pub struct BtScan<'a> {
@@ -48,7 +65,7 @@ pub struct BtScan<'a> {
     keys: Vec<Key>,
     backward: bool,
     /// Matches of the current page: heap TID, index tuple, its offset.
-    buf: VecDeque<(Tid, Arc<[u8]>, u16)>,
+    buf: VecDeque<(Tid, Itup, u16)>,
     /// The item last returned, and those [`BtScan::kill_prior`] marked
     /// (`kill_prior_tuple`, `killedItems`), on page `cur`.
     last: Option<(u16, Tid)>,
@@ -67,8 +84,15 @@ pub struct BtScan<'a> {
     par: Option<Par>,
     /// Descents of the tree not yet taken by [`BtScan::take_descents`].
     descents: u32,
-    /// [`BtScan::tids_only`]: the empty tuple every match gets.
-    no_itup: Option<Arc<[u8]>>,
+    /// [`BtScan::tids_only`]: every match gets an empty tuple.
+    tids_only: bool,
+    /// [`crate::bufmgr::Buffers::tids_recycled`] as of before the page
+    /// the matches in `buf` come from was read ([`BtScan::tids_stable`]).
+    recycled: u64,
+    /// [`Self::checkkeys`]' deformed columns, reused.
+    vals: std::cell::RefCell<Vec<Option<Datum>>>,
+    /// Pages read since [`BtScan::take_pages`]: buffer hits, reads.
+    pages: std::cell::Cell<(u32, u32)>,
 }
 
 /// One participant's view of a parallel scan: the shared position, the
@@ -251,14 +275,17 @@ impl<'a> BtScan<'a> {
             ssi: None,
             par: None,
             descents: 0,
-            no_itup: None,
+            tids_only: false,
+            recycled: 0,
+            vals: Default::default(),
+            pages: Default::default(),
         }
     }
 
     /// Give each match's heap TID with an empty index tuple (no copy per
     /// match): for callers that only want the TIDs.
     pub fn tids_only(mut self) -> Self {
-        self.no_itup = Some(Arc::from(&[][..]));
+        self.tids_only = true;
         self
     }
 
@@ -273,6 +300,44 @@ impl<'a> BtScan<'a> {
             seized: false,
         });
         self
+    }
+
+    /// No heap TID was recycled since the page the last match came from
+    /// was read: its TID still names the row its index tuple was made for,
+    /// so an index-only scan may trust the visibility map for it (stock
+    /// holds the leaf's pin instead, `so->dropPin` false). Ask after
+    /// reading the map.
+    pub fn tids_stable(&self) -> bool {
+        self.c.buffers.tids_recycled() == self.recycled
+    }
+
+    /// Before reading a page whose matches go into `buf` (it is empty).
+    fn note_recycled(&mut self) {
+        self.recycled = self.c.buffers.tids_recycled();
+    }
+
+    /// The pages read since last asked, buffer hits and reads
+    /// (`pgstat_count_buffer_hit` / `_read`; EXPLAIN's Buffers). Not the
+    /// metapage: stock reads it once per relcache entry (`rd_amcache`).
+    pub fn take_pages(&mut self) -> (u32, u32) {
+        self.pages.take()
+    }
+
+    /// `f` reads page `blk`: count it for [`Self::take_pages`] (a read if
+    /// the session read a block meanwhile, else a hit).
+    fn counted<R>(&self, blk: u32, f: impl FnOnce() -> R) -> R {
+        if blk == BTREE_METAPAGE {
+            return f();
+        }
+        let before = self.c.io.buffer_usage().reads;
+        let r = f();
+        let (h, rd) = self.pages.get();
+        self.pages
+            .set(match self.c.io.buffer_usage().reads > before {
+                true => (h, rd + 1),
+                false => (h + 1, rd),
+            });
+        r
     }
 
     /// How many times the scan descended the tree since last asked
@@ -348,6 +413,10 @@ impl<'a> BtScan<'a> {
     /// the page locked, so no insert into it slips in between (stock
     /// holds the leaf's share lock meanwhile; ours is the exclusive one).
     fn page(&self, blk: u32) -> Result<Page> {
+        self.counted(blk, || self.page_uncounted(blk))
+    }
+
+    fn page_uncounted(&self, blk: u32) -> Result<Page> {
         let mut pool = match self.ssi {
             Some(_) => self.c.buffers.write(&self.c.io),
             None => self.c.buffers.share(&self.c.io),
@@ -374,7 +443,9 @@ impl<'a> BtScan<'a> {
         }
         let (c, ix) = (&self.c, &self.ix);
         let g = |p: &[u8]| check_page(ix, blk, p).and_then(|()| f(p));
-        (c.buffers).read_with(&c.io, &c.smgr, ix.loc, Fork::Main, blk, g)?
+        self.counted(blk, || {
+            (c.buffers).read_with(&c.io, &c.smgr, ix.loc, Fork::Main, blk, g)
+        })?
     }
 
     /// `_bt_search` for a reader from root `root` (`_bt_moveright` follows
@@ -534,7 +605,8 @@ impl<'a> BtScan<'a> {
     /// `_bt_checkkeys` for one tuple: `(matches, continue the scan)`.
     fn checkkeys(&self, t: &[u8]) -> Result<(bool, bool)> {
         let n = self.keys.iter().map(|k| k.k.attno).max().unwrap_or(0);
-        let vals = self.ix.deform(t, n)?;
+        let vals = &mut *self.vals.borrow_mut();
+        self.ix.deform_into(t, n, vals)?;
         for k in &self.keys {
             let col = &self.ix.keys[k.k.attno - 1];
             let req = if self.backward { k.req_bkwd } else { k.req_fwd };
@@ -549,14 +621,8 @@ impl<'a> BtScan<'a> {
                     return Ok((false, !stop));
                 }
                 (Some(arg), Some(v)) => {
-                    let c = call_cmp(
-                        &KeyCol {
-                            cmp: k.k.cmp.clone(),
-                            ..col.clone()
-                        },
-                        v,
-                        arg,
-                    )?;
+                    // (call_cmp with the key's comparison)
+                    let c = k.k.cmp.compare(v, arg)?;
                     match k.k.strategy {
                         BT_LESS => c < 0,
                         BT_LESS_EQUAL => c <= 0,
@@ -598,7 +664,7 @@ impl<'a> BtScan<'a> {
         &self,
         p: &[u8],
         off: u16,
-        buf: &mut VecDeque<(Tid, Arc<[u8]>, u16)>,
+        buf: &mut VecDeque<(Tid, Itup, u16)>,
     ) -> Result<PageRead> {
         let next = if self.backward {
             opaque_prev(p)
@@ -608,6 +674,8 @@ impl<'a> BtScan<'a> {
         let minoff = first_data_key(p);
         let maxoff = page::max_offset(p);
         let mut cont = true;
+        // (the page's copy its matches share)
+        let mut copy: Option<Arc<[u8]>> = None;
         let offs: Box<dyn Iterator<Item = u16>> = if self.backward {
             Box::new((minoff..=off.min(maxoff)).rev())
         } else {
@@ -621,15 +689,24 @@ impl<'a> BtScan<'a> {
             let t = item(p, o);
             let (ok, c) = self.checkkeys(t)?;
             if ok {
-                let shared: Arc<[u8]> = match &self.no_itup {
-                    Some(e) => e.clone(),
-                    None => Arc::from(&t[..tuple_size(t)]),
+                let shared = match self.tids_only {
+                    true => Itup::default(),
+                    false => Itup {
+                        page: copy.get_or_insert_with(|| Arc::from(p)).clone(),
+                        at: (t.as_ptr() as usize - p.as_ptr() as usize) as u16,
+                        len: tuple_size(t) as u16,
+                    },
                 };
-                let mut tids = heap_tids(t);
-                if self.backward {
-                    tids.reverse();
-                }
-                for tid in tids {
+                // (heap_tids, without a Vec per tuple)
+                let posting = is_posting(t);
+                let n = if posting { nposting(t) } else { 1 };
+                for i in 0..n {
+                    let i = if self.backward { n - 1 - i } else { i };
+                    let tid = if posting {
+                        posting_tid(t, i)
+                    } else {
+                        read_tid(t, 0)
+                    };
                     buf.push_back((tid, shared.clone(), o));
                 }
             }
@@ -797,12 +874,13 @@ impl<'a> BtScan<'a> {
         }
     }
 
-    fn step(&mut self) -> Result<Option<(Tid, Arc<[u8]>)>> {
+    fn step(&mut self) -> Result<Option<(Tid, Itup)>> {
         if self.par.is_some() {
             return self.parallel_step();
         }
         if !self.started {
             self.started = true;
+            self.note_recycled();
             self.first()?;
         }
         loop {
@@ -814,6 +892,7 @@ impl<'a> BtScan<'a> {
                 self.killitems()?;
                 return Ok(None);
             }
+            self.note_recycled();
             self.steppage()?;
         }
     }
@@ -822,7 +901,7 @@ impl<'a> BtScan<'a> {
 impl BtScan<'_> {
     /// [`Self::step`] of a parallel scan: the matches of the pages this
     /// participant seized, a page at a time.
-    fn parallel_step(&mut self) -> Result<Option<(Tid, Arc<[u8]>)>> {
+    fn parallel_step(&mut self) -> Result<Option<(Tid, Itup)>> {
         loop {
             if let Some((tid, t, off)) = self.buf.pop_front() {
                 self.last = Some((off, tid));
@@ -830,6 +909,7 @@ impl BtScan<'_> {
             }
             self.killitems()?;
             self.done = false;
+            self.note_recycled();
             match self.seize() {
                 None => return Ok(None),
                 Some(Seized::First) => self.first()?,
@@ -867,7 +947,7 @@ impl BtScan<'static> {
 }
 
 impl Iterator for BtScan<'_> {
-    type Item = Result<(Tid, Arc<[u8]>)>;
+    type Item = Result<(Tid, Itup)>;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self.step() {

@@ -11,8 +11,11 @@
 //! NULL`, a second key of the same strategy on a column) are rechecked
 //! on the heap row, so results are exact whatever keys were used.
 //!
-//! ponytail: an index-only scan reads the heap like an index scan (it
-//! only counts `Heap Fetches` by the visibility map). Bitmaps are TID
+//! A btree index-only scan takes its rows from the index tuples on heap
+//! pages the visibility map says are all-visible, and reads the heap
+//! elsewhere (nodeIndexonlyscan.c). ponytail: GiST and hash index-only
+//! scans read the heap for every row (counting `Heap Fetches` as stock
+//! does); returning GiST's fetched values is left to do. Bitmaps are TID
 //! sets; `(page, 0)` stands for a lossy page (all its tuples,
 //! rechecked), as BRIN gives them.
 
@@ -45,8 +48,10 @@ pub struct HeapCols {
     fetch: std::cell::RefCell<storage::heapam::IndexFetch>,
     last_blk: std::cell::Cell<Option<u32>>,
     prune: storage::vacuumlazy::PruneOpt,
-    /// An index-only scan's heap: count `Heap Fetches`.
-    ios: bool,
+    /// An index-only scan's visibility map buffer (`ioss_VMBuffer`).
+    vm: std::cell::RefCell<Option<storage::vacuumlazy::VmBuffer>>,
+    /// The heap block an index-only scan last SIREAD-locked.
+    locked: std::cell::Cell<Option<u32>>,
     /// The database stores text in another encoding than UTF8
     /// ([`storage::dbenc::converts`], asked once).
     convert: bool,
@@ -69,7 +74,8 @@ impl HeapCols {
             fetch: storage::heapam::IndexFetch::new(cx.xact.cluster().clone(), loc).into(),
             last_blk: Default::default(),
             prune: cx.prune_opt(relid),
-            ios: false,
+            vm: Default::default(),
+            locked: Default::default(),
             convert: storage::dbenc::converts(cx.cluster, loc.db),
         })
     }
@@ -97,6 +103,42 @@ impl HeapCols {
         Ok(self.fetch_with(cx, tid, false)?.map(|(r, _)| r))
     }
 
+    /// Make this an index-only scan's heap: [`Self::skip_heap`] reads the
+    /// visibility map.
+    fn index_only(&mut self, cx: &ExecCx) {
+        let vm = storage::vacuumlazy::VmBuffer::new(cx.xact.cluster().clone(), self.loc);
+        self.vm = Some(vm).into();
+    }
+
+    /// `IndexOnlyNext`: an index-only scan needs no heap visit for heap
+    /// block `blk` when the visibility map says it is all-visible (and
+    /// `stable` holds as well); else the visit is a `Heap Fetches`.
+    /// `false` for other scans.
+    // matches src/backend/executor/nodeIndexonlyscan.c IndexOnlyNext
+    pub(super) fn skip_heap(&self, cx: &ExecCx, blk: u32, stable: impl FnOnce() -> bool) -> bool {
+        let Some(vm) = &mut *self.vm.borrow_mut() else {
+            return false;
+        };
+        let (vis, pinned) = vm.all_visible(blk);
+        if let Some(hit) = pinned {
+            cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
+        }
+        let skip = vis && stable();
+        if !skip {
+            cx.instr(|i| i.heap_fetches += 1.0);
+        }
+        skip
+    }
+
+    /// `PredicateLockPage` of heap block `blk`, which an index-only scan
+    /// returned a row of without visiting it (once per block in a row).
+    fn lock_page(&self, cx: &ExecCx, blk: u32) {
+        if self.locked.replace(Some(blk)) != Some(blk) {
+            let sx = storage::predicate::sxact(cx.xact);
+            storage::predicate::lock_page(cx.cluster, sx, &self.loc, Some(blk));
+        }
+    }
+
     fn fetch_with(&self, cx: &ExecCx, tid: Tid, hot: bool) -> Result<Option<(Row, Tid)>> {
         // heapam_index_fetch_tuple reads (and counts) a block only when it
         // changes; a TID fetch reads each time.
@@ -106,15 +148,6 @@ impl HeapCols {
             cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
         }
         let t = if hot {
-            // nodeIndexonlyscan.c IndexOnlyNext: a block not all-visible
-            // is a heap fetch (InstrCountTuples2). ponytail: we read the
-            // heap either way; skip it on all-visible blocks for speed.
-            if self.ios
-                && cx.instr.is_some()
-                && !storage::vacuumlazy::vm_all_visible(cx.cluster, self.loc, tid.0)
-            {
-                cx.instr(|i| i.heap_fetches += 1.0);
-            }
             let mut fetch = self.fetch.borrow_mut();
             if new_blk {
                 let (hit, pruned) = fetch.move_to(tid.0, &self.prune)?;
@@ -629,6 +662,8 @@ impl GistNode {
                 self.reached_end = true;
                 continue;
             };
+            // (the heap is read even when it needn't be: Heap Fetches only)
+            heap.skip_heap(cx, hit.tid.0, || true);
             let Some((row, tid)) = heap.fetch(cx, hit.tid)? else {
                 continue;
             };
@@ -683,9 +718,67 @@ struct HashNode {
     tids: Option<std::vec::IntoIter<Tid>>,
 }
 
+/// How a btree index-only scan makes its row from an index tuple
+/// (`StoreIndexTuple`): per column of the row, the index column holding
+/// it and whether that is a `name` stored as `cstring` (btree's
+/// `name_ops`: `ioss_NameCStringAttNums`).
+struct IndexCols {
+    cols: Vec<(usize, bool)>,
+    /// The index columns to deform, and the buffer they go to.
+    natts: usize,
+    vals: std::cell::RefCell<Row>,
+}
+
+impl IndexCols {
+    /// `None` when some column of `cols` isn't an index column (the
+    /// planner's `check_index_only` makes sure they all are; system
+    /// columns aren't).
+    fn new(cx: &ExecCx, relid: Oid, indexid: Oid, cols: &[i16], bt: &BtIndex) -> Option<Self> {
+        const CSTRING: Oid = super::typeio::oid::CSTRING;
+        let cat = cx.io.cat;
+        let indkey = &cat.index(indexid)?.indkey;
+        let heap = cat.columns(relid);
+        let cols = (cols.iter())
+            .map(|&a| {
+                let j = indkey.iter().position(|&k| k == a && a > 0)?;
+                let name = bt.atts.get(j)?.typid == CSTRING
+                    && heap.get(a as usize - 1)?.atttypid == types::typoid::NAME;
+                Some((j, name))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let natts = cols.iter().map(|&(j, _)| j + 1).max().unwrap_or(0);
+        Some(IndexCols {
+            cols,
+            natts,
+            vals: Default::default(),
+        })
+    }
+
+    fn row(&self, bt: &BtIndex, itup: &[u8]) -> Result<Row> {
+        if self.natts == 0 {
+            return Ok(Vec::new());
+        }
+        let vals = &mut *self.vals.borrow_mut();
+        bt.deform_into(itup, self.natts, vals)?;
+        Ok((self.cols.iter())
+            .map(|&(j, name)| match (&vals[j], name) {
+                (Some(d), true) => {
+                    // namestrcpy: NUL-padded to NAMEDATALEN
+                    let mut b = d.as_bytes().to_vec();
+                    b.resize(types::NAMEDATALEN, 0);
+                    Some(Datum::from_bytes(b))
+                }
+                (v, _) => v.clone(),
+            })
+            .collect())
+    }
+}
+
 /// `IndexScanState` (and `IndexOnlyScanState`).
 pub struct IndexScanNode {
     heap: HeapCols,
+    /// A btree index-only scan: how rows come from index tuples.
+    itup: Option<IndexCols>,
     indexid: Oid,
     keys: Option<IndexKeys>,
     gist: Option<Box<GistNode>>,
@@ -735,15 +828,22 @@ impl<'a> IndexScanNode {
             _ => None,
         };
         let mut heap = HeapCols::new(cx, *relid, cols)?;
-        heap.ios = *index_only;
+        if *index_only {
+            heap.index_only(cx);
+        }
+        let keys = if is_gist || hash.is_some() {
+            None
+        } else {
+            Some(IndexKeys::new(cx, index, &l)?)
+        };
+        let itup = (keys.as_ref())
+            .filter(|_| *index_only)
+            .and_then(|k| IndexCols::new(cx, *relid, index.indexid, cols, &k.bt));
         Ok(IndexScanNode {
             heap,
+            itup,
             indexid: index.indexid,
-            keys: if is_gist || hash.is_some() {
-                None
-            } else {
-                Some(IndexKeys::new(cx, index, &l)?)
-            },
+            keys,
             gist: if is_gist {
                 Some(Box::new(GistNode::new(cx, index, &l, *index_only)?))
             } else {
@@ -813,6 +913,8 @@ impl<'a> IndexScanNode {
                     return Ok(None);
                 };
                 cx.stat(|s, _| s.count_returned(id, 1));
+                // (the heap is read even when it needn't be: Heap Fetches only)
+                self.heap.skip_heap(cx, tid.0, || true);
                 let Some((row, tid)) = self.heap.fetch(cx, tid)? else {
                     continue;
                 };
@@ -834,7 +936,8 @@ impl<'a> IndexScanNode {
             } else {
                 let n = keys.searches(cx, sets.len());
                 cx.instr(|i| i.searches += n as f64);
-                cx.stat(|s, _| s.count_index_scan(id, n as i64));
+                // (its pages counted as read)
+                cx.stat(|s, _| s.count_scan(id, n as i64));
                 self.sets = sets.into_iter();
             }
         }
@@ -854,20 +957,27 @@ impl<'a> IndexScanNode {
                     self.heap.done();
                     return Ok(None);
                 };
-                let scan = BtScan::shared(
+                let mut scan = BtScan::shared(
                     cx.xact.cluster().clone(),
                     self.keys.as_ref().unwrap().bt.clone(),
                     keys,
                     self.backward,
-                )
-                .tids_only()
-                .predicate(cx.xact);
+                );
+                // (no columns from the index: count(*))
+                if self.itup.as_ref().is_none_or(|ic| ic.natts == 0) {
+                    scan = scan.tids_only();
+                }
+                let scan = scan.predicate(cx.xact);
                 self.cur = Some(match &self.par {
                     Some(p) => scan.parallel(p.clone(), self.par_set, self.par_sets.len()),
                     None => scan,
                 });
             }
             let r = self.cur.as_mut().unwrap().next();
+            let (hits, reads) = self.cur.as_mut().unwrap().take_pages();
+            if hits + reads > 0 {
+                cx.stat(|s, _| s.count_blocks(id, hits, reads));
+            }
             if self.par.is_some() {
                 // _bt_first's pgstat_count_index_scan, by whoever descends
                 let d = self.cur.as_mut().unwrap().take_descents();
@@ -875,22 +985,36 @@ impl<'a> IndexScanNode {
                 let keys = self.keys.as_ref().unwrap();
                 if d > 0 && (self.par_set == 0 || keys.searches(cx, n) == n) {
                     cx.instr(|i| i.searches += d as f64);
-                    cx.stat(|s, _| s.count_index_scan(id, d as i64));
+                    cx.stat(|s, _| s.count_scan(id, d as i64));
                 }
             }
             let Some(r) = r else {
                 self.cur = None;
                 continue;
             };
-            let (tid, _) = r?;
-            let fetched = self.heap.fetch(cx, tid);
-            cx.stat(|s, _| s.count_index_tuple(id, matches!(fetched, Ok(Some(_)))));
-            let Some((row, tid)) = fetched? else {
-                // kill_prior_tuple (index_fetch_heap's all_dead)
-                if cx.xact.surely_dead(self.heap.loc, tid)? {
-                    self.cur.as_mut().unwrap().kill_prior();
+            let (tid, itup) = r?;
+            // IndexOnlyNext: the VM bit read first, then whether the TID
+            // may have been recycled since the leaf was read
+            let cur = self.cur.as_ref().unwrap();
+            let skip = self.heap.skip_heap(cx, tid.0, || cur.tids_stable());
+            let (row, tid) = match &self.itup {
+                Some(ic) if skip => {
+                    cx.stat(|s, _| s.count_index_tuple(id, false));
+                    self.heap.lock_page(cx, tid.0);
+                    (ic.row(&self.keys.as_ref().unwrap().bt, &itup)?, tid)
                 }
-                continue;
+                _ => {
+                    let fetched = self.heap.fetch(cx, tid);
+                    cx.stat(|s, _| s.count_index_tuple(id, matches!(fetched, Ok(Some(_)))));
+                    let Some(rt) = fetched? else {
+                        // kill_prior_tuple (index_fetch_heap's all_dead)
+                        if cx.xact.surely_dead(self.heap.loc, tid)? {
+                            self.cur.as_mut().unwrap().kill_prior();
+                        }
+                        continue;
+                    };
+                    rt
+                }
             };
             let mut ok = true;
             for &i in &self.recheck {

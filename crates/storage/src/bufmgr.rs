@@ -315,6 +315,8 @@ struct Shared {
     /// in µs (0: off), and a counter its coin flips come from.
     jitter: AtomicU32,
     jitter_seq: AtomicU64,
+    /// [`Buffers::tids_recycled`].
+    recycled: AtomicU64,
     min_recovery: Arc<MinRecovery>,
     /// [`Buffers::wakeup`]: how far WAL is durable, read without a lock.
     wal_flushed: Arc<crate::slot::WalSndWakeup>,
@@ -712,6 +714,7 @@ impl Shared {
             smgr,
             jitter: AtomicU32::new(0),
             jitter_seq: AtomicU64::new(0),
+            recycled: AtomicU64::new(0),
             min_recovery: Default::default(),
             wal_flushed: Default::default(),
         }
@@ -1584,6 +1587,16 @@ pub struct Pool {
     /// Extending under a `BulkInsertState` (BAS_BULKWRITE), for the
     /// extends' I/O context.
     pub(crate) bulk: bool,
+}
+
+impl Pool {
+    /// Heap line pointers that index entries pointed at are about to
+    /// become `LP_UNUSED` (VACUUM's second heap pass, or its redo): bump
+    /// [`Buffers::tids_recycled`] before the page (and its map bit) is
+    /// changed.
+    pub(crate) fn note_tids_recycled(&self) {
+        self.sh.recycled.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl Drop for Pool {
@@ -2828,6 +2841,16 @@ impl Buffers {
         let mut pool = self.share(&Default::default());
         let (l, _, _) = pool.local_mut(pin.tag.0.backend.unwrap_or_default());
         l.unpin(pin.slot, pin.tag);
+    }
+
+    /// How many times heap TIDs were recycled ([`Pool::note_tids_recycled`]).
+    /// Stock's index-only scans keep their btree leaf pinned, so VACUUM
+    /// (its cleanup lock) can't remove an entry they hold and recycle its
+    /// TID meanwhile; ours copy the leaf, so they read this before the
+    /// copy and trust the visibility map for its entries only while it
+    /// is unchanged (nbtree/README "Making concurrent TID recycling safe").
+    pub fn tids_recycled(&self) -> u64 {
+        self.shared().recycled.load(Ordering::SeqCst)
     }
 
     /// [`Pool::nblocks`], without a guard.
