@@ -2174,7 +2174,17 @@ pub(crate) fn compare(
             (_, None) if k.nulls_first => Ordering::Greater,
             (_, None) => Ordering::Less,
             (Some(x), Some(y)) => {
-                let o = f.call_cx(scx, &[x.clone(), y.clone()])?.as_i32().cmp(&0);
+                // The common built-in comparators inline (the result
+                // their call gives; no argument clones, no call).
+                let o = match k.cmp_proc {
+                    351 | 1092 => x.as_i32().cmp(&y.as_i32()), // btint4cmp, date_cmp
+                    // btint8cmp, timestamp_cmp, timestamptz_cmp
+                    842 | 2045 | 1314 => x.as_i64().cmp(&y.as_i64()),
+                    350 => x.as_i16().cmp(&y.as_i16()), // btint2cmp
+                    356 => x.as_oid().cmp(&y.as_oid()), // btoidcmp
+                    1769 => types::numeric_cmp(x.as_bytes(), y.as_bytes()),
+                    _ => f.call_cx(scx, &[x.clone(), y.clone()])?.as_i32().cmp(&0),
+                };
                 if k.reverse { o.reverse() } else { o }
             }
         };
