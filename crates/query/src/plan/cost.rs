@@ -1480,7 +1480,13 @@ fn scalararraysel(cat: &CatalogSnapshot, s: &ScalarArrayOpExpr, col: ColInfo) ->
             a.elements.clone()
         }
         _ => {
-            let s2 = op_selectivity(cat, s.opno, &s.args[..1], col);
+            // a dummy non-constant rightop of the element type
+            let dummy = Expr::CaseTest(CaseTestExpr {
+                type_id: cat.element_type(s.args[1].typ()),
+                type_mod: -1,
+                collation: s.inputcollid,
+            });
+            let s2 = op_selectivity(cat, s.opno, &[s.args[0].clone(), dummy], col);
             let mut s1: f64 = if s.use_or { 0.0 } else { 1.0 };
             for _ in 0..10 {
                 s1 = if s.use_or { s1 + s2 - s1 * s2 } else { s1 * s2 };
