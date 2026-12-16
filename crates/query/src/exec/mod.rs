@@ -636,7 +636,7 @@ pub enum Node {
         done: bool,
     },
     SeqScan {
-        scan: HeapScan<'static>,
+        scan: Box<HeapScan<'static>>,
         relid: Oid,
         desc: Vec<Attr>,
         cols: Vec<i16>,
@@ -654,7 +654,7 @@ pub enum Node {
         pos: storage::heap::DeformPos,
         /// Tuples returned not yet counted (`pgstat_count_heap_getnext`,
         /// counted as a row leaves, a block is read, or the scan ends).
-        returned: u64,
+        returned: i64,
         /// The tuple returned last (`ss_ScanTupleSlot`'s).
         last: Option<storage::Tid>,
         /// A Sample Scan's sampler.
@@ -684,7 +684,7 @@ pub enum Node {
     IncSort(Box<incsort::IncSort>),
     Sort {
         child: Box<Node>,
-        sort: sort::Tuplesort,
+        sort: Box<sort::Tuplesort>,
         /// The child's rows went in and were sorted.
         started: bool,
         /// Extra sort columns, computed over the child's rows of `width`.
@@ -1430,7 +1430,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 scan.set_parallel(b);
             }
             Node::SeqScan {
-                scan,
+                scan: Box::new(scan),
                 relid: *relid,
                 desc,
                 cols: cols.clone(),
@@ -1578,12 +1578,12 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let width = child.layout().len();
             Node::Sort {
                 child: Box::new(init(cx, child)?),
-                sort: sort::Tuplesort::with_mem(
+                sort: Box::new(sort::Tuplesort::with_mem(
                     &sort_fns(cat, keys)?,
                     spill::work_mem(cx) as i64,
                     spill::Spill::new(cx)?,
                     width + exprs.len() == 1 && keys.len() == 1,
-                ),
+                )),
                 started: false,
                 exprs: quals(exprs, &layout_of(&child.layout()))?,
                 width,

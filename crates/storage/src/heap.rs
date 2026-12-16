@@ -1424,7 +1424,9 @@ impl<'a> HeapScan<'a> {
         let (c, page) = (&*self.cluster, &mut self.page);
         let i = pin.frame.expect("pinned frame");
         let copy = |p: &[u8]| page.copy_from_slice(p);
-        (c.buffers).read_frame(i, pin.rel, Fork::Main, pin.blk, copy).is_some()
+        (c.buffers)
+            .read_frame(i, pin.rel, Fork::Main, pin.blk, copy)
+            .is_some()
     }
 
     /// Make block `blkno` the current page, pinned; a shared relation's

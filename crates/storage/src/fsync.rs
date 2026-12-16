@@ -40,7 +40,11 @@ pub fn fdatasync_file(f: &std::fs::File) -> std::io::Result<()> {
 
 /// One `preadv(2)` into `bufs` at `offset`: the bytes read (short at end
 /// of file, or if the OS stops early).
-pub fn preadv_file(f: &std::fs::File, bufs: &mut [&mut [u8]], offset: u64) -> std::io::Result<usize> {
+pub fn preadv_file(
+    f: &std::fs::File,
+    bufs: &mut [&mut [u8]],
+    offset: u64,
+) -> std::io::Result<usize> {
     let iov: Vec<IoVec> = (bufs.iter_mut())
         .map(|b| IoVec {
             base: b.as_mut_ptr(),
