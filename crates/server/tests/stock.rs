@@ -30226,3 +30226,8 @@ fn group_presorted() {
         40,
     );
 }
+
+#[test]
+fn zz_p512_repro() {
+    difftest_file("p512_repro.sql", include_str!("sql/p512_repro.sql"), 1);
+}
