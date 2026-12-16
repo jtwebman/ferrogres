@@ -160,3 +160,26 @@ Gather Merge above the anti join where stock has Gather Merge on top of the whol
   before spending time on it.
 - Release profile: the workspace has no `[profile.release]` settings (no LTO, 16 codegen units, unwinding panics);
   LTO/`codegen-units=1` is P5-28.
+
+## Build settings (P5-34, absorbs P5-28)
+
+Linux arm64 container (6 CPUs, `cargo build --release -p server -j 6`, clean target dir each), pgbench `-S` scale 10, 10 s runs,
+3 alternating rounds with stock, best of 3, ours/stock tps. **Load:** Mac host load average 12-30 (another agent plus a stock
+test run), run-to-run spread about +-8%, so differences under about 5% are noise. Stock c=1 25605 tps, c=32 318824 tps.
+
+| build | c=1 | c=32 | clean build, container | clean build, macOS |
+|---|---|---|---|---|
+| base (no LSE, no LTO, 16 cgu) | 0.66 | 0.52 | 77 s | 93 s |
+| +lse | 0.67 | 0.54 | 74 s | n/a (not applied) |
+| +lse, thin LTO | 0.67 | 0.54 | 84 s | |
+| +lse, codegen-units=1 | 0.68 | 0.55 | 158 s | |
+| +lse, thin LTO, codegen-units=1 | 0.71 | 0.56 | 183 s | 215 s |
+
+- `nm`: outlined `__aarch64_*` symbols 32 -> 18 with +lse (16 with thin+cgu1); the rest are unreferenced compiler-builtins stubs.
+  LSE is on in `.cargo/config.toml` for `aarch64-unknown-linux-gnu` only (cargo scopes `[target.<triple>] rustflags` to that
+  target, so macOS and x86_64 builds are unchanged). Gain about +3% at c=32 (within noise on its own).
+- LTO alone gave nothing measurable; codegen-units=1 gave about +1-2%; both together +5-8% over base at 2.4x the build time.
+  `[profile.release]` is left as is (build time matters for the dev/bench loop); `cargo build --profile dist` = release +
+  thin LTO + codegen-units=1 for benchmarks and releases. Peak memory in the container stayed under 2 GB (no OOM).
+- Not measured: TPC-H Q1/Q6 (needs the SF1 data and dbgen kit, local only); fat LTO; x86_64 (confirmed only by config semantics).
+- Old arm64 cores without LSE (Cortex-A53/A72): build with `RUSTFLAGS="-C target-feature=-lse"`.

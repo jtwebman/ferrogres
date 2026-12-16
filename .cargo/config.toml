@@ -1,0 +1,5 @@
+# arm64 Linux: LSE atomics inline (ARMv8.1+: Graviton2+, Ampere, all current arm64 servers). Without it every
+# atomic is a call to an outlined __aarch64_* helper (P5-34). Target-scoped: macOS and x86_64 are unaffected.
+# For a Cortex-A53/A72 class CPU (no LSE) build with RUSTFLAGS="-C target-feature=-lse" (the env var replaces this).
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+lse"]

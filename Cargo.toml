@@ -15,3 +15,9 @@ result_large_err = "allow" # PgError is big; errors are the cold path
 [profile.profiling]
 inherits = "release"
 debug = 1
+
+# `cargo build --profile dist`: slower to build, about 5-8% faster (baseline/parity.md "Build settings").
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
