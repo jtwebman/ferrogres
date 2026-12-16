@@ -227,7 +227,12 @@ impl<'a> IntoIterator for &'a AttSet {
 /// WITH queries it materializes.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Level {
-    pub rtes: Vec<RteName>,
+    /// The level's range table, named on first use ([`Level::rtes`]: only
+    /// EXPLAIN and friends read the names).
+    rtable: Vec<RangeTblEntry>,
+    /// A SELECT without FROM: its RTE_RESULT ends the names.
+    result_rte: bool,
+    rtes: std::sync::OnceLock<Vec<RteName>>,
     /// Indexes into [`Planned::ctes`].
     pub ctes: Vec<usize>,
     /// Per range table entry: the attnums used above its scan (`reltarget`,
@@ -388,6 +393,55 @@ impl FlatRte {
             ordinality: false,
             cte: None,
         }
+    }
+}
+
+impl Level {
+    /// The range table entries as EXPLAIN names them.
+    pub fn rtes(&self) -> &Vec<RteName> {
+        self.rtes.get_or_init(|| {
+            let rtable = &self.rtable;
+            let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
+            // (parents of one table are expanded in range table order, so each
+            // takes the first member entry an earlier one didn't)
+            let mut claimed = BTreeSet::new();
+            for (i, r) in rtable.iter().enumerate() {
+                if let RteKind::Relation {
+                    relid,
+                    relkind: b'r',
+                    inh: true,
+                } = r.kind
+                {
+                    rtes[i].member = (i + 1..rtable.len())
+                        .find(|&j| {
+                            !claimed.contains(&j)
+                                && matches!(rtable[j].kind, RteKind::Relation { relid: c, inh: false, .. } if c == relid)
+                                && rtable[j].alias.is_none()
+                                && rtable[j].eref.aliasname == r.eref.aliasname
+                        })
+                        .map_or(0, |j| {
+                            claimed.insert(j);
+                            j + 1
+                        });
+                }
+            }
+            // replace_empty_jointree: SELECT without FROM reads an RTE_RESULT
+            if self.result_rte {
+                rtes.push(RteName {
+                    refname: None,
+                    colnames: Vec::new(),
+                    relid: 0,
+                    ctename: None,
+                    group: false,
+                    security_quals: Vec::new(),
+                    member: 0,
+                    mid: false,
+                    result: true,
+                    flat: FlatRte::result(),
+                });
+            }
+            rtes
+        })
     }
 }
 
@@ -627,7 +681,7 @@ pub fn plan_with(
     // partition pruning removed (not all of a table's) still counts
     if env.as_ref().is_some_and(|e| e.cluster.in_recovery()) {
         let rels = (planned.levels.iter()).flat_map(|l| {
-            (l.rtes.iter().enumerate())
+            (l.rtes().iter().enumerate())
                 .filter(|(i, _)| !l.pruned_rtis.contains(&(i + 1)))
                 .map(|(_, r)| r.relid)
         });
@@ -823,50 +877,16 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     let members = std::mem::take(&mut g.last_members);
     let pruned = std::mem::take(&mut g.last_pruned);
     let pruned_rtis = std::mem::take(&mut g.last_pruned_rtis);
-    let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
-    // (parents of one table are expanded in range table order, so each
-    // takes the first member entry an earlier one didn't)
-    let mut claimed = BTreeSet::new();
-    for (i, r) in rtable.iter().enumerate() {
-        if let RteKind::Relation {
-            relid,
-            relkind: b'r',
-            inh: true,
-        } = r.kind
-        {
-            rtes[i].member = (i + 1..rtable.len())
-                .find(|&j| {
-                    !claimed.contains(&j)
-                        && matches!(rtable[j].kind, RteKind::Relation { relid: c, inh: false, .. } if c == relid)
-                        && rtable[j].alias.is_none()
-                        && rtable[j].eref.aliasname == r.eref.aliasname
-                })
-                .map_or(0, |j| {
-                    claimed.insert(j);
-                    j + 1
-                });
-        }
-    }
     // replace_empty_jointree: SELECT without FROM reads an RTE_RESULT
-    if q.command_type == CmdType::Select
+    let result_rte = q.command_type == CmdType::Select
         && q.set_operations.is_none()
-        && q.jointree.fromlist.is_empty()
-    {
-        rtes.push(RteName {
-            refname: None,
-            colnames: Vec::new(),
-            relid: 0,
-            ctename: None,
-            group: false,
-            security_quals: Vec::new(),
-            member: 0,
-            mid: false,
-            result: true,
-            flat: FlatRte::result(),
-        });
-    }
+        && q.jointree.fromlist.is_empty();
+    let foreign =
+        (rtable.iter()).any(|r| matches!(r.kind, RteKind::Relation { relkind: b'f', .. }));
     g.done_levels.push(Level {
-        rtes,
+        rtable,
+        result_rte,
+        rtes: Default::default(),
         ctes,
         reltarget,
         attr_needed,
@@ -887,8 +907,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     let mut plan = plan;
     // (only SubPlans have alternatives; a foreign scan's estimate asks its
     // wrapper, whose errors, e.g. a missing user mapping, are planning's)
-    if (g.nsubplans > 0
-        || (rtable.iter()).any(|r| matches!(r.kind, RteKind::Relation { relkind: b'f', .. })))
+    if (g.nsubplans > 0 || foreign)
         && let Some(est) = glob_estimator(g)
     {
         choose_alternatives(&est, &mut plan, level);
@@ -896,7 +915,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     if g.env.is_none_or(|e| e.enable.async_append) {
         crate::fdw::mark_async_append(g.cat, &mut plan);
     }
-    crate::fdw::name_columns(&rtable, &mut plan);
+    crate::fdw::name_columns(&g.done_levels[level].rtable, &mut plan);
     Ok((plan, level))
 }
 
@@ -1627,7 +1646,12 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
     // PlaceHolderVars read inside sublink and LATERAL subqueries first,
     // in walk order (before the sublinks reading them become SubPlans)
     let mut first: Vec<usize> = Vec::new();
+    // (none without placeholders: skip the walks)
+    let phvs = !q.placeholders.is_empty();
     walk_query(q, 0, &mut |e, d| {
+        if !phvs {
+            return false;
+        }
         if let Expr::Var(v) = e
             && d > 0
             && v.varlevelsup == d
@@ -1646,7 +1670,7 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
     // (paramassign.c identify_current_nestloop_params), so these SubPlans
     // are shown but unused)
     let mut lat_copies: Vec<Expr> = Vec::new();
-    for rte in &q.rtable {
+    for rte in q.rtable.iter().filter(|_| phvs) {
         let RteKind::Subquery(sq) = &rte.kind else {
             continue;
         };
@@ -2779,18 +2803,23 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         outerjoin::reduce_outer_joins(g.cat, &mut q);
         pullup::remove_useless_result_rtes(g.cat, &mut q);
         let sje = g.env.is_some_and(|e| e.enable.self_join_elimination);
-        let sec: Vec<Vec<Expr>> = q.rtable.iter().map(|r| r.security_quals.clone()).collect();
+        // (only security quals hold them: skip the copies and walks without any)
+        let sec: Option<Vec<Vec<Expr>>> = (q.rtable.iter())
+            .any(|r| !r.security_quals.is_empty())
+            .then(|| q.rtable.iter().map(|r| r.security_quals.clone()).collect());
         analyzejoins::remove_useless_joins(g.cat, &mut q, sje);
         // the removed relations' InitPlans no one reads now
         let mut live = HashSet::default();
-        walk_query(&q, 0, &mut |e, _| {
-            if let Expr::SubPlan(sp) = e {
-                live.insert(sp.plan_id);
-            }
-            true
-        });
+        if sec.is_some() {
+            walk_query(&q, 0, &mut |e, _| {
+                if let Expr::SubPlan(sp) = e {
+                    live.insert(sp.plan_id);
+                }
+                true
+            });
+        }
         let dead = g.level_dead.last_mut().expect("level");
-        for (r, quals) in q.rtable.iter().zip(&sec) {
+        for (r, quals) in q.rtable.iter().zip(sec.iter().flatten()) {
             if !r.security_quals.is_empty() {
                 continue;
             }
@@ -4489,6 +4518,18 @@ fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
         Expr::Bool(b) if b.boolop == BoolExprType::And => {
             for a in b.args {
                 conjuncts(a, out);
+            }
+        }
+        e => out.push(e),
+    }
+}
+
+/// [`conjuncts`] without copying.
+fn conjuncts_ref<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::Bool(b) if b.boolop == BoolExprType::And => {
+            for a in &b.args {
+                conjuncts_ref(a, out);
             }
         }
         e => out.push(e),
@@ -6993,14 +7034,21 @@ impl Planner<'_, '_> {
         // make_pathkeys_for_sortclauses: keys that are constant, or that a
         // WHERE clause equates to a constant, are redundant.
         // ponytail: the WHERE clause only without grouping sets or windows.
-        let mut quals = Vec::new();
-        if q.set_operations.is_none()
-            && !q.has_window_funcs
-            && q.grouping_sets.is_empty()
-            && let Some(w) = &q.jointree.quals
-        {
-            conjuncts(w.clone(), &mut quals);
-        }
+        // (copied only when a sort key needs them)
+        let quals = std::cell::OnceCell::new();
+        let quals = || {
+            quals.get_or_init(|| {
+                let mut quals = Vec::new();
+                if q.set_operations.is_none()
+                    && !q.has_window_funcs
+                    && q.grouping_sets.is_empty()
+                    && let Some(w) = &q.jointree.quals
+                {
+                    conjuncts(w.clone(), &mut quals);
+                }
+                quals
+            })
+        };
         // pathkey_is_redundant: a key an equivalence class makes equal to
         // an earlier one
         // (the ORDER BY's, then the DISTINCT's own list)
@@ -7039,12 +7087,12 @@ impl Planner<'_, '_> {
             q.set_operations.is_none()
                 && (const_sort_key(cat, q, sc)
                     || ec_dup.contains(&sc.tle_sort_group_ref)
-                    || (!quals.is_empty()
+                    || (!quals().is_empty()
                         && indxpath::sort_pathkeys(
                             cat,
                             &q.target_list,
                             std::slice::from_ref(sc),
-                            &quals,
+                            quals(),
                         )
                         .is_some_and(|k| k.is_empty())))
         };
@@ -8280,7 +8328,7 @@ impl Planner<'_, '_> {
             .for_each(|n| join_quals(n, &mut quals));
         for e in quals {
             let mut cs = Vec::new();
-            conjuncts(e.clone(), &mut cs);
+            conjuncts_ref(e, &mut cs);
             for c in cs {
                 let vs: Vec<_> = c
                     .vars()

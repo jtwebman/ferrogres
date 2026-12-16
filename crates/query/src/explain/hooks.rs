@@ -182,7 +182,7 @@ impl<'a> Ex<'a> {
     fn append_rtis(&self, p: &Plan, lvl: usize) -> (Vec<usize>, Vec<usize>) {
         let lev = &self.p.levels[lvl];
         let cat = self.ctx.catalog;
-        let relid_of = |r: usize| lev.rtes.get(r - 1).map_or(0, |x| x.relid);
+        let relid_of = |r: usize| lev.rtes().get(r - 1).map_or(0, |x| x.relid);
         let Plan::Append {
             children, apprelid, ..
         } = p
@@ -242,13 +242,13 @@ impl<'a> Ex<'a> {
                 if lev.pruned_rtis.contains(&rti) {
                     continue;
                 }
-                let mut relid = lev.rtes.get(rti - 1).map_or(0, |r| r.relid);
+                let mut relid = lev.rtes().get(rti - 1).map_or(0, |r| r.relid);
                 while let Some(up) = cat.partition_parent(relid) {
                     live.insert(up);
                     relid = up;
                 }
             }
-            for (i, r) in lev.rtes.iter().enumerate() {
+            for (i, r) in lev.rtes().iter().enumerate() {
                 let rti = i + 1;
                 if lev.pruned_rtis.contains(&rti)
                     || lev.dead && r.relid == 0
@@ -259,7 +259,7 @@ impl<'a> Ex<'a> {
                 out.push((l, rti));
             }
             if l == top && self.no_rtable {
-                out.push((l, lev.rtes.len() + 1));
+                out.push((l, lev.rtes().len() + 1));
             }
         }
         out
@@ -269,14 +269,14 @@ impl<'a> Ex<'a> {
     /// child (its alias is its eref, expand_single_inheritance_child).
     fn flat_entry(&self, lvl: usize, rti: usize) -> (Option<&RteName>, FlatRte, bool) {
         let lev = &self.p.levels[lvl];
-        match lev.rtes.get(rti - 1) {
+        match lev.rtes().get(rti - 1) {
             Some(r) if r.result => (Some(r), FlatRte::result(), false),
             Some(r) => {
                 // (a UNION ALL leaf's table is no child, its partitions are)
                 let cat = self.ctx.catalog;
                 let member = lev.members.get(&rti).is_some_and(|m| {
                     r.flat.kind == "relation"
-                        && (lev.rtes.get(m.0 - 1).is_some_and(|p| p.relid != 0)
+                        && (lev.rtes().get(m.0 - 1).is_some_and(|p| p.relid != 0)
                             || expanded(cat, lev, r))
                 });
                 (Some(r), r.flat.clone(), member || is_mid(cat, lev, r))
@@ -563,7 +563,7 @@ impl eh::PlannedStmt for StmtView<'_, '_> {
             let setop_leaf = e.kind == "subquery"
                 && (l == top && q.set_operations.is_some() && rti <= q.rtable.len() + 1
                     || (lev.members.get(&rti))
-                        .is_some_and(|m| lev.rtes.get(m.0 - 1).is_some_and(|p| p.relid == 0)));
+                        .is_some_and(|m| lev.rtes().get(m.0 - 1).is_some_and(|p| p.relid == 0)));
             let in_from_cl = !matches!(e.kind, "join" | "group" | "result")
                 && !(l == top && rti == q.result_relation)
                 && !setop_leaf;
@@ -695,7 +695,7 @@ fn hook_levels(
 ) -> Vec<eh::QueryLevel> {
     (levels.iter())
         .map(|lev| {
-            let rtable = (lev.rtes.iter().enumerate())
+            let rtable = (lev.rtes().iter().enumerate())
                 .map(|(i, r)| {
                     let kind = match r.flat.kind {
                         _ if r.result => eh::RteKind::Result,
@@ -1031,7 +1031,7 @@ fn is_mid(cat: &catalog::CatalogSnapshot, lev: &crate::plan::Level, r: &RteName)
 
 /// `r` is a partition whose parent table is level `lev`'s too.
 fn expanded(cat: &catalog::CatalogSnapshot, lev: &crate::plan::Level, r: &RteName) -> bool {
-    (cat.partition_parent(r.relid)).is_some_and(|p| lev.rtes.iter().any(|x| x.relid == p))
+    (cat.partition_parent(r.relid)).is_some_and(|p| lev.rtes().iter().any(|x| x.relid == p))
 }
 
 /// The flat range table index of entry `rti` of level `lvl` (0: none).

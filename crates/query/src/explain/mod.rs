@@ -1777,11 +1777,11 @@ impl<'a> Ex<'a> {
                 .levels
                 .iter()
                 .map(|l| match l.dead {
-                    true => l.rtes.iter().filter(|r| r.relid != 0).count(),
-                    false => l.rtes.len() - l.pruned,
+                    true => l.rtes().iter().filter(|r| r.relid != 0).count(),
+                    false => l.rtes().len() - l.pruned,
                 })
                 .sum::<usize>()
-                - p.levels.iter().flat_map(|l| &l.rtes).any(|r| r.group) as usize,
+                - p.levels.iter().flat_map(|l| l.rtes()).any(|r| r.group) as usize,
             params: RefCell::default(),
             param_refs: RefCell::default(),
             printed: HashSet::default(),
@@ -1847,7 +1847,7 @@ impl<'a> Ex<'a> {
         order.extend((0..top).filter(|l| !order.contains(l)).collect::<Vec<_>>());
         let mut taken: HashSet<String> = HashSet::default();
         for lvl in order {
-            let rtes = &p.levels[lvl].rtes;
+            let rtes = p.levels[lvl].rtes();
             // a childless parent scanned itself is named where stock's
             // scan of its member entry is (see RteName::member)
             let moved = |i: usize| {
@@ -2047,7 +2047,7 @@ impl<'a> Ex<'a> {
             | Plan::IndexScan { scanrelid, .. }
             | Plan::BitmapHeapScan { scanrelid, .. }
             | Plan::TidScan { scanrelid, .. } => (self.p.levels.get(lvl))
-                .and_then(|l| l.rtes.get(scanrelid - 1))
+                .and_then(|l| l.rtes().get(scanrelid - 1))
                 .map_or(&[], |r| &r.security_quals[..]),
             _ => &[],
         }
@@ -2075,7 +2075,7 @@ impl<'a> Ex<'a> {
         let user = (quals.first())
             .and_then(|q| self.p.levels.get(q.2))
             .map_or(0, |l| {
-                (l.rtes.iter())
+                (l.rtes().iter())
                     .map(|r| r.security_quals.len())
                     .max()
                     .unwrap_or(0)
@@ -2521,7 +2521,7 @@ impl<'a> Ex<'a> {
                 (*scanrelid, None, "")
             }
             Plan::CteScan { scanrelid, .. } | Plan::WorkTableScan { scanrelid, .. } => {
-                let rte = self.p.levels[lvl].rtes.get(scanrelid - 1);
+                let rte = self.p.levels[lvl].rtes().get(scanrelid - 1);
                 (*scanrelid, rte.and_then(|r| r.ctename.clone()), "CTE Name")
             }
             _ => return,
@@ -2561,7 +2561,7 @@ impl<'a> Ex<'a> {
             .cloned()
             .or_else(|| {
                 self.p.levels[lvl]
-                    .rtes
+                    .rtes()
                     .get(rti - 1)
                     .and_then(|r| r.refname.clone())
             })
@@ -4449,14 +4449,14 @@ impl<'a> Ex<'a> {
                     && let Ok(r) = crate::fdw::routine_by_relid(self.cat, *relid)
                 {
                     let names = |rti: usize| {
-                        let rte = self.p.levels[lvl].rtes.get(rti.wrapping_sub(1));
+                        let rte = self.p.levels[lvl].rtes().get(rti.wrapping_sub(1));
                         let refname = (self.names.get(&(lvl, rti)).cloned())
                             .or_else(|| rte.and_then(|r| r.refname.clone()))
                             .unwrap_or_default();
                         (rte.map_or(0, |r| r.relid), refname)
                     };
                     let rtes: Vec<(storage::Oid, String)> =
-                        (1..=self.p.levels[lvl].rtes.len()).map(names).collect();
+                        (1..=self.p.levels[lvl].rtes().len()).map(names).collect();
                     self.ext_fdw_explain(r, *relid, scan, false, &|rti| {
                         rtes.get(rti.wrapping_sub(1)).cloned().unwrap_or_default()
                     });

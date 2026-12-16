@@ -359,7 +359,7 @@ impl<'a> Ex<'a> {
                         .p
                         .levels
                         .get(l)?
-                        .rtes
+                        .rtes()
                         .get(n.wrapping_sub(1))?
                         .ctename
                         .as_ref()?;
@@ -404,7 +404,7 @@ impl<'a> Ex<'a> {
         if let Some(v) = r.table_whole_row() {
             let own_type = || match self.resolve(v.varno, 0, ctx, lvl) {
                 Def::Rte(l, vn) => (self.p.levels.get(l))
-                    .and_then(|l| l.rtes.get(vn.wrapping_sub(1)))
+                    .and_then(|l| l.rtes().get(vn.wrapping_sub(1)))
                     .and_then(|e| self.cat.rel(e.relid))
                     .is_none_or(|c| c.reltype == r.row_typeid),
                 _ => true,
@@ -421,7 +421,7 @@ impl<'a> Ex<'a> {
         let Def::Rte(l, vn) = self.resolve(v.varno, 0, ctx, lvl) else {
             return None;
         };
-        let child = self.p.levels.get(l)?.rtes.get(vn.wrapping_sub(1))?.relid;
+        let child = self.p.levels.get(l)?.rtes().get(vn.wrapping_sub(1))?.relid;
         let ok = r.args.iter().enumerate().all(|(i, a)| match a {
             Expr::Var(w) => {
                 w.varno == v.varno
@@ -579,7 +579,7 @@ impl<'a> Ex<'a> {
         } else if let Some(Plan::Append { children, cols, .. }) = find(ctx, &|p| {
             let mid = |rti: usize| {
                 (self.p.levels.get(lvl))
-                    .and_then(|l| l.rtes.get(rti.wrapping_sub(1)))
+                    .and_then(|l| l.rtes().get(rti.wrapping_sub(1)))
                     .is_some_and(|r| r.mid)
             };
             matches!(p, Plan::Append { apprelid, relid, cols, children, prune, .. }
@@ -614,7 +614,7 @@ impl<'a> Ex<'a> {
             let whole = crate::analyze::var(varno, 0, 0, -1, 0);
             let record = matches!(&*c.expr, Expr::Row(r) if r.row_typeid == 2249);
             let rel = (self.p.levels.get(lvl))
-                .and_then(|l| l.rtes.get(varno.wrapping_sub(1)))
+                .and_then(|l| l.rtes().get(varno.wrapping_sub(1)))
                 .and_then(|r| self.cat.rel(r.relid));
             let expr = match rel {
                 Some(r) if r.relkind == b'p' && !record => {
@@ -645,7 +645,7 @@ impl<'a> Ex<'a> {
             return Def::Expr(c);
         } else if attno >= PHV_ATTNO
             && let Some(rel) = (self.p.levels.get(lvl))
-                .and_then(|l| l.rtes.get(varno.wrapping_sub(1)))
+                .and_then(|l| l.rtes().get(varno.wrapping_sub(1)))
                 .and_then(|r| self.cat.rel(r.relid))
                 .filter(|r| r.relkind == b'p')
             && find(ctx, &|p| {
@@ -708,7 +708,7 @@ impl<'a> Ex<'a> {
     fn converted_row(&self, r: &RowExpr, v: &Var, ctx: &'a Plan, lvl: usize) -> bool {
         match self.resolve(v.varno, 0, ctx, lvl) {
             Def::Rte(l, vn) => (self.p.levels.get(l))
-                .and_then(|l| l.rtes.get(vn.wrapping_sub(1)))
+                .and_then(|l| l.rtes().get(vn.wrapping_sub(1)))
                 .and_then(|e| self.cat.rel(e.relid))
                 .is_some_and(|c| {
                     c.reltype != r.row_typeid
@@ -812,7 +812,7 @@ impl<'a> Ex<'a> {
             && matches!(&*c.expr, Expr::Const(_))
             && matches!(c.ctx, Plan::Result { child: None, .. })
             // (the sole relation: the Result is the scan itself, not a join input)
-            && self.p.levels.get(lvl).is_some_and(|l| l.grouping_sets && l.rtes.iter().filter(|r| !r.group).count() == 1)
+            && self.p.levels.get(lvl).is_some_and(|l| l.grouping_sets && l.rtes().iter().filter(|r| !r.group).count() == 1)
     }
 
     /// A top-level tlist entry: a bare ProjectSet result is the SRF call
@@ -959,7 +959,7 @@ impl<'a> Ex<'a> {
         let Def::Rte(l, vn) = self.resolve(v.varno, v.varattno, ctx, lvl) else {
             return None;
         };
-        let rte = self.p.levels.get(l)?.rtes.get(vn.wrapping_sub(1))?;
+        let rte = self.p.levels.get(l)?.rtes().get(vn.wrapping_sub(1))?;
         let a = self
             .cat
             .attributes(rte.relid)
@@ -1165,7 +1165,7 @@ impl<'a> Ex<'a> {
                     .p
                     .levels
                     .get(lvl)
-                    .and_then(|l| l.rtes.get(varno.wrapping_sub(1)));
+                    .and_then(|l| l.rtes().get(varno.wrapping_sub(1)));
                 // a subquery's resjunk column (a physical target list's):
                 // its subplan's expression (ruleutils.c get_variable)
                 if let Plan::SubqueryScan {
