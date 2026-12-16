@@ -11,6 +11,11 @@
 # records the server process (all its threads) with --call-graph fp, prints the top self costs, the top
 # inclusive costs, and writes the full report to build/scratch/profile-<workload>.txt (perf.data next to it).
 # tpch data: load it first with `scripts/linux-bench.sh tpch` (build/tpch/dbgen and sf1 in the volume).
+# FERRO_PROFILE_MODE=offcpu: off-CPU time instead (P5-38): `perf record -e context-switches -c 1 --switch-events
+# --call-graph fp` (no tracefs in the VM), then each switch-out of a server thread is charged the time until that thread runs again, summed per stack
+# (syscall + top user frames; futex = a mutex/condvar wait, recvfrom = waiting on the client); preemptions are
+# listed as [preempted]. FERRO_PROFILE_MODE=waits: sample pg_stat_activity wait_event_type/wait_event every
+# 10 ms instead (no perf); with FERRO_PROFILE_SERVER=stock it runs against stock (port 54391) for comparison.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
@@ -18,11 +23,18 @@ bin="$build/pg-install/bin"; port=54393
 w=${FERRO_PROFILE:-select-only:32}; secs=${FERRO_PROFILE_SECS:-20}
 kind=${w%%:*}; arg=${w#*:}
 out="$build/scratch/profile-$(echo "$w" | tr : -)"; mkdir -p "$build/scratch"
-RUSTFLAGS="-Cforce-frame-pointers=yes" cargo build -q --profile profiling -p server
-export FERRO_BIN="$root/target/profiling/ferrogres"
-"$root/scripts/ferro-server.sh" start $port > /dev/null
-pid=$(cat "$build/ferro-bench-$port.pid")
-trap '"$root/scripts/ferro-server.sh" stop $port' EXIT
+mode=${FERRO_PROFILE_MODE:-cpu}
+if [ "${FERRO_PROFILE_SERVER:-ours}" = stock ]; then
+  port=54391; out="$out-stock"
+  "$root/scripts/stock-server.sh" start $port > /dev/null
+  trap '"$root/scripts/stock-server.sh" stop $port' EXIT
+else
+  RUSTFLAGS="-Cforce-frame-pointers=yes" cargo build -q --profile profiling -p server
+  export FERRO_BIN="$root/target/profiling/ferrogres"
+  "$root/scripts/ferro-server.sh" start $port > /dev/null
+  pid=$(cat "$build/ferro-bench-$port.pid")
+  trap '"$root/scripts/ferro-server.sh" stop $port' EXIT
+fi
 psql() { "$bin/psql" -X -q -h "$build/sock" -p $port -U postgres "$@"; }
 case $kind in
   select-only|tpcb)
@@ -46,6 +58,37 @@ case $kind in
 esac
 wl=$!
 sleep 5   # warm up
+if [ "$mode" = waits ]; then
+  printf '%s\n\\watch interval=0.01 count=%d\n' "select coalesce(wait_event_type, 'CPU') || ' ' || coalesce(wait_event, '')
+    from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid() and state <> 'idle'" \
+    $((secs * 100)) | psql -d postgres -At \
+    | grep . | sort | uniq -c | sort -rn > "$out.waits"
+  wait $wl || true
+  { echo "# $w, ${secs}s, pg_stat_activity samples of active client backends"; cat "$out.waits"; } > "$out-waits.txt"
+  head -40 "$out-waits.txt"; exit
+fi
+if [ "$mode" = offcpu ]; then
+  perf record -q -e context-switches -c 1 --switch-events --call-graph fp -p $pid -o "$out-offcpu.data" -- sleep "$secs" \
+    2>&1 | grep -v schedstat || true
+  wait $wl || true
+  perf script -i "$out-offcpu.data" -F tid,time,ip,sym --show-switch-events 2>/dev/null | perl -e '
+    my $total = 0; my (%out, %stk, %ms, $cur, @fr);
+    sub flush { return unless defined $cur;
+      my @u = grep { !/^(__|el0|do_|invoke_|futex_|schedule|ret_|arch_|wait_woken|sk_wait|inet_|tcp_|unix_|sock_|_raw|preempt|\[unknown\]|syscall$|<?(std|core|alloc)::|<(std|core|alloc)|<<)/ } @fr;
+      my ($sys) = map { /^__arm64_sys_(\w+)/ ? $1 : () } @fr; $sys //= "?";
+      $stk{$cur} = join(" < ", $sys, grep { defined } @u[0..9]); @fr = (); undef $cur; }
+    while (<STDIN>) {
+      if (/^\s*(\d+)\s+(\d+\.\d+):\s*PERF_RECORD_SWITCH (IN|OUT)\s*(\S*)/) { flush(); my ($tid, $t) = ($1, $2);
+        if ($3 eq "OUT") { $out{$tid} = [$t, $4 eq "preempt" ? "[preempted]" : $stk{$tid} // "?"]; }
+        elsif ($out{$tid}) { my $d = ($t - $out{$tid}[0]) * 1000; $ms{$out{$tid}[1]} += $d; $total += $d; delete $out{$tid}; }
+      } elsif (/^\s*(\d+)\s+(\d+\.\d+):/) { flush(); $cur = $1; }
+      elsif (defined $cur && /^\s+[0-9a-f]+\s+(\S+)/) { my $f = $1; $f =~ s/::h[0-9a-f]{16}$//; push @fr, $f; }
+    }
+    flush(); printf "total off-CPU %.0f ms over all server threads\n", $total;
+    printf "%9.1f ms %5.1f%%  %s\n", $ms{$_}, 100 * $ms{$_} / $total, $_ for grep { defined } (sort { $ms{$b} <=> $ms{$a} } keys %ms)[0..59];
+  ' > "$out-offcpu.txt"
+  head -45 "$out-offcpu.txt"; echo "(full report: $out-offcpu.txt)"; exit
+fi
 perf record -q -e cpu-clock -F 499 --call-graph fp -p $pid -o "$out.data" -- sleep "$secs" 2>&1 | grep -v schedstat || true
 wait $wl || true
 { echo "# $w, ${secs}s, $(nproc) cpus visible"

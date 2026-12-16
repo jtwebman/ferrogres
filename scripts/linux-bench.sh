@@ -10,7 +10,8 @@
 # SF1 .tbl files in build/tpch/sf1; each server gets one `tpch` database (~2 GB); the data dirs
 # build/stock-54391 and build/ferro-bench-54392 stay for the next run (delete them when done).
 # tpch also compares the md5 of every query's output between the two servers.
-# Env: FERRO_OURS_OPTS: extra options for ours (e.g. "-c io_method=sync"; pass it with
+# Env: FERRO_BENCH_MODES (pgbench rows, e.g. "tpcb::1 tpcb::8"), FERRO_BENCH_ROUNDS (default 2; set = print each round).
+# FERRO_OURS_OPTS: extra options for ours (e.g. "-c io_method=sync"; pass it with
 # FERRO_LINUX_ARGS="-e FERRO_OURS_OPTS=..." through linux-check.sh).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -35,11 +36,12 @@ if [ $what = pgbench ]; then
   echo "| mode | clients | stock tps | ours tps | ours/stock |"
   echo "|---|---|---|---|---|"
   # name:flags:clients (flags without spaces ok: -S, "-S -M prepared" written with commas)
-  for m in tpcb::1 tpcb::8 tpcb::32 select-only:-S:1 select-only-prepared:-S,-M,prepared:1 select-only:-S:8 select-only:-S:32; do
+  for m in ${FERRO_BENCH_MODES:-tpcb::1 tpcb::8 tpcb::32 select-only:-S:1 select-only-prepared:-S,-M,prepared:1 select-only:-S:8 select-only:-S:32}; do
     mode=${m%%:*}; rest=${m#*:}; flag=$(echo "${rest%%:*}" | tr , ' '); c=${rest#*:}
     sb=0; ob=0
-    for round in 1 2; do
+    for round in $(seq "${FERRO_BENCH_ROUNDS:-2}"); do
       s=$(tps "$flag" "$c" 54391); o=$(tps "$flag" "$c" 54392)
+      [ -z "${FERRO_BENCH_ROUNDS:-}" ] || echo "  round $round $mode c=$c: stock $s ours $o" >&2
       sb=$(echo "$s $sb" | awk '{print ($1>$2)?$1:$2}'); ob=$(echo "$o $ob" | awk '{print ($1>$2)?$1:$2}')
     done
     echo "| $mode | $c | $sb | $ob | $(echo "$ob $sb" | awk '{printf "%.2f", $1/$2}') |"

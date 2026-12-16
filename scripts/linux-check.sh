@@ -36,7 +36,7 @@ for step in "$@"; do
     modules) run '[ -d build/pg/tmp_install ] || meson test -C build/pg --suite setup -q >/dev/null; scripts/modules-regress.sh --check' ;;
     ecpg) run 'ninja -C build/pg testprep >/dev/null; scripts/ecpg-regress.sh --check' ;;
     bench) run "scripts/linux-bench.sh ${FERRO_BENCH:-pgbench}" ;;
-    profile) FERRO_LINUX_ARGS="--cap-add SYS_ADMIN --cap-add PERFMON --security-opt seccomp=unconfined -e FERRO_PROFILE=${FERRO_PROFILE:-select-only:32} -e FERRO_PROFILE_SECS=${FERRO_PROFILE_SECS:-20} ${FERRO_LINUX_ARGS:-}" run 'scripts/linux-profile.sh' ;;
+    profile) FERRO_LINUX_ARGS="--cap-add SYS_ADMIN --cap-add PERFMON --security-opt seccomp=unconfined -e FERRO_PROFILE=${FERRO_PROFILE:-select-only:32} -e FERRO_PROFILE_SECS=${FERRO_PROFILE_SECS:-20} -e FERRO_PROFILE_MODE=${FERRO_PROFILE_MODE:-cpu} -e FERRO_PROFILE_SERVER=${FERRO_PROFILE_SERVER:-ours} ${FERRO_LINUX_ARGS:-}" run 'scripts/linux-profile.sh' ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
   esac
 done
