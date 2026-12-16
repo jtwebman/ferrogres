@@ -222,7 +222,7 @@ pub(crate) fn decode_row<const N: usize>(b: &[u8]) -> ([u8; N], Row) {
             ))),
             2 => {
                 let n = c.u32() as usize;
-                Some(Datum::ByRef(c.take(n).into()))
+                Some(Datum::from_slice(c.take(n)))
             }
             _ => {
                 let n = c.u32() as usize;
