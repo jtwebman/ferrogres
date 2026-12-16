@@ -569,8 +569,14 @@ impl<'a> Spi<'a> {
     /// The top-level statement's own executor keeps its config: a value it
     /// computes after a function call in the same statement that SETs the
     /// zone still uses the old one (stock: the new one).
+    ///
+    /// Readers call this implicitly, some while a caller holds the
+    /// settings borrowed (a hook reading them around SPI): then nothing
+    /// is read, and the next call picks the change up.
     pub fn refresh_settings(&self) {
-        let g = self.env.guc.guc();
+        let Some(g) = self.env.guc.try_guc() else {
+            return;
+        };
         let changes = g.changes();
         if self.seen.replace(changes) == changes {
             return;
@@ -1375,18 +1381,19 @@ impl<'a> Spi<'a> {
         if hooks.is_empty() {
             return self.utility_inner(cat, sql, raw, &mut tag);
         }
-        let jumble =
-            match crate::modules::query_id_enabled(&cat.rows.libraries, &self.env.guc.guc()) {
-                true => Some(self.with_ctx_nosnap(|ctx| {
-                    Ok(crate::modules::utility_jumble(
-                        Some(ctx),
-                        sql,
-                        &raw.stmt,
-                        raw.stmt_location,
-                    ))
-                })?),
-                false => None,
-            };
+        // (not in the match: its borrow would last through the arms)
+        let enabled = crate::modules::query_id_enabled(&cat.rows.libraries, &self.env.guc.guc());
+        let jumble = match enabled {
+            true => Some(self.with_ctx_nosnap(|ctx| {
+                Ok(crate::modules::utility_jumble(
+                    Some(ctx),
+                    sql,
+                    &raw.stmt,
+                    raw.stmt_location,
+                ))
+            })?),
+            false => None,
+        };
         let cx = crate::funccmds::ExtCx::new(Some(&io));
         let w = crate::modules::utility_begin(self.session(), hooks, &cx, sql, raw, jumble)?;
         let r = self.utility_inner(cat, sql, raw, &mut tag);

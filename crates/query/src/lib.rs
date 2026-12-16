@@ -222,11 +222,16 @@ pub struct QueryCtx<'a> {
 /// invariant in its lifetime.)
 pub trait GucCell {
     fn guc(&self) -> RefMut<'_, guc::Guc>;
+    /// The settings, `None` while the caller's caller has them borrowed.
+    fn try_guc(&self) -> Option<RefMut<'_, guc::Guc>>;
 }
 
 impl GucCell for RefCell<&mut guc::Guc> {
     fn guc(&self) -> RefMut<'_, guc::Guc> {
         RefMut::map(self.borrow_mut(), |g| &mut **g)
+    }
+    fn try_guc(&self) -> Option<RefMut<'_, guc::Guc>> {
+        Some(RefMut::map(self.try_borrow_mut().ok()?, |g| &mut **g))
     }
 }
 
