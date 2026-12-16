@@ -1377,8 +1377,11 @@ pub struct HeapScan<'a> {
     pin: Option<crate::bufmgr::LocalPin>,
     /// The block we hold a pin on (the page being read).
     pinned: Option<crate::BufPin>,
-    /// The blocks after it, read ahead and pinned (a read stream's).
-    ahead: std::collections::VecDeque<crate::BufPin>,
+    /// The blocks after it, read ahead and pinned (a read stream's), with
+    /// whether each was in the pool; with I/O workers, how many it keeps
+    /// pinned (`readahead_distance`).
+    ahead: std::collections::VecDeque<(crate::BufPin, bool)>,
+    distance: u32,
     /// `BAS_BULKREAD` for a big table ([`crate::bufmgr::Buffers::scan_strategy`]).
     strategy: Option<crate::bufmgr::Strategy>,
     /// A parallel scan's share of the blocks ([`Self::set_parallel`]).
@@ -1487,6 +1490,7 @@ impl<'a> HeapScan<'a> {
             pin: None,
             pinned: None,
             ahead: Default::default(),
+            distance: 0,
             strategy,
             parallel: None,
             latest,
@@ -1551,7 +1555,7 @@ impl<'a> HeapScan<'a> {
 
     /// Let go of the blocks read ahead.
     fn unpin_ahead(&mut self) {
-        while let Some(p) = self.ahead.pop_front() {
+        while let Some((p, _)) = self.ahead.pop_front() {
             self.cluster.unpin(p);
         }
     }
@@ -1567,28 +1571,39 @@ impl<'a> HeapScan<'a> {
             .is_some()
     }
 
-    /// Make block `blkno` the current page, pinned; a shared relation's
-    /// scan reads up to `ahead` blocks after it along with it when it
-    /// isn't in the pool (`read_stream_next_buffer`).
-    fn load(&mut self, blkno: u32, ahead: u32) -> Result<()> {
+    /// Make block `blkno` the current page, pinned (`read_stream_next_buffer`);
+    /// the scan goes on with the `left` blocks after it. A shared
+    /// relation's scan reads blocks after it along with it when it isn't
+    /// in the pool, or with I/O workers keeps reads of the next ones going
+    /// ([`Self::look_ahead`]).
+    fn load(&mut self, blkno: u32, left: u32) -> Result<()> {
         self.release();
         self.unpin();
         let mut pin = None;
         if self.rel.backend.is_none() {
-            if self.ahead.front().is_some_and(|p| p.blk == blkno) {
+            let aio = left > 0 && self.cluster.buffers.async_reads();
+            if self.ahead.front().is_some_and(|p| p.0.blk == blkno) {
                 pin = self.ahead.pop_front();
-                self.reads += 1;
             } else {
                 self.unpin_ahead();
-                let c = &*self.cluster;
-                let st = self.strategy.as_ref();
-                let hit = c.pin_run(self.rel, blkno, ahead, st, &mut self.ahead)?;
+                let (c, st) = (&*self.cluster, self.strategy.as_ref());
+                // (with workers, only this block now; the rest come behind)
+                let ahead = if aio {
+                    0
+                } else {
+                    left.min(c.buffers.read_ahead_limit())
+                };
+                c.pin_run(self.rel, blkno, ahead, st, &mut self.ahead)?;
                 pin = self.ahead.pop_front();
-                if pin.is_some() {
-                    *if hit { &mut self.hits } else { &mut self.reads } += 1;
-                }
+            }
+            if let Some((_, hit)) = pin {
+                *if hit { &mut self.hits } else { &mut self.reads } += 1;
+            }
+            if aio {
+                self.look_ahead(blkno, left)?;
             }
         }
+        let pin = pin.map(|p| p.0);
         if let Some(p) = pin {
             if self.copy_pinned(&p) {
                 self.pinned = Some(p);
@@ -1636,6 +1651,41 @@ impl<'a> HeapScan<'a> {
             !self.in_recovery && page::header(&self.page[..]).flags & page::PD_ALL_VISIBLE != 0;
         self.off = 0;
         Ok(())
+    }
+
+    /// `read_stream_look_ahead`: keep up to `distance` blocks after `blkno`
+    /// (of the `left` the scan goes on with) pinned, those not in the pool
+    /// being read by the I/O workers meanwhile, in combined reads. The
+    /// distance doubles when a read was needed and shrinks over cached
+    /// blocks, between one combined read and
+    /// [`crate::bufmgr::Buffers::read_stream_max`].
+    // matches src/backend/storage/aio/read_stream.c read_stream_look_ahead
+    fn look_ahead(&mut self, blkno: u32, left: u32) -> Result<()> {
+        let c = &*self.cluster;
+        let combine = c.buffers.read_ahead_limit() + 1;
+        if combine == 1 {
+            return Ok(());
+        }
+        let st = self.strategy.as_ref();
+        let max = c.buffers.read_stream_max(st);
+        self.distance = self.distance.clamp(combine, max);
+        let end = blkno as u64 + 1 + left as u64;
+        loop {
+            let next = self.ahead.back().map_or(blkno + 1, |p| p.0.blk + 1);
+            if next as u64 >= end || self.ahead.len() as u32 + combine > self.distance {
+                return Ok(());
+            }
+            let n = (combine as u64).min(end - next as u64) as u32;
+            let had = self.ahead.len();
+            let misses = c.start_reads(self.rel, next, n, st, &mut self.ahead)?;
+            self.distance = match misses {
+                0 => self.distance.saturating_sub(n).max(combine),
+                _ => (self.distance * 2).min(max),
+            };
+            if self.ahead.len() - had < n as usize {
+                return Ok(()); // every frame pinned
+            }
+        }
     }
 
     /// The blocks read since the last call as (hits, reads), for the
@@ -1762,8 +1812,7 @@ impl<'a> HeapScan<'a> {
                     return Ok(false);
                 };
                 self.next_block = blk + 1;
-                let limit = self.cluster.buffers.read_ahead_limit();
-                self.load(blk, limit.min(left).min(self.nblocks - blk - 1))?;
+                self.load(blk, left.min(self.nblocks - blk - 1))?;
                 continue;
             }
             self.off += 1;

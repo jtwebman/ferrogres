@@ -18800,6 +18800,62 @@ fn damaged_page_gucs() {
     stop(&bin, &mut ours);
 }
 
+/// P5-37a: seq scans read through the I/O worker threads
+/// (`io_method=worker`, the default): concurrent scans of a table bigger
+/// than a quarter of `shared_buffers` (`BAS_BULKREAD` ring) agree; a
+/// damaged block in the middle, read ahead by a worker, is reported by the
+/// scan's backend with that session's `ignore_checksum_failure`;
+/// `io_method=sync` reads the same.
+#[test]
+fn seqscan_async_reads() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    let path = ours.psql(&[
+        "-At",
+        "-c",
+        "alter system set shared_buffers = '64MB'",
+        "-c",
+        "create table ar as select a, repeat('x', 100) b from generate_series(1, 200000) a",
+        "-c",
+        "select pg_relation_filepath('ar')",
+    ]);
+    let rel = path.lines().last().unwrap().to_string();
+    stop(&bin, &mut ours);
+    restart(&bin, &mut ours, false);
+    let q = "select count(*), sum(a) from ar";
+    let want = "200000|20000100000\n";
+    std::thread::scope(|sc| {
+        for _ in 0..4 {
+            sc.spawn(|| {
+                for _ in 0..3 {
+                    assert_eq!(ours.psql(&["-At", "-c", q]), want);
+                }
+            });
+        }
+    });
+    stop(&bin, &mut ours);
+    let file = ours.dir.join("data").join(&rel);
+    let mut b = std::fs::read(&file).unwrap();
+    assert!(b.len() > 3000 * 8192, "{}", b.len());
+    b[1500 * 8192 + 8] ^= 0xff;
+    std::fs::write(&file, b).unwrap();
+    for method in ["worker", "sync"] {
+        restart(&bin, &mut ours, false);
+        let show = ours.psql(&["-At", "-c", "show io_method"]);
+        assert_eq!(show, format!("{method}\n"));
+        let out = ours.psql(&["-At", "-c", q]);
+        let e = format!("ERROR:  invalid page in block 1500 of relation \"{rel}\"");
+        assert!(out.contains(&e), "{method}: {out}");
+        let out = ours.psql(&["-At", "-c", "set ignore_checksum_failure = on", "-c", q]);
+        let w = format!("WARNING:  ignoring checksum failure in block 1500 of relation \"{rel}\"");
+        assert!(out.contains(&w) && out.contains(want), "{method}: {out}");
+        ours.psql(&["-c", "alter system set io_method = sync"]);
+        stop(&bin, &mut ours);
+    }
+}
+
 /// P9-52a (recovery/001): in a `replication=database` session BASE_BACKUP
 /// is refused while pg_backup_start's backup runs; a throttled one shows
 /// in pg_stat_progress_basebackup and pg_cancel_backend ends it (the

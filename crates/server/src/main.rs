@@ -1027,6 +1027,7 @@ fn reload(shared: &Shared) {
     let _ = g.process_config_file(Context::Sighup);
     shared.logger.reload(&g);
     shared.cluster().reload_wal_settings(wal_settings(&g));
+    shared.cluster().set_io_workers(io_workers(&g));
     (shared.cluster().syncrep).set_config(walsender::sync_rep_config(&g));
     standby_slots_setting(shared, &g);
     for m in g.take_messages() {
@@ -1146,6 +1147,15 @@ fn wal_settings(guc: &Guc) -> storage::xlog::WalSettings {
     }
 }
 
+/// I/O worker threads for read streams: `io_max_workers`, none for
+/// `io_method=sync` (storage's `aio` module).
+fn io_workers(guc: &Guc) -> usize {
+    match guc.enum_str("io_method") {
+        "sync" => 0,
+        _ => guc.int("io_max_workers").max(1) as usize,
+    }
+}
+
 /// `StartupXLOG` (crash recovery if needed) on `data_dir` and the state the
 /// server keeps of it: the cluster and template1's catalogs.
 fn startup(
@@ -1188,6 +1198,7 @@ fn startup(
     }
     cluster.startup_logical_decoding(wal_level);
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
+    cluster.set_io_workers(io_workers(guc));
     cluster.syncrep.set_config(walsender::sync_rep_config(guc));
     // ponytail: the fd cache is per process, not per session; set after
     // recovery, which runs with the default
