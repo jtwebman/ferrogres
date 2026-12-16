@@ -2511,9 +2511,8 @@ pub enum Plan {
     /// A btree index scan (nodeIndexscan.c, nodeIndexonlyscan.c): the
     /// rows of `relid` whose `indexid` entries satisfy `indexqual`, in
     /// index order (reversed if `backward`), that pass `qual`. Output as
-    /// [`Plan::SeqScan`]. An index-only scan still reads the heap (there
-    /// is no visibility map yet); it only differs in how it was costed
-    /// and is shown.
+    /// [`Plan::SeqScan`]. An index-only scan (btree) takes rows on
+    /// all-visible heap pages from the index tuples.
     IndexScan {
         scanrelid: usize,
         relid: Oid,

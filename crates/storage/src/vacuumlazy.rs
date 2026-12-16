@@ -249,6 +249,64 @@ pub fn vm_all_visible(c: &Cluster, rel: RelFileLocator, blk: u32) -> bool {
     vm_status(&c.buffers.share(&c.io), c, rel, blk) & VM_ALL_VISIBLE != 0
 }
 
+/// An index-only scan's map buffer (`ioss_VMBuffer`): the map block last
+/// read stays pinned, so each [`Self::all_visible`] reads one byte of
+/// its frame in place, without a lock on it (see `IndexOnlyNext` on why
+/// a stale bit is fine).
+pub struct VmBuffer {
+    c: std::sync::Arc<Cluster>,
+    rel: RelFileLocator,
+    /// The map block pinned and its frame.
+    pin: Option<(u32, usize)>,
+}
+
+impl VmBuffer {
+    pub fn new(c: std::sync::Arc<Cluster>, rel: RelFileLocator) -> VmBuffer {
+        VmBuffer { c, rel, pin: None }
+    }
+
+    /// `VM_ALL_VISIBLE(rel, blk, &vmbuffer)`, and whether a map block was
+    /// pinned for it, a buffer hit or not (`visibilitymap_pin`).
+    pub fn all_visible(&mut self, blk: u32) -> (bool, Option<bool>) {
+        if self.rel.backend.is_some() {
+            return (vm_all_visible(&self.c, self.rel, blk), None);
+        }
+        let (map_blk, rest) = (blk / VM_PER_PAGE, blk % VM_PER_PAGE);
+        let mut pinned = None;
+        if self.pin.is_none_or(|(b, _)| b != map_blk) {
+            self.release();
+            let (c, rel) = (&*self.c, self.rel);
+            // (past the map's end: no bits)
+            if map_blk >= c.buffers.nblocks(&c.smgr, rel, Fork::Vm).unwrap_or(0) {
+                return (false, None);
+            }
+            let Some((i, hit)) = (c.buffers).pin_frame_hit(&c.io, &c.smgr, rel, Fork::Vm, map_blk)
+            else {
+                return (false, None);
+            };
+            self.pin = Some((map_blk, i));
+            pinned = Some(hit);
+        }
+        let (b, i) = self.pin.unwrap();
+        let bits = (self.c.buffers).read_frame(i, self.rel, Fork::Vm, b, |p| {
+            p[page::HEADER_SIZE + rest as usize / 4] >> ((rest % 4) * 2)
+        });
+        (bits.is_some_and(|v| v & VM_ALL_VISIBLE != 0), pinned)
+    }
+
+    fn release(&mut self) {
+        if let Some((_, i)) = self.pin.take() {
+            self.c.buffers.unpin_frame(i);
+        }
+    }
+}
+
+impl Drop for VmBuffer {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// `visibilitymap_pin` + `visibilitymap_set`: the map block, extended
 /// (zero pages, initialized when used) as needed.
 pub(crate) fn vm_set(
@@ -1651,6 +1709,7 @@ fn vacuum_heap_pass2(
     let mut set = (0, 0);
     for (&blk, offs) in dead {
         let mut pool = c.buffers.write(&c.io);
+        pool.note_tids_recycled();
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
         let (all_visible, all_frozen, newest) = would_be_all_visible(c, &p[..], blk, offs, oldest)?;
         for &o in offs {

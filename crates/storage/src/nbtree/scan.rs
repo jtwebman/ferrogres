@@ -69,6 +69,9 @@ pub struct BtScan<'a> {
     descents: u32,
     /// [`BtScan::tids_only`]: the empty tuple every match gets.
     no_itup: Option<Arc<[u8]>>,
+    /// [`crate::bufmgr::Buffers::tids_recycled`] as of before the page
+    /// the matches in `buf` come from was read ([`BtScan::tids_stable`]).
+    recycled: u64,
 }
 
 /// One participant's view of a parallel scan: the shared position, the
@@ -252,6 +255,7 @@ impl<'a> BtScan<'a> {
             par: None,
             descents: 0,
             no_itup: None,
+            recycled: 0,
         }
     }
 
@@ -273,6 +277,20 @@ impl<'a> BtScan<'a> {
             seized: false,
         });
         self
+    }
+
+    /// No heap TID was recycled since the page the last match came from
+    /// was read: its TID still names the row its index tuple was made for,
+    /// so an index-only scan may trust the visibility map for it (stock
+    /// holds the leaf's pin instead, `so->dropPin` false). Ask after
+    /// reading the map.
+    pub fn tids_stable(&self) -> bool {
+        self.c.buffers.tids_recycled() == self.recycled
+    }
+
+    /// Before reading a page whose matches go into `buf` (it is empty).
+    fn note_recycled(&mut self) {
+        self.recycled = self.c.buffers.tids_recycled();
     }
 
     /// How many times the scan descended the tree since last asked
@@ -803,6 +821,7 @@ impl<'a> BtScan<'a> {
         }
         if !self.started {
             self.started = true;
+            self.note_recycled();
             self.first()?;
         }
         loop {
@@ -814,6 +833,7 @@ impl<'a> BtScan<'a> {
                 self.killitems()?;
                 return Ok(None);
             }
+            self.note_recycled();
             self.steppage()?;
         }
     }
@@ -830,6 +850,7 @@ impl BtScan<'_> {
             }
             self.killitems()?;
             self.done = false;
+            self.note_recycled();
             match self.seize() {
                 None => return Ok(None),
                 Some(Seized::First) => self.first()?,
