@@ -5395,9 +5395,7 @@ fn alter_function(cx: &Cx, a: &ast::AlterFunctionStmt, ctx: &QueryCtx) -> Result
         vals.push(("proparallel", Some(Datum::from_char(parallel(d)?))));
     }
     if !c.set.is_empty() {
-        // ponytail: proconfig isn't loaded in the snapshot; ALTER ... SET
-        // replaces whatever was there.
-        let cfg = proconfig(cx, ctx, None, &c.set)?;
+        let cfg = proconfig(cx, ctx, p.proconfig.clone(), &c.set)?;
         let arr = cfg.map(|v| {
             let e: Vec<Datum> = v.iter().map(|s| Datum::from_bytes(s.as_bytes())).collect();
             catalog::make_array(25, 1, &e, -1, b'i')
@@ -5700,11 +5698,12 @@ pub(crate) fn run_call(
         args,
         argtypes,
     );
-    // ExecuteCallStmt: SECURITY DEFINER procedures run atomically.
-    // ponytail: SET clauses (proconfig) aren't in the snapshot, so a
-    // procedure with them can still end transactions.
-    call.nonatomic =
-        ctx.session.nonatomic.get() && cat.proc(f.funcid).is_some_and(|p| !p.prosecdef);
+    // ExecuteCallStmt: SECURITY DEFINER procedures and ones with SET
+    // clauses (proconfig) run atomically.
+    call.nonatomic = ctx.session.nonatomic.get()
+        && cat
+            .proc(f.funcid)
+            .is_some_and(|p| !p.prosecdef && p.proconfig.is_none());
     let planned = crate::plan::Planned {
         plan: crate::nodes::Plan::Result {
             tlist: Vec::new(),

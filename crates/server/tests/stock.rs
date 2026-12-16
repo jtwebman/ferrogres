@@ -4261,6 +4261,18 @@ fn plpgsql_coldef() {
     );
 }
 
+/// P1-66a: a procedure with SET clauses (proconfig, also added by ALTER
+/// PROCEDURE ... SET, which keeps the earlier items) runs atomically:
+/// COMMIT/ROLLBACK in it fail like stock's.
+#[test]
+fn plpgsql_proconfig() {
+    difftest_file(
+        "plpgsql_proconfig.sql",
+        include_str!("sql/plpgsql_proconfig.sql"),
+        15,
+    );
+}
+
 /// P8-7: `sql/testpl.sql` (the server-side cases of src/pl/plpython and
 /// src/pl/plperl: calls with IN/OUT/INOUT/VARIADIC, SETOF, composites,
 /// triggers modifying and skipping rows, event triggers, kept plans,
