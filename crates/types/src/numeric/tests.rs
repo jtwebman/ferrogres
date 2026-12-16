@@ -165,3 +165,164 @@ fn small_paths_match_var() {
         }
     }
 }
+
+/// The previous numeric_cmp (digits decoded into a buffer), kept as the reference.
+fn cmp_ref(a: &[u8], b: &[u8]) -> Ordering {
+    let (x, y) = (num(a), num(b));
+    let r = if x.is_special() || y.is_special() {
+        let rank = |n: Num| {
+            if n.is_nan() {
+                3
+            } else if n.is_pinf() {
+                2
+            } else if n.is_ninf() {
+                0
+            } else {
+                1
+            }
+        };
+        rank(x) - rank(y)
+    } else {
+        var::cmp_var_common(
+            &x.digits(),
+            x.weight(),
+            x.sign(),
+            &y.digits(),
+            y.weight(),
+            y.sign(),
+        )
+    };
+    r.cmp(&0)
+}
+
+fn test_values() -> Vec<Vec<u8>> {
+    let mut seed = 0x9E3779B97F4A7C15u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut v: Vec<String> = [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "0",
+        "0.00",
+        "1",
+        "1.0",
+        "1.00",
+        "-1",
+        "-1.00",
+        "0.0001",
+        "10000",
+        "9999.9999",
+        "-0.0001",
+        "100000000",
+        "0.00000001",
+        "1e100",
+        "-1e100",
+        "1e-100",
+    ]
+    .map(String::from)
+    .to_vec();
+    for _ in 0..400 {
+        let ip = rnd() % 5;
+        let int: String = (0..ip)
+            .map(|_| char::from(b'0' + (rnd() % 10) as u8))
+            .collect();
+        let fp = rnd() % 9;
+        let fr: String = (0..fp)
+            .map(|_| char::from(b'0' + (rnd() % 3) as u8))
+            .collect();
+        let sign = if rnd() % 2 == 0 { "-" } else { "" };
+        let int = if int.is_empty() { "0".into() } else { int };
+        v.push(if fr.is_empty() {
+            format!("{sign}{int}")
+        } else {
+            format!("{sign}{int}.{fr}")
+        });
+    }
+    let mut out: Vec<Vec<u8>> = v.iter().map(|s| n(s)).collect();
+    out.push(n(&format!("1.{}", "0".repeat(70)))); // long header
+    out.push(n(&format!("-1.{}5", "0".repeat(70))));
+    out
+}
+
+#[test]
+fn cmp_matches_reference() {
+    let vals = test_values();
+    for a in &vals {
+        for b in &vals {
+            assert_eq!(
+                numeric_cmp(a, b),
+                cmp_ref(a, b),
+                "{} vs {}",
+                numeric_out(a),
+                numeric_out(b)
+            );
+        }
+    }
+    assert_eq!(numeric_cmp(&n("1.0"), &n("1.00")), Ordering::Equal);
+}
+
+#[test]
+fn arith_matches_var_path() {
+    let vals = test_values();
+    for a in vals.iter().step_by(3) {
+        for b in vals.iter().step_by(2) {
+            let (x, y) = (num(a), num(b));
+            if x.is_special() || y.is_special() {
+                continue;
+            }
+            assert_eq!(
+                numeric_add(a, b).unwrap(),
+                make_result(&add_var(&x.var(), &y.var())).unwrap()
+            );
+            assert_eq!(
+                numeric_sub(a, b).unwrap(),
+                make_result(&sub_var(&x.var(), &y.var())).unwrap()
+            );
+            let (v1, v2) = (x.var(), y.var());
+            let mut r = mul_var(&v1, &v2, v1.dscale + v2.dscale);
+            if r.dscale > NUMERIC_DSCALE_MASK as i32 {
+                round_var(&mut r, NUMERIC_DSCALE_MASK as i32);
+            }
+            assert_eq!(numeric_mul(a, b).unwrap(), make_result(&r).unwrap());
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_numeric_ns_per_op() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    let (a, b) = (n("0.06"), n("0.05"));
+    let (c, d) = (n("12345.67"), n("0.04"));
+    let t = |name: &str, f: &dyn Fn() -> usize| {
+        let it = 5_000_000;
+        let s = Instant::now();
+        let mut acc = 0;
+        for _ in 0..it {
+            acc += f();
+        }
+        black_box(acc);
+        println!(
+            "{name}: {:.1} ns/op",
+            s.elapsed().as_nanos() as f64 / it as f64
+        );
+    };
+    t("cmp", &|| {
+        numeric_cmp(black_box(&a), black_box(&b)) as usize
+    });
+    t("cmp_ref", &|| {
+        cmp_ref(black_box(&a), black_box(&b)) as usize
+    });
+    t("add", &|| {
+        numeric_add(black_box(&c), black_box(&d)).unwrap().len()
+    });
+    t("mul", &|| {
+        numeric_mul(black_box(&c), black_box(&d)).unwrap().len()
+    });
+}
