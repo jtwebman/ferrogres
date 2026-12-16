@@ -2514,15 +2514,14 @@ impl<'a> Rel<'a, '_> {
         // the scan's)
         // (every column used is one the index returns)
         let have = |a: i16| {
-            (ix.keys[..ix.ncolumns].iter().zip(&ix.canreturn)).any(|(&k, &ok)| k == a && k != 0 && ok)
+            (ix.keys[..ix.ncolumns].iter().zip(&ix.canreturn))
+                .any(|(&k, &ok)| k == a && k != 0 && ok)
         };
         let phv = self.r.reltarget.iter().any(|&a| a >= PHV_ATTNO);
         let phv_cols = self.r.cols.iter().filter(|_| phv);
-        (self.r.reltarget.iter().chain(phv_cols))
-            .all(|&a| a >= PHV_ATTNO || have(a))
-            && (self.restrict(ix).iter().flat_map(|q| q.vars())).all(|v| {
-                v.varno != self.r.rti || v.varlevelsup != 0 || have(v.varattno)
-            })
+        (self.r.reltarget.iter().chain(phv_cols)).all(|&a| a >= PHV_ATTNO || have(a))
+            && (self.restrict(ix).iter().flat_map(|q| q.vars()))
+                .all(|v| v.varno != self.r.rti || v.varlevelsup != 0 || have(v.varattno))
     }
 
     /// `build_index_paths`; `bitmap` is ST_BITMAPSCAN.
@@ -2585,8 +2584,11 @@ impl<'a> Rel<'a, '_> {
             }
             let plain_ok = !(ix.gin.is_some() || ix.brin.is_some() || ix.gist || ix.bloom);
             let mut set = vec![Vec::new(); ix.nkeycolumns];
-            let mut restrict: Vec<&Expr> =
-                self.restrict(ix).iter().filter(|q| self.promotable(q)).collect();
+            let mut restrict: Vec<&Expr> = self
+                .restrict(ix)
+                .iter()
+                .filter(|q| self.promotable(q))
+                .collect();
             // the class-made join clauses: one per column
             for (e, _) in &self.ec_clauses {
                 if !restrict.contains(&e) {

@@ -1405,8 +1405,10 @@ impl<'a> std::ops::Deref for VarList<'a> {
 
 impl<'a> IntoIterator for VarList<'a> {
     type Item = &'a Var;
-    type IntoIter =
-        std::iter::Chain<std::iter::Take<std::array::IntoIter<&'a Var, 8>>, std::vec::IntoIter<&'a Var>>;
+    type IntoIter = std::iter::Chain<
+        std::iter::Take<std::array::IntoIter<&'a Var, 8>>,
+        std::vec::IntoIter<&'a Var>,
+    >;
     fn into_iter(self) -> Self::IntoIter {
         self.head.into_iter().take(self.len).chain(self.spill)
     }
