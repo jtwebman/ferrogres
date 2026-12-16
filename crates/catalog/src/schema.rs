@@ -181,6 +181,16 @@ impl CatalogSnapshot {
         Ok(())
     }
 
+    /// [`Self::delete_seclabels`] for the labels of `doomed` `(class, object)`
+    /// pairs, by the (objoid, classoid) index.
+    pub(crate) fn delete_seclabels_of(&self, x: &Transaction, doomed: &[(Oid, Oid)]) -> Result<()> {
+        let keys = doomed.iter().map(|&(c, i)| vec![i, c]).collect();
+        self.delete_where_via(x, PG_SECLABEL, 3, &[(&[1, 2], keys)], |v| {
+            doomed.contains(&(o(v, 1), o(v, 0)))
+        })?;
+        Ok(())
+    }
+
     /// `DeleteSharedSecurityLabel` (and `DeleteSharedComments`).
     pub(crate) fn delete_shared_labels(&self, x: &Transaction, class: Oid, obj: Oid) -> Result<()> {
         for rel in [PG_SHDESCRIPTION, PG_SHSECLABEL] {

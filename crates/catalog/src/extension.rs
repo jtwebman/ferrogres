@@ -178,11 +178,21 @@ impl CatalogSnapshot {
 
     /// `getExtensionOfObject`.
     pub fn extension_of_object(&self, x: &Transaction, obj: ObjAddr) -> Result<Option<Oid>> {
-        Ok(self
-            .ext_deps(x)?
-            .into_iter()
-            .find(|d| d.0 == obj)
-            .map(|d| d.1))
+        // by pg_depend_depender_index
+        let loc = self.locator(x.cluster(), PG_DEPEND)?;
+        let rows = self.select_via(
+            x,
+            loc,
+            PG_DEPEND,
+            7,
+            &[(&[1, 2], vec![vec![obj.0, obj.1]])],
+            |v| {
+                (o(v, 0), o(v, 1), v[2].as_ref().map_or(0, |d| d.as_i32())) == obj
+                    && o(v, 3) == PG_EXTENSION
+                    && v[6].as_ref().map(|d| d.as_char()) == Some(b'e')
+            },
+        )?;
+        Ok(rows.first().map(|(_, v)| o(v, 4)))
     }
 
     /// The members of extension `ext`, in `pg_depend` order.
