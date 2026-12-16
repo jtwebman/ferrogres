@@ -660,6 +660,8 @@ pub enum Node {
         qual: Vec<ExprState>,
         child: Option<Box<Node>>,
         done: bool,
+        /// A row buffer the parent handed back ([`Node::recycle`]).
+        spare: Row,
     },
     SeqScan {
         scan: Box<HeapScan<'static>>,
@@ -686,6 +688,8 @@ pub enum Node {
         returned: Returned,
         /// The tuple returned last (`ss_ScanTupleSlot`'s).
         last: Option<storage::Tid>,
+        /// A row buffer the parent handed back ([`Node::recycle`]).
+        spare: Row,
         /// A Sample Scan's sampler.
         sample: Option<Box<sample::SampleState>>,
         /// `pgstat_count_heap_scan` done (at the first row, like
@@ -1362,6 +1366,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             qual: Vec::new(),
             child: Some(Box::new(init(cx, child)?)),
             done: false,
+            spare: Vec::new(),
         },
         Plan::Result { tlist, qual, child } => {
             let l = child
@@ -1376,6 +1381,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     .transpose()?
                     .map(Box::new),
                 done: false,
+                spare: Vec::new(),
             }
         }
         Plan::ForeignRel {
@@ -1483,6 +1489,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     stats: cx.io.env.map(|e| e.session.stats.clone()),
                 },
                 last: None,
+                spare: Vec::new(),
                 sample: sample
                     .as_ref()
                     .map(|ts| sample::SampleState::new(cat, ts).map(Box::new))
@@ -2288,6 +2295,18 @@ impl<'a> Node {
         }
     }
 
+    /// Hand a row [`Self::next`] returned back once done with it: a seq
+    /// scan or projection fills it again instead of allocating a new one
+    /// per row (stock reuses its `TupleTableSlot`). Other nodes drop it.
+    #[inline]
+    pub fn recycle(&mut self, r: Row) {
+        match self {
+            Node::SeqScan { spare, .. } | Node::Result { spare, .. } => *spare = r,
+            Node::Instr(i) => i.inner.recycle(r),
+            _ => {}
+        }
+    }
+
     /// The next row (`ExecProcNode`). A seq scan, the usual per-row
     /// source, runs outside [`Self::next_node`]'s big frame.
     #[inline]
@@ -2315,6 +2334,7 @@ impl<'a> Node {
             pos,
             returned,
             last,
+            spare,
             sample,
             counted,
         } = self
@@ -2379,6 +2399,9 @@ impl<'a> Node {
             returned.n += 1;
             let natts = t.natts();
             if !*direct {
+                if row.capacity() == 0 {
+                    *row = std::mem::take(spare);
+                }
                 row.clear();
                 row.resize(cols.len(), None);
             }
@@ -2423,7 +2446,9 @@ impl<'a> Node {
             if pass {
                 *last = Some(t.tid);
                 if *direct {
-                    let mut out = Vec::with_capacity(cols.len());
+                    let mut out = std::mem::take(spare);
+                    out.clear();
+                    out.reserve(cols.len());
                     for &a in cols.iter() {
                         out.push(std::mem::take(&mut vals[a as usize - 1]));
                     }
@@ -2442,6 +2467,7 @@ impl<'a> Node {
                 qual: q,
                 child,
                 done,
+                spare,
             } => loop {
                 let input = match child {
                     Some(c) => match c.next(cx)? {
@@ -2455,7 +2481,19 @@ impl<'a> Node {
                     }
                 };
                 if qual(q, &input, cx)? {
-                    return project(tlist, &input, cx).map(Some);
+                    let mut out = std::mem::take(spare);
+                    out.clear();
+                    out.reserve(tlist.len());
+                    for e in tlist.iter() {
+                        out.push(e.eval(&input, cx, None)?);
+                    }
+                    if let Some(c) = child {
+                        c.recycle(input);
+                    }
+                    return Ok(Some(out));
+                }
+                if let Some(c) = child {
+                    c.recycle(input);
                 }
             },
             Node::SeqScan { .. } => unreachable!(),

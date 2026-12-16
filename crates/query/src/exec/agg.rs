@@ -1624,7 +1624,7 @@ impl<'a> AggNode {
             self.hash_groups(
                 cx,
                 &s.hashed,
-                &mut || {
+                &mut |_| {
                     next += 1;
                     rows.get(next - 1)
                 },
@@ -1768,7 +1768,8 @@ impl<'a> AggNode {
         &self,
         cx: &ExecCx<'a>,
         hp: &HashPlan,
-        input: &mut dyn FnMut() -> Result<Option<Row>>,
+        // (gets the previous input row back, done with)
+        input: &mut dyn FnMut(Option<Row>) -> Result<Option<Row>>,
         st: &mut HashStats,
         emit: &mut dyn FnMut(usize, Row, Vec<Group>) -> Result<()>,
     ) -> Result<()> {
@@ -1822,10 +1823,11 @@ impl<'a> AggNode {
             let (used_bits, card) = source
                 .as_ref()
                 .map_or((0, 0.0), |b| (b.used_bits, b.input_card));
+            let mut prev = None;
             loop {
                 cx.check_cancel()?;
                 let (stored, r) = match &mut source {
-                    None => match input()? {
+                    None => match input(prev.take())? {
                         Some(r) => (None, r),
                         None => break,
                     },
@@ -1897,6 +1899,9 @@ impl<'a> AggNode {
                         }
                     }
                 }
+                if stored.is_none() {
+                    prev = Some(r);
+                }
             }
             // hash_agg_update_metrics
             let npart: usize = outs.iter().flatten().map(|o| o.parts.len()).sum();
@@ -1956,7 +1961,12 @@ impl<'a> AggNode {
         let r = self.hash_groups(
             cx,
             self.hash.as_ref().unwrap(),
-            &mut || child.next(cx),
+            &mut |prev| {
+                if let Some(r) = prev {
+                    child.recycle(r);
+                }
+                child.next(cx)
+            },
             &mut st,
             &mut |_, first, states| out.put(self.finish_all(cx, first, states)?),
         );
@@ -1998,6 +2008,7 @@ impl<'a> AggNode {
         while let Some(r) = row {
             cx.check_cancel()?;
             self.advance(&mut groups, &r, cx)?;
+            self.child.recycle(r);
             row = match self.child.next(cx)? {
                 None => {
                     self.done = true;
