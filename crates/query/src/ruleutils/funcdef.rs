@@ -154,37 +154,6 @@ fn print_function_rettype(io: &IoCx, buf: &mut String, p: &PgProc) -> Result<()>
     Ok(())
 }
 
-/// The `SET` items of function `oid` (`proconfig`), which the catalog
-/// snapshot doesn't hold.
-// ponytail: reads pg_proc whole, sees only committed rows.
-fn proconfig(io: &IoCx, oid: Oid) -> Result<Vec<String>> {
-    let Some(env) = io.env else {
-        return Ok(Vec::new());
-    };
-    let (cat, c) = (io.cat, env.xact.cluster());
-    let desc = cat.tuple_desc(1255);
-    let Some(i) = desc.iter().position(|a| a.name == "proconfig") else {
-        return Ok(Vec::new());
-    };
-    let text = typeio::elem_info(cat, types::typoid::TEXT)?;
-    for t in c.scan(cat.locator(c, 1255)?)? {
-        let t = t?;
-        let v = t.deform(c, cat, &desc[..=i])?;
-        if v[0].as_ref().map(|d| d.as_oid()) != Some(oid) {
-            continue;
-        }
-        let Some(d) = &v[i] else { break };
-        let arr = types::array::Array::decode(d.as_bytes(), &text)?;
-        return Ok(arr
-            .items
-            .iter()
-            .flatten()
-            .map(|d| String::from_utf8_lossy(d.as_bytes()).into_owned())
-            .collect());
-    }
-    Ok(Vec::new())
-}
-
 /// `print_function_sqlbody`.
 fn print_function_sqlbody(io: &IoCx, buf: &mut String, p: &PgProc, body: &str) -> Result<()> {
     let queries = crate::nodes::read::string_to_body(body)?;
@@ -378,7 +347,7 @@ fn get_functiondef(io: &IoCx, p: &PgProc) -> Result<String> {
     if oldlen != buf.len() {
         buf.push('\n');
     }
-    for item in proconfig(io, p.oid)? {
+    for item in p.proconfig.iter().flatten() {
         let Some(pos) = item.find('=') else { continue };
         let name = &item[..pos];
         let _ = write!(buf, " SET {} TO ", quote(name));

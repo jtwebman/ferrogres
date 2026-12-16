@@ -221,18 +221,17 @@ struct Estate<'f> {
     rettype: Oid,
     /// RETURN of a row (composite results).
     rettuple: Option<Row>,
-    /// Its columns (checked against a trigger's table).
+    /// Its columns (checked against the result type or a trigger's table
+    /// at function end).
     rettuple_cols: Option<Vec<Column>>,
-    /// Columns of a RETURN expression's row, whose types must match the
-    /// result type's at function end.
-    ret_expr_cols: Option<Vec<Column>>,
     /// A RETURN expression's composite value, deformed into `rettuple`
     /// once the function is done (`estate->retval`).
     /// With whether it is a record variable's (an expanded record).
     ret_datum: Option<(Datum, bool)>,
     tuple_rows: Vec<Row>,
-    /// The result row type of a set or composite result.
-    result_cols: Option<Vec<(Oid, i32)>>,
+    /// The result row type of a set or composite result (a `record`
+    /// function's: the caller's column definition list).
+    result_cols: Option<Vec<Column>>,
     /// The error being handled (GET STACKED DIAGNOSTICS, RAISE;).
     cur_error: Option<PgError>,
     eval_processed: u64,
@@ -273,7 +272,6 @@ impl<'f> Estate<'f> {
             rettype: 0,
             rettuple: None,
             rettuple_cols: None,
-            ret_expr_cols: None,
             ret_datum: None,
             tuple_rows: Vec::new(),
             result_cols: None,
@@ -445,21 +443,51 @@ impl<'f> Estate<'f> {
     }
 
     /// The function's result row type for set and composite results.
-    fn result_columns(&self) -> Option<Vec<(Oid, i32)>> {
+    fn result_columns(&self) -> Option<Vec<Column>> {
         let rt = self.func.fn_rettype;
         if self.named_rowtype(rt).is_some() {
             let atts = self.cx.type_columns(rt).ok()?;
             let cols = atts.into_iter().filter(|a| !a.dropped);
-            return Some(cols.map(|a| (a.typid, a.typmod)).collect());
+            return Some(
+                cols.map(|a| Column {
+                    name: a.name,
+                    typid: a.typid,
+                    typmod: a.typmod,
+                })
+                .collect(),
+            );
         }
         if rt != RECORD {
             return None;
         }
         let a = self.frame.annotated.get();
         let p = self.cx.proc(self.func.fn_oid);
+        // get_call_result_type: no OUT parameters, so the FROM item's
+        // column definition list (none outside FROM)
+        let coldefs = self.cx.result_columns();
         self.frame.annotated.set(a);
-        let outs: Vec<_> = p.ok()?.outputs().map(|a| (a.typid, -1)).collect();
-        (!outs.is_empty()).then_some(outs)
+        let p = p.ok()?;
+        let outs: Vec<_> = (p.outputs())
+            .map(|a| Column {
+                name: a.name.clone().unwrap_or_default(),
+                typid: a.typid,
+                typmod: -1,
+            })
+            .collect();
+        if outs.is_empty() {
+            return coldefs.ok();
+        }
+        // the OUT variables' types: polymorphic ones resolved for this call
+        let row = (self.func.out_param_varno)
+            .filter(|&d| matches!(self.func.datums[d], nodes::Datum::Row(_)));
+        if let Some((cols, _)) = row.and_then(|d| self.row_of(d).ok()) {
+            let typed = outs.iter().zip(cols).map(|(o, c)| Column {
+                typid: c.typid,
+                ..o.clone()
+            });
+            return Some(typed.collect());
+        }
+        Some(outs)
     }
 
     /// `typ`'s `pg_type` row (`None`: no such type).
@@ -618,8 +646,10 @@ impl<'f> Estate<'f> {
             .text
             .set(Some("while casting return value to function's return type"));
         self.finish_ret_datum(false)?;
-        if let Some(cols) = self.ret_expr_cols.take() {
-            self.check_row_types(&cols)?;
+        if let (Some(_), Some(want)) = (&self.rettuple, &self.result_cols) {
+            let cols = self.rettuple_cols.as_deref().unwrap_or_default();
+            let msg = "returned record type does not match expected record type";
+            self.check_by_position(cols, want, msg, false)?;
         }
         if func.fn_retset {
             let rows = std::mem::take(&mut self.tuple_rows);
@@ -773,26 +803,7 @@ impl<'f> Estate<'f> {
         // convert_tuples_by_position
         let got = self.rettuple_cols.take().unwrap_or_default();
         let msg = "returned row structure does not match the structure of the triggering table";
-        for (i, want) in t.columns.iter().enumerate() {
-            let Some(g) = got.get(i) else { break };
-            if g.typid != want.typid || (g.typmod != want.typmod && want.typmod >= 0) {
-                return Err(error!(sqlstate::DATATYPE_MISMATCH, "%s", msg).detail(
-                    "Returned type %s does not match expected type %s in column \"%s\" (position %d).",
-                    args![
-                        self.cx.format_type(g.typid, g.typmod),
-                        self.cx.format_type(want.typid, want.typmod),
-                        want.name.as_str(),
-                        i as i32 + 1
-                    ],
-                ));
-            }
-        }
-        if got.len() != t.columns.len() {
-            return Err(error!(sqlstate::DATATYPE_MISMATCH, "%s", msg).detail(
-                "Number of returned columns (%d) does not match expected column count (%d).",
-                args![got.len() as i32, t.columns.len() as i32],
-            ));
-        }
+        self.check_by_position(&got, t.columns, msg, false)?;
         Ok(Some(row))
     }
 
@@ -817,8 +828,7 @@ impl<'f> Estate<'f> {
             }
             r => r?,
         };
-        self.ret_expr_cols = Some(cols.clone());
-        self.rettuple = Some(self.coerce_row(&cols, row)?);
+        self.rettuple = Some(row);
         self.rettuple_cols = Some(cols);
         Ok(())
     }
@@ -1687,7 +1697,7 @@ impl<'f> Estate<'f> {
                 target,
                 params,
             } => {
-                let r = self.dynamic(*query, params, 0, false)?;
+                let r = self.dynamic(*query, params, 0, false, None)?;
                 self.eval_processed = r.processed;
                 if *into {
                     let level = strict.then_some(Severity::Error);
@@ -2240,10 +2250,7 @@ impl<'f> Estate<'f> {
                 }
                 _ => {
                     let (cols, vals) = self.row_of(d)?;
-                    self.rettuple = match vals {
-                        Some(v) => Some(self.coerce_row(&cols, v)?),
-                        None => None,
-                    };
+                    self.rettuple = vals;
                     self.rettuple_cols = Some(cols);
                 }
             }
@@ -2270,57 +2277,46 @@ impl<'f> Estate<'f> {
         Ok(Rc_::Return)
     }
 
-    /// matches tupconvert.c convert_tuples_by_position: a returned row
-    /// expression's column types must equal the result type's (no casts).
-    fn check_row_types(&self, cols: &[Column]) -> Result<()> {
-        if self.named_rowtype(self.func.fn_rettype).is_none() {
-            return Ok(());
-        }
-        let want = (self.cx.type_columns(self.func.fn_rettype)).map_err(crate::pg)?;
-        let want: Vec<_> = want.into_iter().filter(|a| !a.dropped).collect();
-        if want.len() != cols.len() {
-            return Ok(()); // coerce_row reports the count mismatch
-        }
-        for (i, (a, c)) in want.iter().zip(cols).enumerate() {
-            if a.typid != c.typid {
-                return Err(error!(
-                    sqlstate::DATATYPE_MISMATCH,
-                    "returned record type does not match expected record type"
-                )
-                .detail(
+    /// matches attmap.c build_attrmap_by_position: a returned row's
+    /// column types must equal the expected ones (no casts), then the
+    /// counts. `domains`: a domain matches its base type.
+    fn check_by_position(
+        &self,
+        got: &[Column],
+        want: &[Column],
+        msg: &'static str,
+        domains: bool,
+    ) -> Result<()> {
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            let same =
+                g.typid == w.typid || domains && self.base_type(g.typid) == self.base_type(w.typid);
+            if !same || (g.typmod != w.typmod && w.typmod >= 0) {
+                return Err(error!(sqlstate::DATATYPE_MISMATCH, "%s", msg).detail(
                     "Returned type %s does not match expected type %s in column \"%s\" (position %d).",
-                    vec![
-                        Arg::from(self.cx.format_type_be(c.typid)),
-                        Arg::from(self.cx.format_type_be(a.typid)),
-                        Arg::from(a.name.clone()),
-                        Arg::from(i as i32 + 1),
+                    args![
+                        self.cx.format_type(g.typid, g.typmod),
+                        self.cx.format_type(w.typid, w.typmod),
+                        w.name.as_str(),
+                        i as i32 + 1
                     ],
                 ));
             }
+        }
+        if got.len() != want.len() {
+            return Err(error!(sqlstate::DATATYPE_MISMATCH, "%s", msg).detail(
+                "Number of returned columns (%d) does not match expected column count (%d).",
+                args![got.len() as i32, want.len() as i32],
+            ));
         }
         Ok(())
     }
 
     /// A row of columns `cols` as the function's result row type.
-    fn coerce_row(&mut self, cols: &[Column], v: Row) -> Result<Row> {
-        let Some(want) = self.result_cols.clone() else {
-            return Ok(v);
-        };
-        if want.len() != cols.len() {
-            return Err(error!(
-                sqlstate::DATATYPE_MISMATCH,
-                "returned record type does not match expected record type"
-            )
-            .detail(
-                "Number of returned columns (%d) does not match expected column count (%d).",
-                vec![Arg::from(cols.len() as i32), Arg::from(want.len() as i32)],
-            ));
+    fn coerce_row(&self, cols: &[Column], v: Row, msg: &'static str) -> Result<Row> {
+        if let Some(want) = &self.result_cols {
+            self.check_by_position(cols, want, msg, false)?;
         }
-        let mut out = Vec::with_capacity(want.len());
-        for (i, (t, m)) in want.iter().enumerate() {
-            out.push(self.cast(v[i].clone(), cols[i].typid, cols[i].typmod, *t, *m)?);
-        }
-        Ok(out)
+        Ok(v)
     }
 
     /// `exec_stmt_return_next`.
@@ -2349,7 +2345,8 @@ impl<'f> Estate<'f> {
                 _ => {
                     let (cols, vals) = self.row_of(d)?;
                     let n = cols.len();
-                    self.coerce_row(&cols, vals.unwrap_or_else(|| vec![None; n]))?
+                    let msg = "wrong record type supplied in RETURN NEXT";
+                    self.coerce_row(&cols, vals.unwrap_or_else(|| vec![None; n]), msg)?
                 }
             }
         } else if let Some(e) = expr {
@@ -2358,7 +2355,8 @@ impl<'f> Estate<'f> {
                 match v {
                     Some(d) => {
                         let (cols, row) = self.datum_row(&d)?;
-                        self.coerce_row(&cols, row)?
+                        let msg = "returned record type does not match expected record type";
+                        self.coerce_row(&cols, row, msg)?
                     }
                     None => vec![None; self.result_cols.as_ref().map_or(0, Vec::len)],
                 }
@@ -2383,62 +2381,39 @@ impl<'f> Estate<'f> {
         dynquery: Option<ExprId>,
         params: &[ExprId],
     ) -> Result<()> {
+        let func = self.func;
+        let want: Vec<Column> = match &self.result_cols {
+            Some(w) if func.fn_retistuple => w.clone(),
+            _ => vec![Column {
+                name: String::new(),
+                typid: func.fn_rettype,
+                typmod: -1,
+            }],
+        };
+        // tstoreReceiver's convert_tuples_by_position, at executor start
+        let msg = "structure of query does not match function result type";
         let r = match (query, dynquery) {
             (Some(q), _) => {
                 // SPI's must_return_tuples, checked before it runs.
                 let p = self.stmt_plan(q)?;
+                let e = &self.func.exprs[q];
                 if !p.plan.returns_tuples {
-                    let e = &self.func.exprs[q];
                     return Err(spi_error(not_tuples(&p.plan), e.mode, &e.query));
+                }
+                if let Some(cols) = &p.plan.columns {
+                    (self.check_by_position(cols, &want, msg, true))
+                        .map_err(|err| spi_error(err, e.mode, &e.query))?;
                 }
                 self.exec_plan(q, &p, 0)?
             }
-            (None, Some(d)) => self.dynamic(d, params, 0, true)?,
+            (None, Some(d)) => self.dynamic(d, params, 0, true, Some(&want))?,
             _ => unreachable!(),
         };
-        let func = self.func;
-        let want: Vec<(Oid, i32)> = match &self.result_cols {
-            Some(w) if func.fn_retistuple => w.clone(),
-            _ => vec![(func.fn_rettype, -1)],
-        };
-        if r.columns.len() != want.len() {
-            return Err(error!(
-                sqlstate::DATATYPE_MISMATCH,
-                "structure of query does not match function result type"
-            )
-            .detail(
-                "Number of returned columns (%d) does not match expected column count (%d).",
-                vec![
-                    Arg::from(r.columns.len() as i32),
-                    Arg::from(want.len() as i32),
-                ],
-            ));
-        }
-        for (i, (c, (t, _))) in r.columns.iter().zip(&want).enumerate() {
-            if c.typid != *t && !self.binary_coercible(c.typid, *t) {
-                return Err(error!(
-                    sqlstate::DATATYPE_MISMATCH,
-                    "structure of query does not match function result type"
-                )
-                .detail(
-                    "Returned type %s does not match expected type %s in column %d.",
-                    vec![
-                        Arg::from(self.cx.format_type_be(c.typid)),
-                        Arg::from(self.cx.format_type_be(*t)),
-                        Arg::from(i as i32 + 1),
-                    ],
-                ));
-            }
-        }
+        self.check_by_position(&r.columns, &want, msg, true)?;
         self.eval_processed = r.processed;
         self.set_found(r.processed != 0);
         self.tuple_rows.extend(r.rows);
         Ok(())
-    }
-
-    /// Same type modulo domains (enough for `convert_tuples_by_position`).
-    fn binary_coercible(&self, a: Oid, b: Oid) -> bool {
-        self.base_type(a) == self.base_type(b)
     }
 
     /// `exec_stmt_raise`.
@@ -2797,10 +2772,11 @@ impl<'f> Estate<'f> {
         params: &[ExprId],
         limit: u64,
         must_return_tuples: bool,
+        want: Option<&[Column]>,
     ) -> Result<Res> {
         let (sql, vals, types) = self.dyn_query(query, params)?;
         let params: Vec<ext::Param> = types.into_iter().zip(vals).collect();
-        let mut check = |p: &ext::lang::Plan| -> ext::Result<()> {
+        let check = |p: &ext::lang::Plan| -> ext::Result<()> {
             let e = if p.kind == PlanKind::Transaction {
                 error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -2827,6 +2803,16 @@ impl<'f> Estate<'f> {
             Err(ext::host::error(e))
         };
         self.in_stmt(Sql::Text(sql.clone()), |s| {
+            let mut check = |p: &ext::lang::Plan| -> ext::Result<()> {
+                check(p)?;
+                // RETURN QUERY EXECUTE: tstoreReceiver's check at executor start
+                if let (Some(want), Some(cols)) = (want, &p.columns) {
+                    let msg = "structure of query does not match function result type";
+                    (s.check_by_position(cols, want, msg, true))
+                        .map_err(|e| ext::host::error(spi_error(e, RawParseMode::Default, &sql)))?;
+                }
+                Ok(())
+            };
             (s.cx).execute_oneshot(&sql, &params, s.read_only, limit, &mut check)
         })
         .map(res)

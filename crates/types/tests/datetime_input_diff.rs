@@ -434,9 +434,8 @@ fn random_input_against_stock() {
             &mut c,
             &format!("SET DateStyle = '{ds}'; SET IntervalStyle = '{is}'; SET TimeZone = '{tz}'"),
         );
-        let mut cfg =
-            DateTimeConfig::from_gucs(tzdb.clone(), AbbrevTable::default_set(), ds, is, tz);
-        cfg.xact_start = current_timestamp();
+        let cfg = DateTimeConfig::from_gucs(tzdb.clone(), AbbrevTable::default_set(), ds, is, tz);
+        cfg.xact_start.set(current_timestamp());
         for _ in 0..n {
             let (tname, typ) = types[rng.below(types.len() as u64) as usize];
             let s = if typ == typoid::INTERVAL {

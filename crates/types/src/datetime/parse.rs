@@ -1747,7 +1747,7 @@ pub fn determine_timezone_abbrev_offset_ts(
 /// `GetCurrentTimeUsec`: the transaction start in the session zone:
 /// (tm, fsec, tz seconds west).
 pub fn get_current_time_usec(cfg: &DateTimeConfig) -> errors::Result<(Tm, Fsec, i32)> {
-    timestamp2tm(cfg.xact_start, Some(&cfg.timezone)).map_err(|_| {
+    timestamp2tm(cfg.xact_start.get(), Some(&cfg.timezone)).map_err(|_| {
         error!(
             sqlstate::DATETIME_VALUE_OUT_OF_RANGE,
             "timestamp out of range"

@@ -1864,7 +1864,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                         let mut c = expr::compile_set_call(cat, fe, &l)?;
                         c.coldefs = f.coldefs.clone();
                         if let expr::SetImpl::Sql(s) = &mut c.f {
-                            s.coldefs = f.coldefs.iter().map(|c| (c.1, c.2)).collect();
+                            s.coldefs = f.coldefs.clone();
                         }
                         FromCall::Set(c)
                     }

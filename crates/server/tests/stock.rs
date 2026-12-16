@@ -4249,6 +4249,43 @@ fn plpgsql_xact() {
     }
 }
 
+/// P1-66a: column definition lists whose column count or types differ
+/// from the row a record function returns (PL/pgSQL RETURN, RETURN NEXT,
+/// RETURN QUERY, SQL functions): stock's errors, no panic.
+#[test]
+fn plpgsql_coldef() {
+    difftest_file(
+        "plpgsql_coldef.sql",
+        include_str!("sql/plpgsql_coldef.sql"),
+        20,
+    );
+}
+
+/// P1-66a: a procedure with SET clauses (proconfig, also added by ALTER
+/// PROCEDURE ... SET, which keeps the earlier items) runs atomically:
+/// COMMIT/ROLLBACK in it fail like stock's.
+#[test]
+fn plpgsql_proconfig() {
+    difftest_file(
+        "plpgsql_proconfig.sql",
+        include_str!("sql/plpgsql_proconfig.sql"),
+        15,
+    );
+}
+
+/// P1-66a: after COMMIT/ROLLBACK inside a procedure or DO block,
+/// now()/transaction_timestamp() give the new transaction's start, the
+/// statement timestamp stays; a statement's transaction starts at its
+/// message's start time (now() = statement_timestamp()).
+#[test]
+fn plpgsql_xact_timestamp() {
+    difftest_file(
+        "plpgsql_xact_timestamp.sql",
+        include_str!("sql/plpgsql_xact_timestamp.sql"),
+        8,
+    );
+}
+
 /// P8-7: `sql/testpl.sql` (the server-side cases of src/pl/plpython and
 /// src/pl/plperl: calls with IN/OUT/INOUT/VARIADIC, SETOF, composites,
 /// triggers modifying and skipping rows, event triggers, kept plans,

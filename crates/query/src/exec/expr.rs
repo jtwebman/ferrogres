@@ -421,6 +421,16 @@ impl SetCall {
                         }))
                     }
                 } else if tuple || !rowtype {
+                    // tupledesc_match on the count (a language handing back
+                    // rows of another width than the column definition list)
+                    let n = self.coldefs.len();
+                    if let Some(r) = rows.iter().find(|r| tuple && n != 0 && r.len() != n) {
+                        let attrs: Vec<_> = (r.iter())
+                            .map(|_| super::record::attr_of_type(io.cat, 0))
+                            .collect();
+                        let want: Vec<Oid> = self.coldefs.iter().map(|c| c.1).collect();
+                        super::record::tupledesc_match(io, &want, &attrs)?;
+                    }
                     Box::new(rows.into_iter().map(Ok))
                 } else if self.scalar {
                     // already one composite value per row

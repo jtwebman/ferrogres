@@ -283,7 +283,7 @@ fn random_against_stock() {
             timezone: tzdb.tzset(tzname).unwrap(),
             tzdb: tzdb.clone(),
             abbrevs: AbbrevTable::default_set(),
-            xact_start: 0,
+            xact_start: Default::default(),
             stmt_start: 0,
             max_stack_depth_kb: 2048,
             custom_gucs: Vec::new(),
