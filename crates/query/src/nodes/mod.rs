@@ -1202,6 +1202,31 @@ impl Expr {
         }
     }
 
+    /// `f` on each of [`children`](Self::children), in order, without
+    /// collecting them (the common nodes; the tree walkers run per
+    /// statement).
+    #[inline]
+    pub fn for_each_child<'a>(&'a self, mut f: impl FnMut(&'a Expr)) {
+        match self {
+            Expr::Var(_)
+            | Expr::Const(_)
+            | Expr::CaseTest(_)
+            | Expr::CoerceToDomainValue(_)
+            | Expr::SqlValueFunction(_)
+            | Expr::Param(_) => {}
+            Expr::Func(x) => x.args.iter().for_each(f),
+            Expr::Op(x) => x.args.iter().for_each(f),
+            Expr::ScalarArrayOp(x) => x.args.iter().for_each(f),
+            Expr::Bool(x) => x.args.iter().for_each(f),
+            Expr::Coalesce(x) => x.args.iter().for_each(f),
+            Expr::Relabel(x) => f(&x.arg),
+            Expr::CoerceViaIO(x) => f(&x.arg),
+            Expr::NullTest(x) => f(&x.arg),
+            Expr::BooleanTest(x) => f(&x.arg),
+            _ => self.children().into_iter().for_each(f),
+        }
+    }
+
     /// The direct sub-expressions, mutable (in [`children`](Self::children) order).
     pub fn children_mut(&mut self) -> Vec<&mut Expr> {
         match self {
@@ -1321,9 +1346,7 @@ impl Expr {
             if let Expr::Var(v) = e {
                 out.push(v);
             }
-            for c in e.children() {
-                walk(c, out);
-            }
+            e.for_each_child(|c| walk(c, out));
         }
         walk(self, &mut out);
         out
@@ -2063,7 +2086,9 @@ impl Query {
         }
         // (subquery_planner's preprocess_expression order, which numbers
         // the SubPlans)
-        let mut out: Vec<&Expr> = self.target_list.iter().map(|t| &t.expr).collect();
+        // (room for the usual few quals: no regrowing)
+        let mut out: Vec<&Expr> = Vec::with_capacity(self.target_list.len() + 8);
+        out.extend(self.target_list.iter().map(|t| &t.expr));
         out.extend(self.with_check_options.iter().flat_map(|w| &w.qual));
         out.extend(self.returning_list.iter().map(|t| &t.expr));
         for n in &self.jointree.fromlist {
@@ -2167,9 +2192,7 @@ pub fn walk_expr(e: &Expr, depth: u32, f: &mut dyn FnMut(&Expr, u32) -> bool) {
     if let Expr::SubLink(s) = e {
         walk_query(&s.subselect, depth + 1, f);
     }
-    for c in e.children() {
-        walk_expr(c, depth, f);
-    }
+    e.for_each_child(|c| walk_expr(c, depth, f));
 }
 
 /// [`walk_expr`] over every expression of `q` (at `depth`) and of the

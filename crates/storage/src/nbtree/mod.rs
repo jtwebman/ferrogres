@@ -156,7 +156,7 @@ impl BtIndex {
     }
 
     /// Column `i`'s value as read from disk, text back in UTF8.
-    fn from_disk(&self, i: usize, v: &mut Option<Datum>) -> Result<()> {
+    fn decode_col(&self, i: usize, v: &mut Option<Datum>) -> Result<()> {
         crate::dbenc::from_disk(
             || self.enc,
             None,
@@ -883,7 +883,7 @@ pub fn compare(ix: &BtIndex, key: &ScanInsert, p: &[u8], off: u16) -> Result<i32
     let mut cur = AttCursor::new(t)?;
     for (i, k) in ix.keys.iter().enumerate().take(ncmp) {
         let mut v = cur.next(&ix.atts[i])?;
-        ix.from_disk(i, &mut v)?;
+        ix.decode_col(i, &mut v)?;
         let r = match (&key.keys[i], &v) {
             (None, None) => 0,
             (None, Some(_)) => {
