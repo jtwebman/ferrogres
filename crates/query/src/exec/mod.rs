@@ -947,7 +947,7 @@ pub struct RecursiveUnion {
 /// equality operators (TupleHashTable).
 pub struct RowSet {
     cols: Vec<(Support, Support)>,
-    map: std::collections::HashMap<u32, Vec<Row>>,
+    map: std::collections::HashMap<u32, Vec<Row>, catalog::FastHash>,
 }
 
 impl RowSet {
@@ -1130,6 +1130,9 @@ pub struct NestLoop {
     pos: usize,
     /// Emitting unmatched inner rows (RIGHT/FULL) after the outer side ran out.
     tail: Option<usize>,
+    /// The parameterized inner side kept for the next outer row when it can
+    /// start over in place ([`Node::rescan`]) rather than be built again.
+    rescan: Option<Node>,
 }
 
 /// `ExecInitNode`.
@@ -1597,6 +1600,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 cur_matched: false,
                 pos: 0,
                 tail: None,
+                rescan: None,
             }))
         }
         Plan::HashJoin { .. } => Node::HashJoin(Box::new(hashjoin::HashJoin::new(cx, plan)?)),
@@ -2309,9 +2313,20 @@ impl<'a> Node {
     /// scan or projection fills it again instead of allocating a new one
     /// per row (stock reuses its `TupleTableSlot`). Other nodes drop it.
     #[inline]
+    /// `ExecReScan` for the nodes that can start over in place (an index
+    /// scan, the usual parameterized inner side): whether it did; else the
+    /// caller builds the node again.
+    fn rescan(&mut self) -> bool {
+        match self {
+            Node::IndexScan(n) => n.rescan(),
+            _ => false,
+        }
+    }
+
     pub fn recycle(&mut self, r: Row) {
         match self {
             Node::SeqScan { spare, .. } | Node::Result { spare, .. } => *spare = r,
+            Node::IndexScan(n) => n.recycle(r),
             Node::Instr(i) => i.inner.recycle(r),
             _ => {}
         }
@@ -3281,10 +3296,24 @@ impl<'a> NestLoop {
                                 if let Some(i) = &cx.instr {
                                     i.alias_root(p, self.inner_key);
                                 }
-                                let mut n = init(cx, p)?;
+                                // ExecReScan of the inner plan where it can (not
+                                // under EXPLAIN ANALYZE or EvalPlanQual, which
+                                // count or swap scans per init)
+                                let plain = cx.instr.is_none() && cx.epq.scans.borrow().is_none();
+                                let reuse = self.rescan.take().filter(|_| plain);
+                                let mut n = match reuse {
+                                    Some(mut n) => match n.rescan() {
+                                        true => n,
+                                        false => init(cx, p)?,
+                                    },
+                                    None => init(cx, p)?,
+                                };
                                 self.inner.clear();
                                 while let Some(ir) = n.next(cx)? {
                                     self.inner.put(ir)?;
+                                }
+                                if plain {
+                                    self.rescan = Some(n);
                                 }
                             }
                             self.inner_matched = vec![false; self.inner.len()];
@@ -3320,8 +3349,10 @@ impl<'a> NestLoop {
                 cx.check_cancel()?;
                 let j = self.pos;
                 self.pos += 1;
-                let mut row = self.cur.clone().unwrap();
-                row.extend(self.inner.get(j)?.unwrap());
+                let cur = self.cur.as_ref().unwrap();
+                let mut row = Vec::with_capacity(cur.len() + self.inner_width);
+                row.extend_from_slice(cur);
+                self.inner.append_to(j, &mut row)?;
                 if qual_n(&self.joinqual, &row, cx, 1)? {
                     self.cur_matched = true;
                     self.inner_matched[j] = true;

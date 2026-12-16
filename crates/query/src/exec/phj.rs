@@ -31,7 +31,8 @@ use super::hashjoin::{
 use super::spill::{self, Spill};
 use crate::plan::cost::Params;
 use errors::Result;
-use std::collections::HashMap;
+/// Chains by hash value: the keys are already hashes, so FxHash, not SipHash.
+type HashMap<K, V> = std::collections::HashMap<K, V, catalog::FastHash>;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use storage::buffile::SharedFile;
@@ -131,7 +132,7 @@ pub(crate) struct Table {
 
 impl Table {
     fn new(rows: Vec<(Row, u32, usize)>, nbuckets: usize) -> Table {
-        let mut chains: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut chains: HashMap<u32, Vec<usize>> = HashMap::default();
         let (mut out, mut hashes) = (Vec::with_capacity(rows.len()), Vec::new());
         for (i, (r, h, _)) in rows.into_iter().enumerate() {
             chains.entry(h).or_default().push(i);

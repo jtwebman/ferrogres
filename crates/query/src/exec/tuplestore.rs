@@ -206,6 +206,23 @@ impl Tuplestore {
         }
     }
 
+    /// Row `i`'s values appended to `out` (no copy of the row itself when
+    /// it is in memory); false past the last one.
+    pub(crate) fn append_to(&mut self, i: usize, out: &mut Row) -> Result<bool> {
+        if i >= self.count {
+            return Ok(false);
+        }
+        if self.disk.is_none()
+            && let Some(r) = self.mem.get(i.wrapping_sub(self.first))
+        {
+            out.extend_from_slice(r);
+            return Ok(true);
+        }
+        let r = self.get(i)?;
+        out.extend(r.into_iter().flatten());
+        Ok(true)
+    }
+
     /// `tuplestore_trim`: forget the in-memory rows before row `keep`
     /// (callers keep one row before their oldest read pointer, as stock's
     /// callers can still look at it). Rows on disk stay.

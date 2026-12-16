@@ -257,7 +257,7 @@ enum Cached {
     /// and those with a NULL key (only they can make the answer NULL).
     Hashed {
         rows: Vec<Row>,
-        table: HashMap<u32, Vec<usize>>,
+        table: HashMap<u32, Vec<usize>, catalog::FastHash>,
         nulls: Vec<usize>,
     },
 }
@@ -2989,7 +2989,7 @@ impl SubPlanState {
         let c = match self.kind {
             SubLinkType::Any if self.hash.is_some() => {
                 let keys = self.hash.as_ref().unwrap();
-                let (mut rows, mut table, mut nulls) = (Vec::new(), HashMap::new(), Vec::new());
+                let (mut rows, mut table, mut nulls) = (Vec::new(), HashMap::default(), Vec::new());
                 while let Some(r) = node.next(cx)? {
                     cx.check_cancel()?;
                     let mut h = Some(0u32);
