@@ -1133,6 +1133,10 @@ pub struct NestLoop {
     /// The parameterized inner side kept for the next outer row when it can
     /// start over in place ([`Node::rescan`]) rather than be built again.
     rescan: Option<Node>,
+    /// The parameterized inner side of the current outer row, read as the
+    /// join goes (`ExecProcNode(innerPlan)`), so a semi/anti/unique join
+    /// stops at its first match instead of reading every inner row.
+    stream: Option<Node>,
 }
 
 /// `ExecInitNode`.
@@ -1601,6 +1605,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 pos: 0,
                 tail: None,
                 rescan: None,
+                stream: None,
             }))
         }
         Plan::HashJoin { .. } => Node::HashJoin(Box::new(hashjoin::HashJoin::new(cx, plan)?)),
@@ -3182,6 +3187,17 @@ impl<'a> RecursiveUnion {
 }
 
 impl<'a> NestLoop {
+    /// Done with the current outer row's inner side: keep it to start over
+    /// in place for the next one where that is allowed (see `rescan`).
+    fn end_stream(&mut self, cx: &ExecCx<'a>) {
+        if let Some(n) = self.stream.take()
+            && cx.instr.is_none()
+            && cx.epq.scans.borrow().is_none()
+        {
+            self.rescan = Some(n);
+        }
+    }
+
     fn load(&mut self, n: &mut Node, cx: &ExecCx<'a>) -> Result<()> {
         while let Some(r) = n.next(cx)? {
             self.push_inner(r, cx)?;
@@ -3309,11 +3325,15 @@ impl<'a> NestLoop {
                                     None => init(cx, p)?,
                                 };
                                 self.inner.clear();
-                                while let Some(ir) = n.next(cx)? {
-                                    self.inner.put(ir)?;
-                                }
-                                if plain {
-                                    self.rescan = Some(n);
+                                if right_side {
+                                    while let Some(ir) = n.next(cx)? {
+                                        self.inner.put(ir)?;
+                                    }
+                                    if plain {
+                                        self.rescan = Some(n);
+                                    }
+                                } else {
+                                    self.stream = Some(n);
                                 }
                             }
                             self.inner_matched = vec![false; self.inner.len()];
@@ -3327,6 +3347,33 @@ impl<'a> NestLoop {
                         continue;
                     }
                     None => return Ok(None),
+                }
+            }
+            // nodeNestloop.c single_match
+            let single = self.jointype == JoinType::Semi || self.single_row;
+            while let Some(n) = &mut self.stream {
+                let Some(mut ir) = n.next(cx)? else {
+                    self.end_stream(cx);
+                    break;
+                };
+                cx.check_cancel()?;
+                let cur = self.cur.as_ref().unwrap();
+                let mut row = Vec::with_capacity(cur.len() + ir.len());
+                row.extend_from_slice(cur);
+                row.extend(ir.drain(..));
+                n.recycle(ir);
+                if qual_n(&self.joinqual, &row, cx, 1)? {
+                    self.cur_matched = true;
+                    if self.jointype == JoinType::Anti {
+                        self.end_stream(cx);
+                        break;
+                    }
+                    if single {
+                        self.end_stream(cx);
+                    }
+                    if qual_n(&self.qual, &row, cx, 2)? {
+                        return Ok(Some(row));
+                    }
                 }
             }
             loop {
@@ -3360,7 +3407,7 @@ impl<'a> NestLoop {
                     // matched outer row, semi joins stop at the first match.
                     match self.jointype {
                         JoinType::Anti => break,
-                        JoinType::Semi => self.pos = usize::MAX,
+                        _ if single => self.pos = usize::MAX,
                         _ => {}
                     }
                     if qual_n(&self.qual, &row, cx, 2)? {
@@ -3368,6 +3415,7 @@ impl<'a> NestLoop {
                     }
                 }
             }
+            self.end_stream(cx);
             let outer = self.cur.take().unwrap();
             if left_side && !self.cur_matched {
                 let mut row = outer;
