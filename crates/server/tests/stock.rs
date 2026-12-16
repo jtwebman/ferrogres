@@ -14638,6 +14638,17 @@ fn semi_anti_parallel() {
     );
 }
 
+/// `sql/semi_join_params.sql` (P5-12b: a pulled-up semi join's equivalence
+/// class members in stock's order, TPC-H Q21).
+#[test]
+fn semi_join_params() {
+    difftest_file(
+        "semi_join_params.sql",
+        include_str!("sql/semi_join_params.sql"),
+        10,
+    );
+}
+
 /// `sql/cluster.sql` (P1-113: CLUSTER and REPACK of tables, partitions and
 /// toast tables, indisclustered, permissions, expression indexes, errors).
 #[test]

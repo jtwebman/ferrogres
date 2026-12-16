@@ -441,6 +441,12 @@ struct Build<'c> {
     const_scope: HashMap<usize, BTreeSet<usize>>,
     /// [`null_scopes`].
     null_scope: HashMap<usize, BTreeSet<usize>>,
+    /// The WHERE conjuncts stock keeps below the semi and anti joins
+    /// pull_up_sublinks stacks over the FROM list (its `newf`), with the
+    /// lowest of those joins: distributed with that join's LHS, before
+    /// the joins' own quals (so equivalence class members come in
+    /// stock's order).
+    base_pool: (Option<*const JoinTree>, Vec<Expr>),
 }
 
 /// The relations on the nullable side of an outer join (or an anti
@@ -931,6 +937,9 @@ impl Build<'_> {
                 let mut lp = Problem::default();
                 let mark = pool.len();
                 self.flatten(&j.larg, &mut lp, pool);
+                if self.base_pool.0 == Some(&**j as *const JoinTree) {
+                    pool.append(&mut self.base_pool.1);
+                }
                 // (the LHS's own join quals go first: deconstruct_jointree
                 // distributes a join's after its children's)
                 for c in pool.drain(mark..).collect::<Vec<_>>() {
@@ -7501,7 +7510,29 @@ impl Planner<'_, '_> {
             top_consts: Vec::new(),
             const_scope: HashMap::default(),
             null_scope: null_scopes(q),
+            base_pool: (None, Vec::new()),
         };
+        // (a pulled-up semi or anti join: never an outer join reduced)
+        let pulled = |n: &JoinNode| match n {
+            JoinNode::Join(j) => {
+                j.jointype == JoinType::Semi && j.rtindex == 0
+                    || j.jointype == JoinType::Anti
+                        && j.rtindex > 0
+                        && q.rte(j.rtindex).eref.aliasname == "*ANTI*"
+            }
+            _ => false,
+        };
+        if let [JoinNode::Join(top)] = &from[..]
+            && pulled(&from[0])
+        {
+            let mut j = &**top;
+            while let JoinNode::Join(l) = &j.larg
+                && pulled(&j.larg)
+            {
+                j = l;
+            }
+            b.base_pool = (Some(j as *const JoinTree), std::mem::take(&mut pool));
+        }
         let nodes: Vec<&JoinNode> = from.iter().collect();
         let mut top = b.problem(&nodes, pool, true);
         b.reconsider();
