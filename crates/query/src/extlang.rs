@@ -133,6 +133,7 @@ impl ExtLanguage {
         let mut ecx = ExtCx::language(cx, f.funcid, &f.argtypes, f.rettype);
         ecx.set_nonatomic(f.nonatomic);
         ecx.set_collation(f.inputcollid);
+        ecx.set_coldefs(&f.coldefs);
         let r = self
             .handler
             .call(&ecx, &view, &ext::host::opt_datums(&args));

@@ -536,6 +536,11 @@ impl<'a, 'b> ExtCx<'a, 'b> {
         self.collation = collation;
     }
 
+    /// The FROM item's column definition list (`get_call_result_type`).
+    pub fn set_coldefs(&mut self, coldefs: &'a [(String, Oid, i32)]) {
+        self.coldefs = coldefs;
+    }
+
     /// Roll back the subtransactions the call left open (innermost first).
     pub fn end_subxacts(&self) -> Result<()> {
         let open = std::mem::take(&mut *self.subxacts.borrow_mut());

@@ -851,14 +851,19 @@ pub struct SqlFnCall {
     /// CALLs): it may end transactions.
     pub nonatomic: bool,
     /// A `record` function's column definition list in FROM: the result
-    /// columns the final statement is coerced to (`get_call_result_type`).
-    pub coldefs: Vec<(Oid, i32)>,
+    /// columns the final statement is coerced to (`get_call_result_type`):
+    /// (name, type, typmod).
+    pub coldefs: Vec<(String, Oid, i32)>,
     /// The final statement's result column types, as of the last run.
     pub last_types: RefCell<Vec<Oid>>,
     body: OnceCell<Rc<Body>>,
 }
 
 impl SqlFnCall {
+    fn coldef_types(&self) -> Vec<(Oid, i32)> {
+        self.coldefs.iter().map(|c| (c.1, c.2)).collect()
+    }
+
     pub fn new(
         funcid: Oid,
         rettype: Oid,
@@ -890,7 +895,7 @@ impl SqlFnCall {
             self.funcid,
             self.argtypes.clone(),
             self.rettype,
-            self.coldefs.clone(),
+            self.coldef_types(),
             self.inputcollid,
         );
         // the session's catalogs, when they are the ones this call reads
@@ -987,7 +992,7 @@ impl SqlFnCall {
             proc: p.clone(),
             params,
             rettype: self.rettype,
-            coldefs: self.coldefs.clone(),
+            coldefs: self.coldef_types(),
             src,
             stmts: RefCell::new(Vec::new()),
             readonly: p.provolatile != b'v',

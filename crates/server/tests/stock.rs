@@ -4249,6 +4249,18 @@ fn plpgsql_xact() {
     }
 }
 
+/// P1-66a: column definition lists whose column count or types differ
+/// from the row a record function returns (PL/pgSQL RETURN, RETURN NEXT,
+/// RETURN QUERY, SQL functions): stock's errors, no panic.
+#[test]
+fn plpgsql_coldef() {
+    difftest_file(
+        "plpgsql_coldef.sql",
+        include_str!("sql/plpgsql_coldef.sql"),
+        20,
+    );
+}
+
 /// P8-7: `sql/testpl.sql` (the server-side cases of src/pl/plpython and
 /// src/pl/plperl: calls with IN/OUT/INOUT/VARIADIC, SETOF, composites,
 /// triggers modifying and skipping rows, event triggers, kept plans,
