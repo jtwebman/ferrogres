@@ -556,8 +556,49 @@ pub enum Impl {
     Sql,
 }
 
-/// Where each `(varno, attno)` sits in the input row.
-pub type Layout = HashMap<(usize, i16), usize>;
+/// Where each `(varno, attno)` sits in the input row. (A map with a fast
+/// hasher: every statement's executor startup builds several.)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Layout(storage::FastMap<(usize, i16), usize>);
+
+impl Layout {
+    pub fn new() -> Layout {
+        Layout::default()
+    }
+}
+
+impl std::ops::Deref for Layout {
+    type Target = storage::FastMap<(usize, i16), usize>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Layout {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl FromIterator<((usize, i16), usize)> for Layout {
+    fn from_iter<I: IntoIterator<Item = ((usize, i16), usize)>>(it: I) -> Layout {
+        Layout(it.into_iter().collect())
+    }
+}
+
+impl Extend<((usize, i16), usize)> for Layout {
+    fn extend<I: IntoIterator<Item = ((usize, i16), usize)>>(&mut self, it: I) {
+        self.0.extend(it)
+    }
+}
+
+impl<'a> IntoIterator for &'a Layout {
+    type Item = (&'a (usize, i16), &'a usize);
+    type IntoIter = std::collections::hash_map::Iter<'a, (usize, i16), usize>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
 
 /// Layout keys of RETURNING's OLD and NEW rows: the target's `varno` with
 /// one of these bits set; `varattno` 0 is whether the row exists.

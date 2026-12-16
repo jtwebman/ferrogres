@@ -599,7 +599,9 @@ impl StatsHub {
         f(&mut self.backend(pid).lock().unwrap());
     }
 
-    fn backend(&self, pid: i32) -> Arc<Mutex<Backend>> {
+    /// Process `pid`'s slot (made on first use), for a session to keep
+    /// and update without the map's lock.
+    pub fn backend(&self, pid: i32) -> Arc<Mutex<Backend>> {
         if let Some(b) = self.backends.read().unwrap().get(&pid) {
             return b.clone();
         }
