@@ -1599,8 +1599,11 @@ impl<'a> HeapScan<'a> {
             if let Some((_, hit)) = pin {
                 *if hit { &mut self.hits } else { &mut self.reads } += 1;
             }
-            if aio {
-                self.look_ahead(blkno, left)?;
+            if aio && let Err(e) = self.look_ahead(blkno, left) {
+                if let Some((p, _)) = pin {
+                    self.cluster.unpin(p);
+                }
+                return Err(e);
             }
         }
         let pin = pin.map(|p| p.0);
