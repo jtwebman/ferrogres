@@ -315,8 +315,8 @@ pub fn check_role_setting(
 }
 
 /// `ExecSetVariableStmt` for procedural code. `snap`: a snapshot was
-/// taken in this transaction. SET ROLE and SESSION AUTHORIZATION change
-/// what the running statement is, which only the server can do.
+/// taken in this transaction. SET ROLE and SESSION AUTHORIZATION only change
+/// the settings; the caller's `Spi` picks up the new user.
 pub fn set(ctx: &QueryCtx, s: &VariableSetStmt, snap: bool) -> Result<()> {
     let action = if s.is_local {
         Action::Local
@@ -328,8 +328,42 @@ pub fn set(ctx: &QueryCtx, s: &VariableSetStmt, snap: bool) -> Result<()> {
     let value = |name: &str, v: Option<&str>, action: Action| -> Result<()> {
         let mut g = ctx.guc.guc();
         if name.eq_ignore_ascii_case("role") || name.eq_ignore_ascii_case("session_authorization") {
+            // the check hooks of role and session_authorization; Spi
+            // follows the new setting (refresh_settings)
             ctx.session.check_sec_rest(name)?;
-            return Err(not_implemented());
+            let session = g.str("session_authorization").to_string();
+            let auth = ctx.session.auth_role.get();
+            if let Some(v) = v {
+                check_role_setting(ctx.catalog, auth, &session, name, v)?;
+            }
+            // the assign hooks set is_superuser before the variable itself
+            // is reported
+            let target = match v {
+                Some(v) if v != "none" || name.eq_ignore_ascii_case("session_authorization") => {
+                    v.to_string()
+                }
+                _ if name.eq_ignore_ascii_case("role") => session,
+                _ => ctx
+                    .catalog
+                    .authid(auth)
+                    .map_or(String::new(), |a| a.rolname.clone()),
+            };
+            if let Some(a) = ctx.catalog.authid_by_name(&target) {
+                let su = if a.rolsuper { "on" } else { "off" };
+                let _ = g.set(
+                    "is_superuser",
+                    Some(su),
+                    Context::Internal,
+                    Source::DynamicDefault,
+                    Action::Set,
+                );
+            }
+            let c = if ctx.superuser {
+                Context::Suset
+            } else {
+                Context::Userset
+            };
+            return g.set(name, v, c, Source::Session, action).map(|_| ());
         }
         let canon = match v {
             Some(v) => {

@@ -1628,6 +1628,8 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
     let mut idle = None;
     loop {
         if send_ready {
+            // SET LOCAL ROLE ended with its transaction, or code changed the role
+            sess.sync_role();
             let conv = sess.conv();
             for (name, value) in sess.guc.take_reports() {
                 c.send(conv.backend_or_ascii(B::ParameterStatus {
