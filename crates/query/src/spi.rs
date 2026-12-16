@@ -197,7 +197,6 @@ impl SpiPlan {
 
     /// `CreateCommandTag` of the last statement.
     pub fn tag(&self) -> String {
-        use parser::ast::TransactionStmtKind as T;
         let st = match self.stmts.last() {
             Some(SpiStmt::Planned { query, .. }) => match query.command_type {
                 CmdType::Select => "SELECT",
@@ -207,17 +206,7 @@ impl SpiPlan {
                 CmdType::Merge => "MERGE",
             },
             Some(SpiStmt::Utility(raw)) => match &raw.stmt {
-                Stmt::Transaction(t) => match t.kind {
-                    T::Begin => "BEGIN",
-                    T::Start => "START TRANSACTION",
-                    T::Commit => "COMMIT",
-                    T::Rollback | T::RollbackTo => "ROLLBACK",
-                    T::Savepoint => "SAVEPOINT",
-                    T::Release => "RELEASE",
-                    T::Prepare => "PREPARE TRANSACTION",
-                    T::CommitPrepared => "COMMIT PREPARED",
-                    T::RollbackPrepared => "ROLLBACK PREPARED",
-                },
+                Stmt::Transaction(t) => transaction_tag(t.kind),
                 Stmt::Explain(_) => "EXPLAIN",
                 Stmt::VariableShow(_) => "SHOW",
                 Stmt::Fetch(f) if f.ismove => "MOVE",
@@ -324,6 +313,22 @@ pub(crate) fn spi_error_context(mut e: PgError, mode: RawParseMode, sql: &str) -
             args: vec![errors::Arg::from(sql)],
         },
     )
+}
+
+/// `CreateCommandTag` of a transaction statement.
+pub(crate) fn transaction_tag(kind: parser::ast::TransactionStmtKind) -> &'static str {
+    use parser::ast::TransactionStmtKind as T;
+    match kind {
+        T::Begin => "BEGIN",
+        T::Start => "START TRANSACTION",
+        T::Commit => "COMMIT",
+        T::Rollback | T::RollbackTo => "ROLLBACK",
+        T::Savepoint => "SAVEPOINT",
+        T::Release => "RELEASE",
+        T::Prepare => "PREPARE TRANSACTION",
+        T::CommitPrepared => "COMMIT PREPARED",
+        T::RollbackPrepared => "ROLLBACK PREPARED",
+    }
 }
 
 /// The date/time configs a [`Spi`] runs statements with: the caller's,

@@ -436,6 +436,13 @@ impl Body {
                         columns,
                         outargs,
                     })
+                } else if let parser::ast::Stmt::Transaction(t) = &raw.stmt {
+                    // matches src/backend/executor/functions.c init_execution_state
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "%s is not allowed in an SQL function",
+                        crate::spi::transaction_tag(t.kind)
+                    ));
                 } else if !crate::handles(&raw.stmt) {
                     Some(crate::spi::SpiStmt::Utility(raw.clone()))
                 } else {

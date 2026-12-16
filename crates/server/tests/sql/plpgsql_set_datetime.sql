@@ -151,3 +151,23 @@ select (timestamptz '2024-04-03 00:00:00+00')::text;
 -- statement computes after it still use the statement's zone: not tested)
 select (timestamptz '2024-04-03 00:00:00+00')::text, sd_f();
 set timezone = 'UTC';
+-- transaction statements in SQL functions and procedures
+create table sd_t (a int);
+create procedure sd_c() language sql as $$ insert into sd_t values (1); commit; $$;
+call sd_c();
+create procedure sd_c2() language sql as $$ rollback; $$;
+call sd_c2();
+create procedure sd_c3() language sql as $$ insert into sd_t values (2); savepoint a; $$;
+call sd_c3();
+create function sd_c4() returns int language sql as $$ begin; select 1; $$;
+select sd_c4();
+create function sd_c5() returns int language sql as $$ select 1; release a; $$;
+select sd_c5();
+create procedure sd_c6() language sql begin atomic insert into sd_t values (3); end;
+call sd_c6();
+do $$ begin call sd_c(); end $$;
+select * from sd_t;
+create procedure sd_c7(out x int) language sql as $$ select 1; reset datestyle $$;
+create function sd_c8() returns int language sql as $$ call sd_c6() $$;
+create function sd_c9() returns void language sql as $$ select 1; reset datestyle $$;
+select sd_c9();

@@ -4987,6 +4987,12 @@ fn sql_validator(
                 qs.push(crate::analyze::analyze(&bcx, &r.stmt).map_err(fix)?);
             }
             if qs.len() != raws.len() {
+                // a utility statement last: check_sql_fn_retval's mismatch
+                if raws.last().is_some_and(|r| !crate::handles(&r.stmt)) {
+                    let cols = result_columns(cat, p, p.prorettype);
+                    check_retval(&vcx, None, p.prorettype, cols.as_deref(), p.prokind)
+                        .map_err(context)?;
+                }
                 return Ok(());
             }
             qs
