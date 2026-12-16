@@ -919,7 +919,7 @@ fn exec_vacuum_inner(
                 if o.verbose {
                     analyzing(cat, r, false, notices);
                 }
-                let a =
+                let mut a =
                     crate::analyzestats::analyze_rel(ctx, base, relid, va_cols, false, o.verbose)?;
                 ctx.xact
                     .take_notices()
@@ -944,8 +944,17 @@ fn exec_vacuum_inner(
                     );
                 }
                 let (pages, totalrows) = (a.pages, a.totalrows);
+                let index_rows = std::mem::take(&mut a.index_rows);
                 store_analyzed(ctx, cat, &mut cur, a, notices)?;
                 set_stats(cat, &mut cur, relid, pages, totalrows as f32, None, None)?;
+                // do_analyze_rel: "Same for indexes", unless VACUUM did them
+                if !o.vacuum {
+                    let c = ctx.xact.cluster();
+                    for (ind, n) in index_rows {
+                        let blocks = c.nblocks(cat.locator(c, ind)?)?;
+                        set_stats(cat, &mut cur, ind, blocks as i32, n as f32, None, None)?;
+                    }
+                }
             }
             // do_analyze_rel's second pass over an inheritance tree
             if had_children {

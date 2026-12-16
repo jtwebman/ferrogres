@@ -28864,6 +28864,17 @@ fn analyze_stats() {
     );
 }
 
+/// P5-29: the indexes' relpages/reltuples after CREATE INDEX, ANALYZE
+/// (partial and expression indexes too), VACUUM.
+#[test]
+fn analyze_index_stats() {
+    difftest_file(
+        "analyze_index_stats.sql",
+        include_str!("sql/analyze_index_stats.sql"),
+        10,
+    );
+}
+
 /// P1-139: partition keys with SQL-function operator classes, typed tables
 /// (`CREATE TABLE ... OF type`), `pg_get_object_address` argument checks,
 /// views that use each other, DROP/REASSIGN OWNED of types, multirange

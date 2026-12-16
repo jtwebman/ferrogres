@@ -41,6 +41,9 @@ const WIDTH_THRESHOLD: usize = 1024;
 pub(crate) struct Analyzed {
     pub pages: i32,
     pub totalrows: f64,
+    /// Each index's expected row count (`tupleFract * totalrows`), for
+    /// `vac_update_relstats` of the indexes.
+    pub index_rows: Vec<(Oid, f64)>,
     /// The dead rows seen (`deadrows`), for the statistics system.
     pub deadrows: f64,
     /// The pg_statistic rows to write (`update_attstats`).
@@ -294,6 +297,7 @@ pub(crate) fn analyze_rel(
     // AnlIndexData: indexes with expressions (their columns' statistics,
     // unless only some columns were named) or a predicate
     let mut indexes = Vec::new();
+    let mut index_rows = Vec::new();
     for ind in cat.indexes_of(relid).filter(|_| !inh) {
         if ind.indexprs.is_none() && ind.indpred.is_none() {
             continue;
@@ -364,9 +368,9 @@ pub(crate) fn analyze_rel(
             }
         }
         for (ind, icols) in &indexes {
-            stats.extend(compute_index_stats(
-                ctx, cat, relid, ind, icols, &rows, totalrows,
-            )?);
+            let (st, n) = compute_index_stats(ctx, cat, relid, ind, icols, &rows, totalrows)?;
+            stats.extend(st);
+            index_rows.push((ind.indexrelid, n));
         }
         ext = crate::extstats_build::build(
             ctx,
@@ -379,9 +383,18 @@ pub(crate) fn analyze_rel(
             &mut warnings,
         )?;
     }
+    // the other indexes hold every row (tupleFract 1.0)
+    if !inh {
+        for ind in cat.indexes_of(relid) {
+            if !index_rows.iter().any(|x| x.0 == ind.indexrelid) {
+                index_rows.push((ind.indexrelid, totalrows.ceil()));
+            }
+        }
+    }
     Ok(Analyzed {
         pages,
         totalrows,
+        index_rows,
         deadrows,
         stats,
         ext,
@@ -400,7 +413,7 @@ fn compute_index_stats(
     icols: &[(usize, Col)],
     rows: &Rows,
     totalrows: f64,
-) -> Result<Vec<Tuple>> {
+) -> Result<(Vec<Tuple>, f64)> {
     use crate::exec::expr::compile;
     let layout = crate::indexcmds::heap_layout(cat, relid);
     let pred = match &ind.indpred {
@@ -461,7 +474,7 @@ fn compute_index_stats(
             }
         }
     }
-    Ok(out)
+    Ok((out, totalindexrows))
 }
 
 /// `get_attribute_options(...)->n_distinct`.
