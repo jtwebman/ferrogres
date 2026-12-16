@@ -231,7 +231,7 @@ pub(crate) fn fill_data(
                     assert!(a.byval, "by-value datum for by-reference column {}", a.name);
                     t.extend_from_slice(&w.to_le_bytes()[..a.len as usize]);
                 }
-                Datum::ByRef(_) | Datum::Toasted(_) => {
+                Datum::ByRef(_) | Datum::Toasted(_) | Datum::Slice(_) => {
                     let b = v.as_bytes();
                     assert_eq!(
                         b.len(),

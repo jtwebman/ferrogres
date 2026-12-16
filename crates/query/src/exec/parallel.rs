@@ -715,8 +715,7 @@ fn row_bytes(r: &Row) -> usize {
     24 + (r.iter().flatten())
         .map(|d| match d {
             types::Datum::ByVal(_) => 8,
-            types::Datum::ByRef(b) => b.len(),
-            types::Datum::Toasted(t) => t.bytes.len(),
+            b => b.as_bytes().len(),
         })
         .sum::<usize>()
 }

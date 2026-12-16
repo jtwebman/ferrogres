@@ -138,7 +138,7 @@ impl Pl {
         else {
             unreachable!()
         };
-        let buf = item.as_arc().cloned().unwrap_or_else(|| Vec::new().into());
+        let buf = item.to_arc().unwrap_or_else(|| Vec::new().into());
         let mut items = Vec::new();
         let r = jpe::execute(
             path,

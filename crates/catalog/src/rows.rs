@@ -48,7 +48,7 @@ scalar!(bool => as_bool, u8 => as_char, i16 => as_i16, i32 => as_i32, i64 => as_
 /// `name` (NUL-padded to 64 bytes) or `text`.
 impl FromDatum for String {
     fn from_datum(d: Option<&Datum>) -> Option<String> {
-        let b = d?.as_arc()?;
+        let b = d?.bytes()?;
         let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
         Some(String::from_utf8_lossy(&b[..end]).into_owned())
     }
@@ -87,7 +87,7 @@ impl Elem for String {
 /// `"char"[]`).
 impl<T: Elem> FromDatum for Vec<T> {
     fn from_datum(d: Option<&Datum>) -> Option<Vec<T>> {
-        let b = d?.as_arc()?;
+        let b = d?.bytes()?;
         array_elems(b, T::LEN, T::ALIGN)?
             .iter()
             .map(|e| T::from_datum(e.as_ref()))
@@ -274,7 +274,7 @@ impl PgAttribute {
         if !self.atthasmissing {
             return None;
         }
-        let b = self.attmissingval.as_ref()?.as_arc()?;
+        let b = self.attmissingval.as_ref()?.bytes()?;
         array_elems(b, self.attlen, self.attalign)?
             .into_iter()
             .next()
@@ -508,7 +508,7 @@ mod tests {
 /// `text` shared between snapshots (big node trees).
 impl FromDatum for std::sync::Arc<str> {
     fn from_datum(d: Option<&Datum>) -> Option<Self> {
-        let b = d?.as_arc()?;
+        let b = d?.bytes()?;
         Some(String::from_utf8_lossy(b).into())
     }
 }

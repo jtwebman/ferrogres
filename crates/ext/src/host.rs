@@ -37,8 +37,8 @@ pub fn host_opt_datums(a: Vec<Option<Datum>>) -> Vec<Option<types::Datum>> {
 
 /// A server datum as the API's.
 pub fn datum(d: &types::Datum) -> Datum {
-    match d.as_arc() {
-        Some(b) => Datum::from_bytes(b.clone()),
+    match d.to_arc() {
+        Some(b) => Datum::from_bytes(b),
         None => Datum::from_word(d.word()),
     }
 }

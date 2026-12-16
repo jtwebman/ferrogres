@@ -474,7 +474,7 @@ fn fingerprint(atts: &[Attribute], tid: Tid, values: &[Option<Datum>]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     tid.hash(&mut h);
     for (a, v) in atts.iter().zip(values) {
-        match v.as_ref().map(|d| (d, d.as_arc())) {
+        match v.as_ref().map(|d| (d, d.bytes())) {
             None => 0u8.hash(&mut h),
             Some((d, None)) => {
                 let bits = 8 * (a.len.clamp(1, 8) as u32);

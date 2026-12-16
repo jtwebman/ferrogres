@@ -22,6 +22,9 @@
 //!   compressed or out of line: the same plain bytes plus how it was stored
 //!   ([`Toasted`]), which only `pg_column_compression`, `pg_column_size` and
 //!   `pg_column_toast_chunk_id` look at. It compares and hashes as its bytes.
+//! - [`Datum::Slice`] is a `ByRef` whose bytes sit inside a shared buffer,
+//!   the heap tuple it was deformed from (see [`Slice`]). It too compares and
+//!   hashes as its bytes; [`Datum::as_bytes`] reads all three alike.
 //!
 //! The enum is untyped like Postgres' `Datum`: the type OID lives in the tuple
 //! descriptor, not in each value. That keeps `Datum` 24 bytes, lets storage
@@ -285,6 +288,41 @@ pub enum Datum {
     ByVal(u64),
     ByRef(Arc<[u8]>),
     Toasted(Arc<Toasted>),
+    Slice(Slice),
+}
+
+/// A by-reference value as a range of a shared buffer: what deform hands
+/// out for a value of a heap tuple, pointing into the tuple's bytes
+/// (storage's `HeapTuple::data`) instead of a fresh allocation per value,
+/// as stock's by-reference Datums point into the slot's tuple
+/// (`fetch_att`). Cloning one is a refcount bump on the tuple's buffer.
+///
+/// The buffer lives as long as any slice of it. A scan fills the next
+/// tuple into the same buffer when no slice of the last one is left
+/// (`Arc::get_mut`), else into a new one, so a scan -> qual -> agg
+/// pipeline allocates nothing per row and a value kept past its row stays
+/// valid. A value kept for long in a collection of rows (sort, tuplestore,
+/// hash table) would hold its whole tuple: those call [`Datum::own`],
+/// which copies it out (stock copies the tuple there too,
+/// `ExecCopySlotMinimalTuple`).
+#[derive(Clone)]
+pub struct Slice {
+    buf: Arc<Vec<u8>>,
+    off: u32,
+    len: u32,
+}
+
+impl Slice {
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[self.off as usize..(self.off + self.len) as usize]
+    }
+}
+
+impl std::fmt::Debug for Slice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.bytes().fmt(f)
+    }
 }
 
 /// A varlena as read from a tuple that stored it compressed or in its TOAST
@@ -354,6 +392,25 @@ impl Datum {
     pub fn from_bytes(v: impl Into<Arc<[u8]>>) -> Datum {
         Datum::ByRef(v.into())
     }
+    /// The bytes `r` of `buf` as a [`Datum::Slice`].
+    #[inline]
+    pub fn slice(buf: &Arc<Vec<u8>>, r: std::ops::Range<usize>) -> Datum {
+        debug_assert!(r.start <= r.end && r.end <= buf.len());
+        Datum::Slice(Slice {
+            buf: buf.clone(),
+            off: r.start as u32,
+            len: r.len() as u32,
+        })
+    }
+    /// A [`Datum::Slice`] copied out of its buffer, for a value kept past
+    /// its row (see [`Slice`]); others as they are.
+    #[inline]
+    pub fn own(self) -> Datum {
+        match self {
+            Datum::Slice(s) => Datum::ByRef(s.bytes().into()),
+            d => d,
+        }
+    }
 
     /// The raw by-value word. Panics on a by-reference datum (a caller bug,
     /// like `DatumGetInt32` on a pointer in C).
@@ -399,14 +456,26 @@ impl Datum {
     /// The bytes of a by-reference datum. Panics on a by-value datum.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        self.as_arc().expect("by-value Datum used as by-reference")
+        self.bytes().expect("by-value Datum used as by-reference")
     }
-    /// The bytes of a by-reference datum (`Toasted` included), shared.
+    /// The bytes of a by-reference datum (`Toasted` and `Slice` included),
+    /// `None` if by value.
     #[inline]
-    pub fn as_arc(&self) -> Option<&Arc<[u8]>> {
+    pub fn bytes(&self) -> Option<&[u8]> {
         match self {
             Datum::ByRef(b) => Some(b),
             Datum::Toasted(t) => Some(&t.bytes),
+            Datum::Slice(s) => Some(s.bytes()),
+            Datum::ByVal(_) => None,
+        }
+    }
+    /// The bytes of a by-reference datum as an `Arc`: shared, or a copy of
+    /// a [`Datum::Slice`]'s.
+    pub fn to_arc(&self) -> Option<Arc<[u8]>> {
+        match self {
+            Datum::ByRef(b) => Some(b.clone()),
+            Datum::Toasted(t) => Some(t.bytes.clone()),
+            Datum::Slice(s) => Some(s.bytes().into()),
             Datum::ByVal(_) => None,
         }
     }

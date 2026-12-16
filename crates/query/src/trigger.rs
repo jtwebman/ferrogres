@@ -1852,7 +1852,7 @@ impl AfterQueue {
             && e.event & ROW != 0
             && e.rt.rel.relkind != b'p'
             && (n.iter().flatten())
-                .map(|d| d.as_arc().map_or(8, |b| b.len()))
+                .map(|d| d.bytes().map_or(8, <[u8]>::len))
                 .sum::<usize>()
                 > storage::toast::TOAST_TUPLE_THRESHOLD - 64
         {
