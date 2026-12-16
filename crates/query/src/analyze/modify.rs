@@ -1113,7 +1113,7 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
         rti,
         &relname,
         &target.names.aliasname,
-        &attrs,
+        attrs,
     )?;
     // the columns set need UPDATE (transformUpdateTargetList's
     // updatedCols; the rest of the target's needs come from aclchk::mark)
@@ -1122,9 +1122,9 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
         ..Default::default()
     }));
     q.target_list = if ps.rule_action {
-        set_entries(&attrs, set, junk)
+        set_entries(attrs, set, junk)
     } else {
-        whole_row_junk(rti, &attrs, set, junk, &q.returning_list)
+        whole_row_junk(rti, attrs, set, junk, &q.returning_list)
     };
     foreign_wholerow(cx.cat, relid, rti, q.command_type, &mut q.target_list);
     q.result_relation = rti;
@@ -1160,7 +1160,7 @@ pub(crate) fn transform_delete_stmt(mut ps: ParseState, stmt: &ast::DeleteStmt) 
     q.returning_list = rc;
     let attrs = cx.cat.columns(relid);
     if !ps.rule_action {
-        q.target_list = whole_row(rti, &attrs, Vec::new(), &q.returning_list);
+        q.target_list = whole_row(rti, attrs, Vec::new(), &q.returning_list);
     }
     foreign_wholerow(cx.cat, relid, rti, q.command_type, &mut q.target_list);
     q.result_relation = rti;

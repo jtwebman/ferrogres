@@ -459,7 +459,7 @@ fn merge_insert_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) 
                     .unwrap_or_else(|| crate::analyze::null_const(at.atttypid));
             }
         }
-        crate::analyze::complete_insert(&cx, &mut tq, &attrs)?;
+        crate::analyze::complete_insert(&cx, &mut tq, attrs)?;
         a.target_list = tq.target_list;
     }
     Ok(())
@@ -1088,7 +1088,7 @@ fn complete_target_list(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -
                 warnings: Default::default(),
                 opened: Default::default(),
             };
-            crate::analyze::complete_insert(&cx, q, &attrs)?;
+            crate::analyze::complete_insert(&cx, q, attrs)?;
         }
         CmdType::Update => {
             crate::analyze::merge_matched(&mut q.target_list)?;
@@ -1100,11 +1100,10 @@ fn complete_target_list(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -
                 .filter(|t| t.resjunk)
                 .map(|t| t.expr.clone())
                 .collect();
-            q.target_list =
-                crate::analyze::whole_row_junk(rr, &attrs, set, junk, &q.returning_list);
+            q.target_list = crate::analyze::whole_row_junk(rr, attrs, set, junk, &q.returning_list);
         }
         CmdType::Delete => {
-            q.target_list = crate::analyze::whole_row(rr, &attrs, Vec::new(), &q.returning_list)
+            q.target_list = crate::analyze::whole_row(rr, attrs, Vec::new(), &q.returning_list)
         }
         _ => {}
     }

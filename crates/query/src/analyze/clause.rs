@@ -92,7 +92,7 @@ impl ParseState<'_> {
                         ))
                     })
                     .collect::<Vec<_>>()
-            .into();
+                    .into();
                 let visible = alias.is_some();
                 if rs.lateral {
                     self.lateral.push(rtindex);

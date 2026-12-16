@@ -93,7 +93,7 @@ pub(crate) fn placeholder(
             })
         })
         .collect::<Vec<_>>()
-            .into();
+        .into();
     let eref = Alias {
         aliasname: name.into(),
         colnames,

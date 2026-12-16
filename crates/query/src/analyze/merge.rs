@@ -120,14 +120,14 @@ pub(crate) fn transform_merge_stmt(mut ps: ParseState, stmt: &ast::MergeStmt) ->
         let mut tl: Vec<TargetEntry> = Vec::new();
         match w.command_type {
             Cmd::Insert => {
-                let icolumns = ps.check_insert_targets(&w.target_list, &relname, &attrs)?;
+                let icolumns = ps.check_insert_targets(&w.target_list, &relname, attrs)?;
                 let exprs = if w.values.is_empty() {
                     Vec::new()
                 } else {
                     ps.keep_default_marker = true;
-                    let l = ps.insert_values(&w.values, true, &icolumns, &w.target_list, &attrs);
+                    let l = ps.insert_values(&w.values, true, &icolumns, &w.target_list, attrs);
                     ps.keep_default_marker = false;
-                    ps.transform_insert_row(l?, &w.target_list, &icolumns, &attrs, false)?
+                    ps.transform_insert_row(l?, &w.target_list, &icolumns, attrs, false)?
                 };
                 // As written: rewrite.rs `merge_insert_defaults` does what
                 // rewriteTargetListIU does (defaults, identity, attribute order).
@@ -147,7 +147,7 @@ pub(crate) fn transform_merge_stmt(mut ps: ParseState, stmt: &ast::MergeStmt) ->
                     rti,
                     &relname,
                     &target.names.aliasname,
-                    &attrs,
+                    attrs,
                 )?;
                 for (n, mut e) in set {
                     super::multiexpr_to_sublinks(&mut e, &junk);

@@ -2464,7 +2464,9 @@ impl<'a> Rel<'a, '_> {
                     .quals
                     .iter()
                     .any(|q| self.match_boolean(ix, col, q).is_some());
-            let consts = self.consts.get_or_init(|| const_exprs(self.cat, &self.r.quals));
+            let consts = self
+                .consts
+                .get_or_init(|| const_exprs(self.cat, &self.r.quals));
             if !bool_const && !redundant(consts, &out, &pk) {
                 out.push(pk);
             }

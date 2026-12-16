@@ -82,8 +82,9 @@ fn numbers(cat: &CatalogSnapshot, d: &Datum) -> Option<Vec<f64>> {
     if (w(0)?, w(4)?, w(8)?) == (1, 0, typoid::FLOAT4)
         && let Some(data) = b.get(20..20 + 4 * w(12)? as usize)
     {
-        let f = |c: &[u8]| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
-        let out: Vec<f64> = data.chunks_exact(4).map(f).collect();
+        let out: Vec<f64> = (data.as_chunks::<4>().0.iter())
+            .map(|&c| f32::from_le_bytes(c) as f64)
+            .collect();
         debug_assert_eq!(Some(&out), numbers_decoded(cat, d).as_ref());
         return Some(out);
     }

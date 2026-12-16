@@ -1619,7 +1619,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
         *inh = false;
     }
 
-    let icolumns = ps.check_insert_targets(&stmt.cols, &relname, &attrs)?;
+    let icolumns = ps.check_insert_targets(&stmt.cols, &relname, attrs)?;
 
     let exprs: Vec<Expr> = match &stmt.select_stmt {
         None => Vec::new(),
@@ -1631,14 +1631,14 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
         {
             if sel.values_lists.len() == 1 {
                 let l =
-                    ps.insert_values(&sel.values_lists[0], true, &icolumns, &stmt.cols, &attrs)?;
-                ps.transform_insert_row(l, &stmt.cols, &icolumns, &attrs, false)?
+                    ps.insert_values(&sel.values_lists[0], true, &icolumns, &stmt.cols, attrs)?;
+                ps.transform_insert_row(l, &stmt.cols, &icolumns, attrs, false)?
             } else {
                 // Multi-row VALUES: each row is coerced to the target
                 // columns, then read through a VALUES RTE.
                 let mut lists: Vec<Vec<Expr>> = Vec::new();
                 for sub in &sel.values_lists {
-                    let l = ps.insert_values(sub, false, &icolumns, &stmt.cols, &attrs)?;
+                    let l = ps.insert_values(sub, false, &icolumns, &stmt.cols, attrs)?;
                     if let Some(first) = lists.first()
                         && first.len() != l.len()
                     {
@@ -1650,7 +1650,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                             parser::ast::Node::List(sub.clone()).location(),
                         ));
                     }
-                    lists.push(ps.transform_insert_row(l, &stmt.cols, &icolumns, &attrs, true)?);
+                    lists.push(ps.transform_insert_row(l, &stmt.cols, &icolumns, attrs, true)?);
                 }
                 let coltypes: Vec<Oid> = lists[0].iter().map(Expr::typ).collect();
                 let coltypmods: Vec<i32> = lists[0].iter().map(Expr::typmod).collect();
@@ -1676,7 +1676,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                 let vars = (0..n)
                     .map(|i| var(rti, i as i16 + 1, coltypes[i], coltypmods[i], colcolls[i]))
                     .collect();
-                ps.transform_insert_row(vars, &stmt.cols, &icolumns, &attrs, false)?
+                ps.transform_insert_row(vars, &stmt.cols, &icolumns, attrs, false)?
             }
         }
         Some(sel) => {
@@ -1733,7 +1733,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                 }
             }
             ps.joinlist.push(JoinNode::Rel(rti));
-            ps.transform_insert_row(vars, &stmt.cols, &icolumns, &attrs, false)?
+            ps.transform_insert_row(vars, &stmt.cols, &icolumns, attrs, false)?
         }
     };
     ps.namespace = vec![target.clone()];
@@ -1749,7 +1749,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
             ));
         }
         q.on_conflict = Some(Box::new(
-            ps.transform_on_conflict(oc, rel, relid, &target, &attrs)?,
+            ps.transform_on_conflict(oc, rel, relid, &target, attrs)?,
         ));
         ps.namespace = vec![target];
     }
@@ -1782,7 +1782,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
         ..Default::default()
     }));
     if !ps.rule_action {
-        complete_insert(cx, &mut q, &attrs)?;
+        complete_insert(cx, &mut q, attrs)?;
     }
     Ok(q)
 }
