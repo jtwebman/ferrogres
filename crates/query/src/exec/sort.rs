@@ -550,10 +550,10 @@ fn datum_end(off: usize, d: &Datum) -> usize {
             let n = if v >> 32 == 0 { 4 } else { 8 };
             off.next_multiple_of(n) + n
         }
-        Datum::ByRef(b) if b.len() <= 126 => off + 1 + b.len(),
-        Datum::ByRef(b) => off.next_multiple_of(4) + 4 + b.len(),
         Datum::Toasted(t) if t.chunk_id.is_some() => off + 18,
         Datum::Toasted(t) => off.next_multiple_of(4) + t.size as usize,
+        b if b.as_bytes().len() <= 126 => off + 1 + b.as_bytes().len(),
+        b => off.next_multiple_of(4) + 4 + b.as_bytes().len(),
     }
 }
 

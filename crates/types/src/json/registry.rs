@@ -61,7 +61,7 @@ fn path(d: &Datum) -> Result<Option<Vec<String>>> {
 
 /// Arguments big enough to nest deeper than the caller's stack allows.
 fn big<'a>(a: impl Iterator<Item = &'a Datum>) -> bool {
-    a.filter_map(|d| d.as_arc().map(|b| b.len()))
+    a.filter_map(|d| d.bytes().map(<[u8]>::len))
         .any(jsonb::deep_bytes)
 }
 

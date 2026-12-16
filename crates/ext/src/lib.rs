@@ -2606,7 +2606,8 @@ mod tests {
     fn datums_share_bytes_with_the_host() {
         let d = types::Datum::from_bytes(b"abc".to_vec());
         let x = host::datum(&d);
-        assert!(Arc::ptr_eq(x.as_arc().unwrap(), d.as_arc().unwrap()));
+        let types::Datum::ByRef(b) = &d else { panic!() };
+        assert!(Arc::ptr_eq(x.as_arc().unwrap(), b));
         assert_eq!(host::host_datum(x), d);
         assert_eq!(host::host_datum(Datum::from_i32(-1)).as_i32(), -1);
     }

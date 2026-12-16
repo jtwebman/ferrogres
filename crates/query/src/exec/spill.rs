@@ -167,7 +167,8 @@ pub(crate) fn encode_row(prefix: &[u8], row: &[Option<Datum>]) -> Vec<u8> {
                 b.push(1);
                 b.extend_from_slice(&v.to_le_bytes());
             }
-            Some(Datum::ByRef(v)) => {
+            Some(v @ (Datum::ByRef(_) | Datum::Inline(_))) => {
+                let v = v.as_bytes();
                 b.push(2);
                 put_u32(&mut b, v.len() as u32);
                 b.extend_from_slice(v);

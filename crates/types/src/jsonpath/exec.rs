@@ -1925,7 +1925,7 @@ pub fn item_from_datum(d: &Datum, typ: Oid, typmod: i32, enc: &'static str) -> R
             value: d.clone(),
             tz: 0,
         }),
-        JSONB => JV::root(d.as_arc().cloned().unwrap_or_else(|| Arc::from(Vec::new())))?,
+        JSONB => JV::root(d.to_arc().unwrap_or_else(|| Arc::from(Vec::new())))?,
         JSON => {
             let b = crate::jsonb::jsonb_in(
                 std::str::from_utf8(d.as_bytes()).unwrap_or(""),
@@ -2008,7 +2008,7 @@ pub fn execute(
 }
 
 fn buf(d: &Datum) -> Arc<[u8]> {
-    d.as_arc().cloned().unwrap_or_else(|| Arc::from(Vec::new()))
+    d.to_arc().unwrap_or_else(|| Arc::from(Vec::new()))
 }
 
 fn vars_of(v: Option<&Datum>) -> Vars {

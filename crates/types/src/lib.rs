@@ -22,6 +22,9 @@
 //!   compressed or out of line: the same plain bytes plus how it was stored
 //!   ([`Toasted`]), which only `pg_column_compression`, `pg_column_size` and
 //!   `pg_column_toast_chunk_id` look at. It compares and hashes as its bytes.
+//! - [`Datum::Inline`] is a short `ByRef` held in the datum itself, no
+//!   allocation (see [`Inline`]). It too compares and hashes as its bytes;
+//!   [`Datum::as_bytes`] reads all three alike.
 //!
 //! The enum is untyped like Postgres' `Datum`: the type OID lives in the tuple
 //! descriptor, not in each value. That keeps `Datum` 24 bytes, lets storage
@@ -285,6 +288,44 @@ pub enum Datum {
     ByVal(u64),
     ByRef(Arc<[u8]>),
     Toasted(Arc<Toasted>),
+    Inline(Inline),
+}
+
+/// A short by-reference value held in the datum itself: what
+/// [`Datum::from_slice`] makes of up to [`Inline::MAX`] bytes (a numeric,
+/// a `char(1)`, a short text), as deform does for every value it reads.
+///
+/// Stock's by-reference Datums point into the slot's tuple, so deforming
+/// one costs nothing. A refcounted range of a shared tuple buffer was tried
+/// here (P5-26) and measured no faster than an allocation per value: the
+/// atomic refcount bump per value (and per qual argument clone) costs about
+/// what malloc/free does. Bytes inline need neither: no allocation, a clone
+/// is a 24-byte copy, a drop is nothing, and reading them is no pointer
+/// chase. Longer values are a `ByRef` allocation as before.
+///
+/// Layout: the bytes, then the length in the last byte, in two words
+/// aligned where `ByRef`'s pointer sits, so a datum still copies as whole
+/// words (an unaligned payload after a one-byte tag measured slower).
+#[derive(Clone, Copy)]
+#[repr(align(8))]
+pub struct Inline([u8; Inline::MAX + 1]);
+
+impl Inline {
+    /// As many bytes as fit in the two words after the tag, with the length.
+    pub const MAX: usize = 15;
+
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        &self.0[..self.0[Inline::MAX] as usize]
+    }
+}
+
+const _: () = assert!(size_of::<Datum>() == 24 && size_of::<Option<Datum>>() == 24);
+
+impl std::fmt::Debug for Inline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.bytes().fmt(f)
+    }
 }
 
 /// A varlena as read from a tuple that stored it compressed or in its TOAST
@@ -354,6 +395,18 @@ impl Datum {
     pub fn from_bytes(v: impl Into<Arc<[u8]>>) -> Datum {
         Datum::ByRef(v.into())
     }
+    /// A by-reference datum holding a copy of `b`: [`Datum::Inline`] if
+    /// short enough, else [`Datum::ByRef`].
+    #[inline]
+    pub fn from_slice(b: &[u8]) -> Datum {
+        if b.len() > Inline::MAX {
+            return Datum::ByRef(b.into());
+        }
+        let mut data = [0; Inline::MAX + 1];
+        data[..b.len()].copy_from_slice(b);
+        data[Inline::MAX] = b.len() as u8;
+        Datum::Inline(Inline(data))
+    }
 
     /// The raw by-value word. Panics on a by-reference datum (a caller bug,
     /// like `DatumGetInt32` on a pointer in C).
@@ -399,14 +452,26 @@ impl Datum {
     /// The bytes of a by-reference datum. Panics on a by-value datum.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        self.as_arc().expect("by-value Datum used as by-reference")
+        self.bytes().expect("by-value Datum used as by-reference")
     }
-    /// The bytes of a by-reference datum (`Toasted` included), shared.
+    /// The bytes of a by-reference datum (`Toasted` and `Inline` included),
+    /// `None` if by value.
     #[inline]
-    pub fn as_arc(&self) -> Option<&Arc<[u8]>> {
+    pub fn bytes(&self) -> Option<&[u8]> {
         match self {
             Datum::ByRef(b) => Some(b),
             Datum::Toasted(t) => Some(&t.bytes),
+            Datum::Inline(s) => Some(s.bytes()),
+            Datum::ByVal(_) => None,
+        }
+    }
+    /// The bytes of a by-reference datum as an `Arc`: shared, or a copy of
+    /// a [`Datum::Inline`]'s.
+    pub fn to_arc(&self) -> Option<Arc<[u8]>> {
+        match self {
+            Datum::ByRef(b) => Some(b.clone()),
+            Datum::Toasted(t) => Some(t.bytes.clone()),
+            Datum::Inline(s) => Some(s.bytes().into()),
             Datum::ByVal(_) => None,
         }
     }
@@ -961,4 +1026,26 @@ pub(crate) fn getmsgtext<'a>(buf: &mut &'a [u8]) -> Result<&'a str> {
         "UTF8",
         hex.join(" ")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_datums_equal_their_byref_form() {
+        for n in [0, 1, Inline::MAX, Inline::MAX + 1, 40] {
+            let b: Vec<u8> = (0..n as u8).collect();
+            let d = Datum::from_slice(&b);
+            assert_eq!(matches!(d, Datum::Inline(_)), n <= Inline::MAX);
+            assert_eq!(d.as_bytes(), &b[..]);
+            assert_eq!(d, Datum::from_bytes(b.clone()));
+            let h = |d: &Datum| {
+                use std::hash::{BuildHasher, BuildHasherDefault};
+                BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
+                    .hash_one(d)
+            };
+            assert_eq!(h(&d), h(&Datum::from_bytes(b)));
+        }
+    }
 }
