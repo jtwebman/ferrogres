@@ -505,19 +505,23 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
             p.prefix = false;
         }
         let mut off = p.next;
-        for (i, a) in desc[..end].iter().enumerate().skip(lo) {
+        // (slices of length `end`: no bounds checks in the loop)
+        let (desc, starts, vals) = (&desc[..end], &mut p.starts[..end], &mut out[..end]);
+        let want = need.map(|n| &n[..end]);
+        for i in lo..end {
+            let w = want.is_none_or(|n| n[i]);
             if i >= natts || hasnull && self.is_null(i) {
-                p.starts[i] = off as u32;
-                if wanted(i) {
-                    out[i] = None;
+                starts[i] = off as u32;
+                if w {
+                    vals[i] = None;
                 }
                 continue;
             }
             let start;
-            (start, off) = self.step(tp, off, a)?;
-            p.starts[i] = start as u32;
-            if wanted(i) {
-                out[i] = Some(self.fetch(tp, start, a, detoast)?);
+            (start, off) = self.step(tp, off, &desc[i])?;
+            starts[i] = start as u32;
+            if w {
+                vals[i] = Some(self.fetch(tp, start, &desc[i], detoast)?);
             }
         }
         if end > known {
