@@ -1826,6 +1826,9 @@ enum Shape {
         /// A parameterized join's required outer relations: their Vars in
         /// its quals are an upper nested loop's parameters.
         req: BTreeSet<usize>,
+        /// The path's rows (all workers') and width, for the plan
+        /// (`copy_generic_path_info`); `None`: EXPLAIN recomputes them.
+        size: Option<(f64, i32)>,
     },
     /// Proven empty (a constant FALSE inner join clause).
     Dummy(Rc<Shape>, BTreeSet<usize>),
@@ -2178,6 +2181,7 @@ fn dummy_join(a: &[Path], b: &[Path], jointype: JoinType, relids: &BTreeSet<usiz
             qual: Vec::new(),
             unique: None,
             req: BTreeSet::new(),
+            size: None,
         }),
         est: Est {
             width: ca.est.width + cb.est.width,
@@ -2286,6 +2290,8 @@ struct JoinSides<'p> {
     quals: &'p [usize],
     filter: &'p [usize],
     rows: f64,
+    /// The join relation's rows (`rows` is a partial path's share).
+    rel_rows: f64,
     /// `SemiAntiJoinFactors` (semi, anti and unique-inner joins).
     factors: Option<(f64, f64)>,
     /// `inner_unique`: an outer row has at most one inner match.
@@ -3120,6 +3126,7 @@ impl<'a> Solver<'_, 'a> {
             qual,
             unique,
             req,
+            size,
         } = &*ci.shape
         else {
             return (ci, quals);
@@ -3178,6 +3185,7 @@ impl<'a> Solver<'_, 'a> {
             qual,
             unique: *unique,
             req: req | &need,
+            size: *size,
         };
         (
             Path {
@@ -3962,6 +3970,34 @@ impl<'a> Solver<'_, 'a> {
         e
     }
 
+    /// The width of the table scans' reltarget columns of `rels` that
+    /// nothing above their join needs.
+    fn unneeded_width(&self, rels: &BTreeSet<usize>) -> i32 {
+        let mut w = 0;
+        for sr in rels.iter().filter_map(|r| self.scanrels.get(r)) {
+            for &a in sr.reltarget {
+                if !needed_above(self.attr_needed, self.scan_only, self.kid, &(sr.rti, a), rels) {
+                    w += self.est.cols_width(LVL, sr.rti, sr.relid, &[a]);
+                }
+            }
+        }
+        w
+    }
+
+    /// A join path's estimate `est` (its inputs' widths summed) with the
+    /// width of its relation's target: build_joinrel_tlist keeps only the
+    /// columns needed above the join (`set_joinrel_size_estimates`' width).
+    // matches src/backend/optimizer/util/relnode.c build_joinrel_tlist
+    pub(super) fn join_width(&self, est: Est, s: &JoinSides) -> Est {
+        let dropped = self.unneeded_width(s.jrels)
+            - self.unneeded_width(s.orels)
+            - self.unneeded_width(s.irels);
+        Est {
+            width: (est.width - dropped).max(0),
+            ..est
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn join_path(
         &self,
@@ -3976,6 +4012,8 @@ impl<'a> Solver<'_, 'a> {
     ) -> Path {
         let used: Vec<usize> = conds.iter().map(|h| h.0).collect();
         let disabled = disabled + self.advice_off(s, &method, o, i);
+        let est = self.join_width(est, s);
+        let width = est.width;
         Path {
             par_unsafe: o.par_unsafe || i.par_unsafe || !s.safe,
             disabled: o.disabled + i.disabled + disabled,
@@ -4001,6 +4039,7 @@ impl<'a> Solver<'_, 'a> {
                         .filter(|r| need.contains(r))
                         .collect(),
                 },
+                size: Some((s.rel_rows, width)),
             }),
         }
     }
@@ -5359,6 +5398,7 @@ impl<'a> Solver<'_, 'a> {
                     quals: &oj.on,
                     filter: &oj.filter,
                     rows,
+                    rel_rows: rows,
                     factors: None,
                     unique: false,
                     safe,
@@ -5405,6 +5445,7 @@ impl<'a> Solver<'_, 'a> {
                     qual: oj.filter.clone(),
                     unique: None,
                     req: BTreeSet::new(),
+                    size: Some((rows, e.width)),
                 }),
             });
         }
@@ -5444,6 +5485,7 @@ impl<'a> Solver<'_, 'a> {
                 quals: on,
                 filter,
                 rows,
+                rel_rows: rows,
                 factors: None,
                 unique: false,
                 safe,
@@ -6123,6 +6165,7 @@ impl<'a> Solver<'_, 'a> {
                         qual,
                         unique,
                         req,
+                        ..
                     } = &*best.shape
                 {
                     // (an outer join's result is filtered, not its ON)
@@ -6148,6 +6191,7 @@ impl<'a> Solver<'_, 'a> {
                         qual: add(qual, !on),
                         unique: *unique,
                         req: req.clone(),
+                        size: None,
                     });
                 }
                 // (a single item: its volatile ones too, as it has no join
@@ -6938,6 +6982,7 @@ impl<'a> Solver<'_, 'a> {
                     quals: &restrict,
                     filter: &[],
                     rows,
+                    rel_rows: rows,
                     factors: None,
                     unique: false,
                     safe: rels[j].safe,
@@ -7027,6 +7072,7 @@ impl<'a> Solver<'_, 'a> {
                 quals: &on,
                 filter: &filter,
                 rows,
+                rel_rows: rows,
                 factors,
                 unique: false,
                 safe: rels[j].safe,
@@ -9592,6 +9638,7 @@ fn epq_shape(s: &Rc<Shape>) -> Rc<Shape> {
             qual,
             unique,
             req,
+            size,
         } => Rc::new(Shape::Join {
             method: match method.clone() {
                 Method::Merge {
@@ -9621,6 +9668,7 @@ fn epq_shape(s: &Rc<Shape>) -> Rc<Shape> {
             qual: qual.clone(),
             unique: *unique,
             req: req.clone(),
+            size: *size,
         }),
         _ => s.clone(),
     }
@@ -10754,6 +10802,7 @@ impl Builder<'_> {
                 qual: qual_ids,
                 unique,
                 req,
+                size: jsize,
             } => {
                 let outer = self.build(so);
                 let inner = self.build(si);
@@ -10839,6 +10888,7 @@ impl Builder<'_> {
                         hashclauses: conds,
                         joinqual,
                         qual,
+                        size: *jsize,
                         inner_unique: *unique,
                     },
                     Method::Merge {
@@ -10880,6 +10930,7 @@ impl Builder<'_> {
                             strategies: strategies.clone(),
                             joinqual,
                             qual,
+                            size: *jsize,
                             inner_unique: *unique,
                         }
                     }
@@ -10999,10 +11050,7 @@ impl Builder<'_> {
                             joinqual,
                             qual,
                             params,
-                            rows: match method {
-                                Method::NestParam { rows } => Some(*rows),
-                                _ => None,
-                            },
+                            size: *jsize,
                             inner_unique: *unique,
                         };
                         if hidden.is_empty() {

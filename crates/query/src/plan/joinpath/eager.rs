@@ -961,6 +961,7 @@ impl Solver<'_, '_> {
                 quals,
                 filter,
                 rows,
+                rel_rows: rows,
                 factors,
                 unique: false,
                 safe,

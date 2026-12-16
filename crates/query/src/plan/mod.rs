@@ -3079,7 +3079,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                         joinqual: Vec::new(),
                         qual: Vec::new(),
                         params,
-                        rows: None,
+                        size: None,
                         inner_unique: None,
                     },
                     &lrels,
@@ -9232,7 +9232,7 @@ impl Planner<'_, '_> {
                     joinqual,
                     qual: Vec::new(),
                     params,
-                    rows: None,
+                    size: None,
                     inner_unique: None,
                 };
                 let mut rrels = BTreeSet::new();

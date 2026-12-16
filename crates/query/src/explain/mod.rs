@@ -5526,7 +5526,7 @@ impl<'a> Estimator<'a> {
     /// The width of a table scan returning `cols`.
     /// Only the columns in the rel's reltarget count (`set_rel_width`):
     /// those used above the scan, not just in its own filter.
-    fn cols_width(&self, lvl: usize, rti: usize, relid: storage::Oid, cols: &[i16]) -> i32 {
+    pub(crate) fn cols_width(&self, lvl: usize, rti: usize, relid: storage::Oid, cols: &[i16]) -> i32 {
         let attrs = self.cat.columns(relid);
         let rt = match lvl {
             usize::MAX => self.reltarget_cur,
@@ -6063,7 +6063,7 @@ impl<'a> Estimator<'a> {
                 joinqual,
                 qual,
                 params,
-                rows: planned,
+                size: planned,
                 inner_unique,
             } => {
                 let o = self.est(outer, lvl);
@@ -6077,7 +6077,7 @@ impl<'a> Estimator<'a> {
                 }
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner, o, i, lvl);
                 let (orows, irows) = (self.rel_rows(outer, lvl), self.rel_rows(inner, lvl));
-                let rows = planned.unwrap_or_else(|| {
+                let rows = planned.map(|p| p.0).unwrap_or_else(|| {
                     self.join_rows(*jointype, orows, irows, &all_jq, &fq, &rhs, rhs_rows, lvl)
                 });
                 let rows = self.partial_join_rows(raw, outer, rows);
@@ -6099,6 +6099,7 @@ impl<'a> Estimator<'a> {
                 hashclauses,
                 joinqual,
                 qual,
+                size: planned,
                 inner_unique,
             } => {
                 let o = self.est(outer, lvl);
@@ -6113,7 +6114,9 @@ impl<'a> Estimator<'a> {
                 }
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner, o, i, lvl);
                 let (orows, irows) = (self.rel_rows(outer, lvl), self.rel_rows(inner, lvl));
-                let rows = self.join_rows(*jointype, orows, irows, &jq, &fq, &rhs, rhs_rows, lvl);
+                let rows = planned.map(|p| p.0).unwrap_or_else(|| {
+                    self.join_rows(*jointype, orows, irows, &jq, &fq, &rhs, rhs_rows, lvl)
+                });
                 let rows = self.partial_join_rows(raw, outer, rows);
                 let parallel = inner.parallel_aware().then(|| {
                     let iw = partial_workers(inner);
@@ -6194,6 +6197,7 @@ impl<'a> Estimator<'a> {
                 strategies,
                 joinqual,
                 qual,
+                size: planned,
                 inner_unique,
             } => {
                 let o = self.est(outer, lvl);
@@ -6221,7 +6225,9 @@ impl<'a> Estimator<'a> {
                 };
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner_plan, o, i, lvl);
                 let (orows, irows) = (self.rel_rows(outer, lvl), self.rel_rows(inner_plan, lvl));
-                let rows = self.join_rows(*jointype, orows, irows, &jq, &fq, &rhs, rhs_rows, lvl);
+                let rows = planned.map(|p| p.0).unwrap_or_else(|| {
+                    self.join_rows(*jointype, orows, irows, &jq, &fq, &rhs, rhs_rows, lvl)
+                });
                 let rows = self.partial_join_rows(raw, outer, rows);
                 let others: Vec<&Expr> = jq[mc.len()..].iter().chain(&fq).copied().collect();
                 let f = inner_unique.or_else(|| {
@@ -6756,6 +6762,19 @@ impl<'a> Estimator<'a> {
                 }
             }
         };
+        // (the planner's width of its join relation's target)
+        if let Plan::NestLoop {
+            size: Some((_, w)), ..
+        }
+        | Plan::HashJoin {
+            size: Some((_, w)), ..
+        }
+        | Plan::MergeJoin {
+            size: Some((_, w)), ..
+        } = p
+        {
+            e.width = *w;
+        }
         if let Plan::Append {
             children,
             apprelid,
