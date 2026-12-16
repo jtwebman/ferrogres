@@ -286,6 +286,35 @@ async commits stay unflushed 4x longer and their hint bits can't be set (clog co
 chain walks: 16% of an UPDATE branches profile). Threads share one fd table, so every fd syscall takes a
 file reference (`__fget_files`, still 0.5% from send/recv/pread). Measuring 5% steps needs a quiet host.
 
+## P5-36c planner CPU per statement (macOS, in process)
+
+`plan_timing` (crates/query/tests/stock.rs), `--profile profiling`, `PLAN_TIMING_N=100000`, 2026-12-16, shared
+Mac. us = best of 5 rounds (noisy, +-0.3 us); instructions per iteration = `/usr/bin/time -l` instructions
+retired, minus an N=0 run, / N (parse + prepare; the SELECT adds `query::run`, a second prepare plus the
+execution). Stable to about +-1k.
+
+| statement | prepare us before / after | instr/iter before / after |
+|---|---|---|
+| select-only SELECT by aid | 8.66 / 7.71 | 358.1k / 316.4k (-12%) |
+| UPDATE pgbench_accounts | 9.69 / 8.75 | 199.5k / 175.8k (-12%) |
+| UPDATE pgbench_tellers | 9.77 / 8.69 | 197.5k / 174.8k (-11%) |
+| UPDATE pgbench_branches | 9.25 / 8.69 | 193.0k / 170.7k (-12%) |
+| INSERT pgbench_history | 5.75 / 5.53 | 145.9k / 135.7k (-7%) |
+
+Parse 1.11 -> 0.98 us (SELECT). Stock's prepare is ~3.5 us. What landed: `Query::exprs` and `Expr::vars` return
+lists held in place for the usual few (no allocation per call; together ~4% of prepare), the index paths share
+`indrestrictinfo` with the relation's quals, build `create_plan`'s stripped quals only when a filter needs them
+and test index-only scans without BTreeSets, bail-outs before work a lone table or a query without ORDER BY,
+aggregates or row locks doesn't need (self-join removal, `make_sort_input_target`, `degenerate_sets`, the
+grouping quals copy, row marks), an inline `check_stack_depth` fast path, a per-letter keyword table.
+
+Left (sample profiles of prepare, SELECT / UPDATE): malloc/free still ~25-30% of prepare on macOS, spread out.
+The biggest single items: the `Query` copy per planning level 2.4-2.6% (half of it range table entries, their
+`eref.colnames` strings: `Rc<[String]>` there would also remove `add_relation`'s two copies per column and the
+parse state's drop, ~3% of analysis; 300 uses across crates, exec included), UPDATE's full-column target list
+(`whole_row_junk` 1.7%, plus the planner's stripping), `collect_needed` 2.3%, dropping `Planner` and `Rel`
+(~2.5%), `tree_height`'s SipHash map in storage (0.5%), equivalence classes 3.5% (a `BTreeSet` per member).
+
 ## Linux-specific checks against stock
 
 - `io_method`: stock 20 defaults to `worker` (async reads in IO worker processes, `io_combine_limit` 16 = 128 kB reads);
