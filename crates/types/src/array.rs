@@ -258,15 +258,15 @@ impl Array {
                 }
                 -1 => {
                     let (p, size) = crate::varlena::decode(rest)?;
-                    (Datum::from_bytes(p), size)
+                    (Datum::from_slice(&p), size)
                 }
                 -2 => {
                     let z = rest.iter().position(|&c| c == 0).ok_or_else(corrupt)?;
-                    (Datum::from_bytes(&rest[..z]), z + 1)
+                    (Datum::from_slice(&rest[..z]), z + 1)
                 }
                 l if l > 0 => {
                     let l = l as usize;
-                    (Datum::from_bytes(rest.get(..l).ok_or_else(corrupt)?), l)
+                    (Datum::from_slice(rest.get(..l).ok_or_else(corrupt)?), l)
                 }
                 _ => return Err(corrupt()),
             };
