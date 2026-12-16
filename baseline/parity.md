@@ -322,6 +322,50 @@ What is left is mostly in storage (not P5-40's paths), from the profiles after:
 4. `smgr::db_path` formats the relation path on every block read (`format_inner` ~1% of Q18/Q3).
 5. Hash join batches (Q2, 8 batches): spill encode/decode and freeing rows per batch (`Table::reset`) ~25% of Q2.
 
+## P5-42 tuple deform (seq scan stages)
+
+Linux container, 2026-12-16, `FERRO_BENCH='tpch 5 12 21 3' scripts/linux-check.sh bench`, best of 5, before = main and
+after = p5-42 run back to back; ours/stock (ours seconds). Output md5 identical to stock in every run. The host was busy
+(load 12-15): stock's own times moved by up to 20% between runs, so read the ours seconds too.
+
+| query | serial before | serial after | default before | default after |
+|---|---|---|---|---|
+| Q12 | 2.27 (1.50) | 2.09 (1.14) | 1.89 (0.40) | 1.58 (0.35) |
+| Q21 | 2.89 (1.37) | 2.52 (1.15) | 2.69 (0.58) | 2.35 (0.50) |
+| Q3 | 1.97 (0.83) | 2.13 (0.86) | 2.16 (0.42) | 2.00 (0.38) |
+
+The scans alone (`count(*)` with the query's quals, serial, best of 7, stock in brackets): Q12's lineitem filter
+0.91 -> 0.78 s (0.41), Q21's `l_receiptdate > l_commitdate` 0.74 -> 0.61 s (0.27), Q3's orders filter 0.16 -> 0.14 s (0.06).
+Q3 doesn't move: its deform is 9% (mostly the index scans' heap rows) and its costs are btree descent and heap fetch (P5-43).
+
+The scan was already lazy: per qual it deformed only the columns that qual reads first (P5-10/P5-17). What cost was
+the shape of it: each stage walked the tuple and recorded starts, then went back over the wanted flags to read
+values through `value_at` / `varlena::parse` (out of line, `Result` per value), and a later stage that only reads
+by-value columns the walk had passed was another call per row. Now:
+
+- One pass per stage (`slot_deform_heap_tuple`'s loop): the walk reads the wanted columns as it reaches them; values
+  for columns an earlier stage walked past come from the kept starts.
+- By-value, fixed-width and short-varlena values are read inline (`fetch`); compressed/external/4-byte-header ones
+  and the encoding conversion stay out of line.
+- `scan_stages` moves a by-value column to the first stage whose walk passes it (one load there against another
+  deform call later; stock's slot has every value up to `tts_nvalid`). Q12's five quals and its output column are
+  now one deform call per row (was three), Q21's qual and outputs one (was two).
+
+Borrowing varlena bytes from the page was not done: every column these queries read is at most 15 bytes, which
+`Datum::Inline` already copies without an allocation (P5-26 measured a refcounted page slice no faster).
+
+Left, from the scan profiles after (q21 scan: deform 20%, `seq_next` 15%, `qual_n` 13%, `HeapScan::advance` 7.5%):
+
+1. The walk itself (stepping 9-15 columns of lineitem per row) is most of what deform costs now; stock does the same
+   walk, ours is ~1.4x per column. Removing the loop's bounds checks (slices of the walked length) measured no
+   different; a compact per-column descriptor (len/align mask, not the 40-byte `Attr`) is untried.
+2. Per-row executor overhead around the scan: `HeapScan::current` rebuilds the tuple header view each row,
+   per-row block/prune counter checks in `seq_next`, the indirect call per qual into the builtin (`FuncLeaves`
+   clones both args and calls through the fn pointer; a comparison of two by-value leaves could compare inline,
+   as `exec::compare` does for sort keys).
+3. Index scans deform their heap rows in one go before the filter (`HeapCols::row`), no stages; small in these
+   queries (Q3: 620k rows) next to the fetch itself.
+
 ## P5-36c planner CPU per statement (macOS, in process)
 
 `plan_timing` (crates/query/tests/stock.rs), `--profile profiling`, `PLAN_TIMING_N=100000`, 2026-12-16, shared
