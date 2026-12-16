@@ -14738,6 +14738,17 @@ fn semi_anti_parallel() {
     );
 }
 
+/// `sql/semi_rhs_small.sql` (P5-39: partial semi and anti joins whose RHS
+/// table is too small for partial paths; TPC-H Q16).
+#[test]
+fn semi_rhs_small() {
+    difftest_file(
+        "semi_rhs_small.sql",
+        include_str!("sql/semi_rhs_small.sql"),
+        5,
+    );
+}
+
 /// `sql/semi_join_params.sql` (P5-12b: a pulled-up semi join's equivalence
 /// class members in stock's order; the loop count of a table parameterized
 /// by a semi join's RHS, TPC-H Q21).

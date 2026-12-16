@@ -5674,10 +5674,16 @@ impl<'a> Solver<'_, 'a> {
                 1 => levels[1].push(rels.len()),
                 l => pending[l].push(rels.len()),
             }
-            // (a semi join's RHS with partial paths is parallel safe)
-            let safe = match p.items[k] {
-                Item::Rel(r) => self.rel_safe(r),
-                Item::Semi(_) => !partial.is_empty(),
+            // (a semi join's RHS with partial paths is parallel safe, as
+            // is one of parallel-safe tables too small for partial paths:
+            // set_rel_consider_parallel, not their size)
+            let safe = match &p.items[k] {
+                Item::Rel(r) => self.rel_safe(*r),
+                Item::Semi(sj) => {
+                    !partial.is_empty()
+                        || (sj.right.items.iter()).all(|i| matches!(i, Item::Rel(r) if self.rel_safe(*r)))
+                            && super::parallel::safe(self.est.cat, self.exprs(&sj.right.clauses))
+                }
                 _ => false,
             };
             let pw = match (&p.items[k], opw) {
