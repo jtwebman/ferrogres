@@ -622,16 +622,18 @@ impl super::Planner<'_, '_> {
             return Ok(Vec::new());
         };
         // matches pathnode.c add_partial_path: a sorted partial path
-        // fuzzily as cheap in total as an unsorted one drops it (better
-        // pathkeys; no startup cost comparison)
+        // fuzzily as cheap as an unsorted one drops it (better pathkeys);
+        // startup costs count under a LIMIT (the upper rel's
+        // consider_startup: tuple_fraction > 0)
         if let Some(est) = self.estimator() {
             let en = self.g.env.unwrap().enable;
+            let startup = self.q.limit_count.is_some();
             let mut kept: Vec<(usize, super::Path)> = Vec::new();
             for (i, (p, sorted)) in partials.iter().enumerate() {
                 let e = est.est(p, super::LVL);
                 let new = super::Path {
                     disabled: super::upper_disabled(p, &en),
-                    startup: 0.0,
+                    startup: e.startup,
                     total: e.total,
                     sorted: *sorted,
                     safe: true,
@@ -640,7 +642,7 @@ impl super::Planner<'_, '_> {
                     (a, b) if a == b => Some(None),
                     (a, _) => Some(Some(a)),
                 };
-                super::add_path_by(&mut kept, (i, new), cmp, false);
+                super::add_path_by(&mut kept, (i, new), cmp, startup);
             }
             let keep: Vec<usize> = kept.iter().map(|k| k.0).collect();
             partials = (partials.into_iter().enumerate())
