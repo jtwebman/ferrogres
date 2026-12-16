@@ -9564,6 +9564,36 @@ fn query_id_stat_statements() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P9-52d: a postmaster-context parameter of a preloaded library
+/// (pg_stat_statements.max) changed in postgresql.conf keeps its startup
+/// value after a reload, in new sessions too; the log says so as on stock.
+#[test]
+fn preload_postmaster_guc_reload() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let conf = "\nshared_preload_libraries = 'pg_stat_statements'\n\
+                pg_stat_statements.max = 1234\n";
+    let msg =
+        "parameter \"pg_stat_statements.max\" cannot be changed without restarting the server";
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let log = reconfigure_logged(&bin, s, is_stock, conf);
+        let path = s.dir.join("data/postgresql.conf");
+        let c = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, c.replace("max = 1234", "max = 4321")).unwrap();
+        let mut out = s.psql(&["-At", "-c", "select pg_reload_conf()"]);
+        let t = wait_log(&log, msg, 10);
+        assert_eq!(t.matches(msg).count(), 1, "{t}");
+        out += &s.psql(&["-At", "-c", "show pg_stat_statements.max"]);
+        outs.push(out);
+    }
+    assert_eq!(outs[0], "t\n1234\n");
+    assert_eq!(outs[0], outs[1]);
+}
+
 /// P8-20: pg_stat_statements with track = all sees the statements run
 /// inside PL/pgSQL functions, DO blocks, SQL functions, procedures and
 /// EXPLAIN at toplevel = false; its entries survive a clean restart

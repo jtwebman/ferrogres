@@ -772,8 +772,6 @@ impl Guc {
             // A session inherits the postmaster's values (stock: fork, or
             // read_nondefault_variables at PGC_POSTMASTER): a placeholder a
             // reload touched (PGC_SIGHUP) still sets a postmaster parameter.
-            // ponytail: shared_preload_libraries load per session, so a value
-            // a reload changed applies to new sessions (stock keeps the old)
             let ctx = match (postmaster, old.scontext) {
                 (true, Context::Sighup) => Context::Postmaster,
                 (_, c) => c,
