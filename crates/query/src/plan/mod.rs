@@ -8295,6 +8295,9 @@ impl Planner<'_, '_> {
                 }
             }
         }
+        count.reserve(uses.len());
+        non_phv.reserve(uses.len());
+        occ.reserve(uses.len());
         for (k, outside) in uses {
             *count.entry(k).or_default() += 1;
             occ.push(k);
@@ -8462,10 +8465,13 @@ impl Planner<'_, '_> {
         let [JoinNode::Rel(rti)] = q.jointree.fromlist.as_slice() else {
             return;
         };
-        self.lone_quals = self.pushed.get(rti).cloned().unwrap_or_default();
         // A grouped or DISTINCT query over one table: its scan paths
         // sorted usefully for the grouping all go up (`input_paths`).
         let grouped = q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some();
+        // (only grouping reads them: no copy otherwise)
+        if grouped || !q.grouping_sets.is_empty() || !q.distinct_clause.is_empty() {
+            self.lone_quals = self.pushed.get(rti).cloned().unwrap_or_default();
+        }
         // (a UNION ALL appendrel too: its Merge Appends, inh_scan)
         if q.command_type == CmdType::Select
             && (matches!(q.rte(*rti).kind, RteKind::Relation { .. }) || self.union_rel(*rti))
