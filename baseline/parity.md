@@ -228,6 +228,64 @@ off CPU at c=32). Every transaction end wakes all `XactLockTableWait` waiters. U
 server CPU at c=8 (the wakeup), probably the same for stock (not profiled: no frame pointers). Measuring the gap
 properly needs a Linux box with a real disk.
 
+## P5-41 CPU per transaction
+
+Linux container, 2026-12-16, host load 8-24 (other work on the Mac), pgbench tpcb scale 100. CPU per
+transaction = backend CPU / transactions (`/proc` utime+stime): stock = the postmaster's exited children (the
+pgbench backends), ours = the `session` threads; autovacuum off on both, alternating stock / ours-before /
+ours-after, 15 s runs (sync commit) or 10 s (`synchronous_commit=off`, `-c` via PGOPTIONS). The VM counts
+host steal as CPU, so ours swings +-30% run to run (stock less: its backends stay at 135-170 us); min and
+median of 4-5 rounds, us per transaction:
+
+| | stock c=1 | before c=1 | after c=1 | stock c=8 | before c=8 | after c=8 |
+|---|---|---|---|---|---|---|
+| tpcb, whole server, min / median | 138 / 140 | 229 / 259 | 221 / 312 | 223 / 227 | 364 / 397 | 339 / 351 |
+| tpcb, backends, min / median | 139 / 140 | 221 / 235 | 208 / 236 | 207 / 288 | 333 / 445 | 332 / 421 |
+| tpcb sync off, backends, min / median | 135 / 155 | 272 / 299 | 279 / 299 | 202 / 208 | 307 / 317 | 278 / 299 |
+
+So about 5% less CPU per transaction at c=1 (by the minimums) and 5-9% at c=8; ours stays at 1.5x (c=1) to
+1.4-1.6x (c=8) stock. User time is the whole gap: stock spends 78-84 us user + 56-63 us system per transaction
+at c=1, ours 160-190 user + 48-56 system (kernel work is the same: socket sends with the client wakeup, WAL
+fdatasync, data file reads/writes; `pg_stat_io` per transaction is equal: 1.7-1.8 reads, 0.5-0.7 writes; WAL
+record mix per transaction identical by `pg_waldump --stats`).
+
+Per statement, `synchronous_commit=off`, c=1, user us (stock / ours): `SELECT 1` 5-7 / 12-15, `BEGIN; END`
+4-5 / 9-12, the tpcb SELECT by aid 14-16 / 38-47, UPDATE accounts 17-18 / 48-53, UPDATE branches 19-25 /
+55-71, INSERT history 11 / 30-31. Every statement pays about 7 us more for the protocol and session
+round, and the planned ones 15-40 us more on top.
+
+Where ours spends user time (cpu-clock, tpcb c=8, after): plan 19%, analyze 8%, parse 7%, prepare_full
+rest (locks, permissions, fold) 7%, rewrite 2% = 43% front end (crates/query plan/analyze/rewrite and
+crates/parser, P5-36b); executor startup (expression compile, index keys, `open_indexes`) 7%, index scan
+(btree descent, heap fetch, HOT chain) 7.5%, prune on access 4.4% (same prune rate as stock: 0.9 per
+transaction, most of it the `FPI_FOR_HINT` image), heap update + WAL record 4.7%, commit 6%, session and
+protocol 18% (the client socket read/write path is most of it). Allocator (malloc/free) is about 10% of all
+samples, spread over everything; the parser's keyword binary search 1.2%.
+
+Landed (each a few tenths to 2% of samples; SipHash 2.1% -> 0.4%, `__fget_files` 1.7% -> 0.5%, ppoll 2.2% ->
+epoll 0.9%, role lookup 0.6% -> 0):
+- `storage::FastMap`/`FastSet` (the buffer tables' FxHash-style hasher, moved to lib.rs) for a session's held
+  and touched pages, the clog page cache and its async-commit LSN groups, the executor's `Layout` (a newtype
+  so `Layout::new()` call sites stay), the session's prepared statement and portal maps.
+- Prune on access reads tuple headers in place (`HeapTuple::parse_ref`), no copy of every tuple on the page.
+- `with_query_ctx` looks the role's `rolsuper` up again only when role, session_authorization or the
+  catalogs changed (a SET ROLE forces it).
+- A session keeps its `pg_stat_activity` slot: no shared map read lock and Arc clone three times a statement.
+- One copy of the query text per Query message; the activity slot's query and application name are
+  overwritten in place.
+- `Buffers::log` copies the logged page into the buffer taken at hand-out instead of a new 8 kB allocation.
+- The idle wait uses an epoll set made once per connection on Linux (latch.c WaitEventSet); `poll` looked
+  both fds up on every call, which in a threaded server takes a file reference each time.
+
+Not CPU-significant (checked): bufmgr page waits (`Shared::wake`) and the row-lock waiters' wake at
+transaction end are under 0.2% of samples; futex wakes are the WAL flush group's (1.8%, as stock's).
+
+Left: the front end (43%, P5-36b). With `synchronous_commit=off` ours is 2x stock: our WAL writer flushes
+every `wal_writer_delay` only, where stock's backends also wake it every `wal_writer_flush_after` (1 MB), so
+async commits stay unflushed 4x longer and their hint bits can't be set (clog commit-LSN lookups, longer HOT
+chain walks: 16% of an UPDATE branches profile). Threads share one fd table, so every fd syscall takes a
+file reference (`__fget_files`, still 0.5% from send/recv/pread). Measuring 5% steps needs a quiet host.
+
 ## Linux-specific checks against stock
 
 - `io_method`: stock 20 defaults to `worker` (async reads in IO worker processes, `io_combine_limit` 16 = 128 kB reads);
