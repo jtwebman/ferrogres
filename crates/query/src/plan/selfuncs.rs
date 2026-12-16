@@ -72,6 +72,28 @@ fn decode(cat: &CatalogSnapshot, d: &Datum) -> Option<Vec<Datum>> {
     a.items.into_iter().collect()
 }
 
+/// A `stanumbers` array as floats: a one-dimensional float4[] without
+/// nulls (what ANALYZE stores) read in place, others through [`decode`].
+fn numbers(cat: &CatalogSnapshot, d: &Datum) -> Option<Vec<f64>> {
+    let b = d.as_bytes();
+    let w = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
+    // (ndim, dataoffset, elemtype, dims[0]; the data at ARR_OVERHEAD_NONULLS(1)
+    // = 24 bytes into the array, less the 4-byte length word)
+    if (w(0)?, w(4)?, w(8)?) == (1, 0, typoid::FLOAT4)
+        && let Some(data) = b.get(20..20 + 4 * w(12)? as usize)
+    {
+        let f = |c: &[u8]| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
+        let out: Vec<f64> = data.chunks_exact(4).map(f).collect();
+        debug_assert_eq!(Some(&out), numbers_decoded(cat, d).as_ref());
+        return Some(out);
+    }
+    numbers_decoded(cat, d)
+}
+
+fn numbers_decoded(cat: &CatalogSnapshot, d: &Datum) -> Option<Vec<f64>> {
+    Some(decode(cat, d)?.iter().map(|x| x.as_f32() as f64).collect())
+}
+
 /// The whole pg_statistic row of a column, as an extension's estimator
 /// sees it (`ext::planner::ColumnStats`).
 pub(crate) fn ext_stats(
@@ -131,7 +153,7 @@ pub(crate) fn slot(
         None => Vec::new(),
     };
     let numbers = match &t[STANUMBERS1 + i] {
-        Some(d) => decode(cat, d)?.iter().map(|x| x.as_f32() as f64).collect(),
+        Some(d) => numbers(cat, d)?,
         None => Vec::new(),
     };
     Some(Slot {
@@ -153,7 +175,7 @@ pub(crate) fn slot_numbers(
     let t = stats_tuple(cat, relid, attno, inh)?;
     let i = (0..5).find(|&i| t[STAKIND1 + i].as_ref().is_some_and(|d| d.as_i16() == kind))?;
     Some(match &t[STANUMBERS1 + i] {
-        Some(d) => decode(cat, d)?.iter().map(|x| x.as_f32() as f64).collect(),
+        Some(d) => numbers(cat, d)?,
         None => Vec::new(),
     })
 }

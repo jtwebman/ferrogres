@@ -448,7 +448,7 @@ impl IndexOpt {
 /// conditions derived from it (`indexquals`: the clause itself, commuted,
 /// or `b = true` for a boolean column) and the 0-based column.
 #[derive(Clone, Debug)]
-struct IClause {
+struct IClauseData {
     rinfo: Expr,
     /// The clause matched (identity, like stock's RestrictInfo pointers).
     id: *const Expr,
@@ -457,6 +457,9 @@ struct IClause {
     /// The quals find more rows than the clause: it stays a filter.
     lossy: bool,
 }
+
+/// (shared: index paths copy their clause lists)
+type IClause = Rc<IClauseData>;
 
 /// `IndexPath`.
 #[derive(Clone, Debug)]
@@ -2109,13 +2112,13 @@ impl<'a> Rel<'a, '_> {
             return None;
         }
         let one = |q: Expr| {
-            Some(IClause {
+            Some(Rc::new(IClauseData {
                 rinfo: clause.clone(),
                 id: clause,
                 quals: vec![q],
                 col,
                 lossy: false,
-            })
+            }))
         };
         // get_index_clause_from_support
         let support = |funcid: Oid, indexarg: usize| {
@@ -2127,13 +2130,13 @@ impl<'a> Rel<'a, '_> {
                 fam,
                 ix.collation[col],
             )?;
-            Some(IClause {
+            Some(Rc::new(IClauseData {
                 rinfo: clause.clone(),
                 id: clause,
                 quals,
                 col,
                 lossy,
-            })
+            }))
         };
         match clause {
             Expr::Op(o) if o.kind == OpKind::Op && o.args.len() == 2 => {
@@ -2293,13 +2296,13 @@ impl<'a> Rel<'a, '_> {
                 })
             }
         };
-        Some(IClause {
+        Some(Rc::new(IClauseData {
             rinfo: clause.clone(),
             id: clause,
             quals: vec![qual],
             col,
             lossy,
-        })
+        }))
     }
 
     /// `match_orclause_to_indexcol`: `col op c1 OR col op c2 ...` (same
@@ -2398,13 +2401,13 @@ impl<'a> Rel<'a, '_> {
             args: vec![arg.clone(), bool_const(val)],
             location: Loc(-1),
         });
-        Some(IClause {
+        Some(Rc::new(IClauseData {
             rinfo: clause.clone(),
             id: clause,
             quals: vec![eq],
             col,
             lossy: false,
-        })
+        }))
     }
 
     /// `match_clauses_to_index` into per-column clause lists (a clause
@@ -2417,8 +2420,7 @@ impl<'a> Rel<'a, '_> {
             if set.iter().flatten().any(|ic| std::ptr::eq(ic.id, c)) {
                 continue;
             }
-            if let Some(mut ic) = self.match_clause(ix, c) {
-                ic.id = c;
+            if let Some(ic) = self.match_clause(ix, c) {
                 set[ic.col].push(ic);
             }
         }
