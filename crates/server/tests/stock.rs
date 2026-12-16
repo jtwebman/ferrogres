@@ -30361,6 +30361,17 @@ fn work_mem_spill_more() {
     );
 }
 
+/// `sql/partial_agg_fuzz.sql` (P5-12b: the partial grouping paths through
+/// add_partial_path's fuzzy cost comparison; TPC-H Q12, Q4).
+#[test]
+fn partial_agg_fuzz() {
+    difftest_file(
+        "partial_agg_fuzz.sql",
+        include_str!("sql/partial_agg_fuzz.sql"),
+        8,
+    );
+}
+
 /// `sql/agg_partial.sql` (P1-267: Finalize Agg combining partial states,
 /// shared transition states, count(x) to count(*), useless GROUP BY
 /// columns, partitionwise aggregation); plans and results, both protocols.
