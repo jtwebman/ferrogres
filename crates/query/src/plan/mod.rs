@@ -89,8 +89,14 @@ use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use indxpath::ConstraintExclusion;
 use parser::ast::{BoolExprType, JoinType};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use storage::Oid;
+
+/// The planner's maps: keys are range table indexes, column numbers and
+/// OIDs, never client data, so FxHash instead of SipHash (P5-36: hashing
+/// was ~4% of planning a one-row query).
+pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V, catalog::FastHash>;
+pub(crate) type HashSet<K> = std::collections::HashSet<K, catalog::FastHash>;
 
 const BTORDER_PROC: i16 = 1;
 /// `FirstNormalObjectId`.
@@ -694,11 +700,11 @@ fn plan_inner<'a>(
         setop_leaf: None,
         nsubplans: 0,
         merge_level: None,
-        multiexpr: HashMap::new(),
-        last_reltarget: HashMap::new(),
-        last_attr_needed: HashMap::new(),
+        multiexpr: HashMap::default(),
+        last_reltarget: HashMap::default(),
+        last_attr_needed: HashMap::default(),
         last_join_order: JoinOrder::default(),
-        last_members: HashMap::new(),
+        last_members: HashMap::default(),
         last_pruned: 0,
         last_pruned_rtis: BTreeSet::new(),
         last_phv_rels: BTreeSet::new(),
@@ -1299,7 +1305,7 @@ fn remove_useless_groupby_columns(cat: &CatalogSnapshot, q: &mut Query) {
         return;
     }
     // per table: its GROUP BY Vars (attno, eqop, collation)
-    let mut cols: HashMap<usize, Vec<(i16, Oid, Oid)>> = HashMap::new();
+    let mut cols: HashMap<usize, Vec<(i16, Oid, Oid)>> = HashMap::default();
     for sc in &q.group_clause {
         if let Expr::Var(v) = &q.target_list[sort_group_col(&q.target_list, sc)].expr
             && v.varlevelsup == 0
@@ -1313,7 +1319,7 @@ fn remove_useless_groupby_columns(cat: &CatalogSnapshot, q: &mut Query) {
     for n in &q.jointree.fromlist {
         nullable(n, &mut nulls);
     }
-    let mut surplus: HashSet<(usize, i16)> = HashSet::new();
+    let mut surplus: HashSet<(usize, i16)> = HashSet::default();
     for (&rti, gcols) in &cols {
         let attnos: BTreeSet<i16> = gcols.iter().map(|c| c.0).collect();
         if attnos.len() < 2 {
@@ -1792,7 +1798,7 @@ fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>, top: bool) -> Re
     // (before the arguments make their own SubPlans)
     let plan_id = g.nsubplans;
     let ctes = ctes_start..g.ctes.len();
-    let mut ids = HashMap::new();
+    let mut ids = HashMap::default();
     let mut param_ids = Vec::new();
     for t in s.subselect.target_list.iter().filter(|t| !t.resjunk) {
         let id = g.new_param();
@@ -2776,7 +2782,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         let sec: Vec<Vec<Expr>> = q.rtable.iter().map(|r| r.security_quals.clone()).collect();
         analyzejoins::remove_useless_joins(g.cat, &mut q, sje);
         // the removed relations' InitPlans no one reads now
-        let mut live = HashSet::new();
+        let mut live = HashSet::default();
         walk_query(&q, 0, &mut |e, _| {
             if let Expr::SubPlan(sp) = e {
                 live.insert(sp.plan_id);
@@ -2817,16 +2823,17 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     for c in inh.values_mut().flatten().chain(union_leaves) {
         c.exprs.iter_mut().for_each(|e| replace_correlation(g, e));
     }
-    let q = &q;
+    let mut level_q = q;
+    let q = &level_q;
     let mut p = Planner {
         cat: g.cat,
         q,
         g,
-        needed: HashMap::new(),
-        pushed: HashMap::new(),
-        gates: HashMap::new(),
-        phv_quals: HashMap::new(),
-        phv_keys: HashMap::new(),
+        needed: HashMap::default(),
+        pushed: HashMap::default(),
+        gates: HashMap::default(),
+        phv_quals: HashMap::default(),
+        phv_keys: HashMap::default(),
         members: (inh.iter())
             .flat_map(|(&p, cs)| cs.iter().map(move |c| (p, c)))
             .filter(|(_, c)| !inh.contains_key(&c.rti))
@@ -2836,19 +2843,19 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         pruned_rtis: BTreeSet::new(),
         inh,
         inh_mid,
-        upper_needed: HashMap::new(),
-        attr_needed: HashMap::new(),
+        upper_needed: HashMap::default(),
+        attr_needed: HashMap::default(),
         join_order: JoinOrder::default(),
-        phv_only: HashSet::new(),
-        scan_only: HashSet::new(),
+        phv_only: HashSet::default(),
+        scan_only: HashSet::default(),
         want: None,
         presorted: false,
         total_table_pages: 0.0,
-        join_wants: HashMap::new(),
-        scan_paths: HashMap::new(),
-        param_scans: HashMap::new(),
-        param_inh: HashMap::new(),
-        virt: HashMap::new(),
+        join_wants: HashMap::default(),
+        scan_paths: HashMap::default(),
+        param_scans: HashMap::default(),
+        param_inh: HashMap::default(),
+        virt: HashMap::default(),
         run_conds,
         limit_hint: limit_hint.or(exists.then_some((None, Some(Some(1.0))))),
         scan_order: Vec::new(),
@@ -2859,7 +2866,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         lone_quals: Vec::new(),
         partial: None,
         eager_inputs: Vec::new(),
-        union_subs: HashMap::new(),
+        union_subs: HashMap::default(),
         pw_input: None,
         union_parts,
     };
@@ -3365,7 +3372,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     p.g.last_members = std::mem::take(&mut p.members);
     p.g.last_pruned = p.pruned;
     p.g.last_pruned_rtis = std::mem::take(&mut p.pruned_rtis);
-    Ok((plan, q.rtable.clone()))
+    drop(p);
+    Ok((plan, std::mem::take(&mut level_q.rtable)))
 }
 
 /// plancat.c `infer_arbiter_indexes`: the unique indexes of `relid` that
@@ -4010,7 +4018,7 @@ pub(crate) fn security_level(sec: &[Expr], user: usize, e: &Expr) -> usize {
             {
                 **sp = *alt;
             }
-            e.children_mut().into_iter().for_each(|c| walk(c, take_alt));
+            e.children_mut().for_each(|c| walk(c, take_alt));
         }
         walk(&mut e, take_alt);
         e
@@ -4579,7 +4587,6 @@ pub(super) fn phv_params_as_rel_vars(e: &mut Expr, rti: usize) {
         return;
     }
     e.children_mut()
-        .into_iter()
         .for_each(|c| phv_params_as_rel_vars(c, rti));
 }
 
@@ -4593,9 +4600,7 @@ pub(crate) fn phv_params_as_vars(e: &mut Expr, params: &HashMap<usize, usize>) {
         *e = crate::analyze::var(rti, PHV_ATTNO, p.paramtype, p.paramtypmod, p.paramcollid);
         return;
     }
-    e.children_mut()
-        .into_iter()
-        .for_each(|c| phv_params_as_vars(c, params));
+    e.children_mut().for_each(|c| phv_params_as_vars(c, params));
 }
 
 /// Exec parameter `from` in `e` becomes `to`.
@@ -5226,7 +5231,7 @@ fn bottom_srfs<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
                 out.push(e);
             }
         }
-        _ => e.children().into_iter().for_each(|c| bottom_srfs(c, out)),
+        _ => e.children().for_each(|c| bottom_srfs(c, out)),
     }
 }
 
@@ -5253,7 +5258,8 @@ fn srf_input_vars(tlist: &[Expr]) -> Vec<Var> {
             }
             _ if bottom_srf_call(e) => {
                 let mut inner = Vec::new();
-                let d = (e.children().into_iter())
+                let d = e
+                    .children()
                     .map(|c| walk(c, &mut inner, levels))
                     .max()
                     .unwrap_or(0)
@@ -5264,7 +5270,8 @@ fn srf_input_vars(tlist: &[Expr]) -> Vec<Var> {
                 levels[d].extend(inner);
                 d
             }
-            _ => (e.children().into_iter())
+            _ => e
+                .children()
                 .map(|c| walk(c, cur, levels))
                 .max()
                 .unwrap_or(0),
@@ -6998,7 +7005,7 @@ impl Planner<'_, '_> {
         // an earlier one
         // (the ORDER BY's, then the DISTINCT's own list)
         let ec_dups = |list: &[SortGroupClause]| {
-            let mut ec_dup = HashSet::new();
+            let mut ec_dup = HashSet::default();
             if q.set_operations.is_some() {
                 return ec_dup;
             }
@@ -7369,7 +7376,7 @@ impl Planner<'_, '_> {
                     Expr::Var(v) if v.varlevelsup == 0 => {}
                     Expr::Aggref(a) if a.agglevelsup == 0 => {}
                     Expr::GroupingFunc(_) => {}
-                    _ => return e.children().into_iter().for_each(|c| flat(c, out)),
+                    _ => return e.children().for_each(|c| flat(c, out)),
                 }
                 if !out.iter().any(|(x, _)| *x == e) {
                     out.push((e, 0));
@@ -7401,7 +7408,7 @@ impl Planner<'_, '_> {
                         out.push(a)
                     }
                 }
-                _ => e.children().into_iter().for_each(|c| aggrefs(c, out)),
+                _ => e.children().for_each(|c| aggrefs(c, out)),
             }
         }
         let mut aggs: Vec<&Aggref> = Vec::new();
@@ -8110,10 +8117,10 @@ impl Planner<'_, '_> {
         // reltarget: every Var use except inside the pushed quals
         // (in order of appearance: build_base_rel_tlists adds the target
         // list's Vars first, then those of the quals needed above the scan)
-        let mut count: HashMap<(usize, i16), i64> = HashMap::new();
+        let mut count: HashMap<(usize, i16), i64> = HashMap::default();
         let mut occ: Vec<(usize, i16)> = Vec::new();
         // (the uses outside the join PlaceHolderVars)
-        let mut non_phv: HashMap<(usize, i16), i64> = HashMap::new();
+        let mut non_phv: HashMap<(usize, i16), i64> = HashMap::default();
         // (build_base_rel_tlists: the target list; then
         // find_lateral_references, RTE by RTE; then deconstruct_jointree's
         // quals; then the rest)
@@ -8243,7 +8250,7 @@ impl Planner<'_, '_> {
         }
         // the columns only join PlaceHolderVars read above the scan (a
         // qual pushed into another relation's scan reads it as a parameter)
-        let mut own: HashMap<(usize, i16), i64> = HashMap::new();
+        let mut own: HashMap<(usize, i16), i64> = HashMap::default();
         for (&r, qs) in &self.pushed {
             for v in qs
                 .iter()
@@ -8258,7 +8265,7 @@ impl Planner<'_, '_> {
         // a join clause's columns are needed at the join even when a
         // class makes the clause redundant (distribute_qual_to_rels adds
         // them before process_equivalence)
-        let mut join_cols: HashSet<(usize, i16)> = HashSet::new();
+        let mut join_cols: HashSet<(usize, i16)> = HashSet::default();
         fn join_quals<'e>(n: &'e JoinNode, out: &mut Vec<&'e Expr>) {
             if let JoinNode::Join(j) = n {
                 join_quals(&j.larg, out);

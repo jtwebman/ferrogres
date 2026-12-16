@@ -44,6 +44,7 @@
 //! and problems of more than 63 items keep the FROM order of nested
 //! loops.
 
+use super::HashMap;
 use super::analyzejoins::{self, Distinct, JoinCol};
 use super::cost::{self, Est, Rescan, clamp_row_est, func_volatility};
 use super::equivclass::{self, Ec, Ecs};
@@ -55,7 +56,7 @@ use errors::{Result, error, sqlstate};
 use ext::hooks::pgs;
 use parser::ast::JoinType;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use storage::Oid;
 
@@ -282,7 +283,7 @@ fn null_scopes(q: &Query) -> HashMap<usize, BTreeSet<usize>> {
             }
         }
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for n in &q.jointree.fromlist {
         walk(n, &mut out);
     }
@@ -328,9 +329,7 @@ pub(super) fn expand_phvs(e: &mut Expr, ph: &[PlaceHolder]) {
         *e = p.expr.clone();
         return expand_phvs(e, ph);
     }
-    e.children_mut()
-        .into_iter()
-        .for_each(|c| expand_phvs(c, ph));
+    e.children_mut().for_each(|c| expand_phvs(c, ph));
 }
 
 fn item_rels(it: &Item, out: &mut BTreeSet<usize>) {
@@ -2003,7 +2002,7 @@ type LeftParam<'x> = (
 /// relations).
 #[derive(Default)]
 struct EcMade {
-    joins: std::collections::HashSet<usize>,
+    joins: super::HashSet<usize>,
     first: HashMap<usize, BTreeSet<usize>>,
     /// Made before any join: by an index's paths, that table's member
     /// first ([`index_made`]: whether that is the clause's left side).
@@ -2361,7 +2360,7 @@ struct Solver<'s, 'a> {
     /// [`super::Level::attr_needed`] and the columns only their scans'
     /// quals read (a foreign join's remote EXPLAIN's target list).
     attr_needed: &'s super::AttrNeeded,
-    scan_only: &'s std::collections::HashSet<(usize, i16)>,
+    scan_only: &'s super::HashSet<(usize, i16)>,
     /// The query's PlaceHolderVars (scan and join ones).
     placeholders: &'a [PlaceHolder],
     /// A table's scan computing PlaceHolderVars (`Planner::virtual_scan`).
@@ -3250,7 +3249,7 @@ impl<'a> Solver<'_, 'a> {
                     }
                 }
                 Expr::SubPlan(sp) => sp.args.iter().for_each(|a| exec_params(a, out)),
-                _ => e.children().into_iter().for_each(|c| exec_params(c, out)),
+                _ => e.children().for_each(|c| exec_params(c, out)),
             }
         }
         let mut params = Vec::new();
@@ -5511,7 +5510,7 @@ impl<'a> Solver<'_, 'a> {
     /// `beam` cheapest join relations of each level.
     fn search(&self, p: &Problem, top: bool, beam: Option<usize>) -> Result<Vec<Path>> {
         let eager = self.eager.filter(|_| top);
-        let mut grouped: HashMap<Mask, eager::Grouped> = HashMap::new();
+        let mut grouped: HashMap<Mask, eager::Grouped> = HashMap::default();
         // (an outer join item's partitioning comes with its paths)
         // (a semi join's RHS may be parameterized by the relations outside
         // it: stock's RHS joins are in the same search)
@@ -5539,7 +5538,7 @@ impl<'a> Solver<'_, 'a> {
             false => &all - &outer,
         };
         let mut rels: Vec<JoinRel> = Vec::new();
-        let mut by_mask: HashMap<Mask, usize> = HashMap::new();
+        let mut by_mask: HashMap<Mask, usize> = HashMap::default();
         let mut levels: Vec<Vec<usize>> = vec![Vec::new(), Vec::new()];
         // (a semi join's RHS of more items joins in at its level, made
         // there as the level's relations with smaller relids are)
@@ -7392,7 +7391,7 @@ impl Planner<'_, '_> {
         // lateral_relids (initsplan.c create_lateral_join_info): VALUES and
         // subqueries reading other FROM items run as the inner side of
         // nested loops supplying them.
-        let mut lateral = HashMap::new();
+        let mut lateral = HashMap::default();
         for &r in &all {
             let refs: BTreeSet<usize> = match &q.rte(r).kind {
                 RteKind::Function { functions, .. } => (functions.iter())
@@ -7465,7 +7464,7 @@ impl Planner<'_, '_> {
             cat: self.cat,
             q,
             clauses: Vec::new(),
-            pushed: HashMap::new(),
+            pushed: HashMap::default(),
             limits: (
                 self.g.env?.enable.join_collapse_limit,
                 self.g.env?.enable.from_collapse_limit,
@@ -7489,7 +7488,7 @@ impl Planner<'_, '_> {
             oj: Vec::new(),
             later: Vec::new(),
             top_consts: Vec::new(),
-            const_scope: HashMap::new(),
+            const_scope: HashMap::default(),
             null_scope: null_scopes(q),
         };
         let nodes: Vec<&JoinNode> = from.iter().collect();
@@ -7533,7 +7532,7 @@ impl Planner<'_, '_> {
             scoped: Vec::new(),
             join_limit: b.limits.0,
             lateral: &lateral,
-            req: HashMap::new(),
+            req: HashMap::default(),
             // (a scan's: its table)
             phvs: (q.placeholders.iter())
                 .map(|p| match p.eval_at.is_empty() {
@@ -7718,7 +7717,7 @@ impl Planner<'_, '_> {
         phvs: &[JoinPhv],
     ) -> super::AttrNeeded {
         let q = self.q;
-        let mut need = super::AttrNeeded::new();
+        let mut need = super::AttrNeeded::default();
         let mut add = |e: &Expr, at: &BTreeSet<usize>| {
             for v in e.vars().into_iter().filter(|v| v.varlevelsup == 0) {
                 need.entry((v.varno, v.varattno))
@@ -7978,7 +7977,7 @@ impl Planner<'_, '_> {
         } = s;
         self.extract_restriction_or_clauses(&top, &clauses, &lateral);
         let phvs = self.join_phvs();
-        let mut scopes = HashMap::new();
+        let mut scopes = HashMap::default();
         oj_scopes(&top, &mut scopes);
         self.attr_needed = self.attr_needed(&clauses, &req, &scopes, &ecs, &phvs);
         // the merge-joinable join clauses
@@ -8216,7 +8215,7 @@ impl Planner<'_, '_> {
         }
         // the relations innerrel_is_unique can prove distinct (plancat.c:
         // no indexes of a traditional inheritance parent)
-        let mut distinct = HashMap::new();
+        let mut distinct = HashMap::default();
         for &r in &srels {
             let d = match &q.rte(r).kind {
                 RteKind::Relation { relid, relkind, .. }
@@ -8246,8 +8245,8 @@ impl Planner<'_, '_> {
             .filter(|e| varnos(e).len() > 1)
             .cloned()
             .collect();
-        let mut plans = HashMap::new();
-        let mut lparams = HashMap::new();
+        let mut plans = HashMap::default();
+        let mut lparams = HashMap::default();
         for &r in &srels {
             let (plan, params) = self.scan(r)?;
             if !params.is_empty() {
@@ -9303,7 +9302,7 @@ fn index_made(
         matches!(q.rte(r).kind, RteKind::Relation { relid, .. }
             if crate::fdw::param_paths(cat, relid))
     };
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for (&c, &k) in &info.of {
         let Expr::Op(op) = &clauses[c] else { continue };
         let (Some(l), Some(r)) = (col(&op.args[0]), col(&op.args[1])) else {
@@ -9389,9 +9388,9 @@ struct Builder<'b> {
     inh: &'b HashMap<usize, Vec<InhChild>>,
     phvs: &'b [JoinPhv],
     /// The columns only `phvs` read above the scans.
-    phv_only: &'b std::collections::HashSet<(usize, i16)>,
+    phv_only: &'b super::HashSet<(usize, i16)>,
     /// The columns only their scans' quals read.
-    scan_only: &'b std::collections::HashSet<(usize, i16)>,
+    scan_only: &'b super::HashSet<(usize, i16)>,
     /// The partition positions' clauses (partitionwise joins).
     kids: &'b [partwise::Kid],
     /// The relations with a partial index.
@@ -9436,7 +9435,7 @@ pub(super) fn family_type(cat: &catalog::CatalogSnapshot, fam: Oid, t: Oid) -> O
 /// a child join's (`kid`) as its parents' (`attr_needed` is theirs).
 fn needed_above(
     attr_needed: &super::AttrNeeded,
-    scan_only: &std::collections::HashSet<(usize, i16)>,
+    scan_only: &super::HashSet<(usize, i16)>,
     kid: Option<&partwise::Kid>,
     c: &(usize, i16),
     rels: &BTreeSet<usize>,
@@ -9560,8 +9559,8 @@ pub(super) fn with_phvs(
     o: &BTreeSet<usize>,
     i: &BTreeSet<usize>,
     phvs: &[JoinPhv],
-    phv_only: &std::collections::HashSet<(usize, i16)>,
-    scan_only: &std::collections::HashSet<(usize, i16)>,
+    phv_only: &super::HashSet<(usize, i16)>,
+    scan_only: &super::HashSet<(usize, i16)>,
     needed: &dyn Fn(&JoinPhv) -> bool,
 ) -> Plan {
     let rels = o | i;

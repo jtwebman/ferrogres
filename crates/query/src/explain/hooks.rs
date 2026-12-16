@@ -237,7 +237,7 @@ impl<'a> Ex<'a> {
         for l in std::iter::once(top).chain(0..top) {
             let lev = &self.p.levels[l];
             // the leaf partitions left, with their ancestors
-            let mut live = HashSet::new();
+            let mut live = HashSet::default();
             for &rti in lev.members.keys() {
                 if lev.pruned_rtis.contains(&rti) {
                     continue;
@@ -681,7 +681,7 @@ impl Ex<'_> {
     /// The nodes of `prepared`'s plan its planner hooks disabled.
     pub(super) fn planner_disabled(&self, prepared: &crate::Prepared) -> HashSet<*const Plan> {
         if prepared.planner_state.is_empty() {
-            return HashSet::new();
+            return HashSet::default();
         }
         let (tree, ptrs) = self.stmt_tree();
         crate::modules::disabled_nodes(&prepared.planner_state, &tree, &ptrs)
@@ -996,7 +996,7 @@ impl eh::ExplainPrint for Print<'_> {
         let ex = &mut self.ex;
         let p = ex.p;
         let top = p.levels.len().saturating_sub(1);
-        let mut trivial = HashSet::new();
+        let mut trivial = HashSet::default();
         let root = shown_root(&p.plan);
         ex.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
         ex.trivial = trivial;

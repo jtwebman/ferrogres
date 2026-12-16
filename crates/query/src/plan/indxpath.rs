@@ -1766,7 +1766,7 @@ impl<'a> Rel<'a, '_> {
                     if let Expr::Param(p) = e {
                         out.push(p.paramid);
                     }
-                    e.children().into_iter().for_each(|c| ids(c, out));
+                    e.children().for_each(|c| ids(c, out));
                 }
                 let (mut own, mut base) = (Vec::new(), Vec::new());
                 ids(&c.rinfo, &mut own);

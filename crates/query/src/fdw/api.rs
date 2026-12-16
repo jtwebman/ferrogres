@@ -273,7 +273,7 @@ pub(crate) fn expr(e: &Expr) -> api::Expr {
             typid: e.typ(),
             typmod: e.typmod(),
             collation: e.collation(),
-            args: e.children().into_iter().map(expr).collect(),
+            args: e.children().map(expr).collect(),
         },
     }
 }

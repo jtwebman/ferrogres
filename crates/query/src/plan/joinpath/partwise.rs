@@ -388,7 +388,7 @@ impl Planner<'_, '_> {
         };
         // (a representative table of each scheme)
         let mut schemes: Vec<usize> = Vec::new();
-        let mut rels: HashMap<usize, Base> = HashMap::new();
+        let mut rels: HashMap<usize, Base> = HashMap::default();
         for &r in srels {
             let RteKind::Relation {
                 relid,
@@ -1333,7 +1333,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             };
             let m = c1.mask | c2.mask;
             let mut tmp = vec![c1, c2];
-            let mut by_mask = HashMap::new();
+            let mut by_mask = HashMap::default();
             if let Some(cj) = take(j, i) {
                 by_mask.insert(m, 2);
                 tmp.push(cj);
@@ -1351,7 +1351,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             // the child join's grouped relation (make_grouped_join_rel of
             // the child join)
             if let (Some(st), Some((cj, restrict, kind))) = (kid.eager, made) {
-                let mut g: HashMap<Mask, super::eager::Grouped> = HashMap::new();
+                let mut g: HashMap<Mask, super::eager::Grouped> = HashMap::default();
                 for r in tmp.iter_mut() {
                     if let Some(x) = r.grouped.take() {
                         g.insert(r.mask, *x);

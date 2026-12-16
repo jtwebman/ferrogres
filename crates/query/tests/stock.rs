@@ -704,6 +704,11 @@ const SETUP: &[&str] = &[
     "create function nout(a int4, out b int4, inout c int4) language internal \
      immutable strict as 'int4pl'",
     "create aggregate nagg(a int4) (sfunc = int4pl, stype = int4)",
+    // P5-36: pgbench_accounts-like table for plan_timing
+    "create table bench_a (aid int4 not null, bid int4, abalance int4, filler char(84))",
+    "insert into bench_a select i, 1, 0, '' from generate_series(1, 10000) i",
+    "alter table bench_a add primary key (aid)",
+    "vacuum analyze bench_a",
     "create procedure nproc(a int4) language internal as 'int4pl'",
     "create function amb(a int4, b text default 'x') returns int4 language internal as 'int4pl'",
     "create function amb(a int4, c int4 default 1) returns int4 language internal as 'int4pl'",
@@ -1017,6 +1022,62 @@ fn matches_stock() {
         QUERIES.len(),
         diffs.join("\n")
     );
+}
+
+/// P5-36: microseconds per statement of pgbench select-only's query, run
+/// in process (`cargo test --release -p query --test stock plan_timing --
+/// --ignored --nocapture`; `PLAN_TIMING_N` repetitions, default 20000).
+#[test]
+#[ignore]
+fn plan_timing() {
+    let Some((_, o)) = ours() else { return };
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let n: u32 = std::env::var("PLAN_TIMING_N").map_or(20000, |v| v.parse().unwrap());
+            let role = o.cat.authid_by_name("postgres").unwrap().oid;
+            let sp = o.cat.search_path("\"$user\", public", role, None).unwrap();
+            let flag = AtomicBool::new(false);
+            let mut gucs = guc::Guc::new();
+            gucs.start_backend("postgres", true, &[], "UTF8").unwrap();
+            let guc = std::cell::RefCell::new(&mut gucs);
+            let session = query::Session::new(1);
+            let xact = storage::Transaction::start(&o.cluster);
+            let snapshot = xact.snapshot();
+            let ctx = query::QueryCtx {
+                xact: &xact,
+                snapshot: &snapshot,
+                xact_snapshot: false,
+                read_only: false,
+                role,
+                superuser: true,
+                catalog: &o.cat,
+                search_path: &sp,
+                output: Default::default(),
+                cancel: &flag,
+                guc: &guc,
+                session: &session,
+                dt: query::exec::typeio::default_dt(),
+            };
+            for sql in ["SELECT abalance FROM bench_a WHERE aid = 4711;"] {
+                let mut notices = Vec::new();
+                let t = std::time::Instant::now();
+                for _ in 0..n {
+                    parser::raw_parser(sql, Default::default(), &mut notices).unwrap();
+                }
+                let parse = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+                let stmts = parser::raw_parser(sql, Default::default(), &mut notices).unwrap();
+                let t = std::time::Instant::now();
+                for _ in 0..n {
+                    query::run(sql, &stmts[0], &ctx).unwrap();
+                }
+                let run = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+                eprintln!("{sql}: parse {parse:.2} us, run {run:.2} us");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

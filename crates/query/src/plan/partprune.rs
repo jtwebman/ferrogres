@@ -1217,9 +1217,7 @@ pub(crate) fn excluded_by_constraints(
                 *e = super::clauses::bool_const(Some(n.nulltesttype == NullTestType::IsNotNull));
                 return;
             }
-            e.children_mut()
-                .into_iter()
-                .for_each(|c| notnull_tests(cat, child, c));
+            e.children_mut().for_each(|c| notnull_tests(cat, child, c));
         }
         // (after expanding its VIRTUAL columns)
         if let Some(virt) = crate::generated::virtual_columns(cat, child) {
@@ -1230,7 +1228,7 @@ pub(crate) fn excluded_by_constraints(
                     *e = g.clone();
                     return;
                 }
-                e.children_mut().into_iter().for_each(|c| expand(c, virt));
+                e.children_mut().for_each(|c| expand(c, virt));
             }
             expand(&mut e, &virt);
         }
