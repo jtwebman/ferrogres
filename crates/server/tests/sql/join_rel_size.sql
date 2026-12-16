@@ -19,7 +19,7 @@ set enable_hashjoin = off;
 explain select jc.id from jc, jp where c = a;
 reset enable_hashjoin;
 explain select jc.id, jc.x from jc join jp on c = a where jp.pad like '%q%';
--- jc.c, jp.a and jd.c are only read by the join clauses: the upper join's
--- input is jc.id, jc.x, jc.y wide
-explain select jc.id, jc.x, jc.y, jd.z from jc join jp on c = a join jd on jd.c = jp.a;
+-- jd.c is only read by the outer join's clause: the Hash under the upper
+-- join is jp.a and jd.z wide
+explain select jc.id, jc.x, jd.z from jc join (jp left join jd on jd.c = jp.a) on jc.c = jp.a;
 select count(*), sum(jd.z) from jc join jp on c = a join jd on jd.c = jp.a;

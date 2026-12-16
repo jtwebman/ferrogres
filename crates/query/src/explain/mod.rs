@@ -5551,6 +5551,11 @@ impl<'a> Estimator<'a> {
             .sum()
     }
 
+    /// The table of costed scan `rti` (none: not a table's).
+    pub(crate) fn rel_relid(&self, lvl: usize, rti: usize) -> Option<storage::Oid> {
+        (self.rels.borrow().get(&(lvl, rti))).map(|r| r.2).filter(|&o| o != 0)
+    }
+
     /// `set_pathtarget_cost_width`: a column of a costed table scan by
     /// its `attr_widths` (pg_statistic's width if analyzed).
     fn width(&self, es: &[Expr], lvl: usize) -> i32 {

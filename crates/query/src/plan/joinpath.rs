@@ -3973,11 +3973,17 @@ impl<'a> Solver<'_, 'a> {
     /// The width of the table scans' reltarget columns of `rels` that
     /// nothing above their join needs.
     fn unneeded_width(&self, rels: &BTreeSet<usize>) -> i32 {
+        let Some(rt) = self.est.reltarget_cur else {
+            return 0;
+        };
         let mut w = 0;
-        for sr in rels.iter().filter_map(|r| self.scanrels.get(r)) {
-            for &a in sr.reltarget {
-                if !needed_above(self.attr_needed, self.scan_only, self.kid, &(sr.rti, a), rels) {
-                    w += self.est.cols_width(LVL, sr.rti, sr.relid, &[a]);
+        for &r in rels {
+            let (Some(atts), Some(relid)) = (rt.get(&r), self.est.rel_relid(LVL, r)) else {
+                continue;
+            };
+            for &a in atts {
+                if !needed_above(self.attr_needed, self.scan_only, self.kid, &(r, a), rels) {
+                    w += self.est.cols_width(LVL, r, relid, &[a]);
                 }
             }
         }
