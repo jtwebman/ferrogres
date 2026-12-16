@@ -1728,9 +1728,11 @@ impl<'a> Spi<'a> {
         e: &ExprState,
         params: Vec<Option<Datum>>,
     ) -> Result<Option<Datum>> {
-        let [SpiStmt::Planned { planned, .. }] = &plan.stmts[..] else {
+        let [SpiStmt::Planned { planned, perms, .. }] = &plan.stmts[..] else {
             return Err(error!(sqlstate::INTERNAL_ERROR, "plan is not simple"));
         };
+        // ExecInitExpr's EXECUTE checks, as the current user
+        crate::aclchk::check_as(&plan.catalog, self.env().role, self.env().superuser, perms)?;
         let snap = self.next_snapshot()?;
         let mut cx = ExecCx::new(
             self.xact.cluster(),

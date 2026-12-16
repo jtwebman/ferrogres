@@ -1884,6 +1884,8 @@ fn exec_cmd<'a>(
             // The fast default: a non-volatile default evaluated once.
             let mut missing = None;
             if let Some(e) = &eff_default {
+                // ExecInitFunc of the default when the table is scanned
+                crate::aclchk::check_expr_funcs(&tab.cur, ctx.role, ctx.superuser, e)?;
                 if is_volatile(&tab.cur, e) {
                     tab.rewrite = true;
                     tab.rewrite_reason |= 2;
@@ -3247,6 +3249,10 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             let cx = cx.with_cat(&tab.cur);
             crate::typealter::find_composite_type_dependencies(&cx, ctx, reltype, relid)?;
         }
+    }
+    // ATRewriteTable's ExecPrepareExpr of the new values: EXECUTE checks
+    for (_, e) in &tab.newvals {
+        crate::aclchk::check_expr_funcs(&tab.cur, ctx.role, ctx.superuser, e)?;
     }
     if tab.rewrite {
         crate::evtrig::table_rewrite(ctx, relid, tab.rewrite_reason)?;
