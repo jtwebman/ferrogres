@@ -84,7 +84,7 @@ impl ReadWaiter {
             const EPOLL_CLOEXEC: i32 = 0o2000000;
             const EPOLL_CTL_ADD: i32 = 1;
             const EPOLLIN: u32 = 1;
-            // SAFETY: plain calls; `ev` lives across each epoll_ctl call.
+            // SAFETY: takes flags only.
             let ep = unsafe { epoll_create1(EPOLL_CLOEXEC) };
             let added = ep >= 0
                 && [a, b].into_iter().enumerate().all(|(i, fd)| {
@@ -92,6 +92,7 @@ impl ReadWaiter {
                         events: EPOLLIN,
                         data: i as u64,
                     };
+                    // SAFETY: `ev` is a live event for the call.
                     unsafe { epoll_ctl(ep, EPOLL_CTL_ADD, fd, &mut ev) == 0 }
                 });
             if ep >= 0 && !added {
