@@ -101,18 +101,27 @@ impl Workers {
         self.max.load(Ordering::Relaxed) > 0
     }
 
-    /// Queue `job` for a worker, starting one if none is idle and there's
-    /// room (`pgaio_worker_submit`); runs it here if there are no workers.
-    pub(crate) fn submit(&self, job: Job) {
+    /// Queue `jobs` for the workers (`pgaio_worker_submit`): wakes one
+    /// idle worker (which wakes the next if more are queued, so the
+    /// submitter pays one wakeup at most), else starts one if there's
+    /// room, else leaves them to the busy ones; runs them here if there
+    /// are no workers.
+    pub(crate) fn submit(&self, jobs: Vec<Job>) {
+        if jobs.is_empty() {
+            return;
+        }
         let mut s = self.q.st.lock().unwrap_or_else(|e| e.into_inner());
         if s.max == 0 || s.stop {
             drop(s);
-            return job();
+            return jobs.into_iter().for_each(|j| j());
         }
-        s.jobs.push_back(job);
-        if s.idle >= s.jobs.len() || s.threads >= s.max {
+        s.jobs.extend(jobs);
+        if s.idle > 0 {
             drop(s);
             self.q.cv.notify_one();
+            return;
+        }
+        if s.threads >= s.max {
             return;
         }
         s.threads += 1;
@@ -122,12 +131,15 @@ impl Workers {
             .name("io worker".into())
             .spawn(move || q.work());
         if spawned.is_err() {
-            // no thread: do it ourselves
+            // no thread: do them ourselves if no one else will
             let mut s = self.q.st.lock().unwrap_or_else(|e| e.into_inner());
             s.threads -= 1;
-            let job = s.jobs.pop_back();
+            let jobs: Vec<Job> = match s.threads {
+                0 => s.jobs.drain(..).collect(),
+                _ => Vec::new(),
+            };
             drop(s);
-            job.into_iter().for_each(|j| j());
+            jobs.into_iter().for_each(|j| j());
         }
     }
 }
@@ -148,7 +160,11 @@ impl Queue {
         let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(job) = s.jobs.pop_front() {
+                let more = !s.jobs.is_empty() && s.idle > 0;
                 drop(s);
+                if more {
+                    self.cv.notify_one();
+                }
                 job();
                 s = self.st.lock().unwrap_or_else(|e| e.into_inner());
                 continue;
@@ -178,11 +194,11 @@ mod tests {
                 n.fetch_add(1, Ordering::SeqCst);
             }) as Job
         };
-        w.submit(bump(&n)); // sync: inline
+        w.submit(vec![bump(&n)]); // sync: inline
         assert_eq!(n.load(Ordering::SeqCst), 1);
         w.set(3);
-        for _ in 0..100 {
-            w.submit(bump(&n));
+        for _ in 0..50 {
+            w.submit(vec![bump(&n), bump(&n)]);
         }
         let t = std::time::Instant::now();
         while n.load(Ordering::SeqCst) < 101 {

@@ -1673,22 +1673,21 @@ impl<'a> HeapScan<'a> {
         let max = c.buffers.read_stream_max(st);
         self.distance = self.distance.clamp(combine, max);
         let end = blkno as u64 + 1 + left as u64;
-        loop {
-            let next = self.ahead.back().map_or(blkno + 1, |p| p.0.blk + 1);
-            if next as u64 >= end || self.ahead.len() as u32 + combine > self.distance {
-                return Ok(());
-            }
-            let n = (combine as u64).min(end - next as u64) as u32;
-            let had = self.ahead.len();
-            let misses = c.start_reads(self.rel, next, n, st, &mut self.ahead)?;
-            self.distance = match misses {
-                0 => self.distance.saturating_sub(n).max(combine),
-                _ => (self.distance * 2).min(max),
-            };
-            if self.ahead.len() - had < n as usize {
-                return Ok(()); // every frame pinned
-            }
+        let next = self.ahead.back().map_or(blkno + 1, |p| p.0.blk + 1);
+        // (whole combined reads, two at a time when the distance allows:
+        // one worker wakeup for both)
+        let room = self.distance.saturating_sub(self.ahead.len() as u32);
+        let want = (2 * combine).min(self.distance / 2).max(combine);
+        if next as u64 >= end || room < want {
+            return Ok(());
         }
+        let n = ((room / combine * combine) as u64).min(end - next as u64) as u32;
+        let misses = c.start_reads(self.rel, next, n, st, &mut self.ahead)?;
+        self.distance = match misses {
+            0 => self.distance.saturating_sub(n).max(combine),
+            _ => (self.distance * 2).min(max),
+        };
+        Ok(())
     }
 
     /// The blocks read since the last call as (hits, reads), for the

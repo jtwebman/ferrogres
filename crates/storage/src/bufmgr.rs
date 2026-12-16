@@ -3060,13 +3060,13 @@ impl Buffers {
         let mut run: Vec<(usize, Page)> = Vec::new();
         let mut run_blk = blk;
         let mut misses = 0;
-        let submit = |run: &mut Vec<(usize, Page)>, at: u32| {
+        let mut jobs: Vec<crate::aio::Job> = Vec::new();
+        let mut submit = |run: &mut Vec<(usize, Page)>, at: u32| {
             if run.is_empty() {
                 return;
             }
             let (sh, smgr, run) = (sh.clone(), smgr.clone(), std::mem::take(run));
-            let job = move || sh.complete_reads(&smgr, (rel, fork, at), run);
-            self.aio.submit(Box::new(job));
+            jobs.push(Box::new(move || sh.complete_reads(&smgr, (rel, fork, at), run)));
         };
         let mut r = Ok(());
         for b in blk..blk.saturating_add(n) {
@@ -3113,6 +3113,7 @@ impl Buffers {
             }
         }
         submit(&mut run, run_blk);
+        self.aio.submit(jobs);
         r.map(|()| misses)
     }
 
