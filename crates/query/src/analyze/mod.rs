@@ -1596,7 +1596,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
     ps.check_not_enr_target(rel)?;
     let relid = ps.range_var_relid(rel)?;
     let relname = rel.relname.clone();
-    let attrs = cx.cat.columns(relid).to_vec();
+    let attrs = cx.cat.columns(relid);
     // A rule's OLD and NEW belong to the SELECT of INSERT ... SELECT
     // (taken out before the target goes in).
     let general_select = stmt.select_stmt.as_ref().is_some_and(|sel| {

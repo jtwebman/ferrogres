@@ -65,7 +65,7 @@ pub(crate) fn transform_merge_stmt(mut ps: ParseState, stmt: &ast::MergeStmt) ->
         .detail(crate::tablecmds::relkind_detail(relkind), vec![]));
     }
     let relname = rel.relname.clone();
-    let attrs = cx.cat.columns(relid).to_vec();
+    let attrs = cx.cat.columns(relid);
 
     // The source.
     ps.transform_from_clause(std::slice::from_ref(&stmt.source_relation))?;

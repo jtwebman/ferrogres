@@ -413,7 +413,7 @@ fn merge_insert_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) 
         warnings: Default::default(),
         opened: Default::default(),
     };
-    let attrs = cat.columns(relid).to_vec();
+    let attrs = cat.columns(relid);
     // a view's actions are rewritten against its base table
     // (rewrite_target_view); here only the view's own column defaults
     if relkind == b'v' {
@@ -1076,7 +1076,7 @@ fn complete_target_list(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -
     else {
         return Ok(());
     };
-    let attrs = cat.columns(*relid).to_vec();
+    let attrs = cat.columns(*relid);
     match q.command_type {
         CmdType::Insert => {
             let cx = Cx {
@@ -1945,7 +1945,7 @@ fn rewrite_target_view(
         }
     }
     // The target list over the base relation (rewriteTargetListIU).
-    let attrs = cat.columns(base).to_vec();
+    let attrs = cat.columns(base);
     let cx = Cx {
         cat,
         sp,
@@ -1980,7 +1980,7 @@ fn rewrite_target_view(
                     }
                 }
                 let insert = a.command == C::Insert;
-                for at in &attrs {
+                for at in attrs {
                     let mut e = given.iter().find(|g| g.0 == at.attnum).map(|g| g.1.clone());
                     if matches!(&e, Some(Expr::NextValue(n)) if n.seqid == 0) {
                         e = Some(if at.attgenerated != 0 {
