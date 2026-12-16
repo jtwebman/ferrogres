@@ -996,7 +996,7 @@ fn run<S: Read + Write>(
         e.severity = Severity::Fatal;
         return c.report(&e);
     }
-    apply_settings(&mut guc, &catalog, db.oid, role.oid, &c.log);
+    let login_warnings = apply_settings(&mut guc, &catalog, db.oid, role.oid);
     // process_shared_preload_libraries / process_session_preload_libraries
     // ponytail: shared_preload_libraries are loaded per session, not in
     // the postmaster (no module here needs shared memory set up first).
@@ -1095,6 +1095,7 @@ fn run<S: Read + Write>(
     );
     sess.sock = c.sock.clone();
     sess.conn_fd = c.fd;
+    sess.notices.extend(login_warnings);
     if walsender == Some(true) {
         match crate::walsender::db_sender(shared, &sess, &database) {
             Ok(w) => sess.walsender = Some(w),
@@ -1288,15 +1289,16 @@ fn startup_switches(s: &str) -> Result<Vec<(String, String)>, PgError> {
 }
 
 /// postinit.c `process_settings`: ALTER DATABASE/ROLE SET values, each
-/// source ranked below the client's options (bad ones are WARNINGs).
+/// source ranked below the client's options (bad ones are WARNINGs, which
+/// the caller sends to the client and the log).
 fn apply_settings(
     guc: &mut Guc,
     cat: &CatalogSnapshot,
     db: storage::Oid,
     role: storage::Oid,
-    log: &crate::elog::Log,
-) {
+) -> Vec<PgError> {
     use guc::{Action, Context, Source};
+    let mut warnings = Vec::new();
     const SOURCES: [Source; 4] = [
         Source::DatabaseUser,
         Source::User,
@@ -1312,11 +1314,12 @@ fn apply_settings(
                         .and_then(|()| {
                             guc.set(&name, Some(v), Context::Suset, SOURCES[rank], Action::Set)
                         });
-                    if let Err(e) = r {
-                        log.log(&e);
+                    if let Err(mut e) = r {
+                        e.severity = Severity::Warning;
+                        warnings.push(e);
                     }
                 }
-                (name, None) => log.log(&report!(
+                (name, None) => warnings.push(report!(
                     Warning,
                     sqlstate::SYNTAX_ERROR,
                     "could not parse setting for parameter \"%s\"",
@@ -1325,6 +1328,7 @@ fn apply_settings(
             }
         }
     }
+    warnings
 }
 
 /// `pg_database.encoding` as a name (common/encnames.c `pg_enc2name_tbl`,

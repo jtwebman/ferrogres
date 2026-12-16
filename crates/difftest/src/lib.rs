@@ -46,6 +46,18 @@ impl Session {
         Ok(Session { config, client })
     }
 
+    /// The notices (`C: message`) the server sent while logging in.
+    pub fn startup_notices(&self) -> Vec<String> {
+        let get = |f: &[(u8, Vec<u8>)], k| {
+            f.iter()
+                .find(|x| x.0 == k)
+                .map_or_else(String::new, |x| String::from_utf8_lossy(&x.1).into_owned())
+        };
+        let n = self.client.iter().flat_map(|c| &c.notices);
+        n.map(|f| format!("{} {}: {}", get(f, b'S'), get(f, b'C'), get(f, b'M')))
+            .collect()
+    }
+
     pub fn run(
         &mut self,
         sql: &str,

@@ -20,7 +20,6 @@ use crate::plan::Planned;
 use crate::{QueryCtx, Session};
 use catalog::{CatalogSnapshot, SearchPath};
 use errors::{PgError, Result, error, sqlstate};
-use guc::{Action, Context, Source};
 use parser::RawParseMode;
 use parser::ast::{CoercionForm, RawStmt, Stmt};
 use std::cell::{Cell, RefCell};
