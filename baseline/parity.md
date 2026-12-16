@@ -1,0 +1,162 @@
+# Parity with stock Postgres (P5-32)
+
+Target: 1.0x stock, judged on Linux. Measured in the Linux arm64 container (`scripts/linux-check.sh bench`,
+Ubuntu 26.04, `--cpus 6` of the Docker VM's 8 CPUs / 16 GB, data dirs on the container filesystem), stock and
+ours side by side in the same container, stock initdb data dirs, default config, ours a release build
+(`cargo build --release`, no LTO). Source: main at 17d9b979 (P5-32a branch on top), 2026-12-15/16.
+**Load:** the Mac host was busy with another agent (load average 17-21 on 14 cores for all runs), and the VM
+shares it, so only the ratios mean anything. Runs alternate stock/ours.
+macOS column: the latest figure in BACKLOG done notes (busy machine, +-2x; older than the Linux column).
+
+## pgbench, scale 100, 30 s runs, best of 2 rounds (ours/stock tps, higher is better)
+
+| mode | clients | stock tps | ours tps | Linux ratio | macOS ratio (task) |
+|---|---|---|---|---|---|
+| tpcb | 1 | 1631 | 1405 | 0.86 | 0.44 (P5-2) |
+| tpcb | 8 | 7244 | 4708 | 0.65 | 0.49 (P5-18) |
+| tpcb | 32 | 15064 | 9726 | 0.65 | 0.92 (P5-19) |
+| select-only | 1 | 25302 | 13603 | 0.54 | 0.49 (P5-22) |
+| select-only -M prepared | 1 | 32480 | 22823 | 0.70 | not measured |
+| select-only | 8 | 246056 | 127513 | 0.52 | 0.72 (P5-19) |
+| select-only | 32 | 232266 | 125167 | 0.54 | 0.51 (P5-22) |
+
+select-only is CPU-bound per statement (ours at c=8 and c=32 is flat at about 125k tps on 6 CPUs, so no
+lock collapse any more); tpcb c=32 scales as well as stock.
+
+## TPC-H SF1, best of 3, `psql -A -t` output md5 compared with stock: all 22 queries identical, both modes
+
+Serial = `max_parallel_workers_per_gather=0`; default = 2 workers. Time ratio ours/stock, lower is better.
+Stock serial Q1 is slow here (2.35 s vs 0.82 s with workers). Loading SF1 (copy, keys, indexes, vacuum analyze):
+stock 18 s, ours 58 s. All 22 queries ran (no subset).
+
+| query | serial stock s | serial ours s | serial ratio | default stock s | default ours s | default ratio | macOS ratio (default config) |
+|---|---|---|---|---|---|---|---|
+| Q1 | 2.353 | 3.837 | 1.63 | 0.820 | 1.321 | 1.61 | 2.0 (P5-11) |
+| Q2 | 0.160 | 0.137 | 0.86 | 0.132 | 0.105 | 0.80 | 0.75 (12-14) |
+| Q3 | 0.419 | 1.155 | 2.76 | 0.173 | 0.434 | 2.51 | 8 serial (12-14) |
+| Q4 | 0.204 | 0.542 | 2.66 | 0.095 | 0.342 | 3.60 | 4.7 (12-14) |
+| Q5 | 0.764 | 1.082 | 1.42 | 0.250 | 0.373 | 1.49 | 2.0 (12-14) |
+| Q6 | 0.289 | 0.855 | 2.96 | 0.126 | 0.250 | 1.98 | 1.78 (P5-17) |
+| Q7 | 0.806 | 1.870 | 2.32 | 0.302 | 1.716 | 5.68 | 7.5 (12-14) |
+| Q8 | 0.291 | 0.476 | 1.64 | 0.137 | 0.201 | 1.47 | 2.5 (12-14) |
+| Q9 | 1.272 | 3.550 | 2.79 | 0.479 | 1.599 | 3.34 | 6.8 serial (12-14) |
+| Q10 | 0.490 | 1.296 | 2.64 | 0.176 | 0.376 | 2.14 | 3.2 (12-14) |
+| Q11 | 0.053 | 0.080 | 1.51 | 0.041 | 0.068 | 1.66 | 2.2 (12-14) |
+| Q12 | 0.556 | 1.885 | 3.39 | 0.198 | 0.584 | 2.95 | 3.5 (P5-10) |
+| Q13 | 0.715 | 1.819 | 2.54 | 0.271 | 0.692 | 2.55 | 3.6 (12-14) |
+| Q14 | 0.289 | 0.764 | 2.64 | 0.133 | 0.262 | 1.97 | 1.76 (P5-17) |
+| Q15 | 0.602 | 1.427 | 2.37 | 0.263 | 0.498 | 1.89 | 6.8 (12-14) |
+| Q16 | 0.176 | 0.482 | 2.74 | 0.082 | 0.205 | 2.50 | 5.6 serial (12-14) |
+| Q17 | 0.376 | 1.174 | 3.12 | 0.343 | 1.106 | 3.22 | 4.4 (12-14) |
+| Q18 | 0.905 | 2.108 | 2.33 | 0.902 | 2.181 | 2.42 | 2.8 (P5-22) |
+| Q19 | 0.028 | 0.077 | 2.75 | 0.020 | 0.029 | 1.45 | 1.4 (12-14) |
+| Q20 | 0.171 | 0.240 | 1.40 | 0.155 | 0.225 | 1.45 | 2.3 (12-14) |
+| Q21 | 0.468 | 1.866 | 3.99 | 0.200 | 1.191 | 5.96 | 9.9 (12-14) |
+| Q22 | 0.058 | 0.442 | 7.62 | 0.027 | 0.355 | 13.15 | 13 serial (12-14) |
+| total | 11.445 | 27.164 | 2.37 | 5.325 | 14.113 | 2.65 | 5.1 (12-14) |
+
+Worst default-mode ratios: Q22 13.2x, Q21 6.0x, Q7 5.7x, Q4 3.6x, Q9 3.3x, Q17 3.2x, Q12 3.0x.
+
+## Not measured in this slice
+
+create/drop table loop (macOS 2.9x after P5-1), COPY load (macOS 1.2x), x86_64 Linux.
+
+## Profiling on Linux
+
+`scripts/linux-check.sh profile` (header of `scripts/linux-profile.sh`): `FERRO_PROFILE=select-only:32|tpcb:N|tpch:Q[:serial]`,
+`FERRO_PROFILE_SECS=20`. Builds `cargo build --profile profiling` (release + `debug=1`, `-Cforce-frame-pointers=yes`
+into target/profiling), runs ours on port 54393, `perf record -e cpu-clock -F 499 --call-graph fp -p <server pid>`
+(all threads, including parallel workers), prints top self and inclusive costs, keeps the full report and perf.data in
+the volume at build/scratch/profile-<workload>.{txt,data}. The container needs `--cap-add SYS_ADMIN --cap-add PERFMON
+--security-opt seccomp=unconfined` (the step adds them); `linux-perf` is in the image (docker/Dockerfile). The Docker
+VM (kernel 7.0.14-linuxkit) has no hardware counters, so samples are cpu-clock: on-CPU time only, lock waits are
+invisible. libc and the outlined atomic helpers have no frame pointers, so their callers are not attributed
+(use `--call-graph dwarf` for those). Example (first lines of the select-only c=32 report, % of all samples):
+
+```
+# select-only:32, 20s, 6 cpus visible
+## self
+     4.96%  session  [kernel.kallsyms]  [k] __arch_copy_to_user
+     4.05%  session  libc.so.6          [.] cfree
+     3.79%  session  ferrogres          [.] __aarch64_ldadd8_relax
+     3.53%  session  libc.so.6          [.] malloc
+     2.78%  session  ferrogres          [.] __aarch64_ldadd8_rel
+     2.31%  session  ferrogres          [.] <guc::Guc>::lookup
+```
+
+## Top costs of the worst benchmarks (Linux, one profile each)
+
+### select-only c=32 (0.54x; c=1 and c=8 the same, so per-statement CPU, not contention)
+
+Flat profile, no single symbol above 5%. Shares of the server's on-CPU samples:
+
+1. Parse + analyze + plan per statement: `query::prepare` 37.7% inclusive (`plan_query` 22%, `Planner::scan` 9.8%,
+   `best_scan_and_partial` 8.8%), executing 25% (`IndexScanNode::next` 19%). Planning a one-row PK lookup costs more than
+   executing it; stock spends far less. Candidates: cheaper planner for single-table equality on a unique index,
+   cache of the plan shape per statement text, no expression-tree cloning.
+2. malloc/free: about 10% self (`cfree` 4.1, `malloc` 3.5, `__rdl_alloc` 0.95, `free@plt` 0.9, realloc 0.4, malloc@plt 0.4).
+3. Atomic read-modify-write through outlined helpers: about 9.5% (`__aarch64_ldadd8_relax` 3.8, `ldadd8_rel` 2.8, `cas4_acq`
+   1.4, `ldadd4_rel` 0.8, `cas8_acq_rel` 0.7). The aarch64 baseline target has no LSE, so every atomic is a function call
+   (try `-C target-feature=+lse` for the container build), and the shared counters/refcounts (pins, stats, Arc clones)
+   bounce between 6 CPUs; callers not attributed (needs dwarf unwinding).
+4. Buffer misses: `Shared::load` 11.5% inclusive, `Smgr::read_block` 9%, `pread64` 6.2% (kernel `copy_to_user` 5%): scale 100
+   is 1.5 GB against `shared_buffers` 128 MB. Stock reads the same pages, but ours is synchronous preadv (stock
+   io_method=worker), so its share is the part to compare; not shown to be a gap.
+5. GUC reads: `Guc::lookup` 2.3% + `raw_string` 1.1% + `Guc::int` 0.4% (about 3.8%), still a lookup by name with SipHash
+   (`sip::Hasher::write` 0.6%) per read; P5-19 hashed it but not enough.
+6. Expression-tree copying in the planner: `Expr::clone` 0.85 + `Vec<Expr>::clone` 0.7 + `Expr::children` 0.8 + `walk_expr` 0.4 +
+   `Query::exprs` 0.4 + `drop_glue<Expr>` 0.3 (about 3.5%).
+7. btree descent: `BtScan::first` 11% inclusive, `nbtree::deform` 0.95, `nbtree::compare` 0.8 (stock does the same work).
+8. Kernel entry/exit and clocks: `el0_svc` 1.1%, `__fget_files` 1.1%, `clock_gettime` (vdso) 1.05%, `check_stack_depth` 0.7%.
+9. `checksum_rows` 0.8% (page checksum on each read; stock has SIMD-friendly checksums, check ours is vectorised).
+10. Per-statement `BTreeMap<(u32,u16),()>` set iteration (`IntoIter::dying_next` 0.6%) and `Shared::alloc`/`lookup_pin`
+    0.5% each: find which per-statement set is built and drained.
+
+### TPC-H Q22, default config (13.2x; serial 7.6x)
+
+Plan differs from stock, and the index-only scan reads the heap:
+
+1. **Index Only Scan touches the heap page for every row.** `explain (analyze, buffers)` of
+   `select count(*) from orders where o_custkey < 5000` (50k rows, `Heap Fetches: 0` on both): stock 54 buffers read,
+   3.6 ms; ours hit=23696 read=26137 (one per row), 173 ms (48x). `indexscan.rs fetch_with` carries the note "ponytail: we
+   read the heap either way"; the visibility map is only consulted for the `Heap Fetches` counter. Profile: `fetch_with`
+   33% inclusive, kernel `copy_to_user` 12.4% self (preads of the heap pages), `hot_search_chain` 1.7%. This one fix
+   also helps every query that uses an index-only scan.
+2. Plan shape: ours puts `Nested Loop Anti Join` (outer: customer, inner: Index Only Scan on orders_o_custkey_idx) above a
+   `Gather Merge`/`Sort`, so the 61% of samples in the leader (`NestLoop::next` 61%, `IndexScanNode::next` 40%) run in one
+   process; stock puts the anti join below the Gather (Partial GroupAggregate, Sort and Nested Loop Anti Join inside each
+   worker) and finishes with `Finalize GroupAggregate`. Parallel-aware partial path for the anti join plus partial
+   aggregation above it (P5-12 territory).
+3. `types::builtins::TABLE` closure #253 (10% self, parallel workers, probably `substring(text, int, int)` or the text
+   comparison in the `= ANY` qual): per-row work in the seq-scan qual `substring(c_phone from 1 for 2) = ANY(...)`.
+4. `Array::decode` 1.3 + 0.7% and `array::bounds` 1.0%: the `ANY ('{13,31,...}'::text[])` constant array decoded again for each row.
+5. `ExprState::eval_node` 2.4 + 1.6% self, `qual_n` 1.0%, `SubPlanState::eval` 28% inclusive (the InitPlan avg subquery
+   value read per row: should be evaluated once and cached as a param).
+6. malloc/free: `cfree` 2.6 + 2.3, `malloc` 1.6 + 1.0 (session + workers), per-row allocation in the qual path.
+7. `checksum_rows` 2.3% (checksums of the heap/index pages read in item 1).
+8. `HeapTuple::deform_some` 1.5%, `varlena::parse` 1.0%, `HeapTuple::parse` 0.8%.
+9. `Shared::lookup_pin` 0.9%, `nbtree::compare` 0.8%: index probes per customer row (the same count as stock would do per row).
+10. `alloc::fmt::format_inner` 0.9% on the hot path: some `format!` per row or per probe.
+
+Q7 (5.7x) and Q21 (6.0x) default-mode plans still differ from stock's (checked with EXPLAIN in the container): Q7 ours
+is a serial nested-loop chain from nation (no parallel hash joins), Q21 ours has Gather below the Semi Join with a Sort and
+Gather Merge above the anti join where stock has Gather Merge on top of the whole join: P5-12.
+
+## Linux-specific checks against stock
+
+- `io_method`: stock 20 defaults to `worker` (async reads in IO worker processes, `io_combine_limit` 16 = 128 kB reads);
+  ours accepts the GUC (shows `worker`) but reads synchronously (seq-scan read-ahead up to 16 blocks per preadv from P5-17,
+  nothing for index/bitmap scans). No `io_uring` in either build. No `posix_fadvise` / `O_DIRECT` / `madvise` anywhere in
+  `crates/` (stock issues fadvise for bitmap heap prefetch and `effective_io_concurrency` 16).
+- Huge pages: `huge_pages=try` on both, but ours reports `huge_pages_status=off` and uses no hugetlb mapping (main.rs
+  comment "no huge pages"); stock with 128 MB of shared_buffers gets none either unless the VM has hugepages reserved, so
+  not a gap at default settings, only for large `shared_buffers`.
+- WAL sync: both `wal_sync_method=fdatasync` on Linux (stock default there), `wal_buffers` 4 MB, `max_wal_size` 1 GB
+  (hugetlb and sync flags are the same; tpcb c=1 0.86x, so the commit path is no longer the limit).
+- Futex: ours uses std/parking_lot mutexes (futex based on Linux), stock uses its own spinlock + semaphore (`LWLock` over
+  sysv sems/futex); select-only c=8 and c=32 are equal in tps, so no lock collapse remains; tpcb c=8/32 0.65 is
+  the next place to look for waits (cpu-clock profiles cannot show them: use `perf trace -s` / `offcputime`).
+- aarch64 Linux: outlined atomics (see item 3 above); x86_64 has native `lock`-prefixed instructions, so measure there
+  before spending time on it.
+- Release profile: the workspace has no `[profile.release]` settings (no LTO, 16 codegen units, unwinding panics);
+  LTO/`codegen-units=1` is P5-28.
