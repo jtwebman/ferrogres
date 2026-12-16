@@ -3136,6 +3136,34 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P5-38: tpcb is fsync-bound on both, but ours fits fewer commits per flush because each xact takes more CPU (and it grows with clients, stock's is flat). Profile tpcb:1 and tpcb:8 cpu-clock on Linux (`FERRO_PROFILE=tpcb:8 scripts/linux-check.sh profile`), cut the top per-xact costs; contention-only costs: bufmgr page waits share one lock and wake every waiter per put-back (stock: per-buffer), every xact end wakes all row-lock waiters, socket sends 10% at c=8. Opus.
 - done when: server CPU per xact at tpcb c=1 and c=8 measurably closer to stock (recorded in baseline/parity.md, measured as CPU/xact since tps is fsync-noisy in the container); stock binary + isolation green.
 
+### P5-42 tuple deform only up to the needed column (15-20% of TPC-H Q12/Q21/Q3)
+- status: todo
+- deps: none
+- owns: crates/storage (heap tuple access), crates/query/src/exec/ (scan projection)
+- do: from P5-40: every needed column is turned into an owned value before quals run; stock's slot_getsomeattrs deforms lazily up to the highest attno a qual/hash key/projection needs (execTuples.c, heaptuple.c heap_deform_tuple, attcacheoff). Deform lazily / in place, borrow varlena bytes from the pinned page where possible.
+- done when: Linux TPC-H Q12, Q21, Q3 ratios recorded before/after and closer to 1.0x; outputs identical; stock binary green.
+
+### P5-43 index scan heap fetch and btree rescan cost (Q18 23%, Q21 17%)
+- status: todo
+- deps: none
+- owns: crates/storage (heapam fetch, btree search), crates/query/src/exec/ (index scan node)
+- do: from P5-40: heap fetch per index tuple copies the tuple into a new buffer and frees it (read in place under the pin like heapam_index_fetch_tuple); btree descent on every nested-loop rescan (stock _bt_first reuses the root/fastpath); smgr::db_path formats the path string per block read (~1% of Q18/Q3), cache it per relation.
+- done when: Linux Q18 and Q21 ratios before/after closer to 1.0x; outputs identical; stock binary green.
+
+### P5-44 parallel index scan workers slower than serial (buffer pin contention?)
+- status: todo
+- deps: none
+- owns: crates/storage (bufmgr pin/unpin)
+- do: from P5-40: TPC-H Q18 default mode, each of 3 processes runs the full lineitem index scan (as stock): ours 3.0 s each vs 2.0 s serial, stock 1.4 vs 1.1. Profile (offcpu + cpu) on Linux and fix shared pin/lookup contention (stock: per-buffer header spinlock, private refcount array).
+- done when: Q18 default ratio closer to its serial ratio; stock binary + isolation green.
+
+### P5-45 hash join batch files cost (Q2, 25%); EXPLAIN ANALYZE loops squared under SubPlan
+- status: todo
+- deps: none
+- owns: crates/query/src/exec/ (hash join batching, explain instrumentation)
+- do: from P5-40: Q2 with 8 batches spends ~25% writing/reading batch files and freeing rows between batches (nodeHashjoin.c ExecHashJoinSaveTuple / buffile: write minimal tuples, bulk reset with a per-batch arena). Bug (display only): under a SubPlan, EXPLAIN ANALYZE reports inner node loops squared (Q2 loops=1456849 = 1207^2) -- instrumentation counted per rescan of the parent as well.
+- done when: Q2 Linux ratio before/after closer to 1.0x; EXPLAIN ANALYZE loops match stock on a SubPlan test (stock test added).
+
 ### P5-39 TPC-H plans still different from stock: Q9, Q10, Q13, Q16
 - status: done (p5-39: all 22 plans match stock with COSTS OFF at SF1; Q9 2844->1953 ms (stock 475), Q10 367->339 (186), Q13 713->665 (253), Q16 174->153 (89): rest is executor (P5-40). Gaps with costs on: Q9 Partial GroupAggregate cost ~150 off (agg expression), Q10 partial agg width 62 vs 202 (stock keeps GROUP BY-dropped cols in partial target); `group by c + 1` over a subquery: stock keeps a visible Subquery Scan, ours folds it (older); stock adds tlist costs to partial paths before Gather (apply_scanjoin_target_to_paths); single-table ORDER BY Gather Merge rows use our min() approximation)
 - deps: P5-12
@@ -3144,7 +3172,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Q9, Q10, Q13, Q16 plan like stock at SF1 (or DEVIATIONS.md with a benchmark reason); results identical.
 
 ### P5-40 TPC-H executor: same plan, ours 2x+ slower (Q18 GroupAggregate, Q9, Q2, Q12)
-- status: doing (p5-40 agent, resumed from branch p5-40 on 2026-12-16)
+- status: done (p5-40: inlined built-in comparators; FxHash hash join/hashed subplan/RowSet; parameterized nested loop reads inner as it joins, semi/anti/inner-unique stop at first match (Q21 anti 2.53 -> 0.91 inner rows/outer, as stock); index rescans in place; const ScalarArrayOp arrays decoded at compile; bpchareq/ne prefix compare; short array elements + spilled hash rows inline. Linux ours/stock serial (default): Q18 2.21->1.83 (2.93->2.52), Q12 3.40->2.32 (2.81->1.92), Q21 4.08->2.78 (3.46->2.51), Q3 2.90->1.94 (2.57->2.07), Q2 2.19->1.91 (2.28->2.02); md5 identical. Left -> P5-42..P5-45)
 - deps: P5-12
 - owns: crates/query/src/exec/, crates/types (hot comparison/hash functions)
 - do: from P5-12b (macOS SF1, best of 3, ours/stock seconds): Q18 2.19/1.01 (index-scan GroupAggregate over 6M lineitem rows ~3 s vs ~1 s), Q12 0.54/0.27, Q21 0.65/0.29, Q3 0.43/0.24, Q2 0.32/0.18 (stock's plan is slower on ours than our old one: 0.124); from P5-39: Q9 1.95/0.48, Q13 0.67/0.25, Q10 0.34/0.19, Q16 0.15/0.09. Plans match now, so this is executor cost: profile each on Linux (`FERRO_PROFILE=tpch:Q18[:serial] scripts/linux-check.sh profile`) and fix the top items (agg transition, tuple deform, index scan per-row, hash join probe).
@@ -4902,6 +4930,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-16 P5-40: TPC-H executor, Linux serial ratios Q12 3.40->2.32, Q21 4.08->2.78, Q3 2.90->1.94, Q18 2.21->1.83, Q2 2.19->1.91; stock 567/567 on the branch.
 - 2026-12-16 P5-41: server CPU per write xact ~5% less at tpcb c=1, 5-9% at c=8 (still ~1.5x stock; remaining split in baseline/parity.md); check.sh --regress --isolation green (stock 567, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-16 P5-36b: planner/analyze CPU slice 2, ~8-12% less per statement (select-only prepare 9.6 -> 8.4 us macOS); check.sh --regress green (stock 567, regress 243/243, contrib 197/197).
 - 2026-12-16 P5-39: all 22 TPC-H plans match stock (Q9, Q10, Q13, Q16 fixed); check.sh --regress green (stock 567, regress 243/243).
