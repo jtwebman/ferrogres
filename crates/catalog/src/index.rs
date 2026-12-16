@@ -852,6 +852,33 @@ impl CatalogSnapshot {
         self.btree_with(c, index, &|_| Ok(None))
     }
 
+    /// [`Self::btree_with`] of a user index, kept for the next statement
+    /// on this snapshot (catalog indexes' locators may move with the
+    /// relation map, so they are built each time; so is one that needed
+    /// `user`, whose comparison may hold on to these catalogs).
+    pub fn btree_cached(
+        &self,
+        c: &storage::Cluster,
+        index: Oid,
+        user: &dyn Fn(Oid) -> Result<Option<types::Support>>,
+    ) -> Result<BtIndex> {
+        if index < storage::xact::FIRST_NORMAL_OBJECT_ID {
+            return self.btree_with(c, index, user);
+        }
+        if let Some(b) = self.btrees.read().unwrap().get(&index) {
+            return Ok(b.clone());
+        }
+        let asked = std::cell::Cell::new(false);
+        let b = self.btree_with(c, index, &|p| {
+            asked.set(true);
+            user(p)
+        })?;
+        if !asked.get() {
+            self.btrees.write().unwrap().insert(index, b.clone());
+        }
+        Ok(b)
+    }
+
     /// [`Self::btree`], with `user` building the comparison of an opclass
     /// whose support function 1 isn't built in (a user-defined function).
     pub fn btree_with(

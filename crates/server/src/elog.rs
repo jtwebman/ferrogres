@@ -99,7 +99,7 @@ pub struct Ctx {
     /// `errhidestmt(true)` for the message being logged.
     hide: bool,
     /// Bound portals: (statement name, `$n` values for the log).
-    portals: std::collections::HashMap<String, (String, String)>,
+    portals: std::collections::HashMap<String, (String, Bound)>,
     sampled: bool,
     /// Session overrides of log_error_verbosity, log_min_error_statement and
     /// log_min_messages.
@@ -157,16 +157,31 @@ impl Log {
     }
 
     /// Remembers what a Bind message bound (for "Parameters:" in the log).
-    pub fn set_portal(&self, portal: &str, stmt: &str, params: String) {
-        self.with(|c| {
-            c.portals
-                .insert(portal.to_string(), (stmt.to_string(), params));
+    pub fn set_portal(&self, portal: &str, stmt: &str, params: Bound) {
+        self.with(|c| match c.portals.get_mut(portal) {
+            Some(e) => {
+                e.0.clear();
+                e.0.push_str(stmt);
+                e.1 = params;
+            }
+            None => {
+                c.portals
+                    .insert(portal.to_string(), (stmt.to_string(), params));
+            }
         });
     }
 
-    /// (statement name, parameters) a portal was bound with.
-    pub fn portal_params(&self, portal: &str) -> Option<(String, String)> {
-        self.ctx.borrow().portals.get(portal).cloned()
+    /// The statement name a portal was bound from.
+    pub fn portal_stmt(&self, portal: &str) -> Option<String> {
+        self.ctx.borrow().portals.get(portal).map(|p| p.0.clone())
+    }
+
+    /// The parameters a portal was bound with, as the log shows them.
+    pub fn portal_params(&self, portal: &str) -> Option<String> {
+        self.ctx.borrow().portals.get(portal).map(|p| {
+            let b = &p.1;
+            crate::stmtlog::param_string(&b.values, &b.formats, b.max)
+        })
     }
 
     /// Decides, at the start of a transaction, whether it is logged
@@ -179,6 +194,15 @@ impl Log {
     pub fn xact_sampled(&self) -> bool {
         self.ctx.borrow().sampled
     }
+}
+
+/// A Bind message's parameter values, made into the log's string only
+/// when a line shows them (`log_parameter_max_length` as of the Bind).
+#[derive(Clone, Default)]
+pub struct Bound {
+    pub values: Vec<Option<Vec<u8>>>,
+    pub formats: Vec<i16>,
+    pub max: i32,
 }
 
 /// A uniform number in [0, 1].
