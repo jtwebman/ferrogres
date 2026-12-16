@@ -480,26 +480,36 @@ impl HeapTuple {
     fn walk(&self, tp: &[u8], desc: &[Attr], end: usize, p: &mut DeformPos) -> Result<()> {
         let natts = self.natts();
         // with no NULLs, the leading fixed-width columns' starts are the
-        // same in every tuple (attcacheoff)
-        if p.starts.is_empty() && self.infomask & HEAP_HASNULL == 0 {
-            let fixed = p.fixed.get_or_insert_with(|| {
-                let mut off = 0usize;
-                let starts = (desc.iter().take_while(|a| a.len > 0))
-                    .map(|a| {
-                        let s = off.next_multiple_of(alignby(a.align));
-                        off = s + a.len as usize;
-                        s as u32
-                    })
-                    .collect();
-                (starts, off)
+        // same in every tuple (attcacheoff), kept in `p.starts` while no
+        // tuple with NULLs overwrites them
+        let prefix = |starts: &mut Vec<u32>| {
+            starts.clear();
+            let mut off = 0usize;
+            for a in desc.iter().take_while(|a| a.len > 0) {
+                let s = off.next_multiple_of(alignby(a.align));
+                starts.push(s as u32);
+                off = s + a.len as usize;
+            }
+            off
+        };
+        if p.valid == 0 && self.infomask & HEAP_HASNULL == 0 {
+            let (n, next) = *p.fixed.get_or_insert_with(|| {
+                p.prefix = true;
+                let next = prefix(&mut p.starts);
+                (p.starts.len(), next)
             });
-            if natts >= fixed.0.len() {
-                p.starts.extend_from_slice(&fixed.0);
-                p.next = fixed.1;
+            if natts >= n {
+                if !p.prefix {
+                    prefix(&mut p.starts);
+                    p.prefix = true;
+                }
+                (p.valid, p.next) = (n, next);
             }
         }
-        let mut off = p.next;
-        let known = p.starts.len();
+        let (known, mut off) = (p.valid, p.next);
+        if known < end && known < p.fixed.map_or(0, |f| f.0) {
+            p.prefix = false;
+        }
         for (a, i) in desc[known.min(end)..end].iter().zip(known..) {
             let start = match i >= natts || self.is_null(i) {
                 true => off,
@@ -509,8 +519,12 @@ impl HeapTuple {
                     start
                 }
             };
-            p.starts.push(start as u32);
+            match p.starts.get_mut(i) {
+                Some(s) => *s = start as u32,
+                None => p.starts.push(start as u32),
+            }
         }
+        p.valid = known.max(end);
         p.next = off;
         Ok(())
     }
@@ -599,23 +613,25 @@ impl HeapTuple {
 }
 
 /// How far [`HeapTuple::deform_some`] walked a tuple (a slot's
-/// `tts_nvalid` and `off`): each column's start so far, and the offset
-/// after the last.
+/// `tts_nvalid` and `off`): the starts of its first `valid` columns, and
+/// the offset after the last.
 #[derive(Debug, Default)]
 pub struct DeformPos {
     starts: Vec<u32>,
+    valid: usize,
     next: usize,
-    /// The leading fixed-width columns' starts and the end of the last,
+    /// How many leading columns are fixed-width, and the end of the last,
     /// in a tuple without NULLs (the same for every tuple of a scan: keep
     /// one `DeformPos` per tuple descriptor).
-    fixed: Option<(Vec<u32>, usize)>,
+    fixed: Option<(usize, usize)>,
+    /// `starts` begins with those columns' starts.
+    prefix: bool,
 }
 
 impl DeformPos {
     /// For the next tuple.
     pub fn reset(&mut self) {
-        self.starts.clear();
-        self.next = 0;
+        (self.valid, self.next) = (0, 0);
     }
 }
 
@@ -1616,12 +1632,16 @@ impl<'a> HeapScan<'a> {
         if self.done {
             return Ok(false);
         }
-        let r = self.step();
-        if !matches!(r, Ok(true)) {
-            self.done = true;
-            self.cur = None;
+        // (the common case builds its own `Ok`: a `Result` moved costs a
+        // copy of the whole `PgError`-sized value)
+        match self.step() {
+            Ok(true) => Ok(true),
+            r => {
+                self.done = true;
+                self.cur = None;
+                r
+            }
         }
-        r
     }
 
     /// The tuple the last successful [`Self::advance`] reached.
@@ -1812,6 +1832,39 @@ mod tests {
             );
             let varwidth = vals[2].is_some() || vals[5].is_some();
             assert_eq!(t.infomask & HEAP_HASVARWIDTH != 0, varwidth);
+        }
+    }
+
+    /// Deforming in stages with one `DeformPos` for a whole scan (the
+    /// fixed-width prefix kept across tuples, overwritten by ones with
+    /// NULLs) gives what deforming all at once does.
+    #[test]
+    fn staged_deform_matches_whole() {
+        let d = desc();
+        let mut nulls = first_row();
+        nulls[1] = None;
+        nulls[4] = None;
+        let rows = [first_row(), nulls, first_row(), vec![None; 7], first_row()];
+        let mut pos = DeformPos::default();
+        let mut out = Vec::new();
+        for vals in &rows {
+            let t = tuple(form_tuple(&d, vals).unwrap());
+            pos.reset();
+            for stage in [&[4][..], &[1, 2], &[6, 0], &[3, 5]] {
+                let mut need = [false; 7];
+                stage.iter().for_each(|&i| need[i] = true);
+                t.deform_into(
+                    &d,
+                    Some(&need),
+                    &mut |_| unreachable!(),
+                    &mut out,
+                    Some(&mut pos),
+                )
+                .unwrap();
+                stage
+                    .iter()
+                    .for_each(|&i| assert_eq!(out[i], vals[i], "column {i}"));
+            }
         }
     }
 
