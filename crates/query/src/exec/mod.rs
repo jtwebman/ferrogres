@@ -947,7 +947,7 @@ pub struct RecursiveUnion {
 /// equality operators (TupleHashTable).
 pub struct RowSet {
     cols: Vec<(Support, Support)>,
-    map: std::collections::HashMap<u32, Vec<Row>>,
+    map: std::collections::HashMap<u32, Vec<Row>, catalog::FastHash>,
 }
 
 impl RowSet {
@@ -1130,6 +1130,13 @@ pub struct NestLoop {
     pos: usize,
     /// Emitting unmatched inner rows (RIGHT/FULL) after the outer side ran out.
     tail: Option<usize>,
+    /// The parameterized inner side kept for the next outer row when it can
+    /// start over in place ([`Node::rescan`]) rather than be built again.
+    rescan: Option<Node>,
+    /// The parameterized inner side of the current outer row, read as the
+    /// join goes (`ExecProcNode(innerPlan)`), so a semi/anti/unique join
+    /// stops at its first match instead of reading every inner row.
+    stream: Option<Node>,
 }
 
 /// `ExecInitNode`.
@@ -1597,6 +1604,8 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 cur_matched: false,
                 pos: 0,
                 tail: None,
+                rescan: None,
+                stream: None,
             }))
         }
         Plan::HashJoin { .. } => Node::HashJoin(Box::new(hashjoin::HashJoin::new(cx, plan)?)),
@@ -2174,7 +2183,17 @@ pub(crate) fn compare(
             (_, None) if k.nulls_first => Ordering::Greater,
             (_, None) => Ordering::Less,
             (Some(x), Some(y)) => {
-                let o = f.call_cx(scx, &[x.clone(), y.clone()])?.as_i32().cmp(&0);
+                // The common built-in comparators inline (the result
+                // their call gives; no argument clones, no call).
+                let o = match k.cmp_proc {
+                    351 | 1092 => x.as_i32().cmp(&y.as_i32()), // btint4cmp, date_cmp
+                    // btint8cmp, timestamp_cmp, timestamptz_cmp
+                    842 | 2045 | 1314 => x.as_i64().cmp(&y.as_i64()),
+                    350 => x.as_i16().cmp(&y.as_i16()), // btint2cmp
+                    356 => x.as_oid().cmp(&y.as_oid()), // btoidcmp
+                    1769 => types::numeric_cmp(x.as_bytes(), y.as_bytes()),
+                    _ => f.call_cx(scx, &[x.clone(), y.clone()])?.as_i32().cmp(&0),
+                };
                 if k.reverse { o.reverse() } else { o }
             }
         };
@@ -2299,9 +2318,20 @@ impl<'a> Node {
     /// scan or projection fills it again instead of allocating a new one
     /// per row (stock reuses its `TupleTableSlot`). Other nodes drop it.
     #[inline]
+    /// `ExecReScan` for the nodes that can start over in place (an index
+    /// scan, the usual parameterized inner side): whether it did; else the
+    /// caller builds the node again.
+    fn rescan(&mut self) -> bool {
+        match self {
+            Node::IndexScan(n) => n.rescan(),
+            _ => false,
+        }
+    }
+
     pub fn recycle(&mut self, r: Row) {
         match self {
             Node::SeqScan { spare, .. } | Node::Result { spare, .. } => *spare = r,
+            Node::IndexScan(n) => n.recycle(r),
             Node::Instr(i) => i.inner.recycle(r),
             _ => {}
         }
@@ -3157,6 +3187,17 @@ impl<'a> RecursiveUnion {
 }
 
 impl<'a> NestLoop {
+    /// Done with the current outer row's inner side: keep it to start over
+    /// in place for the next one where that is allowed (see `rescan`).
+    fn end_stream(&mut self, cx: &ExecCx<'a>) {
+        if let Some(n) = self.stream.take()
+            && cx.instr.is_none()
+            && cx.epq.scans.borrow().is_none()
+        {
+            self.rescan = Some(n);
+        }
+    }
+
     fn load(&mut self, n: &mut Node, cx: &ExecCx<'a>) -> Result<()> {
         while let Some(r) = n.next(cx)? {
             self.push_inner(r, cx)?;
@@ -3271,10 +3312,28 @@ impl<'a> NestLoop {
                                 if let Some(i) = &cx.instr {
                                     i.alias_root(p, self.inner_key);
                                 }
-                                let mut n = init(cx, p)?;
+                                // ExecReScan of the inner plan where it can (not
+                                // under EXPLAIN ANALYZE or EvalPlanQual, which
+                                // count or swap scans per init)
+                                let plain = cx.instr.is_none() && cx.epq.scans.borrow().is_none();
+                                let reuse = self.rescan.take().filter(|_| plain);
+                                let mut n = match reuse {
+                                    Some(mut n) => match n.rescan() {
+                                        true => n,
+                                        false => init(cx, p)?,
+                                    },
+                                    None => init(cx, p)?,
+                                };
                                 self.inner.clear();
-                                while let Some(ir) = n.next(cx)? {
-                                    self.inner.put(ir)?;
+                                if right_side {
+                                    while let Some(ir) = n.next(cx)? {
+                                        self.inner.put(ir)?;
+                                    }
+                                    if plain {
+                                        self.rescan = Some(n);
+                                    }
+                                } else {
+                                    self.stream = Some(n);
                                 }
                             }
                             self.inner_matched = vec![false; self.inner.len()];
@@ -3288,6 +3347,33 @@ impl<'a> NestLoop {
                         continue;
                     }
                     None => return Ok(None),
+                }
+            }
+            // nodeNestloop.c single_match
+            let single = self.jointype == JoinType::Semi || self.single_row;
+            while let Some(n) = &mut self.stream {
+                let Some(mut ir) = n.next(cx)? else {
+                    self.end_stream(cx);
+                    break;
+                };
+                cx.check_cancel()?;
+                let cur = self.cur.as_ref().unwrap();
+                let mut row = Vec::with_capacity(cur.len() + ir.len());
+                row.extend_from_slice(cur);
+                row.append(&mut ir);
+                n.recycle(ir);
+                if qual_n(&self.joinqual, &row, cx, 1)? {
+                    self.cur_matched = true;
+                    if self.jointype == JoinType::Anti {
+                        self.end_stream(cx);
+                        break;
+                    }
+                    if single {
+                        self.end_stream(cx);
+                    }
+                    if qual_n(&self.qual, &row, cx, 2)? {
+                        return Ok(Some(row));
+                    }
                 }
             }
             loop {
@@ -3310,8 +3396,10 @@ impl<'a> NestLoop {
                 cx.check_cancel()?;
                 let j = self.pos;
                 self.pos += 1;
-                let mut row = self.cur.clone().unwrap();
-                row.extend(self.inner.get(j)?.unwrap());
+                let cur = self.cur.as_ref().unwrap();
+                let mut row = Vec::with_capacity(cur.len() + self.inner_width);
+                row.extend_from_slice(cur);
+                self.inner.append_to(j, &mut row)?;
                 if qual_n(&self.joinqual, &row, cx, 1)? {
                     self.cur_matched = true;
                     self.inner_matched[j] = true;
@@ -3319,7 +3407,7 @@ impl<'a> NestLoop {
                     // matched outer row, semi joins stop at the first match.
                     match self.jointype {
                         JoinType::Anti => break,
-                        JoinType::Semi => self.pos = usize::MAX,
+                        _ if single => self.pos = usize::MAX,
                         _ => {}
                     }
                     if qual_n(&self.qual, &row, cx, 2)? {
@@ -3327,6 +3415,7 @@ impl<'a> NestLoop {
                     }
                 }
             }
+            self.end_stream(cx);
             let outer = self.cur.take().unwrap();
             if left_side && !self.cur_matched {
                 let mut row = outer;

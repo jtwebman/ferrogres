@@ -39,7 +39,8 @@ use crate::plan::cost::Params;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use parser::ast::JoinType;
-use std::collections::HashMap;
+/// Chains by hash value: the keys are already hashes, so FxHash, not SipHash.
+type HashMap<K, V> = std::collections::HashMap<K, V, catalog::FastHash>;
 use storage::Oid;
 use storage::buffile::BufFile;
 use types::Support;
@@ -542,7 +543,7 @@ impl<'a> HashJoin {
             hashes: Vec::new(),
             sizes: Vec::new(),
             matched: Vec::new(),
-            chains: HashMap::new(),
+            chains: HashMap::default(),
             chunks: Vec::new(),
             skew: Skew {
                 allowed: space_allowed * 2 / 100,
@@ -1028,8 +1029,11 @@ impl<'a> HashJoin {
                 *left -= 1;
                 let tab = Tab::of(&self.t, &self.par);
                 let j = tab.chain(*h)[*left];
-                let mut row = outer.clone();
-                row.extend(tab.row(j).iter().cloned());
+                let inner = tab.row(j);
+                // (one allocation of the joined width, not a clone that regrows)
+                let mut row = Vec::with_capacity(outer.len() + inner.len());
+                row.extend_from_slice(outer);
+                row.extend_from_slice(inner);
                 if qual_n(&self.hashclauses, &row, cx, 0)? && qual_n(&self.joinqual, &row, cx, 1)? {
                     *matched = true;
                     // matches nodeHashjoin.c ExecHashJoinImpl HJ_SCAN_BUCKET

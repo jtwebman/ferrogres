@@ -943,6 +943,7 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
     // strings
     cmp!(&[u8], &[u8], text_cmp; "texteq" "textne" "text_lt" "text_le" "text_gt" "text_ge" "bttextcmp");
     cmp!(&[u8], &[u8], bpchar_cmp; "bpchareq" "bpcharne" "bpcharlt" "bpcharle" "bpchargt" "bpcharge" "bpcharcmp");
+    add! { "bpchareq" => f2!(bpchar_eq), "bpcharne" => f2!(|x, y| !bpchar_eq(x, y)) }
     cmp!(&[u8], &[u8], name_cmp; "nameeq" "namene" "namelt" "namele" "namegt" "namege" "btnamecmp");
     cmp!(&[u8], &[u8], |x, y| name_str(x).cmp(y);
         "nameeqtext" "namenetext" "namelttext" "nameletext" "namegttext" "namegetext" "btnametextcmp");

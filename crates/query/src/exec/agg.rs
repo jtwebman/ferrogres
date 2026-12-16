@@ -1703,7 +1703,12 @@ impl<'a> AggNode {
     /// aggregates' results.
     fn finish(&self, cx: &ExecCx<'a>, mut out: Row, groups: Vec<Group>) -> Result<Row> {
         // the advanced states others share
-        let mut kept: Vec<Option<State>> = vec![None; self.aggs.len()];
+        let shared = self.share.iter().any(Option::is_some);
+        let mut kept: Vec<Option<State>> = match shared {
+            true => vec![None; self.aggs.len()],
+            false => Vec::new(),
+        };
+        out.reserve(self.aggs.len() + self.grouping.len());
         for (i, (a, g)) in self.aggs.iter().zip(groups).enumerate() {
             if let Some(j) = self.share[i] {
                 let state = kept[j].clone().unwrap();
@@ -2004,31 +2009,25 @@ impl<'a> AggNode {
             return Ok(None);
         }
         let mut groups = self.new_groups();
-        let mut row = first.clone();
-        while let Some(r) = row {
+        if let Some(f) = &first {
+            // (the first row becomes the output row: no copy of it)
             cx.check_cancel()?;
-            self.advance(&mut groups, &r, cx)?;
-            self.child.recycle(r);
-            row = match self.child.next(cx)? {
-                None => {
+            self.advance(&mut groups, f, cx)?;
+            loop {
+                let Some(n) = self.child.next(cx)? else {
                     self.done = true;
-                    None
+                    break;
+                };
+                if !self.group.is_empty()
+                    && compare(Some(cx), &self.group, f, &n)? != Ordering::Equal
+                {
+                    self.pending = Some(n);
+                    break;
                 }
-                Some(n) => {
-                    let same = match &first {
-                        Some(f) if !self.group.is_empty() => {
-                            compare(Some(cx), &self.group, f, &n)? == Ordering::Equal
-                        }
-                        _ => true,
-                    };
-                    if same {
-                        Some(n)
-                    } else {
-                        self.pending = Some(n);
-                        None
-                    }
-                }
-            };
+                cx.check_cancel()?;
+                self.advance(&mut groups, &n, cx)?;
+                self.child.recycle(n);
+            }
         }
         if first.is_none() {
             self.done = true;

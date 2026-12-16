@@ -123,6 +123,8 @@ pub enum ExprState {
         use_or: bool,
         scalar: Box<ExprState>,
         array: Box<ExprState>,
+        /// The elements of a constant array, decoded once.
+        items: Option<Box<[Option<Datum>]>>,
         elem: Elem,
     },
     /// `ARRAY[...]` (`ExecEvalArrayExpr`).
@@ -257,7 +259,7 @@ enum Cached {
     /// and those with a NULL key (only they can make the answer NULL).
     Hashed {
         rows: Vec<Row>,
-        table: HashMap<u32, Vec<usize>>,
+        table: HashMap<u32, Vec<usize>, catalog::FastHash>,
         nulls: Vec<usize>,
     },
 }
@@ -1601,6 +1603,14 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 }
             };
             let et = cat.element_type(cat.base_type(o.args[1].typ()));
+            let elem = elem_info(cat, et)?;
+            let array = c(&o.args[1])?;
+            let items = match &array {
+                ExprState::Const(Some(a)) => Array::decode(a.as_bytes(), &elem)
+                    .ok()
+                    .map(|a| a.items.into_boxed_slice()),
+                _ => None,
+            };
             ExprState::ScalarArrayOp {
                 f: func,
                 fcx,
@@ -1608,8 +1618,9 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 strict,
                 use_or: o.use_or,
                 scalar: Box::new(c(&o.args[0])?),
-                array: Box::new(c(&o.args[1])?),
-                elem: elem_info(cat, et)?,
+                array: Box::new(array),
+                items,
+                elem,
             }
         }
         Expr::Bool(b) => {
@@ -2297,22 +2308,31 @@ impl ExprState {
                 use_or,
                 scalar,
                 array,
+                items,
                 elem,
             } => {
                 // ExecEvalScalarArrayOp
                 let s = ev(scalar)?;
-                let Some(arr) = ev(array)? else {
-                    return Ok(None);
+                let decoded;
+                let items: &[Option<Datum>] = match items {
+                    Some(v) => v,
+                    None => {
+                        let Some(arr) = ev(array)? else {
+                            return Ok(None);
+                        };
+                        decoded = Array::decode(arr.as_bytes(), elem)?.items;
+                        &decoded
+                    }
                 };
-                let arr = Array::decode(arr.as_bytes(), elem)?;
-                if arr.items.is_empty() {
+                if items.is_empty() {
                     return Ok(Some(Datum::from_bool(!use_or)));
                 }
                 if s.is_none() && *strict {
                     return Ok(None);
                 }
                 let mut have_null = false;
-                for x in arr.items {
+                for x in items {
+                    let x = x.clone();
                     if let Some(call) = sql {
                         // Non-strict operator functions see NULLs too.
                         if *strict && (s.is_none() || x.is_none()) {
@@ -3030,7 +3050,7 @@ impl SubPlanState {
         let c = match self.kind {
             SubLinkType::Any if self.hash.is_some() => {
                 let keys = self.hash.as_ref().unwrap();
-                let (mut rows, mut table, mut nulls) = (Vec::new(), HashMap::new(), Vec::new());
+                let (mut rows, mut table, mut nulls) = (Vec::new(), HashMap::default(), Vec::new());
                 while let Some(r) = node.next(cx)? {
                     cx.check_cancel()?;
                     let mut h = Some(0u32);

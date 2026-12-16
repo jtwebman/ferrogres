@@ -40,6 +40,8 @@ pub struct HeapCols {
     need: Vec<bool>,
     /// The deform buffer, reused across rows.
     vals: std::cell::RefCell<Row>,
+    /// A returned row given back ([`Node::recycle`]): the next row's buffer.
+    spare: std::cell::RefCell<Row>,
     cols: Vec<i16>,
     missing: Vec<Option<Datum>>,
     /// The block the last index entry led to, kept pinned, and how to
@@ -69,6 +71,7 @@ impl HeapCols {
             desc: attrs[..maxatt].iter().map(|a| a.attr()).collect(),
             need: (1..=maxatt as i16).map(|a| cols.contains(&a)).collect(),
             vals: Default::default(),
+            spare: Default::default(),
             cols: cols.to_vec(),
             missing: attrs[..maxatt].iter().map(|a| a.missing_value()).collect(),
             fetch: storage::heapam::IndexFetch::new(cx.xact.cluster().clone(), loc).into(),
@@ -186,25 +189,29 @@ impl HeapCols {
             None,
         )?;
         let natts = t.natts();
-        Ok(self
-            .cols
-            .iter()
-            .map(|&a| match a {
-                a if a > 0 => {
-                    let i = a as usize - 1;
-                    if i >= natts {
-                        self.missing[i].clone()
-                    } else {
-                        vals[i].clone()
-                    }
+        let mut out = std::mem::take(&mut *self.spare.borrow_mut());
+        out.clear();
+        out.extend(self.cols.iter().map(|&a| match a {
+            a if a > 0 => {
+                let i = a as usize - 1;
+                if i >= natts {
+                    self.missing[i].clone()
+                } else {
+                    vals[i].clone()
                 }
-                -1 => Some(modify::tid_datum(t.tid)),
-                -2 => Some(Datum::from_oid(t.xmin)),
-                -3 | -5 => Some(Datum::from_oid(t.cid)),
-                -4 => Some(Datum::from_oid(t.xmax)),
-                _ => Some(Datum::from_oid(self.relid)),
-            })
-            .collect())
+            }
+            -1 => Some(modify::tid_datum(t.tid)),
+            -2 => Some(Datum::from_oid(t.xmin)),
+            -3 | -5 => Some(Datum::from_oid(t.cid)),
+            -4 => Some(Datum::from_oid(t.xmax)),
+            _ => Some(Datum::from_oid(self.relid)),
+        }));
+        Ok(out)
+    }
+
+    /// Keep `r` as the next row's buffer.
+    pub(super) fn recycle(&self, r: Row) {
+        *self.spare.borrow_mut() = r;
     }
 }
 
@@ -754,23 +761,24 @@ impl IndexCols {
         })
     }
 
-    fn row(&self, bt: &BtIndex, itup: &[u8]) -> Result<Row> {
+    /// The row of index tuple `itup`, in `out` (a recycled buffer).
+    fn row(&self, bt: &BtIndex, itup: &[u8], mut out: Row) -> Result<Row> {
+        out.clear();
         if self.natts == 0 {
-            return Ok(Vec::new());
+            return Ok(out);
         }
         let vals = &mut *self.vals.borrow_mut();
         bt.deform_into(itup, self.natts, vals)?;
-        Ok((self.cols.iter())
-            .map(|&(j, name)| match (&vals[j], name) {
-                (Some(d), true) => {
-                    // namestrcpy: NUL-padded to NAMEDATALEN
-                    let mut b = d.as_bytes().to_vec();
-                    b.resize(types::NAMEDATALEN, 0);
-                    Some(Datum::from_bytes(b))
-                }
-                (v, _) => v.clone(),
-            })
-            .collect())
+        out.extend((self.cols.iter()).map(|&(j, name)| match (&vals[j], name) {
+            (Some(d), true) => {
+                // namestrcpy: NUL-padded to NAMEDATALEN
+                let mut b = d.as_bytes().to_vec();
+                b.resize(types::NAMEDATALEN, 0);
+                Some(Datum::from_bytes(b))
+            }
+            (v, _) => v.clone(),
+        }));
+        Ok(out)
     }
 }
 
@@ -867,6 +875,27 @@ impl<'a> IndexScanNode {
             par_set: 0,
             last: None,
         })
+    }
+
+    /// `ExecReScanIndexScan` of a plain btree scan: the next [`Self::next`]
+    /// evaluates its keys again (for new parameter values) and starts at
+    /// the first entry. False for GiST, hash and parallel scans.
+    pub fn rescan(&mut self) -> bool {
+        if self.gist.is_some() || self.hash.is_some() || self.par.is_some() {
+            return false;
+        }
+        self.started = false;
+        self.sets = Vec::new().into_iter();
+        self.recheck.clear();
+        self.cur = None;
+        self.last = None;
+        // (index_rescan: table_index_fetch_reset)
+        self.heap.done();
+        true
+    }
+
+    pub fn recycle(&self, r: Row) {
+        self.heap.recycle(r);
     }
 
     pub fn current_tid(&self) -> Option<(Oid, storage::Tid)> {
@@ -1001,7 +1030,8 @@ impl<'a> IndexScanNode {
                 Some(ic) if skip => {
                     cx.stat(|s, _| s.count_index_tuple(id, false));
                     self.heap.lock_page(cx, tid.0);
-                    (ic.row(&self.keys.as_ref().unwrap().bt, &itup)?, tid)
+                    let spare = std::mem::take(&mut *self.heap.spare.borrow_mut());
+                    (ic.row(&self.keys.as_ref().unwrap().bt, &itup, spare)?, tid)
                 }
                 _ => {
                     let fetched = self.heap.fetch(cx, tid);

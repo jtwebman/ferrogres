@@ -286,6 +286,42 @@ async commits stay unflushed 4x longer and their hint bits can't be set (clog co
 chain walks: 16% of an UPDATE branches profile). Threads share one fd table, so every fd syscall takes a
 file reference (`__fget_files`, still 0.5% from send/recv/pread). Measuring 5% steps needs a quiet host.
 
+## P5-40 executor (TPC-H, same plans as stock)
+
+Linux container, 2026-12-16, `FERRO_BENCH='tpch 3 18 12 21 3 2' scripts/linux-check.sh bench` (Q18 and Q2 again
+best of 5, they were noisy), ours/stock seconds, ours seconds in brackets. Before = main at P5-41's merge, after =
+p5-40. Output md5 identical to stock in every run. The host was busy (lead's batch check), stock times varied by +-15%.
+
+| query | serial before | serial after | default before | default after |
+|---|---|---|---|---|
+| Q18 | 2.21 (2.39) | 1.83 (1.95) | 2.93 (2.82) | 2.52 (2.59) |
+| Q12 | 3.40 (1.88) | 2.32 (1.31) | 2.81 (0.58) | 1.92 (0.40) |
+| Q21 | 4.08 (1.94) | 2.78 (1.33) | 3.46 (0.73) | 2.51 (0.53) |
+| Q3 | 2.90 (1.17) | 1.94 (0.83) | 2.57 (0.52) | 2.07 (0.39) |
+| Q2 | 2.19 (0.37) | 1.91 (0.31) | 2.28 (0.33) | 2.02 (0.29) |
+
+What changed: built-in comparators inlined in `exec::compare`; FxHash for the hash join, hashed subplan and RowSet;
+a parameterized nested loop rescans its index scan in place and now reads its inner side as it joins (no tuplestore
+per outer row), so a semi/anti/inner-unique join stops at its first match (nodeNestloop.c `single_match`; Q21's
+anti join read 2.5 inner rows per outer row, stock 0.9); `= ANY(const array)` decodes the array once at compile time
+(Q12 decoded `'{MAIL,SHIP}'` per row, 10%); `bpchareq` stops at the first differing byte instead of trimming both
+sides; array elements and spilled hash rows decode short values inline (no Arc each); sorted Agg and index scans
+reuse row buffers.
+
+What is left is mostly in storage (not P5-40's paths), from the profiles after:
+
+1. Tuple deform: `HeapTuple::deform_some`/`deform_into`/`value_at` are 15-20% of Q12/Q21/Q3 (the seq scan of
+   lineitem/orders runs 2-3x stock under EXPLAIN ANALYZE). Ours deforms every needed column of each row into owned
+   Datums before the qual; stock deforms lazily up to the attribute a qual or hash key reads, so a filtered-out or
+   unmatched row costs it less.
+2. Index fetch per row: `Transaction::fetch_hot` 23% of Q18 (`hot_chain` copies each tuple, `p[s..s+l].to_vec()`,
+   then frees it), btree descent per rescan (`BtScan::first` 17% of Q21, `nbtree::compare` 5-10%).
+3. Q18 default: the non-parallel inner (GroupAggregate over the lineitem index scan) runs in all 3 processes, as in
+   stock, but ours takes 3.0 s each against 2.0 s serial (stock 1.4 s against 1.1 s): buffer-pin contention between
+   threads scanning the same pages.
+4. `smgr::db_path` formats the relation path on every block read (`format_inner` ~1% of Q18/Q3).
+5. Hash join batches (Q2, 8 batches): spill encode/decode and freeing rows per batch (`Table::reset`) ~25% of Q2.
+
 ## Linux-specific checks against stock
 
 - `io_method`: stock 20 defaults to `worker` (async reads in IO worker processes, `io_combine_limit` 16 = 128 kB reads);
