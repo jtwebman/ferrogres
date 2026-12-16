@@ -1325,6 +1325,12 @@ impl Expr {
     }
 
     /// Every `Var` in the tree, depth first, left to right.
+    /// Whether the tree has a `Var` ([`vars`](Self::vars) non-empty), without
+    /// collecting them.
+    pub fn has_vars(&self) -> bool {
+        matches!(self, Expr::Var(_)) || self.children().any(Expr::has_vars)
+    }
+
     pub fn vars(&self) -> Vec<&Var> {
         let mut out = Vec::new();
         fn walk<'a>(e: &'a Expr, out: &mut Vec<&'a Var>) {

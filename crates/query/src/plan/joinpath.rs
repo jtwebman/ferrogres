@@ -1068,7 +1068,7 @@ impl Build<'_> {
                 problem_rels(p, &mut scope);
                 scope.retain(|r| !before.contains(r));
                 for c in on {
-                    if c.vars().is_empty() {
+                    if !c.has_vars() {
                         let i = self.add(c);
                         p.consts.push(i);
                         if !scope.is_empty() {
@@ -7451,9 +7451,9 @@ impl Planner<'_, '_> {
             for c in cs {
                 // (a volatile one isn't a pseudoconstant: a qual of the top
                 // join, distribute_qual_to_rels' qualscope)
-                if c.vars().is_empty() && !cost::func_volatility(self.cat, &c, b'v') {
+                if !c.has_vars() && !cost::func_volatility(self.cat, &c, b'v') {
                     consts.push(c);
-                } else if c.vars().is_empty() {
+                } else if !c.has_vars() {
                     vol.push(c);
                 } else {
                     pool.push(c);
@@ -8482,7 +8482,7 @@ impl Planner<'_, '_> {
             let pvars = RefCell::default();
             let next_param = Cell::new(g.nparams);
             let const_classes: Vec<_> = (self.group_ecs.iter())
-                .filter(|(ms, _, _)| ms.iter().any(|m| m.vars().is_empty()))
+                .filter(|(ms, _, _)| ms.iter().any(|m| !m.has_vars()))
                 .cloned()
                 .collect();
             let jadv = (!env.planner_hooks.is_empty()).then(|| {
@@ -9005,7 +9005,7 @@ fn const_merge_side<'e>(
 ) -> Option<(&'e Expr, Oid, Oid)> {
     let (o, (oprleft, oprright), family) = merge_op(cat, c)?;
     let (l, r) = (&o.args[0], &o.args[1]);
-    match (l.vars().is_empty(), r.vars().is_empty()) {
+    match (!l.has_vars(), !r.has_vars()) {
         (true, false) => Some((r, oprright, family)),
         (false, true) => Some((l, oprleft, family)),
         _ => None,

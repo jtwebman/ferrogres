@@ -1797,7 +1797,7 @@ impl Planner<'_, '_> {
                     Expr::Var(v) if v.varno == rti && v.varlevelsup == 0 => {
                         cols.iter().position(|&a| a == v.varattno)
                     }
-                    e if !e.vars().is_empty()
+                    e if e.has_vars()
                         && (e.vars().iter()).all(|v| {
                             v.varno == rti && v.varlevelsup == 0 && cols.contains(&v.varattno)
                         })

@@ -1359,7 +1359,7 @@ impl Ece<'_, '_> {
 /// e.g. in an error message), or contains a node that might.
 pub(crate) fn contain_leaked_vars(cat: &CatalogSnapshot, e: &Expr) -> bool {
     let leaky = |f: Oid| !cat.proc(f).is_some_and(|p| p.proleakproof);
-    let has_var = |e: &Expr| !e.vars().is_empty();
+    let has_var = |e: &Expr| e.has_vars();
     let here = match e {
         Expr::Var(_)
         | Expr::Const(_)

@@ -2011,7 +2011,7 @@ fn testexpr_is_hashable(cat: &CatalogSnapshot, t: &Expr, param_ids: &[usize]) ->
             && (!joinpath::POLYMORPHIC_EQ.contains(&o.opno) || type_hashable(cat, l.typ()))
             && crate::exec::hashjoin::hash_procs(cat, o.opno).is_some()
             && !lhs_params
-            && r.vars().is_empty()
+            && !r.has_vars()
     })
 }
 
@@ -4395,7 +4395,7 @@ fn push_qual_ex(cat: &CatalogSnapshot, sub: &mut Query, rti: usize, c: &Expr, le
         && let [JoinNode::Rel(k)] = sub.jointree.fromlist[..]
         && sub.jointree.quals.is_none()
         && sublinks::is_simple(cat, sub)
-        && !c.vars().is_empty()
+        && c.has_vars()
         && c.vars().iter().all(|v| v.varlevelsup > 0)
         && !cost::func_volatility(cat, &c, b'v')
     {
@@ -6262,7 +6262,7 @@ fn upper_expr(
     // mark_nullable_by_grouping: each one gets a new phid). The input
     // computes it, so a group with no input row reads NULL.
     if let Some(i) = groups.iter().position(|g| *g == e) {
-        if !(gsets && e.vars().is_empty()) {
+        if !(gsets && !e.has_vars()) {
             return agg_var(i + 1, e);
         }
         return crate::analyze::var(
@@ -8122,6 +8122,9 @@ impl Planner<'_, '_> {
         cands: &[Plan],
         disabled: fn(&Plan, &indxpath::Enable) -> u32,
     ) -> usize {
+        if cands.len() < 2 {
+            return 0;
+        }
         let Some(est) = self.estimator() else {
             return 0;
         };
@@ -8677,7 +8680,7 @@ impl Planner<'_, '_> {
                 fams.contains(&pk.opfamily)
                     && *coll == e.collation()
                     && ms.iter().any(|m| cost::strip(m) == cost::strip(&pk.expr))
-                    && ms.iter().any(|m| m.vars().is_empty())
+                    && ms.iter().any(|m| !m.has_vars())
             });
             // (a constant isn't: under grouping sets it's a PlaceHolderVar)
             if !ec_const {
@@ -10368,7 +10371,7 @@ impl Planner<'_, '_> {
                 let n = (0..clauses.len())
                     .take_while(|&i| {
                         let e = &sq.target_list[sort_group_col(&sq.target_list, &clauses[i])];
-                        if e.expr.vars().is_empty() {
+                        if !e.expr.has_vars() {
                             return false;
                         }
                         let ks = indxpath::sort_pathkeys(

@@ -874,7 +874,7 @@ struct Shown<'a> {
 }
 
 fn has_vars(e: &Expr) -> bool {
-    !e.vars().is_empty() || {
+    e.has_vars() || {
         // an InitPlan's output is a Param (pseudoconstant)
         let mut sps = Vec::new();
         subplans(e, &mut sps);

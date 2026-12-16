@@ -1283,7 +1283,7 @@ pub fn const_array_elems(cat: &CatalogSnapshot, c: &Const) -> Option<Vec<Option<
 /// Whether `e` has no Vars and no volatile functions
 /// (`is_pseudo_constant_clause`).
 pub fn is_pseudo_constant(cat: &CatalogSnapshot, e: &Expr) -> bool {
-    e.vars().is_empty() && !func_volatility(cat, e, b'v')
+    !e.has_vars() && !func_volatility(cat, e, b'v')
 }
 
 /// Whether `e` calls a function that is `v` (`b'v'`: volatile,
@@ -1812,7 +1812,7 @@ fn restriction_var(args: &[Expr]) -> Option<(Option<&Var>, &Expr)> {
             _ => None,
         }
     }
-    match (l.vars().is_empty(), r.vars().is_empty()) {
+    match (!l.has_vars(), !r.has_vars()) {
         (false, true) => Some((col(l), r)),
         (true, false) => Some((col(r), l)),
         _ => None,
@@ -1823,7 +1823,7 @@ fn restriction_var(args: &[Expr]) -> Option<(Option<&Var>, &Expr)> {
 /// there is no single-relation variable side or the other isn't a Const.
 fn restriction_const(args: &[Expr]) -> std::result::Result<(&Expr, &Const), ()> {
     let [l, r] = args else { return Err(()) };
-    let (var, other) = match (l.vars().is_empty(), r.vars().is_empty()) {
+    let (var, other) = match (!l.has_vars(), !r.has_vars()) {
         (false, true) => (l, r),
         (true, false) => (r, l),
         _ => return Err(()),
@@ -1892,7 +1892,7 @@ fn pattern_sel(
         }
     };
     if let Expr::Var(var) = strip(var)
-        && !args[0].vars().is_empty()
+        && args[0].has_vars()
         && let Some(s) = super::selfuncs::patternsel(
             cat,
             opno,
@@ -2207,7 +2207,7 @@ fn rangesel(cat: &CatalogSnapshot, opno: Oid, args: &[Expr]) -> f64 {
         return default(opno);
     };
     let Some(v) = &c.value else { return 0.0 };
-    let op = if args[0].vars().is_empty() {
+    let op = if !args[0].has_vars() {
         cat.oper(opno).map_or(0, |o| o.oprcom)
     } else {
         opno
@@ -2241,7 +2241,7 @@ fn ineq_sel(
     };
     let (mut isgt, iseq) = rest.ineq();
     let mut op = opno;
-    if args[0].vars().is_empty() {
+    if !args[0].has_vars() {
         op = cat.oper(opno).map_or(0, |o| o.oprcom);
         if op == 0 {
             return None;
@@ -2252,12 +2252,27 @@ fn ineq_sel(
 }
 
 /// The base relations the Vars of `args` read (this query level).
-fn varnos(args: &[Expr]) -> std::collections::BTreeSet<usize> {
-    (args.iter())
-        .flat_map(|a| a.vars())
-        .filter(|v| v.varlevelsup == 0)
-        .map(|v| v.varno)
-        .collect()
+/// How many relations of this level `args` read: 0, 1, or 2 for two or
+/// more (without collecting them).
+fn nrels(args: &[Expr]) -> usize {
+    fn walk(e: &Expr, first: &mut Option<usize>) -> bool {
+        if let Expr::Var(v) = e
+            && v.varlevelsup == 0
+        {
+            match *first {
+                None => *first = Some(v.varno),
+                Some(f) if f != v.varno => return true,
+                _ => {}
+            }
+        }
+        e.children().any(|c| walk(c, first))
+    }
+    let mut first = None;
+    if args.iter().any(|a| walk(a, &mut first)) {
+        2
+    } else {
+        first.is_some() as usize
+    }
 }
 
 /// `function_selectivity` (plancat.c): the support function's
@@ -2267,7 +2282,7 @@ fn function_selectivity(cat: &CatalogSnapshot, f: &FuncExpr, col: ColInfo) -> f6
     let Some(s) = super::support::ext_support(cat, f.funcid) else {
         return DEFAULT;
     };
-    let is_join = varnos(&f.args).len() > 1;
+    let is_join = nrels(&f.args) > 1;
     let cpu = super::support::CPU_OPERATOR_COST;
     let ask = |cx: &dyn ext::Cx, c: &ext::planner::Call| s.selectivity(cx, c, is_join);
     super::support::with_call(cat, f.funcid, &f.args, f.inputcollid, col, cpu, ask)
@@ -2294,7 +2309,7 @@ fn ext_op_selectivity(
     col: ColInfo,
 ) -> Option<f64> {
     use super::support as sp;
-    let f = match (varnos(args).len() > 1, rest) {
+    let f = match (nrels(args) > 1, rest) {
         (true, _) => sp::ext_join(cat, opno)?,
         (false, Rest::Ext(f)) => f,
         _ => return None,
@@ -2326,7 +2341,7 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
             return match v {
                 Some(v) => {
                     let st = col(v);
-                    let varonleft = !args[0].vars().is_empty();
+                    let varonleft = args[0].has_vars();
                     let with_stats = match est_strip(other) {
                         Expr::Const(c) => c.value.as_ref().and_then(|cv| {
                             super::selfuncs::var_eq_const(cat, v, st, opno, cv, varonleft, negate)
@@ -2336,7 +2351,7 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
                     with_stats.unwrap_or_else(|| flip(1.0 / numdistinct(v, st)))
                 }
                 None => {
-                    let side = if args[0].vars().is_empty() {
+                    let side = if !args[0].has_vars() {
                         &args[1]
                     } else {
                         &args[0]
@@ -2354,7 +2369,7 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
         }
         // both sides read the one relation: a restriction clause that
         // get_restriction_variable can't split (eqsel_internal's default)
-        if varnos(args).len() == 1 {
+        if nrels(args) == 1 {
             return flip(DEFAULT_EQ_SEL);
         }
         let vars: Vec<&Var> = args
@@ -2594,7 +2609,7 @@ pub fn num_groups(cat: &CatalogSnapshot, exprs: &[&Expr], input_rows: f64, rel: 
     for &e in exprs {
         // a variable-free volatile item: each row its own group
         // (selfuncs.c estimate_num_groups)
-        if e.vars().is_empty() && func_volatility(cat, e, b'v') {
+        if !e.has_vars() && func_volatility(cat, e, b'v') {
             return input_rows;
         }
         if let Some((info, nd)) = expr_numdistinct(cat, e, rel) {

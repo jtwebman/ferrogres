@@ -3455,7 +3455,7 @@ impl<'a> Rel<'a, '_> {
             return None;
         }
         let (l, r) = (&o.args[0], &o.args[1]);
-        let novars = |x: &Expr| x.vars().is_empty() && !cost::func_volatility(self.cat, x, b'v');
+        let novars = |x: &Expr| !x.has_vars() && !cost::func_volatility(self.cat, x, b'v');
         let (opno, commuted) = if self.matches_col(ix, col, l) && novars(r) {
             (o.opno, false)
         } else if self.matches_col(ix, col, r) && novars(l) {
@@ -3645,6 +3645,9 @@ impl<'a> Rel<'a, '_> {
     /// `add_predicate_to_index_quals`' extra clauses: the predicate's
     /// parts `quals` don't imply.
     fn pred_extra<'e>(&'e self, ix: &'e IndexOpt, quals: &[&Expr]) -> Vec<&'e Expr> {
+        if ix.pred.is_empty() {
+            return Vec::new();
+        }
         let owned: Vec<Expr> = quals.iter().map(|q| (*q).clone()).collect();
         ix.pred
             .iter()
