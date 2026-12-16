@@ -2336,7 +2336,8 @@ impl<'a> Node {
                 };
                 // The scan outlives its borrows (a portal resumes it), so
                 // visibility is checked here.
-                let visible = storage::heap::satisfies_mvcc(t, cx.snapshot, cx.xact)?;
+                let visible = (ext.is_none() && scan.page_all_visible())
+                    || storage::heap::satisfies_mvcc(t, cx.snapshot, cx.xact)?;
                 storage::predicate::check_conflict_out(cx.xact, visible, t)?;
                 if !visible {
                     continue;

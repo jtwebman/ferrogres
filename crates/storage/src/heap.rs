@@ -1339,6 +1339,10 @@ pub struct HeapScan<'a> {
     /// The tuple [`Self::advance`] reached; its buffer is reused for the
     /// next one.
     cur: Option<HeapTuple>,
+    /// The current page was all-visible when read, and the scan didn't
+    /// start during recovery ([`Self::page_all_visible`]).
+    all_visible: bool,
+    in_recovery: bool,
 }
 
 /// A parallel heap scan's shared state (`ParallelBlockTableScanDescData`):
@@ -1414,6 +1418,7 @@ impl<'a> HeapScan<'a> {
             None => cluster.buffers.scan_strategy(nblocks),
             Some(_) => None,
         };
+        let in_recovery = cluster.in_recovery();
         Ok(HeapScan {
             cluster,
             vis,
@@ -1435,6 +1440,8 @@ impl<'a> HeapScan<'a> {
             parallel: None,
             latest,
             cur: None,
+            all_visible: false,
+            in_recovery,
         })
     }
 
@@ -1574,6 +1581,8 @@ impl<'a> HeapScan<'a> {
         } else {
             page::max_offset(&self.page[..])
         };
+        self.all_visible =
+            !self.in_recovery && page::header(&self.page[..]).flags & page::PD_ALL_VISIBLE != 0;
         self.off = 0;
         Ok(())
     }
@@ -1603,6 +1612,15 @@ impl<'a> HeapScan<'a> {
     pub fn goto_block(&mut self, blk: u32) -> Result<()> {
         self.next_block = blk + 1;
         self.load(blk, 0)
+    }
+
+    /// Every tuple of the current page is visible to every MVCC snapshot:
+    /// the page was all-visible when read (`page_collect_tuples`' shortcut;
+    /// not for snapshots taken during recovery, nor here for scans begun
+    /// in it).
+    // matches src/backend/access/heap/heapam.c heap_prepare_pagescan
+    pub fn page_all_visible(&self) -> bool {
+        self.all_visible
     }
 
     /// The highest line pointer of the current page.
@@ -1702,7 +1720,7 @@ impl<'a> HeapScan<'a> {
                     visible(t, snap, &self.cluster)?
                 }
                 Vis::Raw => true,
-                Vis::Mvcc(x, snap) => satisfies_mvcc(t, snap, x)?,
+                Vis::Mvcc(x, snap) => self.all_visible || satisfies_mvcc(t, snap, x)?,
                 Vis::Toast => satisfies_toast(t),
                 Vis::Historic(h) => satisfies_historic(t, self.rel, h, &self.cluster)?,
             };
