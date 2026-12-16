@@ -216,7 +216,7 @@ fn reset_slots(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
         Some(name) => {
             let Some(s) = slots.iter().find(|s| s.name() == name) else {
                 return Err(error!(
-                    sqlstate::UNDEFINED_OBJECT,
+                    sqlstate::INVALID_PARAMETER_VALUE,
                     "replication slot \"%s\" does not exist",
                     name.as_str()
                 ));

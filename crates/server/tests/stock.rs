@@ -1472,6 +1472,61 @@ fn acl_audit() {
     }
 }
 
+/// P1-75b: parameter grants, SET ROLE in procedural code, EXECUTE checks
+/// where IMMUTABLE calls are folded or stored (`sql/acl_followups.sql`),
+/// simple and extended protocol.
+#[test]
+fn acl_followups() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/acl_followups.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "acl_followups.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// P1-75b: replication slot, origin, keyword and log-directory functions
+/// (void results, error codes) through `difftest`.
+#[test]
+fn repl_slot_origin_fns() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/repl_slot_origin_fns.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum =
+        difftest::compare(&mut a, &mut b, &script, "p", &Default::default(), &mut out).unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// P1-75a login checks: CONNECT on the database, role and database
 /// CONNECTION LIMIT, and `role`/`session_authorization` from startup
 /// options or ALTER ROLE SET only as the login role may (the same FATAL
@@ -1501,7 +1556,12 @@ fn acl_login() {
          ALTER ROLE ag_r SET role = 'postgres'; CREATE ROLE ag_s LOGIN IN ROLE ag_g;
          ALTER ROLE ag_s SET role = 'ag_g'; CREATE DATABASE agdb;
          CREATE DATABASE agdb0 CONNECTION LIMIT 0;
-         REVOKE CONNECT ON DATABASE agdb FROM PUBLIC; GRANT CONNECT ON DATABASE agdb TO ag_g;",
+         REVOKE CONNECT ON DATABASE agdb FROM PUBLIC; GRANT CONNECT ON DATABASE agdb TO ag_g;
+         CREATE ROLE ag_w LOGIN; GRANT SET ON PARAMETER deadlock_timeout TO ag_w;
+         ALTER ROLE ag_w SET deadlock_timeout = '2s';
+         ALTER ROLE ag_w SET work_mem = '1MB';
+         ALTER DATABASE agdb SET deadlock_timeout = '3s';
+         REVOKE SET ON PARAMETER deadlock_timeout FROM ag_w;",
     );
     let cfg = |s: &Server, user: &str, db: &str, params: &[(&str, &str)]| {
         let mut c = config(s);
@@ -1526,6 +1586,8 @@ fn acl_login() {
         ("ag_m", "postgres", &[("role", "ag_g")]),
         ("ag_r", "postgres", &[]),
         ("ag_s", "postgres", &[]),
+        ("ag_w", "postgres", &[]),
+        ("ag_w", "agdb", &[]),
     ];
     let who = "SELECT current_user, session_user;";
     for &(user, db, params) in cases {
@@ -1535,7 +1597,10 @@ fn acl_login() {
         );
         match r {
             (Err(x), Err(y)) => assert_eq!(x, y, "{user}@{db} {params:?}"),
-            (Ok(mut x), Ok(mut y)) => compare(&mut x, &mut y, who),
+            (Ok(mut x), Ok(mut y)) => {
+                assert_eq!(x.startup_notices(), y.startup_notices(), "{user}@{db}");
+                compare(&mut x, &mut y, who)
+            }
             (x, y) => panic!(
                 "{user}@{db} {params:?}: stock {:?}, ours {:?}",
                 x.err(),

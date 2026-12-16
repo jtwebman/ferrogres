@@ -428,6 +428,8 @@ pub(crate) fn add_new_checks(
         cat = cat.add_check(ctx.xact, relid, &new)?;
         ctx.xact.command_counter_increment()?;
         if !c.skip_validation && c.is_enforced {
+            // ATRewriteTable's ExecPrepareExpr checks EXECUTE even for an empty table
+            crate::aclchk::check_expr_funcs(&cat, ctx.role, ctx.superuser, &cooked.expr)?;
             verify.push((name, cooked.expr));
         }
     }

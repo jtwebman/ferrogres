@@ -411,6 +411,13 @@ fn dt_key(g: &guc::Guc) -> u64 {
     h.finish()
 }
 
+fn role_names(g: &guc::Guc) -> (String, String) {
+    (
+        g.str("role").to_string(),
+        g.str("session_authorization").to_string(),
+    )
+}
+
 /// A connection to the executor for procedural code (`SPI_connect`).
 pub struct Spi<'a> {
     pub xact: &'a Transaction,
@@ -426,7 +433,9 @@ pub struct Spi<'a> {
     dt: DtConfigs<'a>,
     /// [`guc::Guc::changes`] when the settings were last read.
     seen: Cell<u64>,
-    pub env: Env<'a>,
+    env: Cell<Env<'a>>,
+    /// `role` and `session_authorization` as of the last [`Self::refresh_settings`].
+    roles: RefCell<(String, String)>,
     pub cancel: &'a AtomicBool,
     snapshot: RefCell<Snapshot>,
     fresh: Cell<bool>,
@@ -465,7 +474,8 @@ impl<'a> Spi<'a> {
             cfg: Cell::new(cx.io.cfg),
             dt,
             seen: Cell::new(seen),
-            env: cx.io.env?,
+            env: Cell::new(cx.io.env?),
+            roles: RefCell::new(role_names(&cx.io.env?.guc.guc())),
             cancel: cx.cancel,
             snapshot: RefCell::new(cx.snapshot.clone()),
             fresh: Cell::new(false),
@@ -499,7 +509,8 @@ impl<'a> Spi<'a> {
             cfg: Cell::new(io.cfg),
             dt,
             seen: Cell::new(seen),
-            env,
+            env: Cell::new(env),
+            roles: RefCell::new(role_names(&env.guc.guc())),
             cancel: env.cancel,
             snapshot: RefCell::new(snap),
             fresh: Cell::new(false),
@@ -529,7 +540,8 @@ impl<'a> Spi<'a> {
             cfg: Cell::new(ctx.output),
             dt,
             seen: Cell::new(seen),
-            env: Env {
+            roles: RefCell::new(role_names(&ctx.guc.guc())),
+            env: Cell::new(Env {
                 guc: ctx.guc,
                 session: ctx.session,
                 role: ctx.role,
@@ -538,7 +550,7 @@ impl<'a> Spi<'a> {
                 read_only: ctx.read_only,
                 cancel: ctx.cancel,
                 snapshot: None,
-            },
+            }),
             cancel: ctx.cancel,
             snapshot: RefCell::new(ctx.snapshot.clone()),
             fresh: Cell::new(false),
@@ -574,12 +586,31 @@ impl<'a> Spi<'a> {
     /// settings borrowed (a hook reading them around SPI): then nothing
     /// is read, and the next call picks the change up.
     pub fn refresh_settings(&self) {
-        let Some(g) = self.env.guc.try_guc() else {
+        let Some(g) = self.env().guc.try_guc() else {
             return;
         };
         let changes = g.changes();
         if self.seen.replace(changes) == changes {
             return;
+        }
+        let names = role_names(&g);
+        if *self.roles.borrow() != names {
+            // SetCurrentRoleId / SetSessionAuthorization: the code now runs as
+            // that user (a role the catalogs don't know leaves it as it was).
+            let name = match names.0.as_str() {
+                "" | "none" => names.1.as_str(),
+                r => r,
+            };
+            if let Some((oid, rolsuper)) = self
+                .catalog()
+                .ok()
+                .and_then(|c| c.authid_by_name(name).map(|a| (a.oid, a.rolsuper)))
+            {
+                let mut env = self.env.get();
+                (env.role, env.superuser) = (oid, rolsuper);
+                self.env.set(env);
+            }
+            *self.roles.borrow_mut() = names;
         }
         self.cfg.set(crate::output_config(&g));
         self.dt.refresh(&g, self.xact);
@@ -597,7 +628,7 @@ impl<'a> Spi<'a> {
         *self.sp_setting.borrow_mut() = setting.clone();
         let Ok(cat) = self.catalog() else { return };
         let temp = s.temp_namespace(self.xact);
-        let Ok(sp) = cat.search_path(&setting, self.env.role, temp) else {
+        let Ok(sp) = cat.search_path(&setting, self.env().role, temp) else {
             return;
         };
         if sp == *self.sp.get() {
@@ -607,8 +638,14 @@ impl<'a> Spi<'a> {
         self.sp.set(r);
     }
 
+    /// The running environment: its user follows SET ROLE / SET SESSION
+    /// AUTHORIZATION run by the code ([`Self::refresh_settings`]).
+    pub fn env(&self) -> Env<'a> {
+        self.env.get()
+    }
+
     pub fn session(&self) -> &'a Session {
-        self.env.session
+        self.env().session
     }
 
     /// The session's current catalogs.
@@ -633,7 +670,7 @@ impl<'a> Spi<'a> {
             sp: self.sp(),
             dt: self.dt(),
             cfg: self.cfg.get(),
-            env: Some(self.env),
+            env: Some(self.env()),
         }
     }
 
@@ -643,7 +680,7 @@ impl<'a> Spi<'a> {
     pub fn begin_subxact(&self) -> SubXact {
         let s = self.session();
         self.xact.begin_sub();
-        let mut g = self.env.guc.guc();
+        let mut g = self.env().guc.guc();
         SubXact {
             guc_level: g.new_nest_level(),
             read_only: g.get("transaction_read_only").unwrap_or_default(),
@@ -654,7 +691,7 @@ impl<'a> Spi<'a> {
 
     /// `ReleaseCurrentSubTransaction`.
     pub fn release_subxact(&self, sub: SubXact) {
-        let mut g = self.env.guc.guc();
+        let mut g = self.env().guc.guc();
         g.end_nest_level(true, sub.guc_level);
         // matches xact.c CommitSubTransaction: `XactReadOnly =
         // s->prevXactReadOnly`
@@ -680,7 +717,7 @@ impl<'a> Spi<'a> {
     /// lazily, see `trigger::deferred_state`).
     pub fn rollback_subxact(&self, sub: SubXact) -> Result<()> {
         let s = self.session();
-        self.env.guc.guc().end_nest_level(false, sub.guc_level);
+        self.env().guc.guc().end_nest_level(false, sub.guc_level);
         *s.catalog.borrow_mut() = sub.catalog;
         s.catalog_changed.set(sub.catalog_changed);
         let nest = self.xact.nest_level() + 1;
@@ -713,7 +750,7 @@ impl<'a> Spi<'a> {
             "transaction_read_only",
             "transaction_deferrable",
         ];
-        let gc = self.env.guc;
+        let gc = self.env().guc;
         let saved = CHARS.map(|n| gc.guc().get(n).unwrap_or_default());
         gc.guc().end_nest_level(commit, 1);
         let ours = s.catalog.borrow().clone();
@@ -936,21 +973,21 @@ impl<'a> Spi<'a> {
         crate::aclchk::mark(cat, &mut query, Some(&raw.stmt));
         let span = (raw.stmt_location, raw.stmt_len);
         let query_id = crate::modules::analyzed(&self.io(cat), sql, span, &query)?;
-        let rls = crate::rowsecurity::RlsEnv::of(self.env.guc, self.env.role);
+        let rls = crate::rowsecurity::RlsEnv::of(self.env().guc, self.env().role);
         crate::rewrite::rewrite(cat, self.sp(), self.dt(), Some(rls), &mut query)?;
         // parserOpenTable, AcquireRewriteLocks
         self.lock_query(&query)?;
         let perms = crate::aclchk::perms_of(&query);
         // pg_plan_queries: costed with the session's planner settings
         let mut env =
-            crate::plan::indxpath::Env::from_guc(self.xact.cluster(), &self.env.guc.guc());
-        (env.role, env.superuser) = (self.env.role, self.env.superuser);
+            crate::plan::indxpath::Env::from_guc(self.xact.cluster(), &self.env().guc.guc());
+        (env.role, env.superuser) = (self.env().role, self.env().superuser);
         if self.fast_plan.get() {
-            env.fast_plan(&self.env.guc.guc());
+            env.fast_plan(&self.env().guc.guc());
         }
         env.temp_nsp = self.session().temp_namespace(self.xact);
         env.spc_costs = cat.tablespace_page_costs(self.xact)?;
-        let pcx = std::rc::Rc::new(crate::fdw::PlanCx::new(cat, self.env));
+        let pcx = std::rc::Rc::new(crate::fdw::PlanCx::new(cat, self.env()));
         env.fdw = Some(pcx.clone());
         let start = std::time::Instant::now();
         let planned = {
@@ -980,7 +1017,7 @@ impl<'a> Spi<'a> {
             if !self.snapshot_set.get() {
                 // the first of a transaction COMMIT/ROLLBACK started: a
                 // SERIALIZABLE one takes part in SSI from here
-                let g = self.env.guc.guc();
+                let g = self.env().guc.guc();
                 *snap = if g.get("transaction_isolation").as_deref() == Some("serializable") {
                     let ro = g.get("transaction_read_only").as_deref() == Some("on");
                     let deferrable = g.get("transaction_deferrable").as_deref() == Some("on");
@@ -1095,7 +1132,7 @@ impl<'a> Spi<'a> {
                 "%s is not allowed in a non-volatile function", what
             ));
         }
-        crate::aclchk::check_as(cat, self.env.role, self.env.superuser, perms)?;
+        crate::aclchk::check_as(cat, self.env().role, self.env().superuser, perms)?;
         // AcquireExecutorLocks: the plan's relations, at each run; a lock
         // not held yet takes up committed catalog changes
         // (matches src/backend/utils/cache/plancache.c AcquireExecutorLocks)
@@ -1229,14 +1266,14 @@ impl<'a> Spi<'a> {
             snapshot: snap,
             xact_snapshot: self.xact_snapshot.get(),
             read_only: self.read_only,
-            role: self.env.role,
-            superuser: self.env.superuser,
+            role: self.env().role,
+            superuser: self.env().superuser,
             catalog: &cat,
             search_path: self.sp(),
             output: self.cfg.get(),
             cancel: self.cancel,
-            guc: self.env.guc,
-            session: self.env.session,
+            guc: self.env().guc,
+            session: self.env().session,
             dt: self.dt(),
         };
         f(&ctx)
@@ -1382,7 +1419,7 @@ impl<'a> Spi<'a> {
             return self.utility_inner(cat, sql, raw, &mut tag);
         }
         // (not in the match: its borrow would last through the arms)
-        let enabled = crate::modules::query_id_enabled(&cat.rows.libraries, &self.env.guc.guc());
+        let enabled = crate::modules::query_id_enabled(&cat.rows.libraries, &self.env().guc.guc());
         let jumble = match enabled {
             true => Some(self.with_ctx_nosnap(|ctx| {
                 Ok(crate::modules::utility_jumble(
@@ -1690,9 +1727,11 @@ impl<'a> Spi<'a> {
         e: &ExprState,
         params: Vec<Option<Datum>>,
     ) -> Result<Option<Datum>> {
-        let [SpiStmt::Planned { planned, .. }] = &plan.stmts[..] else {
+        let [SpiStmt::Planned { planned, perms, .. }] = &plan.stmts[..] else {
             return Err(error!(sqlstate::INTERNAL_ERROR, "plan is not simple"));
         };
+        // ExecInitExpr's EXECUTE checks, as the current user
+        crate::aclchk::check_as(&plan.catalog, self.env().role, self.env().superuser, perms)?;
         let snap = self.next_snapshot()?;
         let mut cx = ExecCx::new(
             self.xact.cluster(),

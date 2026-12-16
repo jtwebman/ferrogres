@@ -76,6 +76,8 @@ pub struct Client {
     r: BufReader<Stream>,
     /// ParameterStatus values from startup.
     pub params: Vec<(Vec<u8>, Vec<u8>)>,
+    /// NoticeResponse fields sent during startup (a login WARNING).
+    pub notices: Vec<Vec<(u8, Vec<u8>)>>,
 }
 
 fn to_err(e: wire::Error) -> String {
@@ -113,6 +115,7 @@ impl Client {
         let mut c = Client {
             r: BufReader::new(stream),
             params: Vec::new(),
+            notices: Vec::new(),
         };
         let mut params = vec![
             (b"user".to_vec(), cfg.user.clone().into_bytes()),
@@ -139,7 +142,8 @@ impl Client {
                     return Err(format!("authentication method not supported: {a:?}"));
                 }
                 B::ParameterStatus { name, value } => c.params.push((name, value)),
-                B::BackendKeyData { .. } | B::NoticeResponse(_) => {}
+                B::NoticeResponse(f) => c.notices.push(f),
+                B::BackendKeyData { .. } => {}
                 B::NegotiateProtocolVersion { .. } => {}
                 B::ErrorResponse(f) => return Err(error_text(&f)),
                 B::ReadyForQuery(_) => return Ok(c),
