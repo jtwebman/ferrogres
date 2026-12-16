@@ -2373,19 +2373,19 @@ impl<'a> Node {
             let ext = ext.transpose()?;
             let more = more?;
             let t = match &ext {
-                Some(t) => t.as_ref(),
+                Some(t) => t.as_ref().map(|t| t.view()),
                 None => more.then(|| scan.current()),
             };
             if let Some(s) = sample
                 && !s.is_ext()
-                && !s.keep(cx, t.map(|t| t.tid))?
+                && !s.keep(cx, t.as_ref().map(|t| t.tid))?
             {
                 if t.is_none() {
                     return Ok(None);
                 }
                 continue;
             }
-            let Some(t) = t else {
+            let Some(t) = &t else {
                 return Ok(None);
             };
             // The scan outlives its borrows (a portal resumes it), so

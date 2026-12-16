@@ -945,7 +945,7 @@ fn doomed_error(st: &State, id: u64, during: &'static str) -> Result<()> {
 /// our snapshot or not). If a concurrent transaction inserted it (and we
 /// can't see it) or deleted it (and we still see it), that is an rw-edge
 /// from us to that transaction.
-pub fn check_conflict_out(x: &Transaction, visible: bool, t: &HeapTuple) -> Result<()> {
+pub fn check_conflict_out(x: &Transaction, visible: bool, t: &HeapTuple<impl Sized>) -> Result<()> {
     let (Some(_), Some(rel)) = (x.sxact.get(), t.rel) else {
         return Ok(());
     };
