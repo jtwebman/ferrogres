@@ -5681,7 +5681,8 @@ impl<'a> Solver<'_, 'a> {
                 Item::Rel(r) => self.rel_safe(*r),
                 Item::Semi(sj) => {
                     !partial.is_empty()
-                        || (sj.right.items.iter()).all(|i| matches!(i, Item::Rel(r) if self.rel_safe(*r)))
+                        || (sj.right.items.iter())
+                            .all(|i| matches!(i, Item::Rel(r) if self.rel_safe(*r)))
                             && super::parallel::safe(self.est.cat, self.exprs(&sj.right.clauses))
                 }
                 _ => false,

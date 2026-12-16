@@ -1631,7 +1631,8 @@ impl<'a> Rel<'a, '_> {
                     self.cp.sort(est(sub), None)
                 };
                 (
-                    self.cp.gather_merge(sorted, sub.workers, Some(self.gather_merge_rows(sub))),
+                    self.cp
+                        .gather_merge(sorted, sub.workers, Some(self.gather_merge_rows(sub))),
                     sub.disabled + !self.en.sort as u32,
                 )
             } else {

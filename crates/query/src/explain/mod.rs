@@ -1018,12 +1018,15 @@ pub(crate) fn foreign_scan(p: &Plan) -> Option<&ForeignScan> {
 /// columns, ruleutils.c naming an Aggref bare).
 fn folded_col<'a>(sh: &Shown<'a>, c: deparse::Col<'a>) -> Option<deparse::Col<'a>> {
     let Expr::Var(v) = &*c.expr else { return None };
-    let (Plan::SubqueryScan {
-        scanrelid,
-        child,
-        level: Some(l),
-        ..
-    }, _) = sh.folded.first()?
+    let (
+        Plan::SubqueryScan {
+            scanrelid,
+            child,
+            level: Some(l),
+            ..
+        },
+        _,
+    ) = sh.folded.first()?
     else {
         return None;
     };
@@ -5562,7 +5565,13 @@ impl<'a> Estimator<'a> {
     /// The width of a table scan returning `cols`.
     /// Only the columns in the rel's reltarget count (`set_rel_width`):
     /// those used above the scan, not just in its own filter.
-    pub(crate) fn cols_width(&self, lvl: usize, rti: usize, relid: storage::Oid, cols: &[i16]) -> i32 {
+    pub(crate) fn cols_width(
+        &self,
+        lvl: usize,
+        rti: usize,
+        relid: storage::Oid,
+        cols: &[i16],
+    ) -> i32 {
         let attrs = self.cat.columns(relid);
         let rt = match lvl {
             usize::MAX => self.reltarget_cur,
@@ -5589,7 +5598,9 @@ impl<'a> Estimator<'a> {
 
     /// The table of costed scan `rti` (none: not a table's).
     pub(crate) fn rel_relid(&self, lvl: usize, rti: usize) -> Option<storage::Oid> {
-        (self.rels.borrow().get(&(lvl, rti))).map(|r| r.2).filter(|&o| o != 0)
+        (self.rels.borrow().get(&(lvl, rti)))
+            .map(|r| r.2)
+            .filter(|&o| o != 0)
     }
 
     /// `set_pathtarget_cost_width`: a column of a costed table scan by
