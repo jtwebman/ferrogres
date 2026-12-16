@@ -2288,7 +2288,154 @@ impl<'a> Node {
         }
     }
 
+    /// The next row (`ExecProcNode`). A seq scan, the usual per-row
+    /// source, runs outside [`Self::next_node`]'s big frame.
+    #[inline]
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        match self {
+            Node::SeqScan { .. } => self.seq_next(cx),
+            _ => self.next_node(cx),
+        }
+    }
+
+    #[inline(never)]
+    fn seq_next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        let Node::SeqScan {
+            scan,
+            relid,
+            desc,
+            cols,
+            missing,
+            qual: q,
+            stages,
+            convert,
+            direct,
+            vals,
+            row,
+            pos,
+            returned,
+            last,
+            sample,
+            counted,
+        } = self
+        else {
+            unreachable!()
+        };
+        loop {
+            cx.check_cancel()?;
+            if !*counted {
+                *counted = true;
+                cx.stat(|s, _| s.count_scan(*relid, 1));
+                // heap_beginscan: a seq (or sample) scan reads it all
+                storage::predicate::lock_relation(cx.xact, &scan.rel());
+            }
+            let ext = match sample {
+                Some(s) if s.is_ext() => Some(s.next_ext(cx, scan)),
+                _ => None,
+            };
+            let more = match ext {
+                None => scan.advance(),
+                Some(_) => Ok(false),
+            };
+            let (h, r) = scan.take_blocks();
+            if h + r > 0 || !matches!(more, Ok(true)) {
+                let n = std::mem::take(&mut returned.n);
+                cx.stat(|s, _| {
+                    s.count_blocks(*relid, h, r);
+                    s.count_returned(*relid, n)
+                });
+            }
+            let pruned = scan.take_pruned();
+            if pruned > 0 {
+                cx.stat(|s, _| s.count_pruned(*relid, pruned));
+            }
+            *last = None;
+            let ext = ext.transpose()?;
+            let more = more?;
+            let t = match &ext {
+                Some(t) => t.as_ref(),
+                None => more.then(|| scan.current()),
+            };
+            if let Some(s) = sample
+                && !s.is_ext()
+                && !s.keep(cx, t.map(|t| t.tid))?
+            {
+                if t.is_none() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let Some(t) = t else {
+                return Ok(None);
+            };
+            // The scan outlives its borrows (a portal resumes it), so
+            // visibility is checked here.
+            let visible = (ext.is_none() && scan.page_all_visible())
+                || storage::heap::satisfies_mvcc(t, cx.snapshot, cx.xact)?;
+            storage::predicate::check_conflict_out(cx.xact, visible, t)?;
+            if !visible {
+                continue;
+            }
+            returned.n += 1;
+            let natts = t.natts();
+            if !*direct {
+                row.clear();
+                row.resize(cols.len(), None);
+            }
+            let mut pass = true;
+            pos.reset();
+            for (k, (need, fill)) in stages.iter().enumerate() {
+                if !fill.is_empty() {
+                    let n = Some(&need[..]);
+                    t.deform_some(cx.cluster, cx.io.cat, desc, n, *convert, vals, Some(pos))?;
+                    if *direct {
+                        // columns added after the tuple was written
+                        for i in natts..desc.len() {
+                            if need[i] {
+                                vals[i] = missing[i].clone();
+                            }
+                        }
+                    }
+                    for &j in fill.iter().filter(|_| !*direct) {
+                        row[j] = match cols[j] {
+                            a if a > 0 => {
+                                let i = a as usize - 1;
+                                if i >= natts {
+                                    missing[i].clone()
+                                } else {
+                                    vals[i].clone()
+                                }
+                            }
+                            -1 => Some(modify::tid_datum(t.tid)),
+                            -2 => Some(Datum::from_oid(t.xmin)),
+                            -3 | -5 => Some(Datum::from_oid(t.cid)),
+                            -4 => Some(Datum::from_oid(t.xmax)),
+                            _ => Some(Datum::from_oid(*relid)),
+                        };
+                    }
+                }
+                let r = if *direct { &vals[..] } else { &row[..] };
+                if k < q.len() && !expr::qual_n(&q[k..=k], r, cx, 1)? {
+                    pass = false;
+                    break;
+                }
+            }
+            if pass {
+                *last = Some(t.tid);
+                if *direct {
+                    let mut out = Vec::with_capacity(cols.len());
+                    for &a in cols.iter() {
+                        out.push(std::mem::take(&mut vals[a as usize - 1]));
+                    }
+                    return Ok(Some(out));
+                }
+                return Ok(Some(std::mem::take(row)));
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn next_node(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         match self {
             Node::Result {
                 tlist,
@@ -2311,131 +2458,7 @@ impl<'a> Node {
                     return project(tlist, &input, cx).map(Some);
                 }
             },
-            Node::SeqScan {
-                scan,
-                relid,
-                desc,
-                cols,
-                missing,
-                qual: q,
-                stages,
-                convert,
-                direct,
-                vals,
-                row,
-                pos,
-                returned,
-                last,
-                sample,
-                counted,
-            } => loop {
-                cx.check_cancel()?;
-                if !*counted {
-                    *counted = true;
-                    cx.stat(|s, _| s.count_scan(*relid, 1));
-                    // heap_beginscan: a seq (or sample) scan reads it all
-                    storage::predicate::lock_relation(cx.xact, &scan.rel());
-                }
-                let ext = match sample {
-                    Some(s) if s.is_ext() => Some(s.next_ext(cx, scan)),
-                    _ => None,
-                };
-                let more = match ext {
-                    None => scan.advance(),
-                    Some(_) => Ok(false),
-                };
-                let (h, r) = scan.take_blocks();
-                if h + r > 0 || !matches!(more, Ok(true)) {
-                    let n = std::mem::take(&mut returned.n);
-                    cx.stat(|s, _| {
-                        s.count_blocks(*relid, h, r);
-                        s.count_returned(*relid, n)
-                    });
-                }
-                let pruned = scan.take_pruned();
-                if pruned > 0 {
-                    cx.stat(|s, _| s.count_pruned(*relid, pruned));
-                }
-                *last = None;
-                let ext = ext.transpose()?;
-                let more = more?;
-                let t = match &ext {
-                    Some(t) => t.as_ref(),
-                    None => more.then(|| scan.current()),
-                };
-                if let Some(s) = sample
-                    && !s.is_ext()
-                    && !s.keep(cx, t.map(|t| t.tid))?
-                {
-                    if t.is_none() {
-                        return Ok(None);
-                    }
-                    continue;
-                }
-                let Some(t) = t else {
-                    return Ok(None);
-                };
-                // The scan outlives its borrows (a portal resumes it), so
-                // visibility is checked here.
-                let visible = (ext.is_none() && scan.page_all_visible())
-                    || storage::heap::satisfies_mvcc(t, cx.snapshot, cx.xact)?;
-                storage::predicate::check_conflict_out(cx.xact, visible, t)?;
-                if !visible {
-                    continue;
-                }
-                returned.n += 1;
-                let natts = t.natts();
-                if !*direct {
-                    row.clear();
-                    row.resize(cols.len(), None);
-                }
-                let mut pass = true;
-                pos.reset();
-                for (k, (need, fill)) in stages.iter().enumerate() {
-                    if !fill.is_empty() {
-                        let n = Some(&need[..]);
-                        t.deform_some(cx.cluster, cx.io.cat, desc, n, *convert, vals, Some(pos))?;
-                        if *direct {
-                            // columns added after the tuple was written
-                            for i in natts..desc.len() {
-                                if need[i] {
-                                    vals[i] = missing[i].clone();
-                                }
-                            }
-                        }
-                        for &j in fill.iter().filter(|_| !*direct) {
-                            row[j] = match cols[j] {
-                                a if a > 0 => {
-                                    let i = a as usize - 1;
-                                    if i >= natts {
-                                        missing[i].clone()
-                                    } else {
-                                        vals[i].clone()
-                                    }
-                                }
-                                -1 => Some(modify::tid_datum(t.tid)),
-                                -2 => Some(Datum::from_oid(t.xmin)),
-                                -3 | -5 => Some(Datum::from_oid(t.cid)),
-                                -4 => Some(Datum::from_oid(t.xmax)),
-                                _ => Some(Datum::from_oid(*relid)),
-                            };
-                        }
-                    }
-                    let r = if *direct { &vals[..] } else { &row[..] };
-                    if k < q.len() && !expr::qual_n(&q[k..=k], r, cx, 1)? {
-                        pass = false;
-                        break;
-                    }
-                }
-                if pass {
-                    *last = Some(t.tid);
-                    if *direct {
-                        let take = |&a: &i16| std::mem::take(&mut vals[a as usize - 1]);
-                        return Ok(Some(cols.iter().map(take).collect()));
-                    }
-                    return Ok(Some(std::mem::take(row)));
-                }
-            },
+            Node::SeqScan { .. } => unreachable!(),
             Node::IndexScan(n) => n.next(cx),
             Node::BitmapHeapScan(n) => n.next(cx),
             Node::TidScan(n) => n.next(cx),

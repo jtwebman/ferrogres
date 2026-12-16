@@ -2005,8 +2005,10 @@ impl<'a> AggNode {
                 }
                 Some(n) => {
                     let same = match &first {
-                        Some(f) => compare(Some(cx), &self.group, f, &n)? == Ordering::Equal,
-                        None => true,
+                        Some(f) if !self.group.is_empty() => {
+                            compare(Some(cx), &self.group, f, &n)? == Ordering::Equal
+                        }
+                        _ => true,
                     };
                     if same {
                         Some(n)
