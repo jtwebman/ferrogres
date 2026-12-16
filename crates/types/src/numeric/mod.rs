@@ -109,19 +109,6 @@ impl<'a> Num<'a> {
     fn digit_bytes(self) -> &'a [u8] {
         &self.0[if self.header_is_short() { 2 } else { 4 }..]
     }
-    /// `f` on the digits, decoded on the stack when there are few (a
-    /// comparison allocates nothing).
-    fn with_digits<R>(self, f: impl FnOnce(&[i16]) -> R) -> R {
-        let b = self.digit_bytes().as_chunks::<2>().0;
-        let mut buf = [0i16; 32];
-        if b.len() > buf.len() {
-            return f(&self.digits());
-        }
-        for (d, c) in buf.iter_mut().zip(b) {
-            *d = i16::from_le_bytes(*c);
-        }
-        f(&buf[..b.len()])
-    }
     fn digit_iter(self) -> impl ExactSizeIterator<Item = i16> + 'a {
         let b = self.digit_bytes().as_chunks::<2>().0;
         b.iter().map(|c| i16::from_le_bytes(*c))
@@ -984,11 +971,75 @@ pub fn numeric_cmp(a: &[u8], b: &[u8]) -> Ordering {
     } else if y.is_special() {
         if y.is_ninf() { 1 } else { -1 }
     } else {
-        x.with_digits(|dx| {
-            y.with_digits(|dy| cmp_var_common(dx, x.weight(), x.sign(), dy, y.weight(), y.sign()))
-        })
+        cmp_packed(x, y)
     };
     r.cmp(&0)
+}
+
+/// `cmp_var_common` straight on the packed digits (no decode); the
+/// digits are 0..NBASE so the little-endian u16 values compare as i16.
+fn cmp_packed(x: Num, y: Num) -> i32 {
+    let (d1, d2) = (
+        x.digit_bytes().as_chunks::<2>().0,
+        y.digit_bytes().as_chunks::<2>().0,
+    );
+    let (s1, s2) = (x.sign(), y.sign());
+    if d1.is_empty() {
+        if d2.is_empty() {
+            return 0;
+        }
+        return if s2 == NUMERIC_NEG { 1 } else { -1 };
+    }
+    if d2.is_empty() {
+        return if s1 == NUMERIC_POS { 1 } else { -1 };
+    }
+    if s1 == NUMERIC_POS {
+        if s2 == NUMERIC_NEG {
+            return 1;
+        }
+        return cmp_abs_packed(d1, x.weight(), d2, y.weight());
+    }
+    if s2 == NUMERIC_POS {
+        return -1;
+    }
+    cmp_abs_packed(d2, y.weight(), d1, x.weight())
+}
+
+/// `cmp_abs_common` on packed digits.
+fn cmp_abs_packed(d1: &[[u8; 2]], mut w1: i32, d2: &[[u8; 2]], mut w2: i32) -> i32 {
+    let g = |c: &[u8; 2]| u16::from_le_bytes(*c);
+    let (mut i1, mut i2) = (0, 0);
+    while w1 > w2 && i1 < d1.len() {
+        if g(&d1[i1]) != 0 {
+            return 1;
+        }
+        i1 += 1;
+        w1 -= 1;
+    }
+    while w2 > w1 && i2 < d2.len() {
+        if g(&d2[i2]) != 0 {
+            return -1;
+        }
+        i2 += 1;
+        w2 -= 1;
+    }
+    if w1 == w2 {
+        while i1 < d1.len() && i2 < d2.len() {
+            let (a, b) = (g(&d1[i1]), g(&d2[i2]));
+            i1 += 1;
+            i2 += 1;
+            if a != b {
+                return if a > b { 1 } else { -1 };
+            }
+        }
+    }
+    if d1[i1..].iter().any(|c| g(c) != 0) {
+        return 1;
+    }
+    if d2[i2..].iter().any(|c| g(c) != 0) {
+        return -1;
+    }
+    0
 }
 
 /// `numeric_smaller`
