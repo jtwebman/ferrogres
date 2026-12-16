@@ -709,6 +709,15 @@ const SETUP: &[&str] = &[
     "insert into bench_a select i, 1, 0, '' from generate_series(1, 10000) i",
     "alter table bench_a add primary key (aid)",
     "vacuum analyze bench_a",
+    "create table bench_t (tid int4 not null, bid int4, tbalance int4, filler char(84))",
+    "insert into bench_t select i, 1, 0 from generate_series(1, 10) i",
+    "alter table bench_t add primary key (tid)",
+    "create table bench_b (bid int4 not null, bbalance int4, filler char(88))",
+    "insert into bench_b values (1, 0)",
+    "alter table bench_b add primary key (bid)",
+    "create table bench_h (tid int4, bid int4, aid int4, delta int4, mtime timestamp, \
+     filler char(22))",
+    "vacuum analyze bench_t, bench_b, bench_h",
     "create procedure nproc(a int4) language internal as 'int4pl'",
     "create function amb(a int4, b text default 'x') returns int4 language internal as 'int4pl'",
     "create function amb(a int4, c int4 default 1) returns int4 language internal as 'int4pl'",
@@ -1024,9 +1033,11 @@ fn matches_stock() {
     );
 }
 
-/// P5-36: microseconds per statement of pgbench select-only's query, run
-/// in process (`cargo test --release -p query --test stock plan_timing --
-/// --ignored --nocapture`; `PLAN_TIMING_N` repetitions, default 20000).
+/// P5-36: microseconds per statement of pgbench's queries (select-only and
+/// tpcb), run in process (`cargo test --release -p query --test stock
+/// plan_timing -- --ignored --nocapture`; `PLAN_TIMING_N` repetitions,
+/// default 20000): parse, prepare (analyze, rewrite, plan) and, for the
+/// SELECT, prepare plus execute.
 #[test]
 #[ignore]
 fn plan_timing() {
@@ -1059,20 +1070,47 @@ fn plan_timing() {
                 session: &session,
                 dt: query::exec::typeio::default_dt(),
             };
-            for sql in ["SELECT abalance FROM bench_a WHERE aid = 4711;"] {
+            // (`PLAN_TIMING_SQL=UPDATE`: only statements starting so)
+            let only = std::env::var("PLAN_TIMING_SQL").unwrap_or_default();
+            // (the best of 5 rounds of n/5: the machine is shared)
+            let us = |f: &mut dyn FnMut()| {
+                (0..5)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        for _ in 0..n / 5 {
+                            f();
+                        }
+                        t.elapsed().as_secs_f64() * 1e6 / (n / 5) as f64
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            for sql in [
+                "SELECT abalance FROM bench_a WHERE aid = 4711;",
+                "UPDATE bench_a SET abalance = abalance + -1234 WHERE aid = 4711;",
+                "UPDATE bench_t SET tbalance = tbalance + -1234 WHERE tid = 3;",
+                "UPDATE bench_b SET bbalance = bbalance + -1234 WHERE bid = 1;",
+                "INSERT INTO bench_h (tid, bid, aid, delta, mtime) \
+                 VALUES (3, 1, 4711, -1234, CURRENT_TIMESTAMP);",
+            ]
+            .into_iter()
+            .filter(|s| s.starts_with(&only))
+            {
                 let mut notices = Vec::new();
-                let t = std::time::Instant::now();
-                for _ in 0..n {
+                let parse = us(&mut || {
                     parser::raw_parser(sql, Default::default(), &mut notices).unwrap();
-                }
-                let parse = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+                });
                 let stmts = parser::raw_parser(sql, Default::default(), &mut notices).unwrap();
-                let t = std::time::Instant::now();
-                for _ in 0..n {
-                    query::run(sql, &stmts[0], &ctx).unwrap();
+                let prep = us(&mut || {
+                    query::prepare(sql, &stmts[0], &ctx).unwrap();
+                });
+                let mut line = format!("{sql}: parse {parse:.2} us, prepare {prep:.2} us");
+                if sql.starts_with("SELECT") {
+                    let run = us(&mut || {
+                        query::run(sql, &stmts[0], &ctx).unwrap();
+                    });
+                    line += &format!(", run {run:.2} us");
                 }
-                let run = t.elapsed().as_secs_f64() * 1e6 / n as f64;
-                eprintln!("{sql}: parse {parse:.2} us, run {run:.2} us");
+                eprintln!("{line}");
             }
         })
         .unwrap()

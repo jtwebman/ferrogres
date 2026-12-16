@@ -3973,6 +3973,9 @@ pub(crate) fn reduce_nulltests(
 /// mergejoinable equalities (which become EquivalenceClasses) after the
 /// rest, as `generate_base_implied_equalities` puts them back.
 fn ec_order(cat: &CatalogSnapshot, quals: Vec<Expr>) -> Vec<Expr> {
+    if quals.len() < 2 {
+        return quals;
+    }
     let is_ec = |e: &Expr| {
         let Expr::Op(o) = e else { return false };
         o.kind == OpKind::Op

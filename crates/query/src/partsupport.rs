@@ -171,6 +171,15 @@ pub(crate) fn btree(
     cat.btree_cached(c, index, &|p| sql_support(cat, p))
 }
 
+/// [`btree`] without copying it.
+pub(crate) fn btree_shared(
+    cat: &CatalogSnapshot,
+    c: &storage::Cluster,
+    index: Oid,
+) -> Result<std::sync::Arc<storage::nbtree::BtIndex>> {
+    cat.btree_shared(c, index, &|p| sql_support(cat, p))
+}
+
 /// The support function `proc` (a SQL function of `nargs` arguments of
 /// `argtypes`) as a [`Support`], or `None` if its body isn't evaluable
 /// here.

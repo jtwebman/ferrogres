@@ -433,9 +433,9 @@ impl ParseState<'_> {
             .expect("RETURNING target in the namespace")
             .clone();
         let mut names = target.names.clone();
-        names.aliasname = alias.into();
+        std::rc::Rc::make_mut(&mut names).aliasname = alias.into();
         let mut columns = target.columns;
-        for c in columns.iter_mut().flatten() {
+        for c in std::rc::Rc::make_mut(&mut columns).iter_mut().flatten() {
             if let Expr::Var(v) = c {
                 v.varreturningtype = which;
             }
@@ -1102,7 +1102,7 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
     q.returning_list = rc;
 
     // transformUpdateTargetList: the expressions first, then the columns.
-    let attrs = cx.cat.columns(relid).to_vec();
+    let attrs = cx.cat.columns(relid);
     let relname = cx
         .cat
         .rel(relid)
@@ -1113,7 +1113,7 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
         rti,
         &relname,
         &target.names.aliasname,
-        &attrs,
+        attrs,
     )?;
     // the columns set need UPDATE (transformUpdateTargetList's
     // updatedCols; the rest of the target's needs come from aclchk::mark)
@@ -1122,9 +1122,9 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
         ..Default::default()
     }));
     q.target_list = if ps.rule_action {
-        set_entries(&attrs, set, junk)
+        set_entries(attrs, set, junk)
     } else {
-        whole_row_junk(rti, &attrs, set, junk, &q.returning_list)
+        whole_row_junk(rti, attrs, set, junk, &q.returning_list)
     };
     foreign_wholerow(cx.cat, relid, rti, q.command_type, &mut q.target_list);
     q.result_relation = rti;
@@ -1158,9 +1158,9 @@ pub(crate) fn transform_delete_stmt(mut ps: ParseState, stmt: &ast::DeleteStmt) 
     };
     let rc = ps.transform_returning(&mut q, stmt.returning_clause.as_ref(), rti)?;
     q.returning_list = rc;
-    let attrs = cx.cat.columns(relid).to_vec();
+    let attrs = cx.cat.columns(relid);
     if !ps.rule_action {
-        q.target_list = whole_row(rti, &attrs, Vec::new(), &q.returning_list);
+        q.target_list = whole_row(rti, attrs, Vec::new(), &q.returning_list);
     }
     foreign_wholerow(cx.cat, relid, rti, q.command_type, &mut q.target_list);
     q.result_relation = rti;

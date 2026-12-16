@@ -92,7 +92,8 @@ pub(crate) fn placeholder(
                 crate::analyze::var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation)
             })
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     let eref = Alias {
         aliasname: name.into(),
         colnames,
@@ -115,7 +116,7 @@ pub(crate) fn placeholder(
     };
     let ns = NsItem {
         rtindex: rti,
-        names: eref,
+        names: eref.into(),
         columns,
         rel_visible: true,
         cols_visible: true,

@@ -138,7 +138,8 @@ impl ParseState<'_> {
                 (!a.attisdropped)
                     .then(|| var(rtindex, a.attnum, a.atttypid, a.atttypmod, a.attcollation))
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         let eref = Alias {
             aliasname,
             colnames,
@@ -158,7 +159,7 @@ impl ParseState<'_> {
         });
         Ok(NsItem {
             rtindex,
-            names: eref,
+            names: eref.into(),
             columns,
             rel_visible: true,
             cols_visible: true,
@@ -652,7 +653,7 @@ impl ParseState<'_> {
         }
         let mut args = Vec::new();
         let mut colnames = Vec::new();
-        for (name, c) in ns.names.colnames.iter().zip(&ns.columns) {
+        for (name, c) in ns.names.colnames.iter().zip(ns.columns.iter()) {
             match c {
                 Some(e) => {
                     let mut e = e.clone();
