@@ -173,7 +173,12 @@ pub(crate) fn surrogate_pair(first: u32, second: u32) -> u32 {
 /// `scanner_errposition` (`pg_mbstrlen_with_len(scanbuf, loc) + 1`). An offset
 /// inside a character counts that character, like pg_mbstrlen_with_len.
 pub fn char_position(sql: &str, loc: usize) -> u32 {
-    (sql.char_indices().take_while(|&(i, _)| i < loc).count() + 1) as u32
+    // (`chars().count()` of a prefix is the fast count)
+    let n = match sql.get(..loc) {
+        Some(head) => head.chars().count(),
+        None => sql.char_indices().take_while(|&(i, _)| i < loc).count(),
+    };
+    (n + 1) as u32
 }
 
 /// `scanner_yyerror`: `"<msg> at or near \"<text>\""`, or `"<msg> at end of input"`,

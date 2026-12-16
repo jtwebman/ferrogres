@@ -1211,7 +1211,7 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
             true
         });
     }
-    let sublinks = q.exprs().iter().any(|e| {
+    let sublinks = q.exprs().into_iter().any(|e| {
         let mut f = false;
         walk_expr(e, 0, &mut |e, d| {
             f |= d == 0 && matches!(e, Expr::SubLink(_));

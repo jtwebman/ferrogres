@@ -400,8 +400,8 @@ struct IndexOpt {
     pages: f64,
     tuples: f64,
     tree_height: f64,
-    /// `indrestrictinfo`.
-    restrict: Vec<Expr>,
+    /// `indrestrictinfo` (None: all of the relation's quals).
+    restrict: Option<Vec<Expr>>,
     /// A GIN index (bitmap scans only): its metapage counters and each
     /// column's opclass support (for extractQuery).
     gin: Option<GinPlan>,
@@ -1370,8 +1370,8 @@ impl<'a> Rel<'a, '_> {
                 Some(bt)
             };
             let nkey = ind.indnkeyatts as usize;
-            let mut opfamily = Vec::new();
-            let mut collation = Vec::new();
+            let mut opfamily = Vec::with_capacity(nkey);
+            let mut collation = Vec::with_capacity(nkey);
             for i in 0..nkey {
                 let Some(opc) = cat.opclass(ind.indclass[i]) else {
                     continue;
@@ -1456,14 +1456,14 @@ impl<'a> Rel<'a, '_> {
             let pred_ok = !pred.is_empty() && implied_by_list(cat, &pred, &self.r.quals);
             // a !amoptionalkey index keeps the implied quals
             let restrict = if pred.is_empty() || self.r.is_target || is_hash {
-                self.r.quals.clone()
+                None
             } else {
-                self.r
-                    .quals
-                    .iter()
-                    .filter(|q| !implied_by(cat, q, &pred))
-                    .cloned()
-                    .collect()
+                Some(
+                    (self.r.quals.iter())
+                        .filter(|q| !implied_by(cat, q, &pred))
+                        .cloned()
+                        .collect(),
+                )
             };
             out.push(IndexOpt {
                 oid: id,
@@ -2500,6 +2500,11 @@ impl<'a> Rel<'a, '_> {
         keys.into_iter().take(n.max(merge)).collect()
     }
 
+    /// An index's `indrestrictinfo`.
+    fn restrict<'s>(&'s self, ix: &'s IndexOpt) -> &'s [Expr] {
+        ix.restrict.as_deref().unwrap_or(&self.r.quals)
+    }
+
     /// `check_index_only`.
     fn check_index_only(&self, ix: &IndexOpt) -> bool {
         if !self.en.indexonlyscan || ix.gin.is_some() || ix.bloom || ix.brin.is_some() {
@@ -2507,26 +2512,16 @@ impl<'a> Rel<'a, '_> {
         }
         // (a PlaceHolderVar the scan computes: the columns it reads, among
         // the scan's)
-        let mut used: BTreeSet<i16> = (self.r.reltarget.iter().copied())
-            .filter(|&a| a < PHV_ATTNO)
-            .collect();
-        if self.r.reltarget.iter().any(|&a| a >= PHV_ATTNO) {
-            used.extend(self.r.cols.iter().filter(|&&a| a < PHV_ATTNO));
-        }
-        for q in &ix.restrict {
-            for v in q.vars() {
-                if v.varno == self.r.rti && v.varlevelsup == 0 {
-                    used.insert(v.varattno);
-                }
-            }
-        }
-        let have: BTreeSet<i16> = ix.keys[..ix.ncolumns]
-            .iter()
-            .zip(&ix.canreturn)
-            .filter(|&(&a, &ok)| a != 0 && ok)
-            .map(|(&a, _)| a)
-            .collect();
-        used.is_subset(&have)
+        // (every column used is one the index returns)
+        let have = |a: i16| {
+            (ix.keys[..ix.ncolumns].iter().zip(&ix.canreturn))
+                .any(|(&k, &ok)| k == a && k != 0 && ok)
+        };
+        let phv = self.r.reltarget.iter().any(|&a| a >= PHV_ATTNO);
+        let phv_cols = self.r.cols.iter().filter(|_| phv);
+        (self.r.reltarget.iter().chain(phv_cols)).all(|&a| a >= PHV_ATTNO || have(a))
+            && (self.restrict(ix).iter().flat_map(|q| q.vars()))
+                .all(|v| v.varno != self.r.rti || v.varlevelsup != 0 || have(v.varattno))
     }
 
     /// `build_index_paths`; `bitmap` is ST_BITMAPSCAN.
@@ -2589,8 +2584,11 @@ impl<'a> Rel<'a, '_> {
             }
             let plain_ok = !(ix.gin.is_some() || ix.brin.is_some() || ix.gist || ix.bloom);
             let mut set = vec![Vec::new(); ix.nkeycolumns];
-            let mut restrict: Vec<&Expr> =
-                ix.restrict.iter().filter(|q| self.promotable(q)).collect();
+            let mut restrict: Vec<&Expr> = self
+                .restrict(ix)
+                .iter()
+                .filter(|q| self.promotable(q))
+                .collect();
             // the class-made join clauses: one per column
             for (e, _) in &self.ec_clauses {
                 if !restrict.contains(&e) {
@@ -2993,9 +2991,7 @@ impl<'a> Rel<'a, '_> {
             0.0
         };
         let max_io = max_io + corr * corr * (min_io - max_io);
-        let qpquals: Vec<&Expr> = ix
-            .restrict
-            .iter()
+        let qpquals: Vec<&Expr> = (self.restrict(ix).iter())
             .filter(|q| {
                 !clauses.iter().any(|c| !c.lossy && c.rinfo == **q)
                     && !self.redundant_with(q, &clauses)
@@ -4069,16 +4065,22 @@ impl<'a> Rel<'a, '_> {
             }
             Kind::Index(ip) => {
                 let ix = &self.indexes[ip.index];
-                let stripped: Vec<Expr> = ip.clauses.iter().flat_map(|c| c.quals.clone()).collect();
+                // (made when a qual gets that far)
+                let stripped = std::cell::OnceCell::new();
+                let stripped = || {
+                    stripped.get_or_init(|| {
+                        (ip.clauses.iter())
+                            .flat_map(|c| c.quals.clone())
+                            .collect::<Vec<Expr>>()
+                    })
+                };
                 // create_indexscan_plan's qpqual
-                let qual = ix
-                    .restrict
-                    .iter()
+                let qual = (self.restrict(ix).iter())
                     .filter(|q| {
                         !ip.clauses.iter().any(|c| !c.lossy && c.rinfo == **q)
                             && !self.redundant_with(q, &ip.clauses)
                             && (cost::func_volatility(self.cat, q, b's')
-                                || !implied_by(self.cat, q, &stripped))
+                                || !implied_by(self.cat, q, stripped()))
                     })
                     .cloned()
                     .collect();
