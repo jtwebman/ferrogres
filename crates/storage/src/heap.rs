@@ -1422,6 +1422,9 @@ struct ParallelChunk {
     chunk_size: u32,
     remaining: u32,
     nallocated: u64,
+    /// The chunk after this one, claimed early by the scan's look-ahead
+    /// ([`Self::queued`]): its first block and size.
+    queued: Option<(u64, u32)>,
 }
 
 impl ParallelChunk {
@@ -1435,20 +1438,43 @@ impl ParallelChunk {
             self.nallocated += 1;
             self.nallocated
         } else {
-            // (uint32 arithmetic, wrapping as in C)
-            let ramp = nblocks.wrapping_sub(
-                self.chunk_size
-                    .wrapping_mul(PARALLEL_SEQSCAN_RAMPDOWN_CHUNKS),
-            );
-            if self.chunk_size > 1 && self.nallocated > ramp as u64 {
-                self.chunk_size >>= 1;
-            }
-            self.nallocated = (self.shared.nallocated)
-                .fetch_add(self.chunk_size as u64, std::sync::atomic::Ordering::Relaxed);
-            self.remaining = self.chunk_size - 1;
+            let (first, size) = self.queued.take().unwrap_or_else(|| self.claim(nblocks));
+            self.nallocated = first;
+            self.remaining = size - 1;
             self.nallocated
         };
         (allocated < n).then_some(allocated as u32)
+    }
+
+    /// The next chunk: its first block and size.
+    fn claim(&mut self, nblocks: u32) -> (u64, u32) {
+        // (uint32 arithmetic, wrapping as in C)
+        let ramp = nblocks.wrapping_sub(
+            self.chunk_size
+                .wrapping_mul(PARALLEL_SEQSCAN_RAMPDOWN_CHUNKS),
+        );
+        if self.chunk_size > 1 && self.nallocated > ramp as u64 {
+            self.chunk_size >>= 1;
+        }
+        let first = (self.shared.nallocated)
+            .fetch_add(self.chunk_size as u64, std::sync::atomic::Ordering::Relaxed);
+        (first, self.chunk_size)
+    }
+
+    /// The chunk [`Self::next`] goes on with after this one, claimed now
+    /// for a read stream looking past this one's end (stock's read stream
+    /// callback calls `table_block_parallelscan_nextpage` ahead of use):
+    /// its blocks as `first..end`, empty past the end of the scan.
+    fn queued(&mut self, nblocks: u32) -> (u32, u32) {
+        let (first, size) = match self.queued {
+            Some(q) => q,
+            None => {
+                let q = self.claim(nblocks);
+                *self.queued.insert(q)
+            }
+        };
+        let n = nblocks as u64;
+        (first.min(n) as u32, (first + size as u64).min(n) as u32)
     }
 }
 
@@ -1520,6 +1546,7 @@ impl<'a> HeapScan<'a> {
             chunk_size,
             remaining: 0,
             nallocated: 0,
+            queued: None,
         });
     }
 
@@ -1581,7 +1608,7 @@ impl<'a> HeapScan<'a> {
         self.unpin();
         let mut pin = None;
         if self.rel.backend.is_none() {
-            let aio = left > 0 && self.cluster.buffers.async_reads();
+            let aio = (left > 0 || self.parallel.is_some()) && self.cluster.buffers.async_reads();
             if self.ahead.front().is_some_and(|p| p.0.blk == blkno) {
                 pin = self.ahead.pop_front();
             } else {
@@ -1672,14 +1699,27 @@ impl<'a> HeapScan<'a> {
         let st = self.strategy.as_ref();
         let max = c.buffers.read_stream_max(st);
         self.distance = self.distance.clamp(combine, max);
-        let end = blkno as u64 + 1 + left as u64;
-        let next = self.ahead.back().map_or(blkno + 1, |p| p.0.blk + 1);
+        let mut end = blkno as u64 + 1 + left as u64;
+        let mut next = self.ahead.back().map_or(blkno + 1, |p| p.0.blk + 1);
         // (whole combined reads, two at a time when the distance allows:
         // one worker wakeup for both)
         let room = self.distance.saturating_sub(self.ahead.len() as u32);
         let want = (2 * combine).min(self.distance / 2).max(combine);
-        if next as u64 >= end || room < want {
+        if room < want {
             return Ok(());
+        }
+        if next as u64 >= end {
+            // past a parallel scan's chunk: on into the next one
+            let Some(p) = &mut self.parallel else {
+                return Ok(());
+            };
+            let (first, last) = p.queued(self.nblocks - p.start);
+            let (first, last) = (p.start + first, p.start + last);
+            next = next.max(first);
+            end = last as u64;
+            if next as u64 >= end {
+                return Ok(());
+            }
         }
         let n = ((room / combine * combine) as u64).min(end - next as u64) as u32;
         let misses = c.start_reads(self.rel, next, n, st, &mut self.ahead)?;
@@ -1893,6 +1933,7 @@ mod tests {
                     chunk_size: size,
                     remaining: 0,
                     nallocated: 0,
+                    queued: None,
                 })
                 .collect();
             let mut seen = vec![0u8; nblocks as usize];
@@ -1900,6 +1941,11 @@ mod tests {
             let mut i = 0;
             while done.contains(&false) {
                 if !done[i % 3] {
+                    // (a look-ahead claiming the next chunk early, now and then)
+                    if i % 7 == 0 {
+                        let (first, end) = ps[i % 3].queued(nblocks);
+                        assert!(first <= end && end <= nblocks);
+                    }
                     match ps[i % 3].next(nblocks) {
                         Some(b) => seen[b as usize] += 1,
                         None => done[i % 3] = true,
