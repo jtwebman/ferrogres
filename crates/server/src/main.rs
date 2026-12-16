@@ -669,6 +669,14 @@ fn start(
     // postmaster.c PostmasterMain: "Remove old temporary files."
     storage::buffile::remove_temp_files(std::path::Path::new(&data_dir));
     let libraries = Arc::new(ext::Libraries::new(libraries()));
+    // process_shared_preload_libraries: the postmaster defines the libraries'
+    // parameters, so postmaster-context ones keep their startup value across
+    // reloads (sessions clone this copy) and a reload logs the restart notice.
+    for lib in guc::split_guc_list(guc.str("shared_preload_libraries"), b',').unwrap_or_default() {
+        if query::funccmds::library_loadable(&libraries, &lib) {
+            query::modules::load(&libraries, &mut guc, &lib);
+        }
+    }
     // xlog.c StartupXLOG: statistics survive only a clean shutdown
     let didcrash = {
         use storage::control::{ControlFile, DbState};
