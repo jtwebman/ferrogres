@@ -5620,6 +5620,18 @@ impl<'a> Solver<'_, 'a> {
                 rels[k].param.paths = pp;
             }
         }
+        // adjust_rowcount_for_semijoins (get_loop_count of the tables'
+        // parameterized paths, made next): a semi join's RHS counts as its
+        // unique-ified rows, as one row if it can't be unique-ified (no
+        // semi_rhs_exprs: estimate_num_groups of none)
+        for (k, it) in p.items.iter().enumerate() {
+            if let Item::Semi(sj) = it
+                && sj.jointype == JoinType::Semi
+                && self.unique_paths(&rels[k], sj).is_none()
+            {
+                (self.semi_unique.borrow_mut()).push((rels[k].relids.clone(), 1.0));
+            }
+        }
         // the base relations' parameterized paths
         let prels: BTreeSet<usize> = (p.items.iter().zip(&rels))
             .filter(|(it, _)| !matches!(it, Item::Semi(_)))

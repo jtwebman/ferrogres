@@ -14639,7 +14639,8 @@ fn semi_anti_parallel() {
 }
 
 /// `sql/semi_join_params.sql` (P5-12b: a pulled-up semi join's equivalence
-/// class members in stock's order, TPC-H Q21).
+/// class members in stock's order; the loop count of a table parameterized
+/// by a semi join's RHS, TPC-H Q21).
 #[test]
 fn semi_join_params() {
     difftest_file(
