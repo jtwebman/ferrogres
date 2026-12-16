@@ -865,14 +865,30 @@ impl CatalogSnapshot {
         if index < storage::xact::FIRST_NORMAL_OBJECT_ID {
             return self.btree_with(c, index, user);
         }
+        Ok((*self.btree_shared(c, index, user)?).clone())
+    }
+
+    /// [`Self::btree_cached`] without copying the descriptor (the planner
+    /// asks for every index of every table it plans).
+    pub fn btree_shared(
+        &self,
+        c: &storage::Cluster,
+        index: Oid,
+        user: &dyn Fn(Oid) -> Result<Option<types::Support>>,
+    ) -> Result<std::sync::Arc<BtIndex>> {
+        if index < storage::xact::FIRST_NORMAL_OBJECT_ID {
+            return Ok(self.btree_with(c, index, user)?.into());
+        }
         if let Some(b) = self.btrees.read().unwrap().get(&index) {
             return Ok(b.clone());
         }
         let asked = std::cell::Cell::new(false);
-        let b = self.btree_with(c, index, &|p| {
-            asked.set(true);
-            user(p)
-        })?;
+        let b: std::sync::Arc<BtIndex> = self
+            .btree_with(c, index, &|p| {
+                asked.set(true);
+                user(p)
+            })?
+            .into();
         if !asked.get() {
             self.btrees.write().unwrap().insert(index, b.clone());
         }

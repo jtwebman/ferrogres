@@ -25,17 +25,23 @@ pub struct RlsEnv {
 impl RlsEnv {
     /// For `user` with the session's settings.
     pub(crate) fn of(guc: &dyn crate::GucCell, user: Oid) -> RlsEnv {
-        let row_security = guc.guc().bool("row_security");
-        let replica = guc.guc().get("session_replication_role").as_deref() == Some("replica");
+        // (its own type: `memo` keeps one value per type)
+        #[derive(Clone)]
+        struct Gucs(bool, bool, bool);
+        let Gucs(row_security, replica, restrict_view) = guc.guc().memo(|g| {
+            Gucs(
+                g.bool("row_security"),
+                g.get("session_replication_role").as_deref() == Some("replica"),
+                g.str("restrict_nonsystem_relation_kind")
+                    .split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("view")),
+            )
+        });
         RlsEnv {
             user,
             row_security,
             replica,
-            restrict_view: guc
-                .guc()
-                .str("restrict_nonsystem_relation_kind")
-                .split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("view")),
+            restrict_view,
         }
     }
 

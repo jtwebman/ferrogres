@@ -448,7 +448,7 @@ impl IndexOpt {
 /// conditions derived from it (`indexquals`: the clause itself, commuted,
 /// or `b = true` for a boolean column) and the 0-based column.
 #[derive(Clone, Debug)]
-struct IClause {
+struct IClauseData {
     rinfo: Expr,
     /// The clause matched (identity, like stock's RestrictInfo pointers).
     id: *const Expr,
@@ -457,6 +457,9 @@ struct IClause {
     /// The quals find more rows than the clause: it stays a filter.
     lossy: bool,
 }
+
+/// (shared: index paths copy their clause lists)
+type IClause = Rc<IClauseData>;
 
 /// `IndexPath`.
 #[derive(Clone, Debug)]
@@ -533,7 +536,8 @@ struct Rel<'a, 'q> {
     indexes: Vec<IndexOpt>,
     /// Expressions some qual equates to a constant, with the btree
     /// opfamilies of the equality (EquivalenceClasses with constants).
-    consts: Vec<(Expr, Vec<Oid>, Oid)>,
+    /// (made when an index's pathkeys are first asked for)
+    consts: std::cell::OnceCell<Vec<(Expr, Vec<Oid>, Oid)>>,
     consider_startup: bool,
     /// A parameterized path's `get_loop_count` (1: not parameterized),
     /// and the rows of the relation's plain scan (`rows` are the
@@ -764,7 +768,7 @@ fn rel_paths_ex<T>(
         allvisfrac,
         rows: 0.0,
         indexes: Vec::new(),
-        consts: const_exprs(cat, &r.quals),
+        consts: Default::default(),
         consider_startup: want.limit.is_some(),
         loop_count: param.map_or(1.0, |p| p.1),
         base_rows: 0.0,
@@ -956,6 +960,9 @@ pub(crate) fn sort_pathkeys(
     clauses: &[SortGroupClause],
     quals: &[Expr],
 ) -> Option<Vec<PathKey>> {
+    if clauses.is_empty() {
+        return Some(Vec::new());
+    }
     let consts = const_exprs(cat, quals);
     let mut out: Vec<PathKey> = Vec::new();
     for sc in clauses {
@@ -1357,7 +1364,7 @@ impl<'a> Rel<'a, '_> {
             let bt = if is_gin || is_gist || is_hash || is_brin || is_bloom {
                 None
             } else {
-                let Ok(bt) = crate::partsupport::btree(cat, env.cluster, id) else {
+                let Ok(bt) = crate::partsupport::btree_shared(cat, env.cluster, id) else {
                     continue;
                 };
                 Some(bt)
@@ -2109,13 +2116,13 @@ impl<'a> Rel<'a, '_> {
             return None;
         }
         let one = |q: Expr| {
-            Some(IClause {
+            Some(Rc::new(IClauseData {
                 rinfo: clause.clone(),
                 id: clause,
                 quals: vec![q],
                 col,
                 lossy: false,
-            })
+            }))
         };
         // get_index_clause_from_support
         let support = |funcid: Oid, indexarg: usize| {
@@ -2127,13 +2134,13 @@ impl<'a> Rel<'a, '_> {
                 fam,
                 ix.collation[col],
             )?;
-            Some(IClause {
+            Some(Rc::new(IClauseData {
                 rinfo: clause.clone(),
                 id: clause,
                 quals,
                 col,
                 lossy,
-            })
+            }))
         };
         match clause {
             Expr::Op(o) if o.kind == OpKind::Op && o.args.len() == 2 => {
@@ -2293,13 +2300,13 @@ impl<'a> Rel<'a, '_> {
                 })
             }
         };
-        Some(IClause {
+        Some(Rc::new(IClauseData {
             rinfo: clause.clone(),
             id: clause,
             quals: vec![qual],
             col,
             lossy,
-        })
+        }))
     }
 
     /// `match_orclause_to_indexcol`: `col op c1 OR col op c2 ...` (same
@@ -2398,13 +2405,13 @@ impl<'a> Rel<'a, '_> {
             args: vec![arg.clone(), bool_const(val)],
             location: Loc(-1),
         });
-        Some(IClause {
+        Some(Rc::new(IClauseData {
             rinfo: clause.clone(),
             id: clause,
             quals: vec![eq],
             col,
             lossy: false,
-        })
+        }))
     }
 
     /// `match_clauses_to_index` into per-column clause lists (a clause
@@ -2417,8 +2424,7 @@ impl<'a> Rel<'a, '_> {
             if set.iter().flatten().any(|ic| std::ptr::eq(ic.id, c)) {
                 continue;
             }
-            if let Some(mut ic) = self.match_clause(ix, c) {
-                ic.id = c;
+            if let Some(ic) = self.match_clause(ix, c) {
                 set[ic.col].push(ic);
             }
         }
@@ -2458,7 +2464,10 @@ impl<'a> Rel<'a, '_> {
                     .quals
                     .iter()
                     .any(|q| self.match_boolean(ix, col, q).is_some());
-            if !bool_const && !redundant(&self.consts, &out, &pk) {
+            let consts = self
+                .consts
+                .get_or_init(|| const_exprs(self.cat, &self.r.quals));
+            if !bool_const && !redundant(consts, &out, &pk) {
                 out.push(pk);
             }
         }

@@ -125,8 +125,9 @@ pub(super) fn transform_set_operation_stmt(
             names: Alias {
                 aliasname: "unnamed_join".into(),
                 colnames: names,
-            },
-            columns: vars.into_iter().map(Some).collect(),
+            }
+            .into(),
+            columns: std::rc::Rc::new(vars.into_iter().map(Some).collect()),
             rel_visible: false,
             cols_visible: true,
             lateral_only: false,

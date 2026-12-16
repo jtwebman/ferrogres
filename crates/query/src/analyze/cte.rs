@@ -706,10 +706,11 @@ impl ParseState<'_> {
                     colls[i],
                 ))
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         Ok(Some(NsItem {
             rtindex,
-            names: eref,
+            names: eref.into(),
             columns,
             rel_visible: true,
             cols_visible: true,
@@ -759,10 +760,11 @@ impl ParseState<'_> {
                 let coll = self.cx.cat.typ(c.1).map_or(0, |t| t.typcollation);
                 Some(super::var(rtindex, i as i16 + 1, c.1, c.2, coll))
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         Some(NsItem {
             rtindex,
-            names: eref,
+            names: eref.into(),
             columns,
             rel_visible: true,
             cols_visible: true,

@@ -127,6 +127,24 @@ fn convert_quals_to(
     let Some(w) = quals else {
         return (joins, None);
     };
+    // (no sublink conjunct and already flat: the quals stay as they are)
+    let sub = |c: &Expr| match c {
+        Expr::SubLink(_) => true,
+        Expr::Bool(b) => b.boolop == BoolExprType::Not && matches!(b.args[0], Expr::SubLink(_)),
+        _ => false,
+    };
+    let is_and = |c: &Expr| matches!(c, Expr::Bool(b) if b.boolop == BoolExprType::And);
+    let flat = match &w {
+        Expr::Bool(b) if b.boolop == BoolExprType::And => {
+            b.location == Loc(-1)
+                && b.args.len() > 1
+                && b.args.iter().all(|a| !is_and(a) && !sub(a))
+        }
+        c => !sub(c),
+    };
+    if flat {
+        return (joins, Some(w));
+    }
     let mut cs = Vec::new();
     conjuncts(w, &mut cs);
     let mut kept = Vec::new();
