@@ -22,9 +22,9 @@
 //!   compressed or out of line: the same plain bytes plus how it was stored
 //!   ([`Toasted`]), which only `pg_column_compression`, `pg_column_size` and
 //!   `pg_column_toast_chunk_id` look at. It compares and hashes as its bytes.
-//! - [`Datum::Slice`] is a `ByRef` whose bytes sit inside a shared buffer,
-//!   the heap tuple it was deformed from (see [`Slice`]). It too compares and
-//!   hashes as its bytes; [`Datum::as_bytes`] reads all three alike.
+//! - [`Datum::Inline`] is a short `ByRef` held in the datum itself, no
+//!   allocation (see [`Inline`]). It too compares and hashes as its bytes;
+//!   [`Datum::as_bytes`] reads all three alike.
 //!
 //! The enum is untyped like Postgres' `Datum`: the type OID lives in the tuple
 //! descriptor, not in each value. That keeps `Datum` 24 bytes, lets storage
@@ -288,38 +288,41 @@ pub enum Datum {
     ByVal(u64),
     ByRef(Arc<[u8]>),
     Toasted(Arc<Toasted>),
-    Slice(Slice),
+    Inline(Inline),
 }
 
-/// A by-reference value as a range of a shared buffer: what deform hands
-/// out for a value of a heap tuple, pointing into the tuple's bytes
-/// (storage's `HeapTuple::data`) instead of a fresh allocation per value,
-/// as stock's by-reference Datums point into the slot's tuple
-/// (`fetch_att`). Cloning one is a refcount bump on the tuple's buffer.
+/// A short by-reference value held in the datum itself: what
+/// [`Datum::from_slice`] makes of up to [`Inline::MAX`] bytes (a numeric,
+/// a `char(1)`, a short text), as deform does for every value it reads.
 ///
-/// The buffer lives as long as any slice of it. A scan fills the next
-/// tuple into the same buffer when no slice of the last one is left
-/// (`Arc::get_mut`), else into a new one, so a scan -> qual -> agg
-/// pipeline allocates nothing per row and a value kept past its row stays
-/// valid. A value kept for long in a collection of rows (sort, tuplestore,
-/// hash table) would hold its whole tuple: those call [`Datum::own`],
-/// which copies it out (stock copies the tuple there too,
-/// `ExecCopySlotMinimalTuple`).
-#[derive(Clone)]
-pub struct Slice {
-    buf: Arc<Vec<u8>>,
-    off: u32,
-    len: u32,
-}
+/// Stock's by-reference Datums point into the slot's tuple, so deforming
+/// one costs nothing. A refcounted range of a shared tuple buffer was tried
+/// here (P5-26) and measured no faster than an allocation per value: the
+/// atomic refcount bump per value (and per qual argument clone) costs about
+/// what malloc/free does. Bytes inline need neither: no allocation, a clone
+/// is a 24-byte copy, a drop is nothing, and reading them is no pointer
+/// chase. Longer values are a `ByRef` allocation as before.
+///
+/// Layout: the bytes, then the length in the last byte, in two words
+/// aligned where `ByRef`'s pointer sits, so a datum still copies as whole
+/// words (an unaligned payload after a one-byte tag measured slower).
+#[derive(Clone, Copy)]
+#[repr(align(8))]
+pub struct Inline([u8; Inline::MAX + 1]);
 
-impl Slice {
+impl Inline {
+    /// As many bytes as fit in the two words after the tag, with the length.
+    pub const MAX: usize = 15;
+
     #[inline]
     pub fn bytes(&self) -> &[u8] {
-        &self.buf[self.off as usize..(self.off + self.len) as usize]
+        &self.0[..self.0[Inline::MAX] as usize]
     }
 }
 
-impl std::fmt::Debug for Slice {
+const _: () = assert!(size_of::<Datum>() == 24 && size_of::<Option<Datum>>() == 24);
+
+impl std::fmt::Debug for Inline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.bytes().fmt(f)
     }
@@ -392,24 +395,17 @@ impl Datum {
     pub fn from_bytes(v: impl Into<Arc<[u8]>>) -> Datum {
         Datum::ByRef(v.into())
     }
-    /// The bytes `r` of `buf` as a [`Datum::Slice`].
+    /// A by-reference datum holding a copy of `b`: [`Datum::Inline`] if
+    /// short enough, else [`Datum::ByRef`].
     #[inline]
-    pub fn slice(buf: &Arc<Vec<u8>>, r: std::ops::Range<usize>) -> Datum {
-        debug_assert!(r.start <= r.end && r.end <= buf.len());
-        Datum::Slice(Slice {
-            buf: buf.clone(),
-            off: r.start as u32,
-            len: r.len() as u32,
-        })
-    }
-    /// A [`Datum::Slice`] copied out of its buffer, for a value kept past
-    /// its row (see [`Slice`]); others as they are.
-    #[inline]
-    pub fn own(self) -> Datum {
-        match self {
-            Datum::Slice(s) => Datum::ByRef(s.bytes().into()),
-            d => d,
+    pub fn from_slice(b: &[u8]) -> Datum {
+        if b.len() > Inline::MAX {
+            return Datum::ByRef(b.into());
         }
+        let mut data = [0; Inline::MAX + 1];
+        data[..b.len()].copy_from_slice(b);
+        data[Inline::MAX] = b.len() as u8;
+        Datum::Inline(Inline(data))
     }
 
     /// The raw by-value word. Panics on a by-reference datum (a caller bug,
@@ -458,24 +454,24 @@ impl Datum {
     pub fn as_bytes(&self) -> &[u8] {
         self.bytes().expect("by-value Datum used as by-reference")
     }
-    /// The bytes of a by-reference datum (`Toasted` and `Slice` included),
+    /// The bytes of a by-reference datum (`Toasted` and `Inline` included),
     /// `None` if by value.
     #[inline]
     pub fn bytes(&self) -> Option<&[u8]> {
         match self {
             Datum::ByRef(b) => Some(b),
             Datum::Toasted(t) => Some(&t.bytes),
-            Datum::Slice(s) => Some(s.bytes()),
+            Datum::Inline(s) => Some(s.bytes()),
             Datum::ByVal(_) => None,
         }
     }
     /// The bytes of a by-reference datum as an `Arc`: shared, or a copy of
-    /// a [`Datum::Slice`]'s.
+    /// a [`Datum::Inline`]'s.
     pub fn to_arc(&self) -> Option<Arc<[u8]>> {
         match self {
             Datum::ByRef(b) => Some(b.clone()),
             Datum::Toasted(t) => Some(t.bytes.clone()),
-            Datum::Slice(s) => Some(s.bytes().into()),
+            Datum::Inline(s) => Some(s.bytes().into()),
             Datum::ByVal(_) => None,
         }
     }

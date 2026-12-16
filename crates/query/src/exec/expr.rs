@@ -1332,7 +1332,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         // whose per-row clones would contend on one reference count
         Expr::Const(k) => ExprState::Const(match &k.value {
             Some(Datum::ByRef(b)) => Some(Datum::from_bytes(&b[..])),
-            v => v.clone().map(Datum::own),
+            v => v.clone(),
         }),
         Expr::NamedArg(n) => c(&n.arg)?,
         Expr::Func(f) if f.inputcollid == 0 && collation_checked(cat, f.funcid) => {

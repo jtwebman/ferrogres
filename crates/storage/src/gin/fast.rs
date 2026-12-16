@@ -220,7 +220,7 @@ impl Accum {
                 if (out.len() + old.len() - at).is_multiple_of(2048) {
                     self.mem += chunk_space(2048 * 64);
                 }
-                if let Some(b @ (Datum::ByRef(_) | Datum::Slice(_))) = &k.datum {
+                if let Some(b @ (Datum::ByRef(_) | Datum::Inline(_))) = &k.datum {
                     self.mem += chunk_space(b.as_bytes().len() + 1);
                 }
                 self.mem += list_space(n);

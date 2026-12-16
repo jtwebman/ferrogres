@@ -231,7 +231,7 @@ pub(crate) fn fill_data(
                     assert!(a.byval, "by-value datum for by-reference column {}", a.name);
                     t.extend_from_slice(&w.to_le_bytes()[..a.len as usize]);
                 }
-                Datum::ByRef(_) | Datum::Toasted(_) | Datum::Slice(_) => {
+                _ => {
                     let b = v.as_bytes();
                     assert_eq!(
                         b.len(),
@@ -593,7 +593,7 @@ impl HeapTuple {
             let n = a.len as usize;
             let b = tp.get(start..start + n).ok_or_else(corrupt)?;
             if !a.byval {
-                return Ok(Datum::from_bytes(b));
+                return Ok(Datum::from_slice(b));
             }
             return Ok(Datum::ByVal(match *b {
                 [x] => x as u64,
@@ -605,7 +605,7 @@ impl HeapTuple {
         let rest = tp.get(start..).ok_or_else(corrupt)?;
         if a.len == -2 {
             let n = rest.iter().position(|&c| c == 0).ok_or_else(corrupt)?;
-            return Ok(Datum::from_bytes(&rest[..n]));
+            return Ok(Datum::from_slice(&rest[..n]));
         }
         let (v, n) = types::varlena::parse(rest)?;
         // Detoasted, but remembering the stored form (Datum::Toasted)
@@ -621,7 +621,7 @@ impl HeapTuple {
         };
         let method = |info: u32| Some((info >> types::varlena::EXTSIZE_BITS) as u8);
         Ok(match v {
-            Varlena::Plain(p) => Datum::from_bytes(p),
+            Varlena::Plain(p) => Datum::from_slice(p),
             Varlena::Compressed { tcinfo, data } => toasted(
                 types::varlena::decompress(tcinfo, data)?,
                 n,
