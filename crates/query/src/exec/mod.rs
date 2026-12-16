@@ -597,17 +597,23 @@ fn lock_row(
 /// is the first to read. A qual reading the row in ways
 /// [`ExprState::slots`] doesn't follow, or a text encoding conversion
 /// (which converts the whole buffer), gets all the rest at once.
+/// `direct`: the quals read the deformed tuple (attno - 1), not the row.
 fn scan_stages(
     cols: &[i16],
     maxatt: usize,
     qual: &[ExprState],
     convert: bool,
+    direct: bool,
 ) -> Vec<(Vec<bool>, Vec<usize>)> {
     let mut stage = vec![qual.len(); cols.len()];
     for (k, q) in qual.iter().enumerate().rev() {
         let mut read = Vec::new();
         if convert || !q.slots(&mut read) {
             read = (0..cols.len()).collect();
+        } else if direct {
+            read = (read.iter())
+                .filter_map(|&i| cols.iter().position(|&a| a as usize == i + 1))
+                .collect();
         }
         for j in read {
             stage[j] = k;
@@ -646,6 +652,10 @@ pub enum Node {
         /// the row): see [`scan_stages`].
         stages: Vec<(Vec<bool>, Vec<usize>)>,
         convert: bool,
+        /// Every column is a distinct user column (no conversion): the
+        /// quals read `vals` (compiled for attno - 1, like stock's quals
+        /// over the scan slot), and a passing row's values move out of it.
+        direct: bool,
         /// The deformed tuple and the row built from it, reused across
         /// tuples (a row leaves as a copy once it passes the quals).
         vals: Row,
@@ -1422,8 +1432,14 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let missing = attrs[..maxatt].iter().map(|a| a.missing_value()).collect();
             let loc = cat.locator(cx.cluster, *relid)?;
             let convert = storage::dbenc::converts(cx.cluster, loc.db);
-            let qual = quals(qual, &layout_of(&plan.layout()))?;
-            let stages = scan_stages(cols, maxatt, &qual, convert);
+            let mut layout = layout_of(&plan.layout());
+            let direct = !convert
+                && (cols.iter().enumerate()).all(|(j, &a)| a > 0 && !cols[..j].contains(&a));
+            if direct {
+                layout.values_mut().for_each(|j| *j = cols[*j] as usize - 1);
+            }
+            let qual = quals(qual, &layout)?;
+            let stages = scan_stages(cols, maxatt, &qual, convert, direct);
             let mut scan = HeapScan::shared(cx.xact.cluster().clone(), loc)?;
             scan.prune_on_access(cx.prune_opt(*relid));
             if let Some(parallel::Shared::Blocks(b)) = cx.shared(plan) {
@@ -1438,6 +1454,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 qual,
                 stages,
                 convert,
+                direct,
                 vals: Vec::new(),
                 row: Vec::new(),
                 pos: Default::default(),
@@ -2280,6 +2297,7 @@ impl<'a> Node {
                 qual: q,
                 stages,
                 convert,
+                direct,
                 vals,
                 row,
                 pos,
@@ -2344,15 +2362,25 @@ impl<'a> Node {
                 }
                 *returned += 1;
                 let natts = t.natts();
-                row.clear();
-                row.resize(cols.len(), None);
+                if !*direct {
+                    row.clear();
+                    row.resize(cols.len(), None);
+                }
                 let mut pass = true;
                 pos.reset();
                 for (k, (need, fill)) in stages.iter().enumerate() {
                     if !fill.is_empty() {
                         let n = Some(&need[..]);
                         t.deform_some(cx.cluster, cx.io.cat, desc, n, *convert, vals, Some(pos))?;
-                        for &j in fill {
+                        if *direct {
+                            // columns added after the tuple was written
+                            for i in natts..desc.len() {
+                                if need[i] {
+                                    vals[i] = missing[i].clone();
+                                }
+                            }
+                        }
+                        for &j in fill.iter().filter(|_| !*direct) {
                             row[j] = match cols[j] {
                                 a if a > 0 => {
                                     let i = a as usize - 1;
@@ -2370,7 +2398,8 @@ impl<'a> Node {
                             };
                         }
                     }
-                    if k < q.len() && !expr::qual_n(&q[k..=k], row, cx, 1)? {
+                    let r = if *direct { &vals[..] } else { &row[..] };
+                    if k < q.len() && !expr::qual_n(&q[k..=k], r, cx, 1)? {
                         pass = false;
                         break;
                     }
@@ -2379,6 +2408,10 @@ impl<'a> Node {
                     *last = Some(t.tid);
                     let n = std::mem::take(returned);
                     cx.stat(|s, _| s.count_returned(*relid, n));
+                    if *direct {
+                        let take = |&a: &i16| std::mem::take(&mut vals[a as usize - 1]);
+                        return Ok(Some(cols.iter().map(take).collect()));
+                    }
                     return Ok(Some(std::mem::take(row)));
                 }
             },

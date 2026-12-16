@@ -357,41 +357,52 @@ impl Datum {
 
     /// The raw by-value word. Panics on a by-reference datum (a caller bug,
     /// like `DatumGetInt32` on a pointer in C).
+    #[inline]
     pub fn word(&self) -> u64 {
         match self {
             Datum::ByVal(v) => *v,
             _ => panic!("by-reference Datum used as by-value"),
         }
     }
+    #[inline]
     pub fn as_bool(&self) -> bool {
         self.word() as u8 != 0
     }
+    #[inline]
     pub fn as_char(&self) -> u8 {
         self.word() as u8
     }
+    #[inline]
     pub fn as_i16(&self) -> i16 {
         self.word() as i16
     }
+    #[inline]
     pub fn as_i32(&self) -> i32 {
         self.word() as i32
     }
+    #[inline]
     pub fn as_i64(&self) -> i64 {
         self.word() as i64
     }
+    #[inline]
     pub fn as_oid(&self) -> Oid {
         self.word() as u32
     }
+    #[inline]
     pub fn as_f32(&self) -> f32 {
         f32::from_bits(self.word() as u32)
     }
+    #[inline]
     pub fn as_f64(&self) -> f64 {
         f64::from_bits(self.word())
     }
     /// The bytes of a by-reference datum. Panics on a by-value datum.
+    #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         self.as_arc().expect("by-value Datum used as by-reference")
     }
     /// The bytes of a by-reference datum (`Toasted` included), shared.
+    #[inline]
     pub fn as_arc(&self) -> Option<&Arc<[u8]>> {
         match self {
             Datum::ByRef(b) => Some(b),

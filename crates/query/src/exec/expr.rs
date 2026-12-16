@@ -16,6 +16,27 @@ use types::{Builtin, BuiltinCx, BuiltinFull, Datum};
 
 pub type Row = Vec<Option<Datum>>;
 
+/// An argument of [`ExprState::FuncLeaves`]: a column or a non-NULL constant.
+pub enum Leaf {
+    Slot(usize),
+    Const(Datum),
+}
+
+/// A built-in's call, [`ExprState::FuncLeaves`] when it fits.
+fn func(f: Builtin, strict: bool, args: Vec<ExprState>) -> ExprState {
+    let leaf = |a: &ExprState| match a {
+        ExprState::Slot(i) => Some(Leaf::Slot(*i)),
+        ExprState::Const(Some(v)) => Some(Leaf::Const(v.clone())),
+        _ => None,
+    };
+    if let (true, [a, b]) = (strict, &args[..])
+        && let (Some(a), Some(b)) = (leaf(a), leaf(b))
+    {
+        return ExprState::FuncLeaves(f, [a, b]);
+    }
+    ExprState::Func { f, strict, args }
+}
+
 /// A compiled expression (`ExprState`).
 pub enum ExprState {
     /// An expression the current user may not run (a function without
@@ -29,6 +50,10 @@ pub enum ExprState {
         strict: bool,
         args: Vec<ExprState>,
     },
+    /// A strict built-in of two leaves, the usual qual's shape: no
+    /// general-path checks per row (execExprInterp.c's `ExecJust*` fast
+    /// paths). Built by [`func`].
+    FuncLeaves(Builtin, [Leaf; 2]),
     /// A string comparison under an ICU collation (`collated_builtin`), or
     /// a strict function on the extension API.
     Collated {
@@ -1334,13 +1359,9 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     args,
                     argtypes,
                 ))),
-                Impl::Builtin(func) => match cat.collated_builtin(f.funcid, f.inputcollid) {
+                Impl::Builtin(f_builtin) => match cat.collated_builtin(f.funcid, f.inputcollid) {
                     Some(c) => ExprState::Collated { f: c, strict, args },
-                    None => ExprState::Func {
-                        f: func,
-                        strict,
-                        args,
-                    },
+                    None => func(f_builtin, strict, args),
                 },
                 Impl::Cx(f) => ExprState::FuncCx { f, strict, args },
                 Impl::Support(f) => ExprState::Collated { f, strict, args },
@@ -1463,14 +1484,10 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             let args = all(&o.args)?;
             match o.kind {
                 OpKind::Op => {
-                    let (func, strict) = function(cat, o.opfuncid)?;
+                    let (f, strict) = function(cat, o.opfuncid)?;
                     match cat.collated_builtin(o.opfuncid, o.inputcollid) {
                         Some(c) => ExprState::Collated { f: c, strict, args },
-                        None => ExprState::Func {
-                            f: func,
-                            strict,
-                            args,
-                        },
+                        None => func(f, strict, args),
                     }
                 }
                 OpKind::Distinct | OpKind::NullIf
@@ -1963,6 +1980,13 @@ impl ExprState {
                 out.push(*i);
                 true
             }
+            ExprState::FuncLeaves(_, args) => {
+                out.extend(args.iter().filter_map(|a| match a {
+                    Leaf::Slot(i) => Some(*i),
+                    Leaf::Const(_) => None,
+                }));
+                true
+            }
             ExprState::Const(_)
             | ExprState::Param(_)
             | ExprState::ExtParam(_)
@@ -1995,7 +2019,40 @@ impl ExprState {
     }
 
     /// Evaluate against `row`; `case` is the innermost CASE's test value.
+    /// The leaf shapes inline into the caller; the rest go through
+    /// [`Self::eval_node`]'s big frame.
+    #[inline]
     pub fn eval(
+        &self,
+        row: &[Option<Datum>],
+        cx: &ExecCx,
+        case: Option<&Option<Datum>>,
+    ) -> Result<Option<Datum>> {
+        match self {
+            ExprState::Slot(i) => Ok(row[*i].clone()),
+            ExprState::Const(v) => Ok(v.clone()),
+            ExprState::FuncLeaves(f, [a, b]) => {
+                let arg = |l: &Leaf| match l {
+                    Leaf::Slot(i) => row[*i].clone(),
+                    Leaf::Const(v) => Some(v.clone()),
+                };
+                let (Some(x), Some(y)) = (arg(a), arg(b)) else {
+                    return Ok(None);
+                };
+                let args = [x, y];
+                let r = f(&args);
+                if args.iter().all(|d| matches!(d, Datum::ByVal(_))) {
+                    // nothing to drop: skip the out-of-line drop glue
+                    std::mem::forget(args);
+                }
+                r.map(Some)
+            }
+            _ => self.eval_node(row, cx, case),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_node(
         &self,
         row: &[Option<Datum>],
         cx: &ExecCx,
@@ -2007,9 +2064,6 @@ impl ExprState {
             ExprState::Const(v) => Some(v.clone()),
             _ => None,
         };
-        if let Some(v) = leaf(self) {
-            return Ok(v);
-        }
         if let ExprState::Func { f, strict, args } = self
             && args.len() <= 2
             && args
@@ -2022,7 +2076,7 @@ impl ExprState {
         let io = &cx.io;
         let ev = |e: &ExprState| e.eval(row, cx, case);
         Ok(match self {
-            ExprState::Slot(_) | ExprState::Const(_) => unreachable!(),
+            ExprState::Slot(_) | ExprState::Const(_) | ExprState::FuncLeaves(..) => unreachable!(),
             ExprState::Func { f, strict, args } => call_strict(args, *strict, ev, f)?,
             ExprState::Collated { f, strict, args } => {
                 call_strict(args, *strict, ev, |v| f.call(v))?
