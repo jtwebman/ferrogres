@@ -4202,12 +4202,19 @@ impl<'a> Solver<'_, 'a> {
         );
     }
 
-    /// `sort_inner_and_outer`.
-    fn sort_inner_and_outer(&self, list: &mut Vec<Path>, s: &JoinSides, mcs: &[(usize, bool)]) {
+    /// `sort_inner_and_outer` of outer path `o` and inner path `i` (the
+    /// cheapest ones; for a partial join the cheapest partial outer and
+    /// parallel-safe inner, `try_partial_mergejoin_path`).
+    fn sort_inner_and_outer(
+        &self,
+        list: &mut Vec<Path>,
+        s: &JoinSides,
+        mcs: &[(usize, bool)],
+        (o, i): (&Path, &Path),
+    ) {
         if mcs.is_empty() {
             return;
         }
-        let (o, i) = (cheapest(s.outer), cheapest(s.inner));
         let all = self.outer_pathkeys_for_merge(s, mcs);
         for (k, front) in all.iter().enumerate() {
             let mut outerkeys = all.clone();
@@ -4221,8 +4228,8 @@ impl<'a> Solver<'_, 'a> {
             self.try_mergejoin(
                 list,
                 s,
-                &o,
-                &i,
+                o,
+                i,
                 pathkeys,
                 cur,
                 Some(outerkeys),
@@ -4428,7 +4435,8 @@ impl<'a> Solver<'_, 'a> {
         };
         let ci = cheapest(s.inner);
         if merge_allowed {
-            self.sort_inner_and_outer(list, s, &mcs);
+            let (o, i) = (cheapest(s.outer), cheapest(s.inner));
+            self.sort_inner_and_outer(list, s, &mcs, (&o, &i));
             // match_unsorted_outer (no nested loop can do RIGHT or FULL)
             let nest_ok = !matches!(
                 s.jointype,
@@ -5000,6 +5008,13 @@ impl<'a> Solver<'_, 'a> {
                 .filter(|p| self.safe(&p.shape))
                 .cloned()
                 .collect();
+            // sort_inner_and_outer's partial paths: the cheapest partial
+            // outer and parallel-safe inner paths, both sorted
+            if let Some(si) = safe_inner {
+                let rows = self.partial_rows(s.rows, self.workers(&co.shape));
+                let s2 = JoinSides { rows, ..*s };
+                self.sort_inner_and_outer(plist, &s2, &mcs, (co, si));
+            }
             for o in opartial {
                 let rows = self.partial_rows(s.rows, self.workers(&o.shape));
                 let s2 = JoinSides {
