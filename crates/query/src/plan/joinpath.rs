@@ -4849,7 +4849,11 @@ impl<'a> Solver<'_, 'a> {
             let pps = if s.irels.iter().all(|&r| self.rel_safe(r))
                 && matches!(
                     s.jointype,
-                    JoinType::Inner | JoinType::Left | JoinType::UniqueOuter
+                    JoinType::Inner
+                        | JoinType::Left
+                        | JoinType::UniqueOuter
+                        | JoinType::Semi
+                        | JoinType::Anti
                 ) {
                 self.param_paths(s)
             } else {

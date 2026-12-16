@@ -14626,6 +14626,17 @@ fn or_restriction() {
     );
 }
 
+/// `sql/semi_anti_parallel.sql` (P5-12b: partial nested loop semi and anti
+/// joins over the inner side's parameterized paths, TPC-H Q21).
+#[test]
+fn semi_anti_parallel() {
+    difftest_file(
+        "semi_anti_parallel.sql",
+        include_str!("sql/semi_anti_parallel.sql"),
+        10,
+    );
+}
+
 /// `sql/cluster.sql` (P1-113: CLUSTER and REPACK of tables, partitions and
 /// toast tables, indisclustered, permissions, expression indexes, errors).
 #[test]
