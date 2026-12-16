@@ -536,7 +536,8 @@ struct Rel<'a, 'q> {
     indexes: Vec<IndexOpt>,
     /// Expressions some qual equates to a constant, with the btree
     /// opfamilies of the equality (EquivalenceClasses with constants).
-    consts: Vec<(Expr, Vec<Oid>, Oid)>,
+    /// (made when an index's pathkeys are first asked for)
+    consts: std::cell::OnceCell<Vec<(Expr, Vec<Oid>, Oid)>>,
     consider_startup: bool,
     /// A parameterized path's `get_loop_count` (1: not parameterized),
     /// and the rows of the relation's plain scan (`rows` are the
@@ -767,7 +768,7 @@ fn rel_paths_ex<T>(
         allvisfrac,
         rows: 0.0,
         indexes: Vec::new(),
-        consts: const_exprs(cat, &r.quals),
+        consts: Default::default(),
         consider_startup: want.limit.is_some(),
         loop_count: param.map_or(1.0, |p| p.1),
         base_rows: 0.0,
@@ -959,6 +960,9 @@ pub(crate) fn sort_pathkeys(
     clauses: &[SortGroupClause],
     quals: &[Expr],
 ) -> Option<Vec<PathKey>> {
+    if clauses.is_empty() {
+        return Some(Vec::new());
+    }
     let consts = const_exprs(cat, quals);
     let mut out: Vec<PathKey> = Vec::new();
     for sc in clauses {
@@ -2460,7 +2464,8 @@ impl<'a> Rel<'a, '_> {
                     .quals
                     .iter()
                     .any(|q| self.match_boolean(ix, col, q).is_some());
-            if !bool_const && !redundant(&self.consts, &out, &pk) {
+            let consts = self.consts.get_or_init(|| const_exprs(self.cat, &self.r.quals));
+            if !bool_const && !redundant(consts, &out, &pk) {
                 out.push(pk);
             }
         }

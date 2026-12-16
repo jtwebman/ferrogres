@@ -190,13 +190,8 @@ pub(crate) fn lock_query(ctx: &QueryCtx, q: &Query, cx: Option<&Cx>) -> Result<(
                 let pos = cx.and_then(|cx| {
                     let opened = cx.opened.borrow();
                     let at = opened.iter().find(|o| o.0 == relid).map_or(-1, |o| o.1);
-                    let dummy = errors::PgError::new(
-                        errors::Severity::Log,
-                        sqlstate::SUCCESSFUL_COMPLETION,
-                        "",
-                        vec![],
-                    );
-                    cx.pos(dummy, at).position
+                    // (what `cx.pos` gives an error without a position)
+                    (at >= 0 && !cx.sql.is_empty()).then(|| parser::char_position(cx.sql, at as usize))
                 });
                 ctx.xact.set_wait_position(pos);
                 let locked = lock_rel_inh(ctx, relid, inh, mode);
