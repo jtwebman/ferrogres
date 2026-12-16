@@ -1,0 +1,22 @@
+-- P5-29: ANALYZE / VACUUM / CREATE INDEX set the indexes' relpages/reltuples
+CREATE TABLE ais(a int, b text, c int);
+INSERT INTO ais SELECT i, repeat('x', 20) || i, i % 10 FROM generate_series(1, 20000) i;
+CREATE INDEX ais_a ON ais(a);
+CREATE INDEX ais_part ON ais(a) WHERE c = 3;
+CREATE INDEX ais_expr ON ais((a + 1));
+CREATE UNIQUE INDEX ais_b ON ais(b);
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'ais%' ORDER BY relname;
+ANALYZE ais;
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'ais%' ORDER BY relname;
+DELETE FROM ais WHERE a > 10000;
+VACUUM ais;
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'ais%' ORDER BY relname;
+INSERT INTO ais SELECT i, repeat('y', 20) || i, i % 10 FROM generate_series(1, 5000) i;
+VACUUM ais;
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'ais%' ORDER BY relname;
+ANALYZE ais;
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'ais%' ORDER BY relname;
+VACUUM ANALYZE ais;
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'ais%' ORDER BY relname;
+ANALYZE ais(c);
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'ais%' ORDER BY relname;
