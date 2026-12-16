@@ -597,17 +597,23 @@ fn lock_row(
 /// is the first to read. A qual reading the row in ways
 /// [`ExprState::slots`] doesn't follow, or a text encoding conversion
 /// (which converts the whole buffer), gets all the rest at once.
+/// `direct`: the quals read the deformed tuple (attno - 1), not the row.
 fn scan_stages(
     cols: &[i16],
     maxatt: usize,
     qual: &[ExprState],
     convert: bool,
+    direct: bool,
 ) -> Vec<(Vec<bool>, Vec<usize>)> {
     let mut stage = vec![qual.len(); cols.len()];
     for (k, q) in qual.iter().enumerate().rev() {
         let mut read = Vec::new();
         if convert || !q.slots(&mut read) {
             read = (0..cols.len()).collect();
+        } else if direct {
+            read = (read.iter())
+                .filter_map(|&i| cols.iter().position(|&a| a as usize == i + 1))
+                .collect();
         }
         for j in read {
             stage[j] = k;
@@ -625,6 +631,26 @@ fn scan_stages(
             (need, fill)
         })
         .collect()
+}
+
+/// A seq scan's visible tuples not yet in its table's counts: added at
+/// each block, at the end, and when the scan is dropped (a LIMIT stops
+/// pulling rows), not per row (a table lookup each).
+pub struct Returned {
+    n: crate::pgstat::Counter,
+    relid: Oid,
+    stats: Option<Rc<RefCell<crate::pgstat::Local>>>,
+}
+
+impl Drop for Returned {
+    fn drop(&mut self) {
+        if self.n > 0
+            && let Some(s) = &self.stats
+            && let Ok(mut s) = s.try_borrow_mut()
+        {
+            s.count_returned(self.relid, self.n);
+        }
+    }
 }
 
 /// A plan node's run-time state (`PlanState`).
@@ -646,15 +672,18 @@ pub enum Node {
         /// the row): see [`scan_stages`].
         stages: Vec<(Vec<bool>, Vec<usize>)>,
         convert: bool,
+        /// Every column is a distinct user column (no conversion): the
+        /// quals read `vals` (compiled for attno - 1, like stock's quals
+        /// over the scan slot), and a passing row's values move out of it.
+        direct: bool,
         /// The deformed tuple and the row built from it, reused across
         /// tuples (a row leaves as a copy once it passes the quals).
         vals: Row,
         row: Row,
         /// How far the stages deformed the current tuple.
         pos: storage::heap::DeformPos,
-        /// Tuples returned not yet counted (`pgstat_count_heap_getnext`,
-        /// counted as a row leaves, a block is read, or the scan ends).
-        returned: i64,
+        /// Tuples returned not yet counted (`pgstat_count_heap_getnext`).
+        returned: Returned,
         /// The tuple returned last (`ss_ScanTupleSlot`'s).
         last: Option<storage::Tid>,
         /// A Sample Scan's sampler.
@@ -1422,8 +1451,14 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let missing = attrs[..maxatt].iter().map(|a| a.missing_value()).collect();
             let loc = cat.locator(cx.cluster, *relid)?;
             let convert = storage::dbenc::converts(cx.cluster, loc.db);
-            let qual = quals(qual, &layout_of(&plan.layout()))?;
-            let stages = scan_stages(cols, maxatt, &qual, convert);
+            let mut layout = layout_of(&plan.layout());
+            let direct = !convert
+                && (cols.iter().enumerate()).all(|(j, &a)| a > 0 && !cols[..j].contains(&a));
+            if direct {
+                layout.values_mut().for_each(|j| *j = cols[*j] as usize - 1);
+            }
+            let qual = quals(qual, &layout)?;
+            let stages = scan_stages(cols, maxatt, &qual, convert, direct);
             let mut scan = HeapScan::shared(cx.xact.cluster().clone(), loc)?;
             scan.prune_on_access(cx.prune_opt(*relid));
             if let Some(parallel::Shared::Blocks(b)) = cx.shared(plan) {
@@ -1438,10 +1473,15 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 qual,
                 stages,
                 convert,
+                direct,
                 vals: Vec::new(),
                 row: Vec::new(),
                 pos: Default::default(),
-                returned: 0,
+                returned: Returned {
+                    n: 0,
+                    relid: *relid,
+                    stats: cx.io.env.map(|e| e.session.stats.clone()),
+                },
                 last: None,
                 sample: sample
                     .as_ref()
@@ -2248,7 +2288,154 @@ impl<'a> Node {
         }
     }
 
+    /// The next row (`ExecProcNode`). A seq scan, the usual per-row
+    /// source, runs outside [`Self::next_node`]'s big frame.
+    #[inline]
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        match self {
+            Node::SeqScan { .. } => self.seq_next(cx),
+            _ => self.next_node(cx),
+        }
+    }
+
+    #[inline(never)]
+    fn seq_next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        let Node::SeqScan {
+            scan,
+            relid,
+            desc,
+            cols,
+            missing,
+            qual: q,
+            stages,
+            convert,
+            direct,
+            vals,
+            row,
+            pos,
+            returned,
+            last,
+            sample,
+            counted,
+        } = self
+        else {
+            unreachable!()
+        };
+        loop {
+            cx.check_cancel()?;
+            if !*counted {
+                *counted = true;
+                cx.stat(|s, _| s.count_scan(*relid, 1));
+                // heap_beginscan: a seq (or sample) scan reads it all
+                storage::predicate::lock_relation(cx.xact, &scan.rel());
+            }
+            let ext = match sample {
+                Some(s) if s.is_ext() => Some(s.next_ext(cx, scan)),
+                _ => None,
+            };
+            let more = match ext {
+                None => scan.advance(),
+                Some(_) => Ok(false),
+            };
+            let (h, r) = scan.take_blocks();
+            if h + r > 0 || !matches!(more, Ok(true)) {
+                let n = std::mem::take(&mut returned.n);
+                cx.stat(|s, _| {
+                    s.count_blocks(*relid, h, r);
+                    s.count_returned(*relid, n)
+                });
+            }
+            let pruned = scan.take_pruned();
+            if pruned > 0 {
+                cx.stat(|s, _| s.count_pruned(*relid, pruned));
+            }
+            *last = None;
+            let ext = ext.transpose()?;
+            let more = more?;
+            let t = match &ext {
+                Some(t) => t.as_ref(),
+                None => more.then(|| scan.current()),
+            };
+            if let Some(s) = sample
+                && !s.is_ext()
+                && !s.keep(cx, t.map(|t| t.tid))?
+            {
+                if t.is_none() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let Some(t) = t else {
+                return Ok(None);
+            };
+            // The scan outlives its borrows (a portal resumes it), so
+            // visibility is checked here.
+            let visible = (ext.is_none() && scan.page_all_visible())
+                || storage::heap::satisfies_mvcc(t, cx.snapshot, cx.xact)?;
+            storage::predicate::check_conflict_out(cx.xact, visible, t)?;
+            if !visible {
+                continue;
+            }
+            returned.n += 1;
+            let natts = t.natts();
+            if !*direct {
+                row.clear();
+                row.resize(cols.len(), None);
+            }
+            let mut pass = true;
+            pos.reset();
+            for (k, (need, fill)) in stages.iter().enumerate() {
+                if !fill.is_empty() {
+                    let n = Some(&need[..]);
+                    t.deform_some(cx.cluster, cx.io.cat, desc, n, *convert, vals, Some(pos))?;
+                    if *direct {
+                        // columns added after the tuple was written
+                        for i in natts..desc.len() {
+                            if need[i] {
+                                vals[i] = missing[i].clone();
+                            }
+                        }
+                    }
+                    for &j in fill.iter().filter(|_| !*direct) {
+                        row[j] = match cols[j] {
+                            a if a > 0 => {
+                                let i = a as usize - 1;
+                                if i >= natts {
+                                    missing[i].clone()
+                                } else {
+                                    vals[i].clone()
+                                }
+                            }
+                            -1 => Some(modify::tid_datum(t.tid)),
+                            -2 => Some(Datum::from_oid(t.xmin)),
+                            -3 | -5 => Some(Datum::from_oid(t.cid)),
+                            -4 => Some(Datum::from_oid(t.xmax)),
+                            _ => Some(Datum::from_oid(*relid)),
+                        };
+                    }
+                }
+                let r = if *direct { &vals[..] } else { &row[..] };
+                if k < q.len() && !expr::qual_n(&q[k..=k], r, cx, 1)? {
+                    pass = false;
+                    break;
+                }
+            }
+            if pass {
+                *last = Some(t.tid);
+                if *direct {
+                    let mut out = Vec::with_capacity(cols.len());
+                    for &a in cols.iter() {
+                        out.push(std::mem::take(&mut vals[a as usize - 1]));
+                    }
+                    return Ok(Some(out));
+                }
+                return Ok(Some(std::mem::take(row)));
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn next_node(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         match self {
             Node::Result {
                 tlist,
@@ -2271,117 +2458,7 @@ impl<'a> Node {
                     return project(tlist, &input, cx).map(Some);
                 }
             },
-            Node::SeqScan {
-                scan,
-                relid,
-                desc,
-                cols,
-                missing,
-                qual: q,
-                stages,
-                convert,
-                vals,
-                row,
-                pos,
-                returned,
-                last,
-                sample,
-                counted,
-            } => loop {
-                cx.check_cancel()?;
-                if !*counted {
-                    *counted = true;
-                    cx.stat(|s, _| s.count_scan(*relid, 1));
-                    // heap_beginscan: a seq (or sample) scan reads it all
-                    storage::predicate::lock_relation(cx.xact, &scan.rel());
-                }
-                let ext = match sample {
-                    Some(s) if s.is_ext() => Some(s.next_ext(cx, scan)),
-                    _ => None,
-                };
-                let more = match ext {
-                    None => scan.advance(),
-                    Some(_) => Ok(false),
-                };
-                let (h, r) = scan.take_blocks();
-                if h + r > 0 || !matches!(more, Ok(true)) {
-                    let n = std::mem::take(returned);
-                    cx.stat(|s, _| {
-                        s.count_blocks(*relid, h, r);
-                        s.count_returned(*relid, n)
-                    });
-                }
-                let pruned = scan.take_pruned();
-                if pruned > 0 {
-                    cx.stat(|s, _| s.count_pruned(*relid, pruned));
-                }
-                *last = None;
-                let ext = ext.transpose()?;
-                let more = more?;
-                let t = match &ext {
-                    Some(t) => t.as_ref(),
-                    None => more.then(|| scan.current()),
-                };
-                if let Some(s) = sample
-                    && !s.is_ext()
-                    && !s.keep(cx, t.map(|t| t.tid))?
-                {
-                    if t.is_none() {
-                        return Ok(None);
-                    }
-                    continue;
-                }
-                let Some(t) = t else {
-                    return Ok(None);
-                };
-                // The scan outlives its borrows (a portal resumes it), so
-                // visibility is checked here.
-                let visible = (ext.is_none() && scan.page_all_visible())
-                    || storage::heap::satisfies_mvcc(t, cx.snapshot, cx.xact)?;
-                storage::predicate::check_conflict_out(cx.xact, visible, t)?;
-                if !visible {
-                    continue;
-                }
-                *returned += 1;
-                let natts = t.natts();
-                row.clear();
-                row.resize(cols.len(), None);
-                let mut pass = true;
-                pos.reset();
-                for (k, (need, fill)) in stages.iter().enumerate() {
-                    if !fill.is_empty() {
-                        let n = Some(&need[..]);
-                        t.deform_some(cx.cluster, cx.io.cat, desc, n, *convert, vals, Some(pos))?;
-                        for &j in fill {
-                            row[j] = match cols[j] {
-                                a if a > 0 => {
-                                    let i = a as usize - 1;
-                                    if i >= natts {
-                                        missing[i].clone()
-                                    } else {
-                                        vals[i].clone()
-                                    }
-                                }
-                                -1 => Some(modify::tid_datum(t.tid)),
-                                -2 => Some(Datum::from_oid(t.xmin)),
-                                -3 | -5 => Some(Datum::from_oid(t.cid)),
-                                -4 => Some(Datum::from_oid(t.xmax)),
-                                _ => Some(Datum::from_oid(*relid)),
-                            };
-                        }
-                    }
-                    if k < q.len() && !expr::qual_n(&q[k..=k], row, cx, 1)? {
-                        pass = false;
-                        break;
-                    }
-                }
-                if pass {
-                    *last = Some(t.tid);
-                    let n = std::mem::take(returned);
-                    cx.stat(|s, _| s.count_returned(*relid, n));
-                    return Ok(Some(std::mem::take(row)));
-                }
-            },
+            Node::SeqScan { .. } => unreachable!(),
             Node::IndexScan(n) => n.next(cx),
             Node::BitmapHeapScan(n) => n.next(cx),
             Node::TidScan(n) => n.next(cx),
