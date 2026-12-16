@@ -15,6 +15,12 @@
 //!   with the page out of the frame (`Slot::held`, stock's
 //!   `BM_IO_IN_PROGRESS`), pins them for the scan and queues consecutive
 //!   ones as one combined read (up to `io_combine_limit`, one segment).
+//!   The scan keeps a distance of blocks pinned ahead (`read_stream.c`:
+//!   doubled after a miss, shrunk over cached blocks, at most four combined
+//!   reads and within the `BAS_BULKREAD` ring) and tops it up two combined
+//!   reads at a time, so one worker wakeup covers both; a worker taking a
+//!   job wakes the next idle one if more are queued. A parallel scan looks
+//!   on into its next chunk, claimed early.
 //! - **Completion.** A worker preadv's the run into the pages, checks each
 //!   (`PageIsVerified`, strict: no session settings in a worker), puts the
 //!   good ones back in their frames and wakes the waiters (`WaitIO`'s

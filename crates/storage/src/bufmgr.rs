@@ -3066,7 +3066,9 @@ impl Buffers {
                 return;
             }
             let (sh, smgr, run) = (sh.clone(), smgr.clone(), std::mem::take(run));
-            jobs.push(Box::new(move || sh.complete_reads(&smgr, (rel, fork, at), run)));
+            jobs.push(Box::new(move || {
+                sh.complete_reads(&smgr, (rel, fork, at), run)
+            }));
         };
         let mut r = Ok(());
         for b in blk..blk.saturating_add(n) {
