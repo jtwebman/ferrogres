@@ -402,7 +402,12 @@ impl<'a> DtConfigs<'a> {
 fn dt_key(g: &guc::Guc) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (g.str("DateStyle"), g.enum_str("IntervalStyle"), g.str("TimeZone")).hash(&mut h);
+    (
+        g.str("DateStyle"),
+        g.enum_str("IntervalStyle"),
+        g.str("TimeZone"),
+    )
+        .hash(&mut h);
     h.finish()
 }
 

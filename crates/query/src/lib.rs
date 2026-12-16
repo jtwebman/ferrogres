@@ -960,7 +960,10 @@ pub(crate) fn rel_changed(a: &CatalogSnapshot, b: &CatalogSnapshot, relid: Oid) 
 
 /// `base` with the DateStyle, IntervalStyle and TimeZone set in `guc`
 /// (their assign hooks; what is not valid keeps `base`'s).
-pub(crate) fn datetime_config(base: &types::DateTimeConfig, guc: &guc::Guc) -> types::DateTimeConfig {
+pub(crate) fn datetime_config(
+    base: &types::DateTimeConfig,
+    guc: &guc::Guc,
+) -> types::DateTimeConfig {
     let mut dt = base.clone();
     let (style, order) = (dt.date_style, dt.date_order);
     if let Ok((s, o, _)) =
