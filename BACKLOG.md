@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P5-32a, P1-66b. Batch check 2026-12-15 on 72605618 (after P5-12a/25/26/27/29/30, P9-52f, select_parallel fix): check ok, regress 243/243, contrib 197/197, modules 8/8, ecpg 66/66. Batch check 2026-12-15 on 69a3b95a (after P5-16/17/20a/20b/24, P9-52d, P1-66a + its plpgsql regress fix): check ok, regress 243/243, contrib 197/197, modules 8/8, ecpg 66/66 (isolation not in check.sh). Owner 2026-12-15: machine ran low on memory; run at most one agent while a batch check or full stock run is going. Batch check 2026-12-15 on 43b00715 (after P5-11/21/22, P9-10a/b, P9-53/54): check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P1-66b. Batch check 2026-12-15 on 72605618 (after P5-12a/25/26/27/29/30, P9-52f, select_parallel fix): check ok, regress 243/243, contrib 197/197, modules 8/8, ecpg 66/66. Batch check 2026-12-15 on 69a3b95a (after P5-16/17/20a/20b/24, P9-52d, P1-66a + its plpgsql regress fix): check ok, regress 243/243, contrib 197/197, modules 8/8, ecpg 66/66 (isolation not in check.sh). Owner 2026-12-15: machine ran low on memory; run at most one agent while a batch check or full stock run is going. Batch check 2026-12-15 on 43b00715 (after P5-11/21/22, P9-10a/b, P9-53/54): check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3081,11 +3081,46 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: select-only c=1 and c=8 measurably closer to stock (same-session alternating runs), profile before/after recorded here. (Overall goal 1.0x: follow-ups until then.)
 
 ### P5-32 parity sweep: re-baseline every benchmark against stock, one task per gap
-- status: doing (p5-32a: Linux arm64 container: perf profiling + pgbench/TPC-H ratios)
+- status: todo, slice a done (p5-32a: `FERRO_PROFILE=select-only:32 scripts/linux-check.sh profile` (perf, profiling cargo profile, frame pointers; VM has no HW counters, on-CPU only); `FERRO_BENCH=tpch scripts/linux-check.sh bench`; baseline/parity.md. Linux arm64 container, load 17-21: pgbench tpcb c=1 0.86, c=8 0.65, c=32 0.65; select-only c=1 0.54, prepared 0.70, c=8 0.52, c=32 0.54 (flat 125k tps c=8..32: CPU per statement). TPC-H SF1 22 queries identical results; serial total 2.37x (Q2 0.86x .. Q22 7.6x), default total 2.65x (Q22 13.2x, Q21 6.0, Q7 5.7, Q4 3.6, Q9 3.3, Q17 3.2). Tasks made: P5-33..P5-37. Left: create/drop + COPY on Linux; x86_64 via WSL2 when the owner's machine is free)
 - deps: none (best on an idle machine, see P0-6)
 - owns: baseline/, BACKLOG.md
 - do: owner target is 1.0x stock, judged on Linux. In the Linux container (scripts/linux-check.sh, linux-bench.sh; extend linux-bench.sh for TPC-H and the DDL loop) re-run TPC-H all 22 queries at SF1 (serial and default), pgbench select-only and tpcb at c=1/8/32, the create/drop loop and COPY load, alternating with stock in the same container; write baseline/parity.md (Linux ratio per benchmark, macOS ratio alongside where known). Set up Linux profiling in the container (perf with the needed caps, or samply) and for each benchmark above 1.05x profile on Linux and add a P5 task with its top costs (or attach to an open one). Check Linux-specific gaps vs stock: stock's io_method (worker / io_uring if built with liburing) and read-ahead (posix_fadvise), huge pages, futex-based locks vs our mutexes, fdatasync/O_DSYNC WAL sync.
 - done when: baseline/parity.md exists and every gap > 1.05x has an open task.
+
+### P5-33 index-only scans read the heap page for every row despite the visibility map
+- status: todo
+- deps: none
+- owns: crates/query/src/exec/indexscan.rs, crates/storage (visibility map reads)
+- do: from P5-32a (Linux Q22): a 50k-row index-only count did 49,832 buffer accesses (23,696 hits + 26,137 reads, 173 ms) vs stock 54 buffers / 3.6 ms, with Heap Fetches: 0. fetch_with in indexscan.rs notes 'we read the heap either way'; the VM is only used for the counter. Stock nodeIndexonlyscan.c: VM_ALL_VISIBLE(heapRelation, blkno, &vmbuffer) -> return the index tuple's values without touching the heap; only fetch when not all-visible (keeping the vm buffer pinned across rows). Mind: index-only needs the index to return the columns (canreturn), recheck/lossy cases, SERIALIZABLE predicate locks on the heap page (PredicateLockPage), and Heap Fetches counting like stock.
+- done when: EXPLAIN (ANALYZE, BUFFERS) of an index-only scan on a vacuumed table matches stock's buffer counts closely; Q22 default on Linux ratio recorded; stock binary green.
+
+### P5-34 aarch64 atomics outlined (9.5% of select-only on Linux); release profile tuning
+- status: todo
+- deps: none
+- owns: .cargo/config.toml, Cargo.toml ([profile.release])
+- do: from P5-32a: on Linux arm64, atomics go through outlined helpers (__aarch64_*), 9.5% of select-only c=32. Try `-C target-feature=+lse` for aarch64-unknown-linux-gnu (all ARMv8.1+ servers: Graviton2+, Ampere, Apple; decide default vs opt-in with a note in the deploy doc) and fold in P5-28 (thin LTO, codegen-units=1). Measure in the Linux container (pgbench select-only c=1/c=32, TPC-H Q1/Q6) and build time; check x86_64 isn't affected.
+- done when: ratios before/after recorded in baseline/parity.md; settings kept only where faster.
+
+### P5-35 TPC-H Q22 executor/planner gaps (13.2x on Linux)
+- status: todo
+- deps: P5-33
+- owns: crates/query (plan: anti join placement under Gather; exec: InitPlan, ScalarArrayOp)
+- do: from P5-32a's Q22 profile after the index-only fix: anti join runs in the leader above Gather Merge (stock: inside each worker under the partial agg); InitPlan value re-evaluated through SubPlanState::eval (28% inclusive; stock evaluates once per rescan); `= ANY` constant array decoded per row (stock: ScalarArrayOpExpr caches the deconstructed array / hashed SAOP for > 8 elements, EEOP_HASHED_SCALARARRAYOP); a builtin (#253, probably substring) 10% self; format! on a hot path 0.9%.
+- done when: Q22 plan shape matches stock and its Linux ratio is recorded; results identical.
+
+### P5-36 planner / analyze CPU per statement (38% of select-only on Linux)
+- status: todo
+- deps: none
+- owns: crates/query (parse analysis, rewrite, plan), crates/parser
+- do: from P5-31 + P5-32a: parse+analyze+plan 38% of select-only c=32 on Linux; P5-31 measured plan ~10 us vs stock 3.5 per simple statement. Known: allocation and Expr clones, range-table names built for every plan without EXPLAIN, query copied per planning level, default-hashed maps, per-statement BTreeMap iteration 0.6%, GUC by-name lookup 3.8%. malloc/free ~10% overall. Profile with scripts/linux-check.sh profile (select-only:1 and :32).
+- done when: select-only c=1 simple on Linux measurably closer to stock (ratio recorded), plans unchanged (stock binary + regress).
+
+### P5-37 asynchronous reads (stock io_method=worker) and read-ahead beyond seq scans
+- status: todo
+- deps: none
+- owns: crates/storage (bufmgr, smgr, read stream)
+- do: from P5-32a: stock 19 uses io_method=worker (I/O worker processes) with read streams for seq scans, bitmap heap scans, vacuum, ANALYZE, index prefetch; ours accepts the GUC but reads synchronously, read-ahead only for seq scans (P5-17); no posix_fadvise anywhere. Buffer misses (pread) ~9% of select-only c=32 on Linux. Design: I/O worker threads (Linux first; io_uring later behind a cfg), read streams for bitmap heap scan / vacuum / analyze, posix_fadvise(WILLNEED) where stock uses PrefetchBuffer. Opus.
+- done when: TPC-H serial/default Linux totals improve and pgbench tpcb unchanged or better; design note in storage.
 
 ### P5-12 planner picks different (slower) plans on TPC-H Q7, Q18, Q21, Q1/Q12
 - status: todo (p5-12a merged: (b) grouping-level tie-break prefers parallel-safe within 1% (ponytail: 'has a Gather' = not parallel-safe, ignores grouping-level parallel safety); (c) Gather/Gather Merge partial-grouping candidates pruned add_path-style; extra: grouped single-rel partial pass now uses grouping pathkeys (no parallel bitmap over a sorted index path). (a) tablespace Seq vs Bitmap no longer reproduces. Gaps: partial agg over expression key costs 2.5 lower than stock (target expr cost per group). Left: TPC-H Q7/Q18/Q21/Q1/Q12 plans)
@@ -4865,6 +4900,7 @@ One line per finished task, newest first.
 - 2026-12-15 fix: scalararraysel non-const array selectivity (select_parallel regress back).
 - 2026-12-15 P5-20c: type I/O map cached; next lever for DDL loop is deferred unlink.
 - 2026-12-15 P5-31: select-only per-statement CPU; prepared c=1 server CPU/xact 2.2x -> 1.6x stock (macOS).
+- 2026-12-16 P5-32a: Linux container profiling + baseline/parity.md; tasks P5-33..37 from Linux profiles.
 - 2026-12-14 P5-6: WAL insert/write lock split, group commit; tpcb c=32 0.45x, select-only c=32 0.35x of stock.
 - 2026-12-14 P1-404 + P5-14: function-level SET applies to output in the body; CTAS/REFRESH/SQL functions use the costed planner.
 - 2026-12-14 P5-8: per-statement GUC reads memoized; select-only c=1 +13-17%. (brin_wal_recovery flaked once in the full stock run under benchmark load; passes alone 3/3.)
