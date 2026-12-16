@@ -3360,7 +3360,7 @@ impl<'a> NestLoop {
                 let cur = self.cur.as_ref().unwrap();
                 let mut row = Vec::with_capacity(cur.len() + ir.len());
                 row.extend_from_slice(cur);
-                row.extend(ir.drain(..));
+                row.append(&mut ir);
                 n.recycle(ir);
                 if qual_n(&self.joinqual, &row, cx, 1)? {
                     self.cur_matched = true;
