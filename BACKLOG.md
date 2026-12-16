@@ -3137,7 +3137,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: server CPU per xact at tpcb c=1 and c=8 measurably closer to stock (recorded in baseline/parity.md, measured as CPU/xact since tps is fsync-noisy in the container); stock binary + isolation green.
 
 ### P5-42 tuple deform only up to the needed column (15-20% of TPC-H Q12/Q21/Q3)
-- status: todo
+- status: doing (p5-42 agent)
 - deps: none
 - owns: crates/storage (heap tuple access), crates/query/src/exec/ (scan projection)
 - do: from P5-40: every needed column is turned into an owned value before quals run; stock's slot_getsomeattrs deforms lazily up to the highest attno a qual/hash key/projection needs (execTuples.c, heaptuple.c heap_deform_tuple, attcacheoff). Deform lazily / in place, borrow varlena bytes from the pinned page where possible.
