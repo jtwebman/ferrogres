@@ -588,10 +588,11 @@ pub struct WalStats {
 /// [`flush_upto`].
 #[derive(Debug, Default)]
 pub(crate) struct WalIo {
-    /// Whether the lock is held, and [`Writer`] while it isn't. The
-    /// mutex is only held briefly: a pthread mutex held across the I/O
-    /// hands itself to waiters one by one (a convoy that idles the disk).
-    state: Mutex<(bool, Writer)>,
+    /// Whether the lock is held, [`Writer`] while it isn't, and how many
+    /// times it was let go. The mutex is only held briefly: a pthread
+    /// mutex held across the I/O hands itself to waiters one by one (a
+    /// convoy that idles the disk).
+    state: Mutex<(bool, Writer, u64)>,
     free: Condvar,
     /// `LogwrtResult.Write`, `.Flush`: written, durable up to here.
     written: AtomicU64,
@@ -615,6 +616,7 @@ impl Drop for WriteLock<'_> {
         let mut g = self.io.state();
         g.1 = std::mem::take(&mut self.w);
         g.0 = false;
+        g.2 += 1;
         drop(g);
         self.io.free.notify_all();
     }
@@ -704,7 +706,7 @@ impl WalIo {
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, (bool, Writer)> {
+    fn state(&self) -> MutexGuard<'_, (bool, Writer, u64)> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -720,7 +722,10 @@ impl WalIo {
     }
 
     /// `LWLockAcquireOrWait`: the write lock if free, else wait until it
-    /// is and return `None` (the writer may have done our work).
+    /// is let go and return `None` (the writer may have done our work).
+    /// Not until it is free: under load the next writer has it again
+    /// before a woken waiter looks, and a waiter whose WAL that release
+    /// made durable would sit through one more flush.
     fn lock_or_wait(&self) -> Option<WriteLock<'_>> {
         let mut g = self.state();
         if !g.0 {
@@ -728,7 +733,8 @@ impl WalIo {
             let w = std::mem::take(&mut g.1);
             return Some(WriteLock { io: self, w });
         }
-        while g.0 {
+        let released = g.2;
+        while g.0 && g.2 == released {
             g = self.free.wait(g).unwrap_or_else(|e| e.into_inner());
         }
         None

@@ -173,12 +173,17 @@ impl Transaction {
                 }
             }
             // The cancel flag isn't tied to the condition variable: wake
-            // now and then to look at it.
+            // now and then to look at it. Looked at again under the lock
+            // [`Transam::notify_ended`] takes, so an end between the look
+            // above and the wait isn't missed (a 10 ms stall).
             let st = c
                 .transam
                 .ended_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if !c.xid_in_progress(xid) {
+                continue;
+            }
             let _ = c.transam.ended.wait_timeout(st, Duration::from_millis(10));
         }
     }

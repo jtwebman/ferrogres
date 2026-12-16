@@ -371,8 +371,11 @@ impl Transam {
         self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Wake `XactLockTableWait`ers: a transaction or subtransaction ended.
+    /// Wake `XactLockTableWait`ers: a transaction or subtransaction ended
+    /// (taken out of `running` already, the `ProcArrayLock` let go). A
+    /// waiter holds `ended_lock` from its last look until it waits.
     pub(crate) fn notify_ended(&self) {
+        drop(self.ended_lock.lock().unwrap_or_else(|e| e.into_inner()));
         self.ended.notify_all();
     }
 
