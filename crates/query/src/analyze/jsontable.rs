@@ -126,7 +126,8 @@ impl ParseState<'_> {
                     tf.colcollations[i],
                 ))
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         self.add_rte(RangeTblEntry {
             kind: RteKind::TableFunc(Box::new(tf)),
             alias,
@@ -138,7 +139,7 @@ impl ParseState<'_> {
         });
         let ns = NsItem {
             rtindex,
-            names: eref,
+            names: eref.into(),
             columns,
             rel_visible: true,
             cols_visible: true,

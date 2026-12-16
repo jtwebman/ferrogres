@@ -561,9 +561,9 @@ pub fn format_type_with_typemod(cx: &Cx, t: Oid, typmod: i32) -> String {
 pub(crate) struct NsItem {
     pub rtindex: usize,
     /// Its name and column names (`p_names`).
-    pub names: Alias,
+    pub names: std::rc::Rc<Alias>,
     /// What each column is (`p_nscolumns`); `None` for a dropped column.
-    pub columns: Vec<Option<Expr>>,
+    pub columns: std::rc::Rc<Vec<Option<Expr>>>,
     pub rel_visible: bool,
     pub cols_visible: bool,
     /// Visible only to LATERAL items (`p_lateral_only`), and if so whether
@@ -1551,8 +1551,9 @@ fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Qu
         names: Alias {
             aliasname: "*VALUES*".into(),
             colnames: colnames.clone(),
-        },
-        columns: columns.clone(),
+        }
+        .into(),
+        columns: columns.clone().into(),
         rel_visible: false,
         cols_visible: true,
         lateral_only: false,

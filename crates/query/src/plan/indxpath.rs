@@ -1360,7 +1360,7 @@ impl<'a> Rel<'a, '_> {
             let bt = if is_gin || is_gist || is_hash || is_brin || is_bloom {
                 None
             } else {
-                let Ok(bt) = crate::partsupport::btree(cat, env.cluster, id) else {
+                let Ok(bt) = crate::partsupport::btree_shared(cat, env.cluster, id) else {
                     continue;
                 };
                 Some(bt)

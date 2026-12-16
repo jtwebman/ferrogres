@@ -209,7 +209,7 @@ impl ParseState<'_> {
         ns.names
             .colnames
             .iter()
-            .zip(&ns.columns)
+            .zip(ns.columns.iter())
             .take(n)
             .filter_map(|(n, c)| {
                 let mut e = c.clone()?;

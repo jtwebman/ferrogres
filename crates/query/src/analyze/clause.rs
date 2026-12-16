@@ -91,7 +91,8 @@ impl ParseState<'_> {
                             te.expr.collation(),
                         ))
                     })
-                    .collect();
+                    .collect::<Vec<_>>()
+            .into();
                 let visible = alias.is_some();
                 if rs.lateral {
                     self.lateral.push(rtindex);
@@ -107,7 +108,7 @@ impl ParseState<'_> {
                 });
                 let ns = NsItem {
                     rtindex,
-                    names: eref,
+                    names: eref.into(),
                     columns,
                     rel_visible: visible,
                     cols_visible: true,
@@ -460,8 +461,8 @@ impl ParseState<'_> {
         }
         let ns = NsItem {
             rtindex,
-            names,
-            columns: res_columns,
+            names: names.into(),
+            columns: res_columns.into(),
             rel_visible: j.alias.is_some(),
             cols_visible: true,
             lateral_only: false,
@@ -476,8 +477,9 @@ impl ParseState<'_> {
                 names: Alias {
                     aliasname: ua.aliasname.clone(),
                     colnames: using.clone(),
-                },
-                columns: ns.columns[..using.len()].to_vec(),
+                }
+                .into(),
+                columns: ns.columns[..using.len()].to_vec().into(),
                 rel_visible: true,
                 ..ns.clone()
             }];
@@ -1476,7 +1478,8 @@ impl ParseState<'_> {
             .iter()
             .enumerate()
             .map(|(i, c)| (c.1 != 0).then(|| super::var(rtindex, i as i16 + 1, c.1, c.2, c.3)))
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         // transformRangeFunction: LATERAL written, or it reads earlier items
         if rf.lateral
             || functions
@@ -1499,7 +1502,7 @@ impl ParseState<'_> {
         });
         let ns = NsItem {
             rtindex,
-            names: eref,
+            names: eref.into(),
             columns,
             rel_visible: true,
             cols_visible: true,

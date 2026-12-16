@@ -277,7 +277,7 @@ pub struct CatalogSnapshot {
     pub(crate) spc_dirty: std::sync::atomic::AtomicBool,
     /// [`CatalogSnapshot::btree_cached`]'s descriptors, built once per
     /// snapshot (the relcache entry's `rd_support`, `rd_indoption`, ...).
-    btrees: std::sync::RwLock<HashMap<Oid, storage::nbtree::BtIndex, FastHash>>,
+    btrees: std::sync::RwLock<HashMap<Oid, std::sync::Arc<storage::nbtree::BtIndex>, FastHash>>,
     pub rows: Rows,
     database_oid: Ix<Oid>,
     database_name: Ix<String>,
