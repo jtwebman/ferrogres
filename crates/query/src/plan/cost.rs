@@ -1891,13 +1891,18 @@ fn pattern_sel(
             }
         }
     };
-    if let Expr::Var(var) = strip(var)
+    // (examine_variable's vartype: the exposed type, a varchar column
+    // relabeled to text is text)
+    if let Expr::Var(sv) = strip(var)
         && args[0].has_vars()
         && let Some(s) = super::selfuncs::patternsel(
             cat,
             opno,
-            var,
-            col(var),
+            &Var {
+                vartype: var.typ(),
+                ..sv.clone()
+            },
+            col(sv),
             v,
             (&prefix, exact),
             rest_selec,

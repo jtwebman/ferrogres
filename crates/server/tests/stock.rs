@@ -7651,6 +7651,17 @@ fn spgist_inet_range() {
     }
 }
 
+/// `sql/like_varchar_sel.sql` (P5-12b: LIKE and regex selectivity on a
+/// varchar column from its histogram and MCVs; TPC-H Q9, Q2).
+#[test]
+fn like_varchar_sel() {
+    difftest_file(
+        "like_varchar_sel.sql",
+        include_str!("sql/like_varchar_sel.sql"),
+        8,
+    );
+}
+
 /// P1-135: `sql/like_index.sql` (index conditions from LIKE, regex,
 /// `starts_with` and `^@`: btree range quals, `=` for exact patterns,
 /// SP-GiST `^@`) through `difftest`: zero differences.
