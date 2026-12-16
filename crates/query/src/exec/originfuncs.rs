@@ -167,7 +167,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_replication_origin_drop" => Native::Scalar(|cx, a| {
             check(&cx.env()?, false)?;
             drop_by_name(cx.io.cat, cx.env()?.xact, &text_arg(&a[0]), false)?;
-            Ok(None)
+            Ok(Some(Datum::ByVal(0)))
         }),
         "pg_replication_origin_oid" => Native::Scalar(|cx, a| {
             check(&cx.env()?, false)?;
@@ -179,13 +179,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let id = by_name(cx, &text_arg(&a[0]), false)?.unwrap_or(0);
             let pid = a.get(1).and_then(|d| d.as_ref()).map_or(0, |d| d.as_i32());
             session_setup(&env, id, pid)?;
-            Ok(None)
+            Ok(Some(Datum::ByVal(0)))
         }),
         "pg_replication_origin_session_reset" => Native::Scalar(|cx, _| {
             let env = cx.env()?;
             check(&env, true)?;
             session_reset(&env)?;
-            Ok(None)
+            Ok(Some(Datum::ByVal(0)))
         }),
         "pg_replication_origin_session_is_setup" => Native::Scalar(|cx, _| {
             let env = cx.env()?;
@@ -216,14 +216,14 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let l = a[0].as_ref().map_or(0, |d| d.as_i64() as u64);
             let ts = a[1].as_ref().map_or(0, |d| d.as_i64());
             env.xact.set_origin((id, l, ts));
-            Ok(None)
+            Ok(Some(Datum::ByVal(0)))
         }),
         "pg_replication_origin_xact_reset" => Native::Scalar(|cx, _| {
             let env = cx.env()?;
             check(&env, true)?;
             let id = env.xact.origin().0;
             env.xact.set_origin((id, 0, 0));
-            Ok(None)
+            Ok(Some(Datum::ByVal(0)))
         }),
         "pg_replication_origin_advance" => Native::Scalar(|cx, a| {
             let env = cx.env()?;
@@ -231,7 +231,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let id = by_name(cx, &text_arg(&a[0]), false)?.unwrap_or(0);
             let l = a[1].as_ref().map_or(0, |d| d.as_i64() as u64);
             env.xact.cluster().origin_advance_logged(id, l, true)?;
-            Ok(None)
+            Ok(Some(Datum::ByVal(0)))
         }),
         "pg_replication_origin_progress" => Native::Scalar(|cx, a| {
             let env = cx.env()?;

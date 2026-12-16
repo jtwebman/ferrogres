@@ -1509,6 +1509,24 @@ fn acl_followups() {
     }
 }
 
+/// P1-75b: replication slot, origin, keyword and log-directory functions
+/// (void results, error codes) through `difftest`.
+#[test]
+fn repl_slot_origin_fns() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/repl_slot_origin_fns.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum =
+        difftest::compare(&mut a, &mut b, &script, "p", &Default::default(), &mut out).unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// P1-75a login checks: CONNECT on the database, role and database
 /// CONNECTION LIMIT, and `role`/`session_authorization` from startup
 /// options or ALTER ROLE SET only as the login role may (the same FATAL
