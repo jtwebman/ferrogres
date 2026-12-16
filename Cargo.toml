@@ -10,3 +10,8 @@ publish = false
 # Crates opt in with `[lints] workspace = true`.
 [workspace.lints.clippy]
 result_large_err = "allow" # PgError is big; errors are the cold path
+
+# `cargo build --profile profiling` for perf (scripts/linux-profile.sh): release + line tables.
+[profile.profiling]
+inherits = "release"
+debug = 1

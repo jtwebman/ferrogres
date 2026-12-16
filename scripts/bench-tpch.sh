@@ -2,7 +2,7 @@
 # TPC-H baseline against a running server: load at scale factor SF, run the 22 queries
 # with default substitutions, print each query's time.
 # Usage: scripts/bench-tpch.sh [port] [host] [sf]   (defaults 54320, build/sock, 1)
-# Env: TPCH_TIMEOUT=secs per-query statement_timeout (prints "timeout"; a failed query prints its error); TPCH_SKIP_LOAD=1 reuses the loaded db.
+# Env: TPCH_TIMEOUT=secs per-query statement_timeout (prints "timeout"; a failed query prints its error); TPCH_SKIP_LOAD=1 reuses the loaded db; TPCH_LOAD_ONLY=1 stops after the load.
 # dbgen/qgen are the official TPC-H kit, under the TPC EULA: kept in build/tpch, never committed.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,6 +36,7 @@ psql -d tpch -c "create index on lineitem (l_orderkey)" -c "create index on line
 psql -d tpch -c "vacuum analyze"
 echo "load (copy + keys + indexes + vacuum analyze): $(( $(date +%s) - start ))s"
 fi
+[ -z "${TPCH_LOAD_ONLY:-}" ] || exit 0
 psql -d tpch -c "drop view if exists revenue0"  # Q15's view, left behind if it timed out
 echo "| query | seconds |"; echo "|---|---|"
 total=0

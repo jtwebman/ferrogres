@@ -1,10 +1,11 @@
 #!/bin/sh
 # Build the Linux image (docker/Dockerfile) and run commands in it (P9-10a).
-# Usage: scripts/linux-check.sh [step...]    steps: cmd | shell | sync | build | stock | check | regress | isolation | contrib | modules | ecpg | bench
+# Usage: scripts/linux-check.sh [step...]    steps: cmd | shell | sync | build | stock | check | regress | isolation | contrib | modules | ecpg | bench | profile
 #   (default: build stock check regress isolation contrib). `check` = check.sh (fmt, clippy, tests, qfuzz);
 #   the suites are separate steps because check.sh --regress --isolation runs them in one go (~25 min).
 # The source is rsynced into the named volume ferro-linux-work (/work/ferrogres), so target/, the stock
 # build (build/) and every data dir live on the container's own filesystem; the Mac's target/ is untouched.
+# bench = linux-bench.sh (pgbench vs stock; `FERRO_BENCH=tpch` for TPC-H); profile = linux-profile.sh (perf on ours, see its header).
 # Env: FERRO_LINUX_CPUS (default 6), FERRO_LINUX_ARGS (extra docker run args), FERRO_LINUX_CMD (cmd and shell steps).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -34,7 +35,8 @@ for step in "$@"; do
     contrib) run 'scripts/contrib-regress.sh --check' ;;
     modules) run '[ -d build/pg/tmp_install ] || meson test -C build/pg --suite setup -q >/dev/null; scripts/modules-regress.sh --check' ;;
     ecpg) run 'ninja -C build/pg testprep >/dev/null; scripts/ecpg-regress.sh --check' ;;
-    bench) run 'scripts/linux-bench.sh' ;;
+    bench) run "scripts/linux-bench.sh ${FERRO_BENCH:-pgbench}" ;;
+    profile) FERRO_LINUX_ARGS="--cap-add SYS_ADMIN --cap-add PERFMON --security-opt seccomp=unconfined -e FERRO_PROFILE=${FERRO_PROFILE:-select-only:32} -e FERRO_PROFILE_SECS=${FERRO_PROFILE_SECS:-20} ${FERRO_LINUX_ARGS:-}" run 'scripts/linux-profile.sh' ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
   esac
 done
