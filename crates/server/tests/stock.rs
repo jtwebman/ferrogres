@@ -7716,6 +7716,17 @@ fn spgist_inet_range() {
     }
 }
 
+/// `sql/like_varchar_sel.sql` (P5-12b: LIKE and regex selectivity on a
+/// varchar column from its histogram and MCVs; TPC-H Q9, Q2).
+#[test]
+fn like_varchar_sel() {
+    difftest_file(
+        "like_varchar_sel.sql",
+        include_str!("sql/like_varchar_sel.sql"),
+        8,
+    );
+}
+
 /// P1-135: `sql/like_index.sql` (index conditions from LIKE, regex,
 /// `starts_with` and `^@`: btree range quals, `=` for exact patterns,
 /// SP-GiST `^@`) through `difftest`: zero differences.
@@ -14677,6 +14688,52 @@ fn join_planning() {
         "join_planning.sql",
         include_str!("sql/join_planning.sql"),
         80,
+    );
+}
+
+/// `sql/or_restriction.sql` (P5-12b: a join OR clause's selectivity divided
+/// by the restrictions extracted from it, TPC-H Q7's nation pair).
+#[test]
+fn or_restriction() {
+    difftest_file(
+        "or_restriction.sql",
+        include_str!("sql/or_restriction.sql"),
+        10,
+    );
+}
+
+/// `sql/semi_anti_parallel.sql` (P5-12b: partial nested loop semi and anti
+/// joins over the inner side's parameterized paths, a semi join's ON
+/// conjuncts in its RHS tables' parameterized paths, TPC-H Q21).
+#[test]
+fn semi_anti_parallel() {
+    difftest_file(
+        "semi_anti_parallel.sql",
+        include_str!("sql/semi_anti_parallel.sql"),
+        10,
+    );
+}
+
+/// `sql/semi_join_params.sql` (P5-12b: a pulled-up semi join's equivalence
+/// class members in stock's order; the loop count of a table parameterized
+/// by a semi join's RHS, TPC-H Q21).
+#[test]
+fn semi_join_params() {
+    difftest_file(
+        "semi_join_params.sql",
+        include_str!("sql/semi_join_params.sql"),
+        10,
+    );
+}
+
+/// `sql/gather_incremental.sql` (P5-12b: a partial merge join with both
+/// sides sorted; an Incremental Sort below a Gather Merge; TPC-H Q18).
+#[test]
+fn gather_incremental() {
+    difftest_file(
+        "gather_incremental.sql",
+        include_str!("sql/gather_incremental.sql"),
+        10,
     );
 }
 
@@ -30433,6 +30490,17 @@ fn work_mem_spill_more() {
         "work_mem_spill_more.sql",
         include_str!("sql/work_mem_spill_more.sql"),
         10,
+    );
+}
+
+/// `sql/partial_agg_fuzz.sql` (P5-12b: the partial grouping paths through
+/// add_partial_path's fuzzy cost comparison; TPC-H Q12, Q4).
+#[test]
+fn partial_agg_fuzz() {
+    difftest_file(
+        "partial_agg_fuzz.sql",
+        include_str!("sql/partial_agg_fuzz.sql"),
+        8,
     );
 }
 

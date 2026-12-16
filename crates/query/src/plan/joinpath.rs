@@ -441,6 +441,12 @@ struct Build<'c> {
     const_scope: HashMap<usize, BTreeSet<usize>>,
     /// [`null_scopes`].
     null_scope: HashMap<usize, BTreeSet<usize>>,
+    /// The WHERE conjuncts stock keeps below the semi and anti joins
+    /// pull_up_sublinks stacks over the FROM list (its `newf`), with the
+    /// lowest of those joins: distributed with that join's LHS, before
+    /// the joins' own quals (so equivalence class members come in
+    /// stock's order).
+    base_pool: (Option<*const JoinTree>, Vec<Expr>),
 }
 
 /// The relations on the nullable side of an outer join (or an anti
@@ -931,6 +937,9 @@ impl Build<'_> {
                 let mut lp = Problem::default();
                 let mark = pool.len();
                 self.flatten(&j.larg, &mut lp, pool);
+                if self.base_pool.0 == Some(&**j as *const JoinTree) {
+                    pool.append(&mut self.base_pool.1);
+                }
                 // (the LHS's own join quals go first: deconstruct_jointree
                 // distributes a join's after its children's)
                 for c in pool.drain(mark..).collect::<Vec<_>>() {
@@ -1832,11 +1841,12 @@ enum Shape {
         Option<Rc<Vec<Pk>>>,
     ),
     /// A Gather over a partial path; with `merge` keys a Gather Merge
-    /// (the child sorted on them first if `sort`).
+    /// (the child sorted on them first if `Some`, incrementally on that
+    /// many presorted keys if more than 0).
     Gather {
         child: Rc<Shape>,
         workers: u32,
-        merge: Option<(Vec<Pk>, bool)>,
+        merge: Option<(Vec<Pk>, Option<usize>)>,
     },
     /// A semi join RHS made unique on `keys` (each with its btree
     /// opfamily and the join operator's collation): a hashed Agg, else a
@@ -2375,6 +2385,10 @@ struct Solver<'s, 'a> {
     /// be parameterized by (stock joins the RHS in the same search), and
     /// the RHS relation's parameterized paths when solved.
     outer_prels: RefCell<BTreeSet<usize>>,
+    /// While solving a semi or anti join's RHS: the ON conjuncts of the
+    /// joins it is the RHS of (in its tables' `joininfo`, so in their
+    /// parameterized paths).
+    semi_on: RefCell<Vec<usize>>,
     top_param: RefCell<Vec<PPath>>,
     /// [`JoinSearch::scoped`].
     scoped: &'s [(usize, BTreeSet<usize>)],
@@ -4189,12 +4203,19 @@ impl<'a> Solver<'_, 'a> {
         );
     }
 
-    /// `sort_inner_and_outer`.
-    fn sort_inner_and_outer(&self, list: &mut Vec<Path>, s: &JoinSides, mcs: &[(usize, bool)]) {
+    /// `sort_inner_and_outer` of outer path `o` and inner path `i` (the
+    /// cheapest ones; for a partial join the cheapest partial outer and
+    /// parallel-safe inner, `try_partial_mergejoin_path`).
+    fn sort_inner_and_outer(
+        &self,
+        list: &mut Vec<Path>,
+        s: &JoinSides,
+        mcs: &[(usize, bool)],
+        (o, i): (&Path, &Path),
+    ) {
         if mcs.is_empty() {
             return;
         }
-        let (o, i) = (cheapest(s.outer), cheapest(s.inner));
         let all = self.outer_pathkeys_for_merge(s, mcs);
         for (k, front) in all.iter().enumerate() {
             let mut outerkeys = all.clone();
@@ -4208,8 +4229,8 @@ impl<'a> Solver<'_, 'a> {
             self.try_mergejoin(
                 list,
                 s,
-                &o,
-                &i,
+                o,
+                i,
                 pathkeys,
                 cur,
                 Some(outerkeys),
@@ -4415,7 +4436,8 @@ impl<'a> Solver<'_, 'a> {
         };
         let ci = cheapest(s.inner);
         if merge_allowed {
-            self.sort_inner_and_outer(list, s, &mcs);
+            let (o, i) = (cheapest(s.outer), cheapest(s.inner));
+            self.sort_inner_and_outer(list, s, &mcs, (&o, &i));
             // match_unsorted_outer (no nested loop can do RIGHT or FULL)
             let nest_ok = !matches!(
                 s.jointype,
@@ -4849,7 +4871,11 @@ impl<'a> Solver<'_, 'a> {
             let pps = if s.irels.iter().all(|&r| self.rel_safe(r))
                 && matches!(
                     s.jointype,
-                    JoinType::Inner | JoinType::Left | JoinType::UniqueOuter
+                    JoinType::Inner
+                        | JoinType::Left
+                        | JoinType::UniqueOuter
+                        | JoinType::Semi
+                        | JoinType::Anti
                 ) {
                 self.param_paths(s)
             } else {
@@ -4983,6 +5009,13 @@ impl<'a> Solver<'_, 'a> {
                 .filter(|p| self.safe(&p.shape))
                 .cloned()
                 .collect();
+            // sort_inner_and_outer's partial paths: the cheapest partial
+            // outer and parallel-safe inner paths, both sorted
+            if let Some(si) = safe_inner {
+                let rows = self.partial_rows(s.rows, self.workers(&co.shape));
+                let s2 = JoinSides { rows, ..*s };
+                self.sort_inner_and_outer(plist, &s2, &mcs, (co, si));
+            }
             for o in opartial {
                 let rows = self.partial_rows(s.rows, self.workers(&o.shape));
                 let s2 = JoinSides {
@@ -5019,8 +5052,8 @@ impl<'a> Solver<'_, 'a> {
     /// its cheapest partial path, with the relation's rows, Gather Merges
     /// over its sorted partial paths and over the cheapest one sorted on
     /// the query's pathkeys (the leading ones the relation can compute,
-    /// parallel safe: `get_useful_pathkeys_for_relation`).
-    /// ponytail: no Incremental Sort below a Gather Merge.
+    /// parallel safe: `get_useful_pathkeys_for_relation`), and over the
+    /// partial paths presorted on some of them, incrementally sorted.
     /// `override_rows`: each Gather's rows are its input's
     /// (`compute_gather_rows`), not the relation's.
     fn gather_paths(&self, rel: &mut JoinRel, override_rows: bool) {
@@ -5030,7 +5063,7 @@ impl<'a> Solver<'_, 'a> {
         let cp = self.est.cp;
         let rows = (!override_rows).then_some(rel.rows);
         let deny = self.rel_advice(&rel.relids).0;
-        let gather = |p: &Path, merge: Option<(Vec<Pk>, bool)>| {
+        let gather = |p: &Path, merge: Option<(Vec<Pk>, Option<usize>)>| {
             let w = self.workers(&p.shape);
             let gm_off = (merge.is_some() && !self.en.gathermerge) as u64;
             let off = gm_off
@@ -5041,16 +5074,29 @@ impl<'a> Solver<'_, 'a> {
                     };
             let (est, disabled, keys) = match &merge {
                 None => (cp.gather(p.est, w, rows), p.disabled, Vec::new()),
-                Some((k, false)) => (cp.gather_merge(p.est, w, rows), p.disabled, k.clone()),
-                Some((k, true)) => (
-                    cp.gather_merge(
-                        cp.sort(p.est, None),
-                        w,
-                        rows.map(|r| cp.sorted_gather_rows(p.est.rows, w, r)),
-                    ),
-                    p.disabled + !self.en.sort as u32,
-                    k.clone(),
-                ),
+                Some((k, None)) => (cp.gather_merge(p.est, w, rows), p.disabled, k.clone()),
+                Some((k, Some(n))) => {
+                    let sorted = match *n {
+                        0 => cp.sort(p.est, None),
+                        n => {
+                            // (each class's first member: cost_incremental_sort)
+                            let owned: Vec<Expr> =
+                                k[..n].iter().map(|pk| self.first_member(pk)).collect();
+                            let exprs: Vec<&Expr> = owned.iter().collect();
+                            let (groups, _) = self.est.num_groups(&exprs, p.est.rows.max(2.0), LVL);
+                            cp.incremental_sort(p.est, Some(groups), None)
+                        }
+                    };
+                    (
+                        cp.gather_merge(
+                            sorted,
+                            w,
+                            rows.map(|r| cp.sorted_gather_rows(p.est.rows, w, r)),
+                        ),
+                        p.disabled + (*n == 0 && !self.en.sort) as u32,
+                        k.clone(),
+                    )
+                }
             };
             Path {
                 par_unsafe: true,
@@ -5066,7 +5112,7 @@ impl<'a> Solver<'_, 'a> {
         };
         let mut new = vec![gather(&cheapest, None)];
         for p in rel.partial.iter().filter(|p| !p.pathkeys.is_empty()) {
-            new.push(gather(p, Some((p.pathkeys.clone(), false))));
+            new.push(gather(p, Some((p.pathkeys.clone(), None))));
         }
         let ms = &self.members.0;
         let n = (self.qp.iter())
@@ -5078,8 +5124,20 @@ impl<'a> Solver<'_, 'a> {
             })
             .count();
         let keys = &self.qp[..n];
-        if !keys.is_empty() && !contained_in(keys, &cheapest.pathkeys) {
-            new.push(gather(&cheapest, Some((keys.to_vec(), true))));
+        // matches allpaths.c generate_useful_gather_paths: the cheapest
+        // partial path sorted, the presorted ones incrementally
+        for (k, p) in rel.partial.iter().enumerate().filter(|_| !keys.is_empty()) {
+            let pre = (keys.iter().zip(&p.pathkeys))
+                .take_while(|(a, b)| same_ec(a, b))
+                .count();
+            let incremental = pre > 0 && self.en.incremental_sort;
+            if pre == keys.len() || k > 0 && !incremental {
+                continue;
+            }
+            new.push(gather(
+                p,
+                Some((keys.to_vec(), Some(if incremental { pre } else { 0 }))),
+            ));
         }
         for g in new {
             self.add_path(&mut rel.paths, g);
@@ -5515,18 +5573,21 @@ impl<'a> Solver<'_, 'a> {
         // (a semi join's RHS may be parameterized by the relations outside
         // it: stock's RHS joins are in the same search)
         let outer = self.outer_prels.borrow().clone();
+        let semi_on = self.semi_on.borrow().clone();
         let mut all = outer.clone();
         problem_rels(p, &mut all);
         let mut semi_param: Vec<Vec<PPath>> = Vec::new();
         let base: Vec<_> = (p.items.iter())
             .map(|it| {
-                if let Item::Semi(_) = it {
+                if let Item::Semi(sj) = it {
                     let mut own = BTreeSet::new();
                     item_rels(it, &mut own);
                     *self.outer_prels.borrow_mut() = &all - &own;
+                    *self.semi_on.borrow_mut() = semi_on.iter().chain(&sj.on).copied().collect();
                 }
                 let r = self.item(it);
                 self.outer_prels.take();
+                *self.semi_on.borrow_mut() = semi_on.clone();
                 semi_param.push(self.top_param.take());
                 Ok((r?, self.top_pw.take(), self.top_fdw.take()))
             })
@@ -5598,6 +5659,18 @@ impl<'a> Solver<'_, 'a> {
         for (k, pp) in semi_param.into_iter().enumerate() {
             if matches!(p.items[k], Item::Semi(_)) {
                 rels[k].param.paths = pp;
+            }
+        }
+        // adjust_rowcount_for_semijoins (get_loop_count of the tables'
+        // parameterized paths, made next): a semi join's RHS counts as its
+        // unique-ified rows, as one row if it can't be unique-ified (no
+        // semi_rhs_exprs: estimate_num_groups of none)
+        for (k, it) in p.items.iter().enumerate() {
+            if let Item::Semi(sj) = it
+                && sj.jointype == JoinType::Semi
+                && self.unique_paths(&rels[k], sj).is_none()
+            {
+                (self.semi_unique.borrow_mut()).push((rels[k].relids.clone(), 1.0));
             }
         }
         // the base relations' parameterized paths
@@ -7490,7 +7563,29 @@ impl Planner<'_, '_> {
             top_consts: Vec::new(),
             const_scope: HashMap::default(),
             null_scope: null_scopes(q),
+            base_pool: (None, Vec::new()),
         };
+        // (a pulled-up semi or anti join: never an outer join reduced)
+        let pulled = |n: &JoinNode| match n {
+            JoinNode::Join(j) => {
+                j.jointype == JoinType::Semi && j.rtindex == 0
+                    || j.jointype == JoinType::Anti
+                        && j.rtindex > 0
+                        && q.rte(j.rtindex).eref.aliasname == "*ANTI*"
+            }
+            _ => false,
+        };
+        if let [JoinNode::Join(top)] = &from[..]
+            && pulled(&from[0])
+        {
+            let mut j = &**top;
+            while let JoinNode::Join(l) = &j.larg
+                && pulled(&j.larg)
+            {
+                j = l;
+            }
+            b.base_pool = (Some(j as *const JoinTree), std::mem::take(&mut pool));
+        }
         let nodes: Vec<&JoinNode> = from.iter().collect();
         let mut top = b.problem(&nodes, pool, true);
         b.reconsider();
@@ -7898,9 +7993,9 @@ impl Planner<'_, '_> {
     /// clause whose every arm has a restriction of one table gives that
     /// table the OR of them as a scan qual (unless it removes almost
     /// nothing), so it can use an index.
-    /// ponytail: plain tables only, the join clause's selectivity isn't
-    /// corrected for the restriction (stock's `norm_selec` hack), no outer
-    /// joins' clauses.
+    /// The join clause's selectivity is divided by the restriction's
+    /// ([`super::OrSels`], stock's `norm_selec` hack).
+    /// ponytail: plain tables only, no outer joins' clauses.
     // matches src/backend/optimizer/util/orclauses.c extract_restriction_or_clauses
     fn extract_restriction_or_clauses(
         &mut self,
@@ -7912,7 +8007,7 @@ impl Planner<'_, '_> {
         let Some(env) = self.g.env else { return };
         let mut cands = Vec::new();
         or_candidates(top, &mut cands);
-        let mut found: Vec<(usize, Expr)> = Vec::new();
+        let mut found: Vec<(usize, Expr, usize, f64)> = Vec::new();
         for (c, nullable) in cands {
             let e = &clauses[c];
             if !matches!(e, Expr::Bool(b) if b.boolop == parser::ast::BoolExprType::Or) {
@@ -7949,15 +8044,22 @@ impl Planner<'_, '_> {
                         }
                     })
                 };
-                if cost::clause_selectivity(cat, &or, &col) > 0.9 {
+                let sel = cost::clause_selectivity(cat, &or, &col);
+                if sel > 0.9 {
                     continue;
                 }
-                found.push((r, or));
+                found.push((r, or, c, sel));
             }
         }
         found.sort_by_key(|f| f.0);
-        for (r, or) in found {
+        for (r, or, c, sel) in found {
             self.pushed.entry(r).or_default().push(or);
+            if sel > 0.0 {
+                match self.or_sels.iter_mut().find(|o| o.0 == clauses[c]) {
+                    Some(o) => o.1.push(sel),
+                    None => self.or_sels.push((clauses[c].clone(), vec![sel])),
+                }
+            }
         }
     }
 
@@ -8478,6 +8580,8 @@ impl Planner<'_, '_> {
             est.reltarget_cur = Some(&self.upper_needed);
             est.members = g.done_levels.iter().map(|l| &l.members).collect();
             est.members_cur = Some(&self.members);
+            est.or_sels = g.done_levels.iter().map(|l| &l.or_sels).collect();
+            est.or_sels_cur = Some(&self.or_sels);
             let hashop: Vec<bool> = clauses.iter().map(|c| hashable_op(cat, c)).collect();
             let pvars = RefCell::default();
             let next_param = Cell::new(g.nparams);
@@ -8529,6 +8633,7 @@ impl Planner<'_, '_> {
                     req: &req,
                     top_partial: RefCell::default(),
                     outer_prels: RefCell::default(),
+                    semi_on: RefCell::default(),
                     top_param: RefCell::default(),
                     scoped: &scoped,
                     restricted: RefCell::default(),
@@ -10294,6 +10399,27 @@ impl Builder<'_> {
         }
     }
 
+    /// [`Self::sort`] below a Gather Merge: a join's keys on the columns
+    /// needed above it, its `reltarget` (prepare_sort_from_pathkeys reads
+    /// the tlist, not the columns only the join's own clauses read).
+    fn gather_sort(&self, mut child: Plan, keys: &[Pk], shape: &Shape) -> Plan {
+        if !matches!(shape, Shape::Join { .. }) {
+            return self.sort(child, keys);
+        }
+        let rels = shape_rels(shape);
+        let (sk, exprs) = self.sort_keys(&child.layout(), keys, |l| self.needed_above(l, &rels));
+        if sk.len() != keys.len() {
+            return self.sort(child, keys);
+        }
+        super::mark_sort_input(&mut child, &exprs);
+        Plan::Sort {
+            keys: sk,
+            exprs,
+            presorted: 0,
+            child: Box::new(child),
+        }
+    }
+
     /// The sort keys of `keys` over the columns `layout` (those `usable`),
     /// and the expressions computed after them for the others.
     fn sort_keys(
@@ -10423,12 +10549,13 @@ impl Builder<'_> {
                 workers,
                 merge,
             } => {
+                let child_shape = child;
                 let mut child = self.build(child);
                 // (a presorted child: its pathkeys as sort keys over its
                 // columns; computed ones the merge computes again)
                 let (mut keys, mut exprs) = (Vec::new(), Vec::new());
                 if let Some((k, sort)) = merge {
-                    let s = self.sort(child.clone(), k);
+                    let s = self.gather_sort(child.clone(), k, child_shape);
                     if let Plan::Sort {
                         keys: sk,
                         exprs: se,
@@ -10437,9 +10564,25 @@ impl Builder<'_> {
                     {
                         (keys, exprs) = (sk.clone(), se.clone());
                     }
-                    match *sort {
-                        true => child = s,
-                        false => super::mark_sort_input(&mut child, &exprs),
+                    match (*sort, s) {
+                        (
+                            Some(n),
+                            Plan::Sort {
+                                keys,
+                                exprs,
+                                child: c,
+                                ..
+                            },
+                        ) => {
+                            child = Plan::Sort {
+                                keys,
+                                exprs,
+                                presorted: n,
+                                child: c,
+                            }
+                        }
+                        (Some(_), s) => child = s,
+                        (None, _) => super::mark_sort_input(&mut child, &exprs),
                     }
                 }
                 Plan::Gather {

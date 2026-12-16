@@ -613,12 +613,12 @@ impl Solver<'_, '_> {
             return Vec::new();
         };
         let cp = self.est.cp;
-        let gather = |p: &Path, merge: Option<(Vec<Pk>, bool)>| {
+        let gather = |p: &Path, merge: Option<(Vec<Pk>, Option<usize>)>| {
             let w = self.workers(&p.shape);
             let (est, disabled, keys) = match &merge {
                 None => (cp.gather(p.est, w, None), p.disabled, Vec::new()),
-                Some((k, false)) => (cp.gather_merge(p.est, w, None), p.disabled, k.clone()),
-                Some((k, true)) => (
+                Some((k, None)) => (cp.gather_merge(p.est, w, None), p.disabled, k.clone()),
+                Some((k, Some(_))) => (
                     cp.gather_merge(cp.sort(p.est, None), w, None),
                     p.disabled + !self.en.sort as u32,
                     k.clone(),
@@ -639,13 +639,13 @@ impl Solver<'_, '_> {
         };
         let mut out = vec![gather(cheapest, None)];
         for p in g.partial.iter().filter(|p| !p.pathkeys.is_empty()) {
-            out.push(gather(p, Some((p.pathkeys.clone(), false))));
+            out.push(gather(p, Some((p.pathkeys.clone(), None))));
         }
         let gpk = g.info.pathkeys();
         if let Some(gpk) = gpk
             && !contained_in(&gpk, &cheapest.pathkeys)
         {
-            out.push(gather(cheapest, Some((gpk, true))));
+            out.push(gather(cheapest, Some((gpk, Some(0)))));
         }
         out
     }

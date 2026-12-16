@@ -130,6 +130,12 @@ pub struct Planned {
 /// table, and its columns' attnums in the member (`translated_vars`).
 pub type InhMembers = HashMap<usize, (usize, storage::Oid, Vec<i16>)>;
 
+/// Join OR clauses that gave tables a restriction
+/// (`extract_restriction_or_clauses`), each with those restrictions'
+/// selectivities in the order they were made: the clause's selectivity is
+/// divided by each (orclauses.c `consider_new_or_clause`'s `norm_selec`).
+pub type OrSels = Vec<(Expr, Vec<f64>)>;
+
 pub type AttrNeeded = HashMap<(usize, i16), Vec<BTreeSet<usize>>>;
 
 /// What orders a join's output columns (relnode.c build_join_rel ->
@@ -251,6 +257,8 @@ pub struct Level {
     /// a physical target list, `use_physical_tlist`), each with its
     /// parent.
     pub members: InhMembers,
+    /// [`OrSels`].
+    pub or_sels: OrSels,
     /// Range table entries of partitions that partition pruning removed
     /// every member of a table with: stock never adds them
     /// (`expand_partitioned_rtentry`), so EXPLAIN doesn't count them.
@@ -565,6 +573,7 @@ struct Glob<'a> {
     last_join_order: JoinOrder,
     /// The finished level's [`Level::members`].
     last_members: InhMembers,
+    last_or_sels: OrSels,
     last_pruned: usize,
     last_pruned_rtis: BTreeSet<usize>,
     /// Per level being planned: its [`Level::dead_init`].
@@ -759,6 +768,7 @@ fn plan_inner<'a>(
         last_attr_needed: HashMap::default(),
         last_join_order: JoinOrder::default(),
         last_members: HashMap::default(),
+        last_or_sels: Vec::new(),
         last_pruned: 0,
         last_pruned_rtis: BTreeSet::new(),
         last_phv_rels: BTreeSet::new(),
@@ -875,6 +885,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     let attr_needed = std::mem::take(&mut g.last_attr_needed);
     let join_order = std::mem::take(&mut g.last_join_order);
     let members = std::mem::take(&mut g.last_members);
+    let or_sels = std::mem::take(&mut g.last_or_sels);
     let pruned = std::mem::take(&mut g.last_pruned);
     let pruned_rtis = std::mem::take(&mut g.last_pruned_rtis);
     // replace_empty_jointree: SELECT without FROM reads an RTE_RESULT
@@ -898,6 +909,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         group_keys: q.group_clause.len(),
         grouping_sets: !q.grouping_sets.is_empty(),
         members,
+        or_sels,
         pruned,
         pruned_rtis,
         plan_name,
@@ -1957,6 +1969,7 @@ fn glob_estimator<'g>(g: &'g Glob) -> Option<crate::explain::Estimator<'g>> {
     est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
     est.group_keys = g.done_levels.iter().map(|l| l.group_keys).collect();
     est.members = g.done_levels.iter().map(|l| &l.members).collect();
+    est.or_sels = g.done_levels.iter().map(|l| &l.or_sels).collect();
     Some(est)
 }
 
@@ -2868,6 +2881,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             .filter(|(_, c)| !inh.contains_key(&c.rti))
             .map(|(p, c)| (c.rti, (p, q.rte_relid(p), c.attmap.clone())))
             .collect(),
+        or_sels: Vec::new(),
         pruned: 0,
         pruned_rtis: BTreeSet::new(),
         inh,
@@ -3399,6 +3413,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     p.g.last_attr_needed = std::mem::take(&mut p.attr_needed);
     p.g.last_join_order = std::mem::take(&mut p.join_order);
     p.g.last_members = std::mem::take(&mut p.members);
+    p.g.last_or_sels = std::mem::take(&mut p.or_sels);
     p.g.last_pruned = p.pruned;
     p.g.last_pruned_rtis = std::mem::take(&mut p.pruned_rtis);
     drop(p);
@@ -3697,6 +3712,8 @@ struct Planner<'a, 'g> {
     inh_mid: HashMap<usize, Vec<InhChild>>,
     /// [`Level::members`].
     members: InhMembers,
+    /// [`Level::or_sels`].
+    or_sels: OrSels,
     /// [`Level::pruned`].
     pruned: usize,
     /// [`Level::pruned_rtis`].
@@ -8095,6 +8112,8 @@ impl Planner<'_, '_> {
         est.reltarget_cur = Some(&self.upper_needed);
         est.members = g.done_levels.iter().map(|l| &l.members).collect();
         est.members_cur = Some(&self.members);
+        est.or_sels = g.done_levels.iter().map(|l| &l.or_sels).collect();
+        est.or_sels_cur = Some(&self.or_sels);
         Some(est)
     }
 

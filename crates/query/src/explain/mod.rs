@@ -1500,6 +1500,10 @@ pub struct Estimator<'a> {
     /// members ([`crate::plan::Level::members`]).
     pub(crate) members: Vec<&'a crate::plan::InhMembers>,
     pub(crate) members_cur: Option<&'a crate::plan::InhMembers>,
+    /// Per finished query level, and the current one:
+    /// [`crate::plan::Level::or_sels`].
+    pub(crate) or_sels: Vec<&'a crate::plan::OrSels>,
+    pub(crate) or_sels_cur: Option<&'a crate::plan::OrSels>,
     /// The planner's `Env::expr_stats_denied`.
     pub(crate) expr_stats_denied: &'a [storage::Oid],
     /// The nested loop parameters of lateral PlaceHolderVars computed in
@@ -1556,6 +1560,8 @@ impl<'a> Estimator<'a> {
             reltarget_cur: None,
             members: Vec::new(),
             members_cur: None,
+            or_sels: Vec::new(),
+            or_sels_cur: None,
             expr_stats_denied: &[],
             phv_params: HashMap::default(),
             phv_vars: HashMap::default(),
@@ -1740,6 +1746,7 @@ impl<'a> Ex<'a> {
         e.reltargets = p.levels.iter().map(|l| &l.reltarget).collect();
         e.group_keys = p.levels.iter().map(|l| l.group_keys).collect();
         e.members = p.levels.iter().map(|l| &l.members).collect();
+        e.or_sels = p.levels.iter().map(|l| &l.or_sels).collect();
         e.expr_stats_denied = &p.expr_stats_denied;
         e.spc_costs = ctx
             .catalog
@@ -5347,6 +5354,31 @@ impl<'a> Estimator<'a> {
     }
 
     pub(crate) fn selectivity(&self, quals: &[&Expr], lvl: usize) -> f64 {
+        let ors = match lvl {
+            usize::MAX => self.or_sels_cur,
+            _ => self.or_sels.get(lvl).copied(),
+        };
+        let or_of = |q: &Expr| ors.and_then(|o| o.iter().find(|o| o.0 == *q));
+        if !quals.iter().any(|q| or_of(q).is_some()) {
+            return self.selectivity_raw(quals, lvl);
+        }
+        // a join OR clause that gave tables restrictions: its cached
+        // norm_selec (clause_selectivity), divided by each one's
+        let (ors, rest): (Vec<&Expr>, Vec<&Expr>) = quals.iter().partition(|q| or_of(q).is_some());
+        let mut s = if rest.is_empty() {
+            1.0
+        } else {
+            self.selectivity_raw(&rest, lvl)
+        };
+        for q in ors {
+            let n = (or_of(q).into_iter().flat_map(|o| &o.1))
+                .fold(self.selectivity_raw(&[q], lvl), |n, d| (n / d).min(1.0));
+            s *= n;
+        }
+        s
+    }
+
+    fn selectivity_raw(&self, quals: &[&Expr], lvl: usize) -> f64 {
         let owned: Vec<Expr>;
         let quals = match self.phv_params.is_empty() {
             true => quals,

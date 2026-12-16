@@ -621,6 +621,35 @@ impl super::Planner<'_, '_> {
         let Some((tlist, qual, group, aggs, layout, grouped)) = shape else {
             return Ok(Vec::new());
         };
+        // matches pathnode.c add_partial_path: a sorted partial path
+        // fuzzily as cheap as an unsorted one drops it (better pathkeys);
+        // startup costs count under a LIMIT (the upper rel's
+        // consider_startup: tuple_fraction > 0)
+        if let Some(est) = self.estimator() {
+            let en = self.g.env.unwrap().enable;
+            let startup = self.q.limit_count.is_some();
+            let mut kept: Vec<(usize, super::Path)> = Vec::new();
+            for (i, (p, sorted)) in partials.iter().enumerate() {
+                let e = est.est(p, super::LVL);
+                let new = super::Path {
+                    disabled: super::upper_disabled(p, &en),
+                    startup: e.startup,
+                    total: e.total,
+                    sorted: *sorted,
+                    safe: true,
+                };
+                let cmp = |o: usize| match (*sorted, partials[o].1) {
+                    (a, b) if a == b => Some(None),
+                    (a, _) => Some(Some(a)),
+                };
+                super::add_path_by(&mut kept, (i, new), cmp, startup);
+            }
+            let keep: Vec<usize> = kept.iter().map(|k| k.0).collect();
+            partials = (partials.into_iter().enumerate())
+                .filter(|(i, _)| keep.contains(i))
+                .map(|(_, p)| p)
+                .collect();
+        }
         let gather = |child: Plan, merge: Vec<SortKey>| Plan::Gather {
             workers: crate::explain::partial_workers(&child),
             child: Box::new(child),
