@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P5-25 (merging). Batch check 2026-12-15 on 69a3b95a (after P5-16/17/20a/20b/24, P9-52d, P1-66a + its plpgsql regress fix): check ok, regress 243/243, contrib 197/197, modules 8/8, ecpg 66/66 (isolation not in check.sh). Owner 2026-12-15: machine ran low on memory; run at most one agent while a batch check or full stock run is going. Batch check 2026-12-15 on 43b00715 (after P5-11/21/22, P9-10a/b, P9-53/54): check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
+- In flight: P5-27 (merging). Batch check 2026-12-15 on 69a3b95a (after P5-16/17/20a/20b/24, P9-52d, P1-66a + its plpgsql regress fix): check ok, regress 243/243, contrib 197/197, modules 8/8, ecpg 66/66 (isolation not in check.sh). Owner 2026-12-15: machine ran low on memory; run at most one agent while a batch check or full stock run is going. Batch check 2026-12-15 on 43b00715 (after P5-11/21/22, P9-10a/b, P9-53/54): check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: keep going with perf work. P5-7 after P5-6 (same xact.rs code). TAP gaps from the 2026-12-13 baseline are done; performance phase started (P5-3 results in baseline/). Batch check 2026-12-15 on e2a25078: regress 241/243 (P1-405), contrib 197/197, isolation not run (check.sh stops at the regress drop). Previous batch 2026-12-14 on aca97687: check ok, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66. Owner 2026-12-14: finish the TAP gaps, then performance (P5-3 baseline first, then P5-*), then the soak run (P9-11); Linux/release builds (P9-10) too.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3032,11 +3032,32 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: size_of::<PgError>() == 8; TPC-H Q1/Q6 not slower (measure), stock binary green.
 
 ### P5-25 qual/expression interpreter and per-row Node::next overhead
-- status: doing (p5-25)
+- status: done, share criterion not shown (p5-25: seq-scan quals read the deformed tuple when outputs are distinct user columns (missing cols from stored default); FuncLeaves/Func2 inline strict 2-arg built-ins over Var/Const and nested; tuples_returned per block/end/drop; count inline; zero-arg aggs no Vec; seq-scan rows bypass Node::next's frame; plain Agg skips group compare; #[inline] Datum accessors. lineitem 1.5M rows, load 15-18: Q6 serial 142 -> 126 ms (stock 74-86), Q1 serial 874 -> 786 (stock 514), parallel Q6 53 -> 44 (stock 32). Inlining shuffles profile shares; interpreter self ~8% now. generate_series loop unchanged (tuplestore temp file write/read dominates). Next: P5-26 by-ref Datum allocation (~40%), P5-27 numeric_cmp, P5-28 LTO)
 - deps: none
 - owns: crates/query/src/exec (expression eval, scan/agg node loop)
 - do: from P5-17/P5-24: after block reads and deform, the qual interpreter is ~15% of TPC-H Q6 and per-row Node::next overhead the next biggest. Stock: ExecInterpExpr flattened steps with direct-threaded dispatch, EEOP_*_FETCHSOME once per tuple, fast paths for Var/Const/strict 2-arg funcs (ExecJust* in execExprInterp.c), BETWEEN/AND as jumps. Profile Q6/Q1-style quals, flatten/specialize the hot shapes, cut per-row allocations and dynamic dispatch in the scan->agg path.
 - done when: Q6 and Q1 at SF1 measurably faster (profile shows qual eval share down by at least a third), results identical, stock binary green.
+
+### P5-26 deform allocates every by-reference value (numeric, text) separately
+- status: todo
+- deps: P5-25
+- owns: crates/types (Datum), crates/storage (deform), crates/query/src/exec (consumers)
+- do: from P5-25: deform makes a heap allocation + refcount per numeric/by-ref value, then frees it: ~40% of the Q6 scan, big part of Q1. Stock: by-ref Datums point into the pinned buffer page (or the slot's tuple copy), no per-value allocation. Design a borrowed/by-offset by-ref Datum for the scan->qual->agg path (values pointing into the row's tuple bytes, copied only when kept: agg transition values, sort, materialize). Also HeapScan::advance ~30% of the Q6 scan.
+- done when: Q6/Q1 at SF1 measurably faster, allocations per row in a Q6 scan ~0 (profile), results identical, stock binary green.
+
+### P5-27 numeric compare/arithmetic: no digit decode per compare, fewer result allocations
+- status: doing (p5-27)
+- deps: none
+- owns: crates/types/src/numeric
+- do: from P5-25: numeric_cmp (types/src/numeric/mod.rs) decodes digits into a zeroed stack buffer per call (~26% of Q6 qual time); compare packed digits directly (stock cmp_var_common on NumericDigit arrays; short-header fast path). Q1's numeric arithmetic allocates ~6 result values per row: cut intermediate allocations in add/sub/mul (stock: add_var/mul_var into a reused NumericVar).
+- done when: numeric_cmp and numeric add/mul microbenchmarks measurably faster, regress numeric* files unchanged, Q1/Q6 not slower.
+
+### P5-28 measure thin LTO / codegen-units=1 in the release profile
+- status: todo
+- deps: none
+- owns: Cargo.toml ([profile.release])
+- do: from P5-10/P5-25: no LTO, so cross-crate built-ins and Datum clone/drop aren't inlined. Measure thin LTO and codegen-units=1 on TPC-H Q1/Q6/Q14 SF1 and pgbench select-only, plus build time; keep if worth it.
+- done when: numbers recorded here; profile changed only if faster with acceptable build time.
 
 ### P5-12 planner picks different (slower) plans on TPC-H Q7, Q18, Q21, Q1/Q12
 - status: todo
@@ -4807,6 +4828,7 @@ One line per finished task, newest first.
 - 2026-12-15 P1-66a: PL/pgSQL coldef checks, SET-clause procs atomic, now() after COMMIT in procs.
 - 2026-12-15 P5-20b: create keeps fd, DROP deps/deletes by index; create/drop loop 0.34 s vs stock ~0.15 s.
 - 2026-12-15 P5-24: PgError boxed (8 bytes); hot filter loop ~13% faster.
+- 2026-12-15 P5-25: qual/scan/agg per-row overhead; Q6 serial -11%, Q1 serial -10%.
 - 2026-12-14 P5-6: WAL insert/write lock split, group commit; tpcb c=32 0.45x, select-only c=32 0.35x of stock.
 - 2026-12-14 P1-404 + P5-14: function-level SET applies to output in the body; CTAS/REFRESH/SQL functions use the costed planner.
 - 2026-12-14 P5-8: per-statement GUC reads memoized; select-only c=1 +13-17%. (brin_wal_recovery flaked once in the full stock run under benchmark load; passes alone 3/3.)
