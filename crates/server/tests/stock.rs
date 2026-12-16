@@ -2276,6 +2276,170 @@ fn index_fetch_keeps_pin() {
     assert!(a.contains("row: \"(0,35)\"\ntag: \"UPDATE 1\""), "{a}");
 }
 
+/// P5-33: index-only scans take rows from the index on all-visible heap
+/// pages: EXPLAIN (ANALYZE, BUFFERS) buffer counts and Heap Fetches as
+/// stock's on a vacuumed table and after updates, backward and covering
+/// scans, `name` columns (stored as cstring), SIREAD locks on heap pages
+/// not visited, scroll cursors, a parallel scan; with another session's
+/// snapshot held across deletes, updates and VACUUM, its scan still sees
+/// its rows. Then (ours only: stock's VACUUM would wait for the cursor's
+/// leaf pin) a cursor's leaf read before VACUUM recycles TIDs of rows
+/// deleted before its snapshot doesn't bring those rows back.
+#[test]
+fn index_only_scans() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let ea = "explain (analyze, buffers, costs off, timing off, summary off)";
+    // (each EXPLAIN after its query: pages a build wrote bypassing the
+    // buffer pool are hits then, as in stock)
+    let steps: Vec<(usize, String)> = [
+        (
+            0,
+            "create table io (a int primary key, b int, c text) with (autovacuum_enabled = off); \
+             insert into io select g, g % 10, repeat('x', 50) from generate_series(1, 5000) g; \
+             create index io_b on io (b) include (a)",
+        ),
+        (0, "vacuum (analyze) io"),
+        (
+            0,
+            "set enable_seqscan = off; set enable_bitmapscan = off; \
+             set max_parallel_workers_per_gather = 0",
+        ),
+        (0, "select count(*), sum(a) from io where a > 0"),
+        (
+            0,
+            "select sum(a), count(*) from io where b = 3 and a < 2000",
+        ),
+        (0, "{ea} select count(*) from io where a > 0"),
+        (
+            0,
+            "{ea} select a from io where a between 100 and 300 order by a desc",
+        ),
+        (0, "{ea} select b, a from io where b = 3 and a < 2000"),
+        (0, "update io set c = 'y' where a % 500 = 0"),
+        (0, "select count(*), sum(a) from io where a > 0"),
+        (0, "{ea} select count(*) from io where a > 0"),
+        (
+            1,
+            "begin isolation level repeatable read; \
+             set local enable_seqscan = off; set local enable_bitmapscan = off; \
+             select count(*), sum(a) from io where a <= 1000",
+        ),
+        (
+            0,
+            "delete from io where a <= 100; update io set b = b + 1 where a between 200 and 300; \
+             insert into io values (0, 0, 'z')",
+        ),
+        (0, "vacuum io"),
+        (1, "select count(*), sum(a) from io where a <= 1000"),
+        (1, "{ea} select count(*), sum(a) from io where a <= 1000"),
+        (
+            1,
+            "select count(*), sum(a) from io where b = 5 and a <= 1000",
+        ),
+        (1, "commit"),
+        (0, "select count(*), sum(a) from io where a <= 1000"),
+        (0, "vacuum io"),
+        (0, "select count(*), sum(a) from io where a <= 1000"),
+        (0, "{ea} select count(*), sum(a) from io where a <= 1000"),
+        (
+            0,
+            "create table nm (n name, k int) with (autovacuum_enabled = off); \
+             insert into nm select 'n' || g, g from generate_series(1, 300) g; \
+             create index nm_n on nm (n)",
+        ),
+        (0, "vacuum (analyze) nm"),
+        (
+            0,
+            "select n, n = 'n20', length(n), n || 'x', octet_length(n::text) \
+             from nm where n between 'n20' and 'n21' order by n",
+        ),
+        (
+            0,
+            "{ea} select n from nm where n between 'n20' and 'n21' order by n",
+        ),
+        (
+            1,
+            "begin isolation level serializable; \
+             set local enable_seqscan = off; set local enable_bitmapscan = off; \
+             select a from io where a between 3000 and 3003; \
+             select locktype, relation::regclass, page, tuple from pg_locks \
+             where mode = 'SIReadLock' and pid = pg_backend_pid() order by 1, 2, 3, 4",
+        ),
+        (1, "commit"),
+        (
+            0,
+            "begin; declare c scroll cursor for select a from io where a > 4990 order by a; \
+             fetch 3 from c; fetch backward 2 from c; fetch last from c; fetch prior from c",
+        ),
+        (0, "commit"),
+        (
+            0,
+            "set parallel_setup_cost = 0; set parallel_tuple_cost = 0; \
+             set min_parallel_index_scan_size = 0; set max_parallel_workers_per_gather = 2",
+        ),
+        (
+            0,
+            "explain (costs off) select count(*), sum(a) from io where a > 0",
+        ),
+        (0, "select count(*), sum(a) from io where a > 0"),
+    ]
+    .into_iter()
+    .map(|(i, s)| (i, s.replace("{ea}", ea)))
+    .collect();
+    let run = |srv: &Server, steps: &[(usize, String)]| {
+        let mut ss = [0, 1].map(|_| difftest::Session::connect(config(srv)).unwrap());
+        let out: Vec<String> = (steps.iter())
+            .map(|(i, sql)| {
+                let o = ss[*i].run(sql, None, false, false);
+                let mut v = difftest::diff::render(&o, true, &Default::default());
+                // (we show no planning buffers)
+                if let Some(p) = v.iter().position(|l| l == "row: \"Planning:\"") {
+                    v.drain(p..(p + 2).min(v.len()));
+                }
+                v.join("\n")
+            })
+            .collect();
+        out.join("\n")
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = (run(&stock, &steps), run(&ours, &steps));
+    assert!(a == b, "{}", first_diff(&a, &b));
+    // the scenario holds: no heap visits once vacuumed, some after the
+    // update and while the snapshot was held
+    assert!(a.contains("Heap Fetches: 0\""), "{a}");
+    assert!(
+        (a.lines()).any(|l| l.contains("Heap Fetches: ") && !l.ends_with("Heap Fetches: 0\"")),
+        "{a}"
+    );
+    let recycle: Vec<(usize, String)> = [
+        (
+            0,
+            "create table rc (a int primary key) with (autovacuum_enabled = off); \
+             insert into rc select generate_series(1, 300)",
+        ),
+        (0, "vacuum rc"),
+        (0, "delete from rc where a between 2 and 250"),
+        (
+            1,
+            "begin isolation level repeatable read; \
+             set local enable_seqscan = off; set local enable_bitmapscan = off; \
+             declare c cursor for select a from rc where a > 0 order by a; fetch 1 from c",
+        ),
+        (0, "vacuum rc"),
+        (1, "fetch 5 from c"),
+    ]
+    .into_iter()
+    .map(|(i, s)| (i, s.to_string()))
+    .collect();
+    let out = run(&ours, &recycle);
+    let want =
+        "row: \"251\"\nrow: \"252\"\nrow: \"253\"\nrow: \"254\"\nrow: \"255\"\ntag: \"FETCH 5\"";
+    assert!(out.contains(want), "{out}");
+}
+
 /// P2-4g: `sql/storage_near_pass_167.sql` (oversized btree pivots after
 /// VACUUM FULL, the vacuum_truncate GUC, PROCESS_MAIN FALSE with FULL,
 /// TOAST value IDs kept by a rewrite, FOR UPDATE of inheritance parents
