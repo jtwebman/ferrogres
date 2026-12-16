@@ -9717,14 +9717,17 @@ impl Planner<'_, '_> {
                             if let Some(jw) = self.join_wants.get(&rti)
                                 && want.is_none()
                             {
-                                if single {
-                                    self.partial =
-                                        indxpath::cheapest_partial(self.cat, env, &w, &sr)?;
-                                }
                                 let mut jw = jw.clone();
                                 jw.partial_workers = workers;
                                 jw.parallel = consider;
                                 jw.advice_deny = deny;
+                                // (the same useful orders: an index path
+                                // sorted for the grouping makes no bitmap
+                                // path, partial or not)
+                                if single {
+                                    self.partial =
+                                        indxpath::cheapest_partial(self.cat, env, &jw, &sr)?;
+                                }
                                 let paths = indxpath::scan_paths(self.cat, env, &jw, &sr)?;
                                 let plan = paths[0].0.clone();
                                 self.param_scans
