@@ -1,0 +1,20 @@
+[package]
+name = "ferrogres-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+storage = { path = "../crates/storage" }
+
+[workspace]
+
+[[bin]]
+name = "storage_crc32c"
+path = "fuzz_targets/storage_crc32c.rs"
+test = false
+doc = false

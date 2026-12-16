@@ -60,6 +60,7 @@ pub mod bufmgr;
 pub mod clog;
 pub mod commit_ts;
 pub mod control;
+pub mod crc32c;
 pub mod dbenc;
 pub mod dropped;
 pub mod freespace;
@@ -796,31 +797,8 @@ pub(crate) fn crc32c_parts(parts: &[&[u8]]) -> u32 {
 }
 
 /// `COMP_CRC32C`: `crc` (starting at `!0`, finished with `!`) over `data`.
-pub fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut t = [0u32; 256];
-        let mut i = 0;
-        while i < 256 {
-            let mut c = i as u32;
-            let mut k = 0;
-            while k < 8 {
-                c = if c & 1 != 0 {
-                    (c >> 1) ^ 0x82F6_3B78
-                } else {
-                    c >> 1
-                };
-                k += 1;
-            }
-            t[i] = c;
-            i += 1;
-        }
-        t
-    };
-    // ponytail: bytewise table, ~500 MB/s, WAL included. Slice-by-8 or hw crc if WAL volume needs it.
-    for &b in data {
-        crc = TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    crc
+pub fn crc32c_update(crc: u32, data: &[u8]) -> u32 {
+    crc32c::update(crc, data)
 }
 
 /// Little-endian field readers; callers check lengths first.
