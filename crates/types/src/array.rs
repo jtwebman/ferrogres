@@ -1946,16 +1946,25 @@ mod tests {
         );
         let e = round("{1,2", &INT4).unwrap_err();
         assert_eq!(e.message.render(), "malformed array literal: \"{1,2\"");
-        assert_eq!(e.detail.unwrap().render(), "Unexpected end of input.");
+        assert_eq!(
+            e.detail.clone().unwrap().render(),
+            "Unexpected end of input."
+        );
         let e = round("{{1,{2}},{2,3}}", &TEXT).unwrap_err();
         assert_eq!(
-            e.detail.unwrap().render(),
+            e.detail.clone().unwrap().render(),
             "Multidimensional arrays must have sub-arrays with matching dimensions."
         );
         let e = round("{foo{}}", &TEXT).unwrap_err();
-        assert_eq!(e.detail.unwrap().render(), "Unexpected \"{\" character.");
+        assert_eq!(
+            e.detail.clone().unwrap().render(),
+            "Unexpected \"{\" character."
+        );
         let e = round("[1:]={1}", &INT4).unwrap_err();
-        assert_eq!(e.detail.unwrap().render(), "Missing array dimension value.");
+        assert_eq!(
+            e.detail.clone().unwrap().render(),
+            "Missing array dimension value."
+        );
     }
 
     #[test]

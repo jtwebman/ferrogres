@@ -513,9 +513,9 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
             // the built-in "Default" set exists.
             types::datetime::AbbrevTable::load(s, dir.as_deref()).map_err(|e| HookErr {
                 code: e.code,
-                msg: Some(e.message),
-                detail: e.detail,
-                hint: e.hint,
+                msg: Some(e.message.clone()),
+                detail: e.detail.clone(),
+                hint: e.hint.clone(),
             })?;
         }
         ("client_encoding", Val::Str(Some(s))) => {

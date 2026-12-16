@@ -1014,8 +1014,8 @@ fn input_error_info(a: Vec<V>) -> R<Vec<Vec<V>>> {
         Ok(_) => vec![V::Null; 4],
         Err(E::Sql(e)) => vec![
             V::Text(e.message.render()),
-            e.detail.map_or(V::Null, |d| V::Text(d.render())),
-            e.hint.map_or(V::Null, |d| V::Text(d.render())),
+            e.detail.clone().map_or(V::Null, |d| V::Text(d.render())),
+            e.hint.clone().map_or(V::Null, |d| V::Text(d.render())),
             V::Text(e.code.as_str().into()),
         ],
         Err(e) => return Err(e),

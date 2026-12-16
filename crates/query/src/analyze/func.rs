@@ -1085,7 +1085,7 @@ impl Cx<'_> {
                         "function %s does not exist",
                         sig()
                     ))
-                    .hint(e.message.id, e.message.args)
+                    .hint(e.message.id, e.message.clone().args)
                 };
                 let pronargs = if nvargs > 1 {
                     fargs.len() - (nvargs - 1)

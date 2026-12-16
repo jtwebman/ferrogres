@@ -2525,7 +2525,7 @@ impl Apply<'_> {
             // ProcessParallelApplyMessage
             Ok(Err(e)) => {
                 let me = errors::Msg::new("logical replication parallel apply worker");
-                let ctx = match e.context {
+                let ctx = match e.context.clone() {
                     Some(c) => errors::Msg {
                         id: "%s\n%s",
                         args: args![c, me],

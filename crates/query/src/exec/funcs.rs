@@ -1798,8 +1798,8 @@ fn pg_input_error_info(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
             let t = |s: String| Some(text(s.into_bytes()));
             vec![
                 t(e.message.render()),
-                e.detail.map(|m| m.render()).and_then(t),
-                e.hint.map(|m| m.render()).and_then(t),
+                e.detail.clone().map(|m| m.render()).and_then(t),
+                e.hint.clone().map(|m| m.render()).and_then(t),
                 t(e.code.as_str().to_string()),
             ]
         }

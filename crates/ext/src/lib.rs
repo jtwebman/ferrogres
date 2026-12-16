@@ -2582,7 +2582,7 @@ mod tests {
         let e = host::host_error(x);
         assert_eq!(e.code, errors::sqlstate::SYNTAX_ERROR);
         assert_eq!(e.message.render(), "at \"a\" 3");
-        assert_eq!(e.hint.unwrap().render(), "Try b.");
+        assert_eq!(e.hint.clone().unwrap().render(), "Try b.");
         // context lines follow the server's own; the rest is kept
         let mut s = errors::error!(errors::sqlstate::DIVISION_BY_ZERO, "division by zero");
         s.context = Some(errors::Msg::new("SQL statement \"x\""));
@@ -2591,12 +2591,15 @@ mod tests {
         assert_eq!(x.message.render(), "division by zero");
         let e = host::host_error(x);
         assert_eq!(e.position, Some(3));
-        let ctx = e.context.unwrap().render();
+        let ctx = e.context.clone().unwrap().render();
         assert_eq!(ctx, "SQL statement \"x\"\nlang function \"f\"");
         let x = error!(sqlstate::RAISE_EXCEPTION, "boom")
             .context("a", args![])
             .context("b", args![]);
-        assert_eq!(host::host_error(x).context.unwrap().render(), "a\nb");
+        assert_eq!(
+            host::host_error(x).context.clone().unwrap().render(),
+            "a\nb"
+        );
     }
 
     #[test]

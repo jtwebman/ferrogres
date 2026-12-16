@@ -227,7 +227,7 @@ fn err(e: PgError) -> String {
         "ERROR {}: {} | {:?}",
         e.code.as_str(),
         e.message.render(),
-        e.detail.map(|d| d.render())
+        e.detail.clone().map(|d| d.render())
     )
 }
 

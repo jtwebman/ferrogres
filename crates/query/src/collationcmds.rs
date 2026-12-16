@@ -187,17 +187,17 @@ fn libc_locale_exists(cat: &CatalogSnapshot, name: &str) -> bool {
 
 /// A report at `icu_validation_level` (`None` when disabled or below what
 /// a client sees).
-fn icu_report(level: Option<&str>, e: PgError) -> Result<Option<PgError>> {
+fn icu_report(level: Option<&str>, mut e: PgError) -> Result<Option<PgError>> {
     match level.unwrap_or("warning") {
         "error" => Err(e),
-        "warning" => Ok(Some(PgError {
-            severity: errors::Severity::Warning,
-            ..e
-        })),
-        "notice" => Ok(Some(PgError {
-            severity: errors::Severity::Notice,
-            ..e
-        })),
+        "warning" => {
+            e.severity = errors::Severity::Warning;
+            Ok(Some(e))
+        }
+        "notice" => {
+            e.severity = errors::Severity::Notice;
+            Ok(Some(e))
+        }
         _ => Ok(None),
     }
 }

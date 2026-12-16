@@ -501,7 +501,7 @@ fn multi_statement_locations() {
 fn grammar_action_errors() {
     let e = parse("select 1 limit 1, 2").unwrap_err();
     assert_eq!(
-        e.hint.map(|h| h.render()).as_deref(),
+        e.hint.clone().map(|h| h.render()).as_deref(),
         Some("Use separate LIMIT and OFFSET clauses.")
     );
     assert_eq!(
