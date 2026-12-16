@@ -960,6 +960,10 @@ pub(crate) fn rel_changed(a: &CatalogSnapshot, b: &CatalogSnapshot, relid: Oid) 
 
 /// The output settings from a session's GUCs.
 pub fn output_config(guc: &guc::Guc) -> OutputConfig {
+    guc.memo(read_output_config)
+}
+
+fn read_output_config(guc: &guc::Guc) -> OutputConfig {
     OutputConfig {
         extra_float_digits: guc.int("extra_float_digits"),
         bytea_output: match guc.get("bytea_output").as_deref() {

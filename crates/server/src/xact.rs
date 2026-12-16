@@ -97,7 +97,18 @@ pub struct Storage {
 }
 
 /// The session's transaction state (upstream's `CurrentTransactionState`).
+/// The settings [`Xact::start_transaction`] reads (memoized).
+struct Defaults {
+    chars: Chars,
+    lz4: bool,
+    wal_compression: u8,
+}
+
 pub struct Xact {
+    /// Counts the transactions started (which storage transaction `tx` is).
+    pub serial: u64,
+    /// The memoized [`Defaults`] whose characteristics were assigned last.
+    chars_set: Option<Arc<Defaults>>,
     /// Reports for the server log (the session logs them: it has the log
     /// context), e.g. a failed abort.
     to_log: std::cell::RefCell<Vec<PgError>>,
@@ -253,6 +264,8 @@ impl Xact {
                 read_only: String::new(),
             }],
             chain: false,
+            chars_set: None,
+            serial: 0,
             pipelining: false,
             aborted: false,
             generation: 0,
@@ -378,6 +391,7 @@ impl Xact {
     /// inside the running statement (SPI_commit).
     pub fn restarted(&mut self, n: u32) {
         self.generation += u64::from(n);
+        self.serial += 1;
         self.snapshot = None;
         self.ddl = None;
         self.shared_ddl = false;
@@ -873,33 +887,40 @@ impl Xact {
     fn start_transaction(&mut self, guc: &mut Guc, chars: Option<Chars>) {
         self.pipelining = false;
         // the settings read per transaction, kept until one changes
-        #[derive(Clone)]
-        struct Defaults {
-            chars: Chars,
-            lz4: bool,
-            wal_compression: u8,
-        }
-        let d = guc.memo(|g| Defaults {
-            chars: CHARS.map(|n| g.get(&format!("default_{n}")).unwrap_or_default()),
-            // default_toast_compression: pglz or lz4 (the boot value)
-            lz4: g
-                .get("default_toast_compression")
-                .is_none_or(|v| v != "pglz"),
-            wal_compression: storage::xlog::wal_compression(
-                &g.get("wal_compression").unwrap_or_default(),
-            ),
+        let d = guc.memo(|g| {
+            Arc::new(Defaults {
+                chars: CHARS.map(|n| g.get(&format!("default_{n}")).unwrap_or_default()),
+                // default_toast_compression: pglz or lz4 (the boot value)
+                lz4: g
+                    .get("default_toast_compression")
+                    .is_none_or(|v| v != "pglz"),
+                wal_compression: storage::xlog::wal_compression(
+                    &g.get("wal_compression").unwrap_or_default(),
+                ),
+            })
         });
-        let mut chars = chars.unwrap_or(d.chars);
         // XactReadOnly = DefaultXactReadOnly || RecoveryInProgress()
-        if self
-            .storage
-            .as_ref()
-            .is_some_and(|s| s.cluster.in_recovery())
-        {
-            chars[1] = "on".into();
+        let recovery = (self.storage.as_ref()).is_some_and(|s| s.cluster.in_recovery());
+        match chars {
+            // no setting changed since the defaults were last assigned
+            // (the memo is the same): they still hold
+            None if !recovery && self.chars_set.as_ref().is_some_and(|a| Arc::ptr_eq(a, &d)) => {}
+            chars => {
+                let mut chars = chars.unwrap_or_else(|| d.chars.clone());
+                if recovery {
+                    chars[1] = "on".into();
+                }
+                restore_chars(guc, &chars);
+                self.chars_set = None;
+                // (assigning them may have changed a setting: the memo
+                // is made again)
+                if chars == d.chars {
+                    self.chars_set = Some(guc.memo(|_| d.clone()));
+                }
+            }
         }
-        restore_chars(guc, &chars);
         guc.start_transaction();
+        self.serial += 1;
         self.tx = self
             .storage
             .as_ref()

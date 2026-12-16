@@ -42,6 +42,9 @@ pub struct Session {
     /// The running EXECUTE keeps its snapshot when a lock wait restarts it
     /// (`Some(None)`: none taken yet).
     pub kept_snapshot: Option<Option<storage::Snapshot>>,
+    /// What the transaction's lock wait settings were made for: its
+    /// [`crate::xact::Xact::serial`], the catalogs, the settings' memo.
+    pub lock_wait_for: Option<(u64, Arc<catalog::CatalogSnapshot>, Arc<()>)>,
     /// Prepared statements by name (the unnamed one under `b""`).
     pub prepared: HashMap<Vec<u8>, tcop::Prepared>,
     pub portals: HashMap<Vec<u8>, tcop::Portal>,
@@ -207,6 +210,7 @@ impl Session {
             xact_started: false,
             no_snapshot: false,
             kept_snapshot: None,
+            lock_wait_for: None,
             prepared: HashMap::new(),
             lost_sync: false,
             portals: HashMap::new(),
@@ -2017,7 +2021,7 @@ impl Session {
     /// [`Self::sync_xact_timeout`]: guc has no assign hooks to reach the socket).
     pub(crate) fn sync_keepalives(&mut self) {
         let Some(mut ka) = self.ka.take() else { return };
-        let want = crate::sockopt::NAMES.map(|n| self.guc.int(n));
+        let want = self.stmt_settings().keepalives;
         if want != ka.want {
             let mut log = Vec::new();
             for (i, v) in want.into_iter().enumerate() {
@@ -2036,8 +2040,8 @@ impl Session {
 /// `log_statement_stats` read before the message runs (postgres.c
 /// save_log_statement_stats + ResetUsage).
 fn stats_start(sess: &Session) -> Option<crate::rusage::Usage> {
-    sess.guc
-        .bool("log_statement_stats")
+    sess.stmt_settings()
+        .log_statement_stats
         .then(crate::rusage::Usage::now)
 }
 

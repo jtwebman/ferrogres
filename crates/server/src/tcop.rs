@@ -44,6 +44,18 @@ fn unknown(p: &Prepared) -> bool {
 }
 
 /// A portal: a bound statement, run by Execute.
+/// [`Session::stmt_settings`].
+#[derive(Clone, Copy)]
+pub(crate) struct StmtSettings {
+    pub statement_timeout: i32,
+    pub transaction_timeout: i32,
+    pub conn_check_interval: i32,
+    pub keepalives: [i32; 4],
+    pub zero_damaged_pages: bool,
+    pub ignore_checksum_failure: bool,
+    pub log_statement_stats: bool,
+}
+
 pub struct Portal {
     stmt: Prepared,
     formats: Vec<i16>,
@@ -837,8 +849,8 @@ impl Session {
     /// `statement_timeout` ms, unless already armed or
     /// `transaction_timeout` comes first.
     fn arm_timeout(&mut self) {
-        let ms = self.guc.int("statement_timeout");
-        let tt = self.guc.int("transaction_timeout");
+        let st = self.stmt_settings();
+        let (ms, tt) = (st.statement_timeout, st.transaction_timeout);
         if ms <= 0 || (tt > 0 && ms >= tt) {
             return self.disarm_timeout();
         }
@@ -856,7 +868,7 @@ impl Session {
     /// whether the client hung up and, if so, cancel it
     /// (ProcessInterrupts' ClientConnectionLost).
     fn arm_conn_check(&mut self) {
-        let ms = self.guc.int("client_connection_check_interval");
+        let ms = self.stmt_settings().conn_check_interval;
         if ms <= 0 || self.conn_check.is_some() || self.conn_fd < 0 {
             return;
         }
@@ -904,7 +916,7 @@ impl Session {
     // statement's end (stock re-arms in assign_transaction_timeout); guc
     // has no assign hooks to reach the timer from.
     fn sync_xact_timeout(&mut self) {
-        let tt = self.guc.int("transaction_timeout");
+        let tt = self.stmt_settings().transaction_timeout;
         let (id, key, seen) = (
             self.xact_timer.0,
             self.xact_timer.1.get(),
@@ -941,6 +953,19 @@ impl Session {
         )
     }
 
+    /// The settings each statement's start reads, kept until one changes.
+    pub(crate) fn stmt_settings(&self) -> StmtSettings {
+        self.guc.memo(|g| StmtSettings {
+            statement_timeout: g.int("statement_timeout"),
+            transaction_timeout: g.int("transaction_timeout"),
+            conn_check_interval: g.int("client_connection_check_interval"),
+            keepalives: crate::sockopt::NAMES.map(|n| g.int(n)),
+            zero_damaged_pages: g.bool("zero_damaged_pages"),
+            ignore_checksum_failure: g.bool("ignore_checksum_failure"),
+            log_statement_stats: g.bool("log_statement_stats"),
+        })
+    }
+
     /// `SetCurrentStatementStartTimestamp` (once per protocol message),
     /// then `start_xact_command`.
     pub(crate) fn start_xact_command(&mut self) {
@@ -959,10 +984,9 @@ impl Session {
         // ponytail: per statement; a function's SET of these applies from
         // the next statement on
         if let Some(io) = self.flags.io.get() {
-            let g = &self.guc;
-            (io.zero_damaged_pages).store(g.bool("zero_damaged_pages"), Ordering::Relaxed);
-            (io.ignore_checksum_failure)
-                .store(g.bool("ignore_checksum_failure"), Ordering::Relaxed);
+            let st = self.stmt_settings();
+            (io.zero_damaged_pages).store(st.zero_damaged_pages, Ordering::Relaxed);
+            (io.ignore_checksum_failure).store(st.ignore_checksum_failure, Ordering::Relaxed);
         }
         self.arm_conn_check();
         if !self.xact_started {
@@ -1384,9 +1408,9 @@ impl Session {
             sp.backend = Some(self.query.proc_number);
             self.search_path = Some((setting.into(), user.into(), sp));
         }
-        let iso = self.guc.get("transaction_isolation");
-        let xact_snapshot = matches!(iso.as_deref(), Some("repeatable read" | "serializable"));
-        let serializable = (iso.as_deref() == Some("serializable")).then(|| {
+        let iso = self.guc.enum_str("transaction_isolation");
+        let xact_snapshot = matches!(iso, "repeatable read" | "serializable");
+        let serializable = (iso == "serializable").then(|| {
             (
                 self.guc.bool("transaction_read_only"),
                 self.guc.bool("transaction_deferrable"),
@@ -1414,84 +1438,97 @@ impl Session {
                 g.int("vacuum_cost_page_dirty").max(0) as u32,
             ],
         });
-        self.xact.tx()?.set_lock_wait(storage::lmgr::LockWait {
-            cancel: Some(Rc::new(move || {
-                flags.cancel.load(Ordering::Relaxed) || flags.terminate.load(Ordering::Relaxed)
-            })),
-            lock_timeout: w.lock_timeout,
-            deadlock_timeout: w.deadlock_timeout,
-            before_wait: self.sock.clone().map(|sock| {
-                let (shadow, notices, min, cat, conv, log) = (
-                    self.shadow.clone(),
-                    self.query.notices.clone(),
-                    self.min_messages(),
-                    self.client_catalog(),
-                    self.conv(),
-                    self.log.clone(),
-                );
-                Rc::new(move || {
-                    let mut b = shadow.borrow_mut();
-                    let had = b.len();
-                    for n in notices.take() {
-                        if n.severity != Severity::Info {
-                            log.log(&n);
+        // Made again only for a new transaction, other catalogs or changed
+        // settings (what the closures capture), or with a vacuum cost
+        // delay (its balance starts over).
+        #[derive(Clone)]
+        struct Settings(Arc<()>);
+        let settings = self.guc.memo(|_| Settings(Arc::new(()))).0;
+        let same = w.cost_delay <= 0.0
+            && self.lock_wait_for.as_ref().is_some_and(|(n, c, g)| {
+                *n == self.xact.serial && Arc::ptr_eq(c, &self.catalog) && Arc::ptr_eq(g, &settings)
+            });
+        self.lock_wait_for = Some((self.xact.serial, self.catalog.clone(), settings));
+        if !same {
+            self.xact.tx()?.set_lock_wait(storage::lmgr::LockWait {
+                cancel: Some(Rc::new(move || {
+                    flags.cancel.load(Ordering::Relaxed) || flags.terminate.load(Ordering::Relaxed)
+                })),
+                lock_timeout: w.lock_timeout,
+                deadlock_timeout: w.deadlock_timeout,
+                before_wait: self.sock.clone().map(|sock| {
+                    let (shadow, notices, min, cat, conv, log) = (
+                        self.shadow.clone(),
+                        self.query.notices.clone(),
+                        self.min_messages(),
+                        self.client_catalog(),
+                        self.conv(),
+                        self.log.clone(),
+                    );
+                    Rc::new(move || {
+                        let mut b = shadow.borrow_mut();
+                        let had = b.len();
+                        for n in notices.take() {
+                            if n.severity != Severity::Info {
+                                log.log(&n);
+                            }
+                            if n.severity >= min || n.severity == Severity::Info {
+                                conv.notice_or_ascii(&n, cat.as_deref()).encode(&mut b);
+                            }
                         }
-                        if n.severity >= min || n.severity == Severity::Info {
-                            conv.notice_or_ascii(&n, cat.as_deref()).encode(&mut b);
+                        // like pq_flush after a notice: only then does the
+                        // buffered output go out
+                        if b.len() > had {
+                            let mut s = sock.borrow_mut();
+                            let _ = s.write_all(&b).and_then(|()| s.flush());
+                            b.clear();
                         }
-                    }
-                    // like pq_flush after a notice: only then does the
-                    // buffered output go out
-                    if b.len() > had {
-                        let mut s = sock.borrow_mut();
-                        let _ = s.write_all(&b).and_then(|()| s.flush());
-                        b.clear();
-                    }
-                }) as Rc<dyn Fn()>
-            }),
-            accept_invalidations: self.query.accept_invalidations(self.catalog.clone()),
-            // vacuum.c VacuumUpdateCosts (an autovacuum worker sets these
-            // GUCs per table)
-            vacuum_cost: Some(storage::lmgr::VacuumCost {
-                delay_ms: w.cost_delay,
-                limit: w.cost[0],
-                page_hit: w.cost[1],
-                page_miss: w.cost[2],
-                page_dirty: w.cost[3],
-                balance: Rc::new(std::cell::Cell::new((0, io.buffer_usage()))),
-                io,
-            }),
-            sync_rep_interrupt: {
-                let flags = self.flags.clone();
-                Some(Rc::new(move || {
-                    if flags.terminate.load(Ordering::SeqCst) {
-                        Some(true)
-                    } else {
-                        flags.cancel.swap(false, Ordering::SeqCst).then_some(false)
-                    }
-                }))
-            },
-            notice: {
-                let notices = self.query.notices.clone();
-                Some(Rc::new(move |e| notices.borrow_mut().push(e)))
-            },
-            log_lock_waits: w.log_lock_waits,
-            log: {
-                let log = self.log.clone();
-                Some(Rc::new(move |e| log.log(&e)))
-            },
-            cancel_autovacuum: {
-                let shared = self.shared.clone();
-                Some(Rc::new(move |pid| {
-                    let s = shared.sessions.lock().unwrap();
-                    let worker = s.get(&pid).filter(|h| h.autovacuum);
-                    if let Some(h) = worker {
-                        h.flags.cancel.store(true, Ordering::SeqCst);
-                    }
-                    worker.is_some()
-                }))
-            },
-        });
+                    }) as Rc<dyn Fn()>
+                }),
+                accept_invalidations: self.query.accept_invalidations(self.catalog.clone()),
+                // vacuum.c VacuumUpdateCosts (an autovacuum worker sets these
+                // GUCs per table)
+                vacuum_cost: Some(storage::lmgr::VacuumCost {
+                    delay_ms: w.cost_delay,
+                    limit: w.cost[0],
+                    page_hit: w.cost[1],
+                    page_miss: w.cost[2],
+                    page_dirty: w.cost[3],
+                    balance: Rc::new(std::cell::Cell::new((0, io.buffer_usage()))),
+                    io,
+                }),
+                sync_rep_interrupt: {
+                    let flags = self.flags.clone();
+                    Some(Rc::new(move || {
+                        if flags.terminate.load(Ordering::SeqCst) {
+                            Some(true)
+                        } else {
+                            flags.cancel.swap(false, Ordering::SeqCst).then_some(false)
+                        }
+                    }))
+                },
+                notice: {
+                    let notices = self.query.notices.clone();
+                    Some(Rc::new(move |e| notices.borrow_mut().push(e)))
+                },
+                log_lock_waits: w.log_lock_waits,
+                log: {
+                    let log = self.log.clone();
+                    Some(Rc::new(move |e| log.log(&e)))
+                },
+                cancel_autovacuum: {
+                    let shared = self.shared.clone();
+                    Some(Rc::new(move |pid| {
+                        let s = shared.sessions.lock().unwrap();
+                        let worker = s.get(&pid).filter(|h| h.autovacuum);
+                        if let Some(h) = worker {
+                            h.flags.cancel.store(true, Ordering::SeqCst);
+                        }
+                        worker.is_some()
+                    }))
+                },
+            });
+        }
         // after the lock wait settings: a DEFERRABLE one may wait
         let snapshot = match self.no_snapshot {
             // LOCK first in a REPEATABLE READ transaction doesn't fix its
@@ -2413,8 +2450,7 @@ impl Session {
     /// `SetCurrentRoleId`'s side effect: `superuser` and the
     /// `is_superuser` setting follow the current user.
     pub(crate) fn sync_role(&mut self) {
-        let name = self.current_user().to_string();
-        if let Some(a) = self.catalog.authid_by_name(&name) {
+        if let Some(a) = self.catalog.authid_by_name(self.current_user()) {
             self.superuser = a.rolsuper;
         }
         self.sync_is_superuser();
@@ -2672,48 +2708,45 @@ impl Session {
                     // BindParamCbData: the value once converted, cut to
                     // log_parameter_max_length_on_error
                     let portal = &portal;
-                    let at = |val: Option<&str>| {
+                    let at = |e: PgError, val: Option<&str>| {
                         let val = val.map(|v| crate::stmtlog::quoted(v, on_error));
-                        move |e: PgError| {
-                            let n = (i + 1) as i32;
-                            errcontext(
-                                e,
-                                match (portal.is_empty(), val) {
-                                    (true, Some(v)) => errors::Msg {
-                                        id: "unnamed portal parameter $%d = %s",
-                                        args: errors::args![n, v],
-                                    },
-                                    (true, None) => errors::Msg {
-                                        id: "unnamed portal parameter $%d",
-                                        args: errors::args![n],
-                                    },
-                                    (false, Some(v)) => errors::Msg {
-                                        id: "portal \"%s\" parameter $%d = %s",
-                                        args: errors::args![lossy(portal), n, v],
-                                    },
-                                    (false, None) => errors::Msg {
-                                        id: "portal \"%s\" parameter $%d",
-                                        args: errors::args![lossy(portal), n],
-                                    },
+                        let n = (i + 1) as i32;
+                        errcontext(
+                            e,
+                            match (portal.is_empty(), val) {
+                                (true, Some(v)) => errors::Msg {
+                                    id: "unnamed portal parameter $%d = %s",
+                                    args: errors::args![n, v],
                                 },
-                            )
-                        }
+                                (true, None) => errors::Msg {
+                                    id: "unnamed portal parameter $%d",
+                                    args: errors::args![n],
+                                },
+                                (false, Some(v)) => errors::Msg {
+                                    id: "portal \"%s\" parameter $%d = %s",
+                                    args: errors::args![lossy(portal), n, v],
+                                },
+                                (false, None) => errors::Msg {
+                                    id: "portal \"%s\" parameter $%d",
+                                    args: errors::args![lossy(portal), n],
+                                },
+                            },
+                        )
                     };
                     match fmt {
                         0 => {
-                            let b = conv.to_server(b).map_err(at(None))?;
-                            let s = utf8(&b).map_err(at(None))?;
-                            let at = at(Some(s));
+                            let b = conv.to_server(b).map_err(|e| at(e, None))?;
+                            let s = utf8(&b).map_err(|e| at(e, None))?;
                             Some(
                                 self.with_query_ctx(|ctx| query::bind_param(ctx, t, s))
-                                    .map_err(at)?,
+                                    .map_err(|e| at(e, Some(s)))?,
                             )
                         }
                         1 => Some(
                             self.with_query_ctx(|ctx| {
                                 query::bind_param_binary(ctx, t, b, (i + 1) as i32)
                             })
-                            .map_err(at(None))?,
+                            .map_err(|e| at(e, None))?,
                         ),
                         f => {
                             return Err(error!(
