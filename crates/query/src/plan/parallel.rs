@@ -414,6 +414,7 @@ impl super::Planner<'_, '_> {
             invisible: false,
             merge: Vec::new(),
             exprs: Vec::new(),
+            rows: None,
         })
     }
 }
@@ -637,6 +638,8 @@ impl super::Planner<'_, '_> {
                     total: e.total,
                     sorted: *sorted,
                     safe: true,
+                    // (add_partial_path breaks no ties by rows)
+                    rows: 0.0,
                 };
                 let cmp = |o: usize| match (*sorted, partials[o].1) {
                     (a, b) if a == b => Some(None),
@@ -657,6 +660,7 @@ impl super::Planner<'_, '_> {
             invisible: false,
             merge,
             exprs: Vec::new(),
+            rows: None,
         };
         let sort = |child: Plan| Plan::Sort {
             keys: group.clone(),
@@ -851,6 +855,7 @@ pub(crate) fn debug_gather(cat: &CatalogSnapshot, env: Option<&Env>, ok: bool, p
             invisible: e.par.debug == 2,
             merge: Vec::new(),
             exprs: Vec::new(),
+            rows: None,
         },
         _ => plan,
     }

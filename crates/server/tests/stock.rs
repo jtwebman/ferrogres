@@ -14702,6 +14702,30 @@ fn or_restriction() {
     );
 }
 
+/// `sql/join_rel_size.sql` (P5-39: a join node's rows and width are its
+/// join relation's: foreign key selectivity in hash and merge joins, only
+/// the columns needed above the join; TPC-H Q9).
+#[test]
+fn join_rel_size() {
+    difftest_file(
+        "join_rel_size.sql",
+        include_str!("sql/join_rel_size.sql"),
+        10,
+    );
+}
+
+/// `sql/gather_rows_ties.sql` (P5-39: a grouping input's Gather Merge has
+/// its relation's rows, grouped paths tied on cost keep the fewer rows,
+/// partial join paths compare startup costs under a LIMIT; TPC-H Q10).
+#[test]
+fn gather_rows_ties() {
+    difftest_file(
+        "gather_rows_ties.sql",
+        include_str!("sql/gather_rows_ties.sql"),
+        15,
+    );
+}
+
 /// `sql/semi_anti_parallel.sql` (P5-12b: partial nested loop semi and anti
 /// joins over the inner side's parameterized paths, a semi join's ON
 /// conjuncts in its RHS tables' parameterized paths, TPC-H Q21).
@@ -14711,6 +14735,17 @@ fn semi_anti_parallel() {
         "semi_anti_parallel.sql",
         include_str!("sql/semi_anti_parallel.sql"),
         10,
+    );
+}
+
+/// `sql/semi_rhs_small.sql` (P5-39: partial semi and anti joins whose RHS
+/// table is too small for partial paths; TPC-H Q16).
+#[test]
+fn semi_rhs_small() {
+    difftest_file(
+        "semi_rhs_small.sql",
+        include_str!("sql/semi_rhs_small.sql"),
+        5,
     );
 }
 
@@ -29537,6 +29572,18 @@ fn agg_window_plans() {
         "agg_window_plans.sql",
         include_str!("sql/agg_window_plans.sql"),
         60,
+    );
+}
+
+/// `sql/subquery_agg_scan.sql` (P5-39: a grouping over an aggregating
+/// subquery whose removed Subquery Scan projects: its cost, width and
+/// the parent's Group Key; TPC-H Q13).
+#[test]
+fn subquery_agg_scan() {
+    difftest_file(
+        "subquery_agg_scan.sql",
+        include_str!("sql/subquery_agg_scan.sql"),
+        10,
     );
 }
 

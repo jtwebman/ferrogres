@@ -1826,6 +1826,9 @@ enum Shape {
         /// A parameterized join's required outer relations: their Vars in
         /// its quals are an upper nested loop's parameters.
         req: BTreeSet<usize>,
+        /// The path's rows (all workers') and width, for the plan
+        /// (`copy_generic_path_info`); `None`: EXPLAIN recomputes them.
+        size: Option<(f64, i32)>,
     },
     /// Proven empty (a constant FALSE inner join clause).
     Dummy(Rc<Shape>, BTreeSet<usize>),
@@ -1847,6 +1850,8 @@ enum Shape {
         child: Rc<Shape>,
         workers: u32,
         merge: Option<(Vec<Pk>, Option<usize>)>,
+        /// The path's rows, for the plan.
+        rows: Option<f64>,
     },
     /// A semi join RHS made unique on `keys` (each with its btree
     /// opfamily and the join operator's collation): a hashed Agg, else a
@@ -2178,6 +2183,7 @@ fn dummy_join(a: &[Path], b: &[Path], jointype: JoinType, relids: &BTreeSet<usiz
             qual: Vec::new(),
             unique: None,
             req: BTreeSet::new(),
+            size: None,
         }),
         est: Est {
             width: ca.est.width + cb.est.width,
@@ -2286,6 +2292,8 @@ struct JoinSides<'p> {
     quals: &'p [usize],
     filter: &'p [usize],
     rows: f64,
+    /// The join relation's rows (`rows` is a partial path's share).
+    rel_rows: f64,
     /// `SemiAntiJoinFactors` (semi, anti and unique-inner joins).
     factors: Option<(f64, f64)>,
     /// `inner_unique`: an outer row has at most one inner match.
@@ -2446,6 +2454,14 @@ type ScanselCache = RefCell<HashMap<(usize, bool, (Oid, bool, bool), u8), (f64, 
 impl<'a> Solver<'_, 'a> {
     /// [`add_path`] into a relation's (not partial) path list.
     fn add_path(&self, list: &mut Vec<Path>, new: Path) {
+        add_path(list, new, self.limit.is_some())
+    }
+
+    /// `add_partial_path`: [`add_path`] into a relation's partial path
+    /// list, whose fuzzy cost comparison counts startup costs too where
+    /// the relation's `consider_startup` (a LIMIT: tuple_fraction > 0).
+    // matches src/backend/optimizer/util/pathnode.c add_partial_path
+    fn add_partial_path(&self, list: &mut Vec<Path>, new: Path) {
         add_path(list, new, self.limit.is_some())
     }
 
@@ -3120,6 +3136,7 @@ impl<'a> Solver<'_, 'a> {
             qual,
             unique,
             req,
+            size,
         } = &*ci.shape
         else {
             return (ci, quals);
@@ -3178,6 +3195,7 @@ impl<'a> Solver<'_, 'a> {
             qual,
             unique: *unique,
             req: req | &need,
+            size: *size,
         };
         (
             Path {
@@ -3962,6 +3980,40 @@ impl<'a> Solver<'_, 'a> {
         e
     }
 
+    /// The width of the table scans' reltarget columns of `rels` that
+    /// nothing above their join needs.
+    fn unneeded_width(&self, rels: &BTreeSet<usize>) -> i32 {
+        let Some(rt) = self.est.reltarget_cur else {
+            return 0;
+        };
+        let mut w = 0;
+        for &r in rels {
+            let (Some(atts), Some(relid)) = (rt.get(&r), self.est.rel_relid(LVL, r)) else {
+                continue;
+            };
+            for &a in atts {
+                if !needed_above(self.attr_needed, self.scan_only, self.kid, &(r, a), rels) {
+                    w += self.est.cols_width(LVL, r, relid, &[a]);
+                }
+            }
+        }
+        w
+    }
+
+    /// A join path's estimate `est` (its inputs' widths summed) with the
+    /// width of its relation's target: build_joinrel_tlist keeps only the
+    /// columns needed above the join (`set_joinrel_size_estimates`' width).
+    // matches src/backend/optimizer/util/relnode.c build_joinrel_tlist
+    pub(super) fn join_width(&self, est: Est, s: &JoinSides) -> Est {
+        let dropped = self.unneeded_width(s.jrels)
+            - self.unneeded_width(s.orels)
+            - self.unneeded_width(s.irels);
+        Est {
+            width: (est.width - dropped).max(0),
+            ..est
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn join_path(
         &self,
@@ -3976,6 +4028,8 @@ impl<'a> Solver<'_, 'a> {
     ) -> Path {
         let used: Vec<usize> = conds.iter().map(|h| h.0).collect();
         let disabled = disabled + self.advice_off(s, &method, o, i);
+        let est = self.join_width(est, s);
+        let width = est.width;
         Path {
             par_unsafe: o.par_unsafe || i.par_unsafe || !s.safe,
             disabled: o.disabled + i.disabled + disabled,
@@ -4001,6 +4055,7 @@ impl<'a> Solver<'_, 'a> {
                         .filter(|r| need.contains(r))
                         .collect(),
                 },
+                size: Some((s.rel_rows, width)),
             }),
         }
     }
@@ -4899,7 +4954,7 @@ impl<'a> Solver<'_, 'a> {
                         off,
                         pathkeys.clone(),
                     );
-                    add_path(plist, p, false);
+                    self.add_partial_path(plist, p);
                 }
                 for (r, _, pp) in &pps {
                     let ip = Path {
@@ -4939,7 +4994,7 @@ impl<'a> Solver<'_, 'a> {
                         off,
                         pathkeys.clone(),
                     );
-                    add_path(plist, p, false);
+                    self.add_partial_path(plist, p);
                     // consider_parallel_nestloop: and a Memoize over it
                     // (get_memoize_path, as add_paths)
                     let blocked = (!rest.is_empty() || !s.filter.is_empty()) && s.unique;
@@ -4966,7 +5021,7 @@ impl<'a> Solver<'_, 'a> {
                             off,
                             pathkeys.clone(),
                         );
-                        add_path(plist, p, false);
+                        self.add_partial_path(plist, p);
                     }
                 }
                 if let Some(m) = matpath {
@@ -4980,7 +5035,7 @@ impl<'a> Solver<'_, 'a> {
                         false,
                     );
                     let p = self.join_path(s, Method::NestMat, o, &ci, Vec::new(), e, 0, pathkeys);
-                    add_path(plist, p, false);
+                    self.add_partial_path(plist, p);
                 }
             }
         }
@@ -5035,7 +5090,7 @@ impl<'a> Solver<'_, 'a> {
                 && self.env.par.hash
             {
                 let p = self.hash_path(s, &h, co, pi, true);
-                add_path(plist, p, false);
+                self.add_partial_path(plist, p);
             }
             if !matches!(
                 s.jointype,
@@ -5043,7 +5098,7 @@ impl<'a> Solver<'_, 'a> {
             ) && let Some(si) = safe_inner
             {
                 let p = self.hash_path(s, &h, co, si, false);
-                add_path(plist, p, false);
+                self.add_partial_path(plist, p);
             }
         }
     }
@@ -5087,12 +5142,15 @@ impl<'a> Solver<'_, 'a> {
                             cp.incremental_sort(p.est, Some(groups), None)
                         }
                     };
+                    // (create_ordered_paths' Gather Merge only for the final
+                    // ORDER BY: a grouping's input is
+                    // generate_useful_gather_paths', the relation's rows)
+                    let rows = match self.unordered.is_empty() {
+                        true => rows.map(|r| cp.sorted_gather_rows(p.est.rows, w, r)),
+                        false => rows,
+                    };
                     (
-                        cp.gather_merge(
-                            sorted,
-                            w,
-                            rows.map(|r| cp.sorted_gather_rows(p.est.rows, w, r)),
-                        ),
+                        cp.gather_merge(sorted, w, rows),
                         p.disabled + (*n == 0 && !self.en.sort) as u32,
                         k.clone(),
                     )
@@ -5106,6 +5164,7 @@ impl<'a> Solver<'_, 'a> {
                     child: p.shape.clone(),
                     workers: w,
                     merge,
+                    rows: Some(est.rows),
                 }),
                 pathkeys: keys,
             }
@@ -5206,7 +5265,7 @@ impl<'a> Solver<'_, 'a> {
         let (partial, paths): (Vec<Path>, Vec<Path>) =
             paths.into_iter().partition(|p| self.workers(&p.shape) > 0);
         for p in partial {
-            add_path(&mut plist, p, false);
+            self.add_partial_path(&mut plist, p);
         }
         if self.gate_unsafe(&rels) {
             plist.clear();
@@ -5359,6 +5418,7 @@ impl<'a> Solver<'_, 'a> {
                     quals: &oj.on,
                     filter: &oj.filter,
                     rows,
+                    rel_rows: rows,
                     factors: None,
                     unique: false,
                     safe,
@@ -5405,6 +5465,7 @@ impl<'a> Solver<'_, 'a> {
                     qual: oj.filter.clone(),
                     unique: None,
                     req: BTreeSet::new(),
+                    size: Some((rows, e.width)),
                 }),
             });
         }
@@ -5444,6 +5505,7 @@ impl<'a> Solver<'_, 'a> {
                 quals: on,
                 filter,
                 rows,
+                rel_rows: rows,
                 factors: None,
                 unique: false,
                 safe,
@@ -5612,10 +5674,17 @@ impl<'a> Solver<'_, 'a> {
                 1 => levels[1].push(rels.len()),
                 l => pending[l].push(rels.len()),
             }
-            // (a semi join's RHS with partial paths is parallel safe)
-            let safe = match p.items[k] {
-                Item::Rel(r) => self.rel_safe(r),
-                Item::Semi(_) => !partial.is_empty(),
+            // (a semi join's RHS with partial paths is parallel safe, as
+            // is one of parallel-safe tables too small for partial paths:
+            // set_rel_consider_parallel, not their size)
+            let safe = match &p.items[k] {
+                Item::Rel(r) => self.rel_safe(*r),
+                Item::Semi(sj) => {
+                    !partial.is_empty()
+                        || (sj.right.items.iter())
+                            .all(|i| matches!(i, Item::Rel(r) if self.rel_safe(*r)))
+                            && super::parallel::safe(self.est.cat, self.exprs(&sj.right.clauses))
+                }
                 _ => false,
             };
             let pw = match (&p.items[k], opw) {
@@ -6123,6 +6192,7 @@ impl<'a> Solver<'_, 'a> {
                         qual,
                         unique,
                         req,
+                        ..
                     } = &*best.shape
                 {
                     // (an outer join's result is filtered, not its ON)
@@ -6148,6 +6218,7 @@ impl<'a> Solver<'_, 'a> {
                         qual: add(qual, !on),
                         unique: *unique,
                         req: req.clone(),
+                        size: None,
                     });
                 }
                 // (a single item: its volatile ones too, as it has no join
@@ -6938,6 +7009,7 @@ impl<'a> Solver<'_, 'a> {
                     quals: &restrict,
                     filter: &[],
                     rows,
+                    rel_rows: rows,
                     factors: None,
                     unique: false,
                     safe: rels[j].safe,
@@ -7027,6 +7099,7 @@ impl<'a> Solver<'_, 'a> {
                 quals: &on,
                 filter: &filter,
                 rows,
+                rel_rows: rows,
                 factors,
                 unique: false,
                 safe: rels[j].safe,
@@ -7293,7 +7366,7 @@ impl<'a> Solver<'_, 'a> {
             && super::parallel::safe(cat, key_refs.iter().copied())
         {
             let mut partial = Vec::new();
-            let prows = unique(&x.partial, &mut |p| add_path(&mut partial, p, false));
+            let prows = unique(&x.partial, &mut |p| self.add_partial_path(&mut partial, p));
             if !partial.is_empty() {
                 let mut pu = JoinRel {
                     fdw: None,
@@ -9592,6 +9665,7 @@ fn epq_shape(s: &Rc<Shape>) -> Rc<Shape> {
             qual,
             unique,
             req,
+            size,
         } => Rc::new(Shape::Join {
             method: match method.clone() {
                 Method::Merge {
@@ -9621,6 +9695,7 @@ fn epq_shape(s: &Rc<Shape>) -> Rc<Shape> {
             qual: qual.clone(),
             unique: *unique,
             req: req.clone(),
+            size: *size,
         }),
         _ => s.clone(),
     }
@@ -10548,6 +10623,7 @@ impl Builder<'_> {
                 child,
                 workers,
                 merge,
+                rows,
             } => {
                 let child_shape = child;
                 let mut child = self.build(child);
@@ -10592,6 +10668,7 @@ impl Builder<'_> {
                     invisible: false,
                     merge: keys,
                     exprs,
+                    rows: *rows,
                 }
             }
             Shape::Memo(c, m) => Plan::Memoize {
@@ -10754,6 +10831,7 @@ impl Builder<'_> {
                 qual: qual_ids,
                 unique,
                 req,
+                size: jsize,
             } => {
                 let outer = self.build(so);
                 let inner = self.build(si);
@@ -10839,6 +10917,7 @@ impl Builder<'_> {
                         hashclauses: conds,
                         joinqual,
                         qual,
+                        size: *jsize,
                         inner_unique: *unique,
                     },
                     Method::Merge {
@@ -10880,6 +10959,7 @@ impl Builder<'_> {
                             strategies: strategies.clone(),
                             joinqual,
                             qual,
+                            size: *jsize,
                             inner_unique: *unique,
                         }
                     }
@@ -10999,10 +11079,7 @@ impl Builder<'_> {
                             joinqual,
                             qual,
                             params,
-                            rows: match method {
-                                Method::NestParam { rows } => Some(*rows),
-                                _ => None,
-                            },
+                            size: *jsize,
                             inner_unique: *unique,
                         };
                         if hidden.is_empty() {

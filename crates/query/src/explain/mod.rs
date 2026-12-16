@@ -1012,6 +1012,37 @@ pub(crate) fn foreign_scan(p: &Plan) -> Option<&ForeignScan> {
     }
 }
 
+/// Column `c` of a projection over a folded Subquery Scan of `sh`, when
+/// it reads an aggregate of the subquery's: that target list entry
+/// (setrefs.c removed the scan, so the parent's keys are its subquery's
+/// columns, ruleutils.c naming an Aggref bare).
+fn folded_col<'a>(sh: &Shown<'a>, c: deparse::Col<'a>) -> Option<deparse::Col<'a>> {
+    let Expr::Var(v) = &*c.expr else { return None };
+    let (
+        Plan::SubqueryScan {
+            scanrelid,
+            child,
+            level: Some(l),
+            ..
+        },
+        _,
+    ) = sh.folded.first()?
+    else {
+        return None;
+    };
+    let ok = v.varno == *scanrelid && v.varlevelsup == 0 && std::ptr::eq(c.ctx, sh.folded[0].0);
+    let col = out_col(child, usize::try_from(v.varattno).ok()?.checked_sub(1)?, *l)?;
+    // (only an aggregate: a grouping expression is a Var of the
+    // aggregate's input there, parenthesized alike)
+    let agg = match (&*col.expr, col.ctx) {
+        (Expr::Var(a), Plan::Agg { group, .. }) => {
+            a.varno == AGG_VARNO && a.varattno as usize > group.len()
+        }
+        _ => false,
+    };
+    (ok && agg).then_some(col)
+}
+
 /// [`shown`]; `junk`: a subquery scan at `p` whose parent takes a physical
 /// target list is trivial though its subquery has resjunk columns
 /// (plancat.c build_physical_tlist keeps them; setrefs.c
@@ -2318,6 +2349,12 @@ impl<'a> Ex<'a> {
                     .filter(|c| matches!(*c.expr, Expr::Param(_) | Expr::SubPlan(_))),
                 false => None,
             };
+            // (over an aggregating subquery: the scan's column is the
+            // subquery's tlist entry, its aggregate named bare)
+            let c = c.or_else(|| match (group, sh.p) {
+                (true, Plan::Agg { .. }) => folded_col(&sh, out_col(child, col, lvl)?),
+                _ => None,
+            });
             let c = c
                 .or_else(|| out_col(child, col, lvl))
                 .or_else(|| out_col(sh.p, col, sh.lvl));
@@ -2616,13 +2653,15 @@ impl<'a> Ex<'a> {
         let est = match sh.folded.first() {
             Some((
                 Plan::SubqueryScan {
-                    projects: true,
+                    projects,
                     child,
                     level: Some(l),
                     ..
                 },
                 _,
-            )) => self.est(child, *l),
+            )) if *projects || shown(raw, lvl).proj.is_some_and(|p| p.2 == lvl) => {
+                self.est(child, *l)
+            }
             _ => self.est(raw, lvl),
         };
         let top = top || sh.lvl != lvl;
@@ -5526,7 +5565,13 @@ impl<'a> Estimator<'a> {
     /// The width of a table scan returning `cols`.
     /// Only the columns in the rel's reltarget count (`set_rel_width`):
     /// those used above the scan, not just in its own filter.
-    fn cols_width(&self, lvl: usize, rti: usize, relid: storage::Oid, cols: &[i16]) -> i32 {
+    pub(crate) fn cols_width(
+        &self,
+        lvl: usize,
+        rti: usize,
+        relid: storage::Oid,
+        cols: &[i16],
+    ) -> i32 {
         let attrs = self.cat.columns(relid);
         let rt = match lvl {
             usize::MAX => self.reltarget_cur,
@@ -5549,6 +5594,13 @@ impl<'a> Estimator<'a> {
                 _ => 4,
             })
             .sum()
+    }
+
+    /// The table of costed scan `rti` (none: not a table's).
+    pub(crate) fn rel_relid(&self, lvl: usize, rti: usize) -> Option<storage::Oid> {
+        (self.rels.borrow().get(&(lvl, rti)))
+            .map(|r| r.2)
+            .filter(|&o| o != 0)
     }
 
     /// `set_pathtarget_cost_width`: a column of a costed table scan by
@@ -6063,7 +6115,7 @@ impl<'a> Estimator<'a> {
                 joinqual,
                 qual,
                 params,
-                rows: planned,
+                size: planned,
                 inner_unique,
             } => {
                 let o = self.est(outer, lvl);
@@ -6077,7 +6129,7 @@ impl<'a> Estimator<'a> {
                 }
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner, o, i, lvl);
                 let (orows, irows) = (self.rel_rows(outer, lvl), self.rel_rows(inner, lvl));
-                let rows = planned.unwrap_or_else(|| {
+                let rows = planned.map(|p| p.0).unwrap_or_else(|| {
                     self.join_rows(*jointype, orows, irows, &all_jq, &fq, &rhs, rhs_rows, lvl)
                 });
                 let rows = self.partial_join_rows(raw, outer, rows);
@@ -6099,6 +6151,7 @@ impl<'a> Estimator<'a> {
                 hashclauses,
                 joinqual,
                 qual,
+                size: planned,
                 inner_unique,
             } => {
                 let o = self.est(outer, lvl);
@@ -6113,7 +6166,9 @@ impl<'a> Estimator<'a> {
                 }
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner, o, i, lvl);
                 let (orows, irows) = (self.rel_rows(outer, lvl), self.rel_rows(inner, lvl));
-                let rows = self.join_rows(*jointype, orows, irows, &jq, &fq, &rhs, rhs_rows, lvl);
+                let rows = planned.map(|p| p.0).unwrap_or_else(|| {
+                    self.join_rows(*jointype, orows, irows, &jq, &fq, &rhs, rhs_rows, lvl)
+                });
                 let rows = self.partial_join_rows(raw, outer, rows);
                 let parallel = inner.parallel_aware().then(|| {
                     let iw = partial_workers(inner);
@@ -6146,6 +6201,7 @@ impl<'a> Estimator<'a> {
                 workers,
                 merge,
                 single_copy,
+                rows: planned,
                 ..
             } => {
                 let sub = self.est(child, lvl);
@@ -6166,6 +6222,7 @@ impl<'a> Estimator<'a> {
                         c = child;
                     }
                     let rows = match c {
+                        _ if planned.is_some() => *planned,
                         // (and a partial DISTINCT's)
                         Plan::Agg { .. } | Plan::Unique { .. } | Plan::Limit { .. } => None,
                         // (a Parallel Append of partial aggregates)
@@ -6194,6 +6251,7 @@ impl<'a> Estimator<'a> {
                 strategies,
                 joinqual,
                 qual,
+                size: planned,
                 inner_unique,
             } => {
                 let o = self.est(outer, lvl);
@@ -6221,7 +6279,9 @@ impl<'a> Estimator<'a> {
                 };
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner_plan, o, i, lvl);
                 let (orows, irows) = (self.rel_rows(outer, lvl), self.rel_rows(inner_plan, lvl));
-                let rows = self.join_rows(*jointype, orows, irows, &jq, &fq, &rhs, rhs_rows, lvl);
+                let rows = planned.map(|p| p.0).unwrap_or_else(|| {
+                    self.join_rows(*jointype, orows, irows, &jq, &fq, &rhs, rhs_rows, lvl)
+                });
                 let rows = self.partial_join_rows(raw, outer, rows);
                 let others: Vec<&Expr> = jq[mc.len()..].iter().chain(&fq).copied().collect();
                 let f = inner_unique.or_else(|| {
@@ -6756,6 +6816,19 @@ impl<'a> Estimator<'a> {
                 }
             }
         };
+        // (the planner's width of its join relation's target)
+        if let Plan::NestLoop {
+            size: Some((_, w)), ..
+        }
+        | Plan::HashJoin {
+            size: Some((_, w)), ..
+        }
+        | Plan::MergeJoin {
+            size: Some((_, w)), ..
+        } = p
+        {
+            e.width = *w;
+        }
         if let Plan::Append {
             children,
             apprelid,
@@ -6830,7 +6903,7 @@ impl<'a> Estimator<'a> {
                 .sum();
             e.width = self.width(&keys, lvl) + aw;
         }
-        if let Some((tl, _, _)) = sh.proj {
+        if let Some((tl, _, plvl)) = sh.proj {
             // (a pushed grouping's target is in the scan's own cost)
             if !matches!(p, Plan::ForeignRel { tlist, .. } if !tlist.is_empty()) {
                 // create_agg_path: the grouping target's expressions cost
@@ -6890,6 +6963,15 @@ impl<'a> Estimator<'a> {
                     _ => tl.to_vec(),
                 };
                 e.width = self.width(&tl, lvl);
+            }
+            // a projection over a folded Subquery Scan: the scan's target
+            // isn't all its subquery's columns in order (set_subquery_pathlist
+            // trivial_pathtarget), so cost_subqueryscan charges a tuple's
+            // cost (setrefs.c removes the scan, its parent taking a
+            // physical target list); the width is that target's
+            if plvl != lvl {
+                e.total += cp.cpu_tuple_cost * e.rows;
+                e.width = self.width(tl, plvl);
             }
         }
         for (r, l) in [(Some(raw), lvl0), (sh.top, lvl)] {

@@ -2629,9 +2629,12 @@ pub enum Plan {
         joinqual: Vec<Expr>,
         qual: Vec<Expr>,
         params: Vec<(usize, Expr)>,
-        /// The planner's rows (a join with a parameterized inner scan:
-        /// EXPLAIN can't recompute them from the clauses left at the join).
-        rows: Option<f64>,
+        /// The planner's rows and width: its join relation's (or
+        /// parameterized path's rows), all workers' rows for a partial
+        /// join (the path's `rows` before the parallel divisor;
+        /// createplan.c copy_generic_path_info). EXPLAIN recomputes them
+        /// from the inputs without it.
+        size: Option<(f64, i32)>,
         /// `inner_unique`: each outer row has at most one inner match
         /// (`innerrel_is_unique`); the join's `SemiAntiJoinFactors` as the
         /// planner computed them from all its clauses.
@@ -2650,6 +2653,8 @@ pub enum Plan {
         joinqual: Vec<Expr>,
         qual: Vec<Expr>,
         /// As for [`Plan::NestLoop`].
+        size: Option<(f64, i32)>,
+        /// As for [`Plan::NestLoop`].
         inner_unique: Option<(f64, f64)>,
     },
     /// A merge join (nodeMergejoin.c): `outer` and `inner` come sorted on
@@ -2665,6 +2670,8 @@ pub enum Plan {
         strategies: Vec<(Oid, bool, bool)>,
         joinqual: Vec<Expr>,
         qual: Vec<Expr>,
+        /// As for [`Plan::NestLoop`].
+        size: Option<(f64, i32)>,
         /// As for [`Plan::NestLoop`].
         inner_unique: Option<(f64, f64)>,
     },
@@ -2870,6 +2877,8 @@ pub enum Plan {
         invisible: bool,
         merge: Vec<SortKey>,
         exprs: Vec<Expr>,
+        /// The planner's rows (none: EXPLAIN works them out).
+        rows: Option<f64>,
     },
     /// The window functions of one window (`WindowAgg`, nodeWindowAgg.c).
     /// The child's rows come sorted on `partition` then `order`; each

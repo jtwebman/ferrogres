@@ -103,6 +103,7 @@ impl<'a> MergeJoin {
             joinqual,
             qual,
             inner_unique,
+            ..
         } = plan
         else {
             unreachable!()

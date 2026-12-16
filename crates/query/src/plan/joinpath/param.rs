@@ -480,6 +480,8 @@ impl<'a> Solver<'_, 'a> {
             JoinType::Inner | JoinType::Semi => joinqual.extend(pcl),
             _ => qual.extend(pcl),
         }
+        let est = self.join_width(est, s);
+        let size = Some((est.rows, est.width));
         Path {
             par_unsafe: o.par_unsafe || i.par_unsafe || !s.safe,
             disabled: o.disabled + i.disabled + disabled,
@@ -495,6 +497,7 @@ impl<'a> Solver<'_, 'a> {
                 qual,
                 unique: if s.unique { s.factors } else { None },
                 req: req.clone(),
+                size,
             }),
         }
     }
