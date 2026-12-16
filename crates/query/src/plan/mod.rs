@@ -6140,8 +6140,8 @@ fn add_path_by(
         match (cost, keys) {
             (None, _) | (_, None) => {}
             (Some(None), Some(keys)) => match keys {
-                Some(true) => remove = n.safe >= old.safe,
-                Some(false) => accept = n.safe > old.safe,
+                Some(true) => remove = n.safe || !old.safe,
+                Some(false) => accept = n.safe && !old.safe,
                 None if n.safe != old.safe => {
                     remove = n.safe;
                     accept = n.safe;
@@ -6154,8 +6154,8 @@ fn add_path_by(
                     }
                 }
             },
-            (Some(Some(true)), Some(keys)) => remove = keys != Some(false) && n.safe >= old.safe,
-            (Some(Some(false)), Some(keys)) => accept = keys == Some(true) || n.safe > old.safe,
+            (Some(Some(true)), Some(keys)) => remove = keys != Some(false) && (n.safe || !old.safe),
+            (Some(Some(false)), Some(keys)) => accept = keys == Some(true) || (n.safe && !old.safe),
         }
         if remove {
             list.remove(i);
