@@ -363,8 +363,8 @@ fn run_file(name: &str, run: &mut Run) -> usize {
                     Err(e) => format!(
                         "{} | {} | {} | {}",
                         e.message.render(),
-                        e.detail.map(|d| d.render()).unwrap_or_default(),
-                        e.hint.map(|d| d.render()).unwrap_or_default(),
+                        e.detail.clone().map(|d| d.render()).unwrap_or_default(),
+                        e.hint.clone().map(|d| d.render()).unwrap_or_default(),
                         e.code.as_str()
                     ),
                 };

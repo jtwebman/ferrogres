@@ -5,7 +5,7 @@ use super::*;
 fn detail(s: &str, opt: XmlOption) -> String {
     let mut w = Vec::new();
     let e = parse(s, opt, true, &mut w).expect_err("should fail");
-    match e.detail {
+    match &e.detail {
         Some(m) => m.render(),
         None => String::new(),
     }

@@ -536,7 +536,7 @@ mod tests {
         let e = namerecv(&mut buf).unwrap_err();
         assert_eq!(e.message.render(), "identifier too long");
         assert_eq!(
-            e.detail.unwrap().render(),
+            e.detail.clone().unwrap().render(),
             "Identifier must be less than 64 characters."
         );
         assert_eq!(bpchar_name(b"ab   ", "UTF8"), namein("ab"));

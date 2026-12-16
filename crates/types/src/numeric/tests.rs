@@ -36,7 +36,7 @@ fn basic_values() {
     );
     let e = numeric_in("1234.567", make_numeric_typmod(7, 4).unwrap()).unwrap_err();
     assert_eq!(
-        e.detail.unwrap().render(),
+        e.detail.clone().unwrap().render(),
         "A field with precision 7, scale 4 must round to an absolute value less than 10^3."
     );
     assert_eq!(hash_numeric(&n("0")), -1);

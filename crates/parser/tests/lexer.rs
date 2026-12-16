@@ -58,7 +58,7 @@ fn err_full(sql: &str) -> (String, Option<u32>, String, Option<String>) {
         e.message.render(),
         e.position,
         e.code.as_str().to_owned(),
-        e.hint.map(|h| h.render()),
+        e.hint.clone().map(|h| h.render()),
     )
 }
 
@@ -409,7 +409,7 @@ fn backslash_quote() {
         assert_eq!(e.code.as_str(), "22P06");
         assert_eq!(e.position, Some(8)); // the string's start
         assert_eq!(
-            e.hint.unwrap().render(),
+            e.hint.clone().unwrap().render(),
             "Use '' to write quotes in strings. \\' is insecure in client-only encodings."
         );
     }

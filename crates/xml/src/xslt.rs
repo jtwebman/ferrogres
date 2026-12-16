@@ -1481,7 +1481,7 @@ mod tests {
         let s = parse_document(sheet, &mut Vec::new()).unwrap();
         let fail = |e: PgError| {
             let mut m = e.message.id.to_string();
-            if let Some(d) = e.detail {
+            if let Some(d) = &e.detail {
                 m.push_str(": ");
                 m.push_str(&d.render());
             }

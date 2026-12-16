@@ -1353,7 +1353,7 @@ mod tests {
             e.message.render(),
             "LDAP login failed for user \"uid=bob,dc=x\" on server \"nosuchhost.invalid 127.0.0.1\": Invalid credentials"
         );
-        assert_eq!(e.detail.unwrap().render(), "LDAP diagnostics: nope");
+        assert_eq!(e.detail.clone().unwrap().render(), "LDAP diagnostics: nope");
         srv.join().unwrap();
     }
 

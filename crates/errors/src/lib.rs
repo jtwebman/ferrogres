@@ -176,7 +176,23 @@ impl Msg {
 
 /// An error or notice report (upstream's ErrorData).
 #[derive(Clone, Debug, PartialEq)]
-pub struct PgError {
+pub struct PgError(Box<ErrorData>);
+
+impl std::ops::Deref for PgError {
+    type Target = ErrorData;
+    fn deref(&self) -> &ErrorData {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for PgError {
+    fn deref_mut(&mut self) -> &mut ErrorData {
+        &mut self.0
+    }
+}
+
+/// The payload of a [`PgError`], boxed so `Result<T, PgError>` stays small.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ErrorData {
     pub severity: Severity,
     pub code: SqlState,
     pub message: Msg,
@@ -205,7 +221,7 @@ impl PgError {
     #[track_caller]
     pub fn new(severity: Severity, code: SqlState, id: &'static str, args: Vec<Arg>) -> PgError {
         let at = std::panic::Location::caller();
-        PgError {
+        PgError(Box::new(ErrorData {
             location: Some((at.file(), at.line())),
             severity,
             code,
@@ -221,7 +237,7 @@ impl PgError {
             column: None,
             datatype: None,
             constraint: None,
-        }
+        }))
     }
     pub fn detail(mut self, id: &'static str, args: Vec<Arg>) -> Self {
         self.detail = Some(Msg { id, args });
@@ -477,6 +493,14 @@ pub fn fmt_g(v: f64, prec: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pgerror_is_pointer_sized() {
+        assert_eq!(
+            std::mem::size_of::<super::PgError>(),
+            std::mem::size_of::<usize>()
+        );
+    }
+
     use super::*;
 
     #[test]
