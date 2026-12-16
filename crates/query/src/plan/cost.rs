@@ -1658,7 +1658,10 @@ pub(crate) fn selectivity_with_index_exprs(
         let Some((relid, tuples, denied)) = table(v.varno) else {
             continue;
         };
-        let mut ixs: Vec<_> = cat.indexes_of(relid).collect();
+        // (the expression indexes: usually none, no list then)
+        let mut ixs: Vec<_> = (cat.indexes_of(relid))
+            .filter(|ix| ix.indexprs.is_some() && ix.indpred.is_none())
+            .collect();
         ixs.reverse();
         for ix in ixs {
             let (Some(s), None) = (&ix.indexprs, &ix.indpred) else {

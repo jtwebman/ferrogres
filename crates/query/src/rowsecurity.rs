@@ -171,6 +171,9 @@ pub(crate) fn reads_result(q: &Query) -> bool {
 
 /// The relations of `q`'s FROM that `locking` (FOR UPDATE/SHARE) locks.
 pub(crate) fn locked_rels(q: &Query, locking: &[parser::ast::LockingClause]) -> Vec<usize> {
+    if locking.is_empty() {
+        return Vec::new();
+    }
     let from = in_from(q);
     let mut out = Vec::new();
     for l in locking {
@@ -218,6 +221,9 @@ pub(crate) fn row_marks(
         W::Skip => 1,
         W::Error => 2,
     };
+    if locking.is_empty() {
+        return Vec::new();
+    }
     let from = in_from(q);
     let mut out: Vec<crate::nodes::RowMark> = Vec::new();
     for l in locking {

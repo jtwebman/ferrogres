@@ -43,12 +43,32 @@ impl Keyword {
         let lower = &mut buf[..word.len()];
         lower.copy_from_slice(word.as_bytes());
         lower.make_ascii_lowercase();
-        KEYWORDS
-            .binary_search_by(|k| k.0.as_bytes().cmp(lower))
+        let &c @ b'a'..=b'z' = lower.first()? else {
+            return None;
+        };
+        let (lo, hi) = BY_FIRST[(c - b'a') as usize];
+        let ks = &KEYWORDS[lo as usize..hi as usize];
+        ks.binary_search_by(|k| k.0.as_bytes().cmp(lower))
             .ok()
-            .map(|i| KEYWORDS[i].1)
+            .map(|i| ks[i].1)
     }
 }
+
+/// `KEYWORDS`' range of each first letter (the lookup searches one
+/// letter's, P5-36c).
+static BY_FIRST: [(u16, u16); 26] = {
+    let mut t = [(0u16, 0u16); 26];
+    let mut i = 0;
+    while i < KEYWORDS.len() {
+        let c = (KEYWORDS[i].0.as_bytes()[0] - b'a') as usize;
+        if t[c].1 == 0 {
+            t[c].0 = i as u16;
+        }
+        t[c].1 = i as u16 + 1;
+        i += 1;
+    }
+    t
+};
 
 #[cfg(test)]
 mod tests {
@@ -77,6 +97,7 @@ mod tests {
         assert!(!Keyword::AS.bare_label());
         assert!(Keyword::ALL.bare_label());
         for (i, k) in KEYWORDS.iter().enumerate() {
+            assert_eq!(Keyword::lookup(&k.0.to_uppercase()), Some(k.1));
             assert_eq!(k.1 as usize, i);
             assert_eq!(Keyword::lookup(k.0), Some(k.1));
         }

@@ -826,6 +826,9 @@ fn degenerate_grouping(q: &Query) -> bool {
 /// The row count of a degenerate grouping ([`degenerate_grouping`]): its
 /// grouping sets' (1 without).
 fn degenerate_sets(q: &Query) -> Option<usize> {
+    if !q.has_aggs && q.grouping_sets.is_empty() {
+        return None;
+    }
     let mut has_agg = false;
     for e in q.target_list.iter().map(|t| &t.expr).chain(&q.having_qual) {
         walk_expr(e, 0, &mut |n, _| {
@@ -1714,7 +1717,7 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
         return Ok(());
     }
     let ntl = q.target_list.len();
-    let mut es = q.exprs_mut();
+    let mut es = q.exprs_mut().to_vec();
     let mut i = 0;
     while i < es.len() {
         let j = if i == 0 && ntl > 0 { ntl } else { i + 1 };
@@ -5662,6 +5665,17 @@ fn make_sort_input_target(
     else {
         return (plan, None);
     };
+    // (the cheap tests of the bail-out below first)
+    if q.sort_clause.iter().all(|sc| const_sort_key(cat, q, sc))
+        || tlist.len() != q.target_list.len()
+    {
+        let plan = Plan::Result {
+            tlist,
+            qual,
+            child: Some(child),
+        };
+        return (plan, None);
+    }
     let keyed = |i: usize| q.target_list.get(i).is_none_or(|t| t.ressortgroupref != 0);
     let opaque = |e: &Expr| has_sublink(e) || has_subplan(e);
     let srf_col = |i: usize| !keyed(i) && has_srf(&tlist[i]);
@@ -5691,9 +5705,7 @@ fn make_sort_input_target(
             }
         })
         .collect();
-    if q.sort_clause.iter().all(|sc| const_sort_key(cat, q, sc))
-        || tlist.len() != q.target_list.len()
-        || (0..tlist.len()).any(|i| postpone[i] && srf_col(i) && opaque(&tlist[i]))
+    if (0..tlist.len()).any(|i| postpone[i] && srf_col(i) && opaque(&tlist[i]))
         || !postpone.contains(&true)
     {
         let plan = Plan::Result {
@@ -8248,7 +8260,7 @@ impl Planner<'_, '_> {
                 }
             }
         };
-        let all = q.exprs();
+        let all = q.exprs().to_vec();
         let head = q.target_list.len()
             + (q.with_check_options.iter())
                 .map(|w| w.qual.iter().count())
@@ -8295,6 +8307,9 @@ impl Planner<'_, '_> {
                 }
             }
         }
+        count.reserve(uses.len());
+        non_phv.reserve(uses.len());
+        occ.reserve(uses.len());
         for (k, outside) in uses {
             *count.entry(k).or_default() += 1;
             occ.push(k);
@@ -8462,10 +8477,13 @@ impl Planner<'_, '_> {
         let [JoinNode::Rel(rti)] = q.jointree.fromlist.as_slice() else {
             return;
         };
-        self.lone_quals = self.pushed.get(rti).cloned().unwrap_or_default();
         // A grouped or DISTINCT query over one table: its scan paths
         // sorted usefully for the grouping all go up (`input_paths`).
         let grouped = q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some();
+        // (only grouping reads them: no copy otherwise)
+        if grouped || !q.grouping_sets.is_empty() || !q.distinct_clause.is_empty() {
+            self.lone_quals = self.pushed.get(rti).cloned().unwrap_or_default();
+        }
         // (a UNION ALL appendrel too: its Merge Appends, inh_scan)
         if q.command_type == CmdType::Select
             && (matches!(q.rte(*rti).kind, RteKind::Relation { .. }) || self.union_rel(*rti))
@@ -8918,6 +8936,9 @@ impl Planner<'_, '_> {
             };
             for p in self.q.placeholders.iter().filter(|p| p.rti == rti) {
                 cols.push((p.attno, p.expr.clone()));
+            }
+            if cols.is_empty() {
+                continue;
             }
             let out: Vec<i16> = set.iter().copied().collect();
             let mut exprs = Vec::new();

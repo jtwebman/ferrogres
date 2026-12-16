@@ -1049,6 +1049,9 @@ fn drop_mark_columns(tl: &mut Vec<TargetEntry>, n: usize) {
 /// starts over instead.
 fn remove_useless_self_joins(cat: &CatalogSnapshot, q: &mut Query) -> bool {
     // no work without a table read twice
+    if let [] | [JoinNode::Rel(_)] = q.jointree.fromlist.as_slice() {
+        return false;
+    }
     let mut rels = BTreeSet::new();
     q.jointree
         .fromlist

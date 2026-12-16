@@ -75,22 +75,33 @@ pub fn set_max_stack_depth(kb: i32) {
 }
 
 /// `stack_is_too_deep`.
+#[inline]
 pub fn stack_is_too_deep() -> bool {
     let (base, size, kb) = STACK.with(Cell::get);
-    if base == 0 {
-        return false;
-    }
+    base != 0 && too_deep(base, size, kb)
+}
+
+#[inline(never)]
+fn too_deep(base: usize, size: usize, kb: i32) -> bool {
     let limit = (kb.max(100) as usize * 1024 * FRAME_FACTOR).min(size.saturating_sub(MARGIN));
     base.abs_diff(here()) > limit
 }
 
 /// `check_stack_depth`.
+// (inline, the error built out of line: planner and analyzer walkers
+// call it for every node, P5-36c)
+#[inline]
 pub fn check_stack_depth() -> Result<()> {
     if !stack_is_too_deep() {
         return Ok(());
     }
+    Err(depth_error())
+}
+
+#[cold]
+fn depth_error() -> PgError {
     let kb = STACK.with(Cell::get).2;
-    Err(PgError::new(
+    PgError::new(
         Severity::Error,
         sqlstate::STATEMENT_TOO_COMPLEX,
         "stack depth limit exceeded",
@@ -99,15 +110,16 @@ pub fn check_stack_depth() -> Result<()> {
     .hint(
         "Increase the configuration parameter \"max_stack_depth\" (currently %dkB), after ensuring the platform's stack depth limit is adequate.",
         vec![Arg::from(kb)],
-    ))
+    )
 }
 
 /// `check_stack_depth` for recursive functions that return no `Result`:
 /// the error unwinds as a panic payload (no panic message) up to the
 /// session loop, which reports it as the ERROR (`panic_error`).
+#[inline]
 pub fn check_stack_depth_unwind() {
-    if let Err(e) = check_stack_depth() {
-        std::panic::resume_unwind(Box::new(e));
+    if stack_is_too_deep() {
+        std::panic::resume_unwind(Box::new(depth_error()));
     }
 }
 
