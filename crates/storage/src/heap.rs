@@ -278,12 +278,41 @@ pub(crate) fn fill_data(
 impl HeapTuple {
     /// Check and parse the header of a tuple found at `lp_off` on a page.
     pub fn parse(data: Vec<u8>, tid: (u32, u16), lp_off: u16) -> Result<HeapTuple> {
-        let corrupt = || corrupted(lp_off, data.len());
-        if data.len() < HEADER_LEN {
-            return Err(corrupt());
+        let mut t = HeapTuple {
+            tid,
+            data,
+            lp_off,
+            ..HeapTuple::empty()
+        };
+        t.read_header()?;
+        Ok(t)
+    }
+
+    /// A tuple to fill (no data, header fields zero).
+    fn empty() -> HeapTuple {
+        HeapTuple {
+            tid: (0, 0),
+            xmin: 0,
+            xmax: 0,
+            cid: 0,
+            ctid: (0, 0),
+            infomask2: 0,
+            infomask: 0,
+            hoff: 0,
+            data: Vec::new(),
+            lp_off: 0,
+            rel: None,
         }
-        let infomask2 = u16_at(&data, 18);
-        let infomask = u16_at(&data, 20);
+    }
+
+    /// Fill the header fields from `data`.
+    fn read_header(&mut self) -> Result<()> {
+        let data = &self.data;
+        if data.len() < HEADER_LEN {
+            return Err(corrupted(self.lp_off, data.len()));
+        }
+        let infomask2 = u16_at(data, 18);
+        let infomask = u16_at(data, 20);
         let hoff = data[22];
         let natts = (infomask2 & HEAP_NATTS_MASK) as usize;
         let bitmap = if infomask & HEAP_HASNULL != 0 {
@@ -292,24 +321,17 @@ impl HeapTuple {
             0
         };
         if (hoff as usize) < HEADER_LEN + bitmap || hoff as usize > data.len() {
-            return Err(corrupt());
+            return Err(corrupted(self.lp_off, data.len()));
         }
-        Ok(HeapTuple {
-            tid,
-            xmin: u32_at(&data, 0),
-            xmax: u32_at(&data, 4),
-            cid: u32_at(&data, 8),
-            ctid: (
-                (u16_at(&data, 12) as u32) << 16 | u16_at(&data, 14) as u32,
-                u16_at(&data, 16),
-            ),
-            infomask2,
-            infomask,
-            hoff,
-            data,
-            lp_off,
-            rel: None,
-        })
+        self.xmin = u32_at(data, 0);
+        self.xmax = u32_at(data, 4);
+        self.cid = u32_at(data, 8);
+        self.ctid = (
+            (u16_at(data, 12) as u32) << 16 | u16_at(data, 14) as u32,
+            u16_at(data, 16),
+        );
+        (self.infomask2, self.infomask, self.hoff) = (infomask2, infomask, hoff);
+        Ok(())
     }
 
     /// Attributes physically present (`HeapTupleHeaderGetNatts`).
@@ -340,7 +362,7 @@ impl HeapTuple {
         desc: &[Attr],
     ) -> Result<Vec<Option<Datum>>> {
         let mut v = Vec::with_capacity(desc.len());
-        self.deform_some(c, toast, desc, None, true, &mut v)?;
+        self.deform_some(c, toast, desc, None, true, &mut v, None)?;
         Ok(v)
     }
 
@@ -351,6 +373,9 @@ impl HeapTuple {
     /// `out` replaced. `convert`: the relation's database stores text in
     /// another encoding ([`crate::dbenc::converts`], asked once per scan;
     /// it converts every value in `out`, so deform all columns at once).
+    /// `pos`: where earlier calls on this tuple got to, so the columns
+    /// aren't walked again (reset it for each tuple).
+    #[allow(clippy::too_many_arguments)]
     pub fn deform_some(
         &self,
         c: &Cluster,
@@ -359,12 +384,14 @@ impl HeapTuple {
         need: Option<&[bool]>,
         convert: bool,
         out: &mut Vec<Option<Datum>>,
+        pos: Option<&mut DeformPos>,
     ) -> Result<()> {
         self.deform_into(
             desc,
             need,
             &mut |ptr| crate::toast::detoast(c, toast, ptr),
             out,
+            pos,
         )?;
         if convert && let Some(rel) = self.rel {
             crate::dbenc::from_disk(
@@ -386,24 +413,23 @@ impl HeapTuple {
         detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
     ) -> Result<Vec<Option<Datum>>> {
         let mut out = Vec::with_capacity(desc.len());
-        self.deform_into(desc, None, detoast, &mut out)?;
+        self.deform_into(desc, None, detoast, &mut out, None)?;
         Ok(out)
     }
 
     /// `heap_deform_tuple` into `out` (see [`Self::deform_some`] for
-    /// `need`); columns it doesn't mark are stepped over (their length
-    /// read, nothing parsed or copied), the walk stops after the last.
+    /// `need` and `pos`); columns it doesn't mark are stepped over (their
+    /// length read, nothing parsed or copied), the walk stops after the
+    /// last.
     fn deform_into(
         &self,
         desc: &[Attr],
         need: Option<&[bool]>,
         detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
         out: &mut Vec<Option<Datum>>,
+        pos: Option<&mut DeformPos>,
     ) -> Result<()> {
-        use types::varlena::Varlena;
-        let corrupt = || corrupted(self.lp_off, self.data.len());
         let tp = &self.data[self.hoff as usize..];
-        let mut off = 0usize;
         let end = match need {
             Some(n) => {
                 out.resize(desc.len(), None);
@@ -419,93 +445,219 @@ impl HeapTuple {
             Some(_) => out[i] = v,
             None => out.push(v),
         };
-        for (i, a) in desc[..end].iter().enumerate() {
-            if i >= natts || self.is_null(i) {
-                put(out, i, None);
-                continue;
+        let Some(p) = pos else {
+            // one pass: each column's start is needed only once
+            let mut off = 0usize;
+            for (i, a) in desc[..end].iter().enumerate() {
+                if i >= natts || self.is_null(i) {
+                    put(out, i, None);
+                    continue;
+                }
+                let start;
+                (start, off) = self.step(tp, off, a)?;
+                if need.is_none_or(|n| n[i]) {
+                    put(out, i, Some(self.value_at(tp, start, a, detoast)?));
+                }
             }
-            if need.is_some_and(|n| !n[i]) {
-                // att_addlength_pointer only
-                if a.len > 0 {
-                    off = off.next_multiple_of(alignby(a.align)) + a.len as usize;
-                } else if a.len == -1 {
-                    if tp.get(off).ok_or_else(corrupt)? & 1 == 0 {
-                        off = off.next_multiple_of(alignby(a.align));
-                    }
-                    let rest = tp.get(off..).ok_or_else(corrupt)?;
-                    off += types::varlena::total_size(rest).ok_or_else(corrupt)?;
-                } else if a.len == -2 {
-                    off = off.next_multiple_of(alignby(a.align));
-                    let rest = tp.get(off..).ok_or_else(corrupt)?;
-                    off += rest.iter().position(|&c| c == 0).ok_or_else(corrupt)? + 1;
-                } else {
-                    return Err(corrupt());
-                }
-                continue;
-            }
-            let v = if a.len > 0 {
-                off = off.next_multiple_of(alignby(a.align));
-                let n = a.len as usize;
-                let b = tp.get(off..off + n).ok_or_else(corrupt)?;
-                off += n;
-                if a.byval {
-                    if !matches!(n, 1 | 2 | 4 | 8) {
-                        return Err(corrupt());
-                    }
-                    let mut w = [0u8; 8];
-                    w[..n].copy_from_slice(b);
-                    Datum::ByVal(u64::from_le_bytes(w))
-                } else {
-                    Datum::from_bytes(b)
-                }
-            } else if a.len == -1 {
-                // A pad byte is 0 and a 1-byte header has its low bit set.
-                if tp.get(off).ok_or_else(corrupt)? & 1 == 0 {
-                    off = off.next_multiple_of(alignby(a.align));
-                }
-                let rest = tp.get(off..).ok_or_else(corrupt)?;
-                let n = types::varlena::total_size(rest).ok_or_else(corrupt)?;
-                let (v, _) = types::varlena::parse(rest)?;
-                off += n;
-                // Detoasted, but remembering the stored form (Datum::Toasted)
-                // for varlena.c pg_column_compression / pg_column_size.
-                let toasted = |bytes: Vec<u8>, size, method, ext: Option<(Oid, Oid)>| {
-                    Datum::Toasted(std::sync::Arc::new(types::Toasted {
-                        bytes: bytes.into(),
-                        size: size as u32,
-                        method,
-                        chunk_id: ext.map(|e| e.0),
-                        toastrelid: ext.map_or(0, |e| e.1),
-                    }))
-                };
-                let method = |info: u32| Some((info >> types::varlena::EXTSIZE_BITS) as u8);
-                match v {
-                    Varlena::Plain(p) => Datum::from_bytes(p),
-                    Varlena::Compressed { tcinfo, data } => toasted(
-                        types::varlena::decompress(tcinfo, data)?,
-                        n,
-                        method(tcinfo),
-                        None,
-                    ),
-                    Varlena::External(ptr) => toasted(
-                        detoast(&ptr)?,
-                        ptr.extsize(),
-                        ptr.is_compressed().then(|| method(ptr.extinfo)).flatten(),
-                        Some((ptr.valueid, ptr.toastrelid)),
-                    ),
-                }
-            } else if a.len == -2 {
-                off = off.next_multiple_of(alignby(a.align));
-                let rest = tp.get(off..).ok_or_else(corrupt)?;
-                let n = rest.iter().position(|&c| c == 0).ok_or_else(corrupt)?;
-                off += n + 1;
-                Datum::from_bytes(&rest[..n])
-            } else {
-                return Err(corrupt());
+            return Ok(());
+        };
+        self.walk(tp, desc, end, p)?;
+        let mut one = |i: usize, out: &mut Vec<Option<Datum>>| {
+            let v = match i >= natts || self.is_null(i) {
+                true => None,
+                false => Some(self.value_at(tp, p.starts[i] as usize, &desc[i], detoast)?),
             };
-            put(out, i, Some(v));
+            put(out, i, v);
+            Ok(())
+        };
+        // (a loop per case: this runs for every column of every tuple)
+        match need {
+            Some(n) => {
+                // eight flags at a time: most columns aren't needed
+                let (words, rest) = n[..end].as_chunks::<8>();
+                for (k, w) in words.iter().enumerate() {
+                    let mut bits = u64::from_le_bytes(w.map(u8::from));
+                    while bits != 0 {
+                        one(k * 8 + bits.trailing_zeros() as usize / 8, out)?;
+                        bits &= bits - 1;
+                    }
+                }
+                let base = words.len() * 8;
+                (rest.iter().enumerate())
+                    .filter(|(_, b)| **b)
+                    .try_for_each(|(i, _)| one(base + i, out))
+            }
+            None => (0..end).try_for_each(|i| one(i, out)),
         }
+    }
+
+    /// Record the starts of columns up to `end` in `p`, after those an
+    /// earlier call on this tuple recorded (a slot's `tts_nvalid`).
+    fn walk(&self, tp: &[u8], desc: &[Attr], end: usize, p: &mut DeformPos) -> Result<()> {
+        let natts = self.natts();
+        // with no NULLs, the leading fixed-width columns' starts are the
+        // same in every tuple (attcacheoff), kept in `p.starts` while no
+        // tuple with NULLs overwrites them
+        let prefix = |starts: &mut Vec<u32>| {
+            starts.clear();
+            let mut off = 0usize;
+            for a in desc.iter().take_while(|a| a.len > 0) {
+                let s = off.next_multiple_of(alignby(a.align));
+                starts.push(s as u32);
+                off = s + a.len as usize;
+            }
+            off
+        };
+        if p.valid == 0 && self.infomask & HEAP_HASNULL == 0 {
+            let (n, next) = *p.fixed.get_or_insert_with(|| {
+                p.prefix = true;
+                let next = prefix(&mut p.starts);
+                (p.starts.len(), next)
+            });
+            if natts >= n {
+                if !p.prefix {
+                    prefix(&mut p.starts);
+                    p.prefix = true;
+                }
+                (p.valid, p.next) = (n, next);
+            }
+        }
+        let (known, mut off) = (p.valid, p.next);
+        if known < end && known < p.fixed.map_or(0, |f| f.0) {
+            p.prefix = false;
+        }
+        for (a, i) in desc[known.min(end)..end].iter().zip(known..) {
+            let start = match i >= natts || self.is_null(i) {
+                true => off,
+                false => {
+                    let start;
+                    (start, off) = self.step(tp, off, a)?;
+                    start
+                }
+            };
+            match p.starts.get_mut(i) {
+                Some(s) => *s = start as u32,
+                None => p.starts.push(start as u32),
+            }
+        }
+        p.valid = known.max(end);
+        p.next = off;
         Ok(())
+    }
+
+    /// A present column at `off` (after the one before it): where it starts
+    /// (`att_align_pointer`) and where the next one may (`att_addlength_pointer`).
+    /// Unchecked against the tuple's end: reading a value checks.
+    #[inline(always)]
+    fn step(&self, tp: &[u8], off: usize, a: &Attr) -> Result<(usize, usize)> {
+        let align = |off: usize| {
+            let m = alignby(a.align) - 1;
+            (off + m) & !m
+        };
+        if a.len > 0 {
+            let start = align(off);
+            return Ok((start, start + a.len as usize));
+        }
+        let corrupt = || corrupted(self.lp_off, self.data.len());
+        let h = *tp.get(off).ok_or_else(corrupt)?;
+        // A pad byte is 0 and a 1-byte header has its low bit set (0x01:
+        // a TOAST pointer's).
+        if a.len == -1 && h & 1 != 0 && h != 0x01 {
+            return Ok((off, off + (h >> 1) as usize));
+        }
+        let start = match a.len {
+            -1 if h & 1 != 0 => off,
+            -1 | -2 => align(off),
+            _ => return Err(corrupt()),
+        };
+        let rest = tp.get(start..).ok_or_else(corrupt)?;
+        let n = match a.len {
+            -1 => types::varlena::total_size(rest).ok_or_else(corrupt)?,
+            _ => rest.iter().position(|&c| c == 0).ok_or_else(corrupt)? + 1,
+        };
+        Ok((start, start + n))
+    }
+
+    /// The value of a present column starting at `start` (`fetchatt`, then
+    /// detoasted).
+    fn value_at(
+        &self,
+        tp: &[u8],
+        start: usize,
+        a: &Attr,
+        detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
+    ) -> Result<Datum> {
+        use types::varlena::Varlena;
+        let corrupt = || corrupted(self.lp_off, self.data.len());
+        if a.len > 0 {
+            let n = a.len as usize;
+            let b = tp.get(start..start + n).ok_or_else(corrupt)?;
+            if !a.byval {
+                return Ok(Datum::from_bytes(b));
+            }
+            return Ok(Datum::ByVal(match *b {
+                [x] => x as u64,
+                [x, y] => u16::from_le_bytes([x, y]) as u64,
+                [x, y, z, w] => u32::from_le_bytes([x, y, z, w]) as u64,
+                _ => u64::from_le_bytes(b.try_into().map_err(|_| corrupt())?),
+            }));
+        }
+        let rest = tp.get(start..).ok_or_else(corrupt)?;
+        if a.len == -2 {
+            let n = rest.iter().position(|&c| c == 0).ok_or_else(corrupt)?;
+            return Ok(Datum::from_bytes(&rest[..n]));
+        }
+        let (v, n) = types::varlena::parse(rest)?;
+        // Detoasted, but remembering the stored form (Datum::Toasted)
+        // for varlena.c pg_column_compression / pg_column_size.
+        let toasted = |bytes: Vec<u8>, size, method, ext: Option<(Oid, Oid)>| {
+            Datum::Toasted(std::sync::Arc::new(types::Toasted {
+                bytes: bytes.into(),
+                size: size as u32,
+                method,
+                chunk_id: ext.map(|e| e.0),
+                toastrelid: ext.map_or(0, |e| e.1),
+            }))
+        };
+        let method = |info: u32| Some((info >> types::varlena::EXTSIZE_BITS) as u8);
+        Ok(match v {
+            Varlena::Plain(p) => Datum::from_bytes(p),
+            Varlena::Compressed { tcinfo, data } => toasted(
+                types::varlena::decompress(tcinfo, data)?,
+                n,
+                method(tcinfo),
+                None,
+            ),
+            Varlena::External(ptr) => toasted(
+                detoast(&ptr)?,
+                ptr.extsize(),
+                ptr.is_compressed().then(|| method(ptr.extinfo)).flatten(),
+                Some((ptr.valueid, ptr.toastrelid)),
+            ),
+        })
+    }
+}
+
+/// How far [`HeapTuple::deform_some`] walked a tuple (a slot's
+/// `tts_nvalid` and `off`): the starts of its first `valid` columns, and
+/// the offset after the last.
+#[derive(Debug, Default)]
+pub struct DeformPos {
+    starts: Vec<u32>,
+    valid: usize,
+    next: usize,
+    /// How many leading columns are fixed-width, and the end of the last,
+    /// in a tuple without NULLs (the same for every tuple of a scan: keep
+    /// one `DeformPos` per tuple descriptor).
+    fixed: Option<(usize, usize)>,
+    /// `starts` begins with those columns' starts.
+    prefix: bool,
+}
+
+impl DeformPos {
+    /// For the next tuple.
+    pub fn reset(&mut self) {
+        (self.valid, self.next) = (0, 0);
     }
 }
 
@@ -1185,6 +1337,10 @@ pub struct HeapScan<'a> {
     pin: Option<crate::bufmgr::LocalPin>,
     /// The block we hold a pin on (the page being read).
     pinned: Option<crate::BufPin>,
+    /// The blocks after it, read ahead and pinned (a read stream's).
+    ahead: std::collections::VecDeque<crate::BufPin>,
+    /// `BAS_BULKREAD` for a big table ([`crate::bufmgr::Buffers::scan_strategy`]).
+    strategy: Option<crate::bufmgr::Strategy>,
     /// A parallel scan's share of the blocks ([`Self::set_parallel`]).
     parallel: Option<ParallelChunk>,
     /// [`Vis::Latest`]'s snapshot and the lock owner it is registered
@@ -1193,6 +1349,10 @@ pub struct HeapScan<'a> {
     /// The tuple [`Self::advance`] reached; its buffer is reused for the
     /// next one.
     cur: Option<HeapTuple>,
+    /// The current page was all-visible when read, and the scan didn't
+    /// start during recovery ([`Self::page_all_visible`]).
+    all_visible: bool,
+    in_recovery: bool,
 }
 
 /// A parallel heap scan's shared state (`ParallelBlockTableScanDescData`):
@@ -1264,6 +1424,11 @@ impl<'a> HeapScan<'a> {
         let nblocks = (cluster.buffers)
             .nblocks(&cluster.smgr, rel, Fork::Main)
             .inspect_err(|_| latest.iter().for_each(|l| forget(l.1)))?;
+        let strategy = match rel.backend {
+            None => cluster.buffers.scan_strategy(nblocks),
+            Some(_) => None,
+        };
+        let in_recovery = cluster.in_recovery();
         Ok(HeapScan {
             cluster,
             vis,
@@ -1280,9 +1445,13 @@ impl<'a> HeapScan<'a> {
             pruned: 0,
             pin: None,
             pinned: None,
+            ahead: Default::default(),
+            strategy,
             parallel: None,
             latest,
             cur: None,
+            all_visible: false,
+            in_recovery,
         })
     }
 
@@ -1339,39 +1508,91 @@ impl<'a> HeapScan<'a> {
         }
     }
 
-    fn load(&mut self, blkno: u32) -> Result<()> {
+    /// Let go of the blocks read ahead.
+    fn unpin_ahead(&mut self) {
+        while let Some(p) = self.ahead.pop_front() {
+            self.cluster.unpin(p);
+        }
+    }
+
+    /// Copy block `blk` of the frame `pin` holds into our page; `false`
+    /// if the frame no longer holds it.
+    fn copy_pinned(&mut self, pin: &crate::BufPin) -> bool {
+        let (c, page) = (&*self.cluster, &mut self.page);
+        let i = pin.frame.expect("pinned frame");
+        let copy = |p: &[u8]| page.copy_from_slice(p);
+        (c.buffers)
+            .read_frame(i, pin.rel, Fork::Main, pin.blk, copy)
+            .is_some()
+    }
+
+    /// Make block `blkno` the current page, pinned; a shared relation's
+    /// scan reads up to `ahead` blocks after it along with it when it
+    /// isn't in the pool (`read_stream_next_buffer`).
+    fn load(&mut self, blkno: u32, ahead: u32) -> Result<()> {
         self.release();
         self.unpin();
+        let mut pin = None;
+        if self.rel.backend.is_none() {
+            if self.ahead.front().is_some_and(|p| p.blk == blkno) {
+                pin = self.ahead.pop_front();
+                self.reads += 1;
+            } else {
+                self.unpin_ahead();
+                let c = &*self.cluster;
+                let st = self.strategy.as_ref();
+                let hit = c.pin_run(self.rel, blkno, ahead, st, &mut self.ahead)?;
+                pin = self.ahead.pop_front();
+                if pin.is_some() {
+                    *if hit { &mut self.hits } else { &mut self.reads } += 1;
+                }
+            }
+        }
+        if let Some(p) = pin {
+            if self.copy_pinned(&p) {
+                self.pinned = Some(p);
+            } else {
+                self.cluster.unpin(p);
+            }
+        }
         let c = &*self.cluster;
-        let (ours, pin) = (c.buffers).read_pinned(
-            &c.io,
-            &c.smgr,
-            self.rel,
-            Fork::Main,
-            blkno,
-            &mut self.page,
-            true,
-        )?;
-        self.pin = pin;
-        if ours {
-            self.hits += 1;
-        } else {
-            self.reads += 1;
+        if self.pinned.is_none() {
+            let (ours, pin) = (c.buffers).read_pinned(
+                &c.io,
+                &c.smgr,
+                self.rel,
+                Fork::Main,
+                blkno,
+                &mut self.page,
+                true,
+            )?;
+            self.pin = pin;
+            if ours {
+                self.hits += 1;
+            } else {
+                self.reads += 1;
+            }
         }
         if let Some(o) = &self.prune
             && crate::vacuumlazy::prune_wanted(c, self.rel, &self.page[..], o)
-            && let Some(n) = crate::vacuumlazy::prune_opt(c, self.rel, blkno, o)?
         {
-            self.pruned += n;
-            c.buffers
-                .read(&c.io, &c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
+            let ours = self.pinned.is_some() as u32;
+            if let Some(n) = crate::vacuumlazy::prune_opt_ours(c, self.rel, blkno, o, ours)? {
+                self.pruned += n;
+                c.buffers
+                    .read(&c.io, &c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
+            }
         }
-        self.pinned = Some(c.pin(self.rel, blkno));
+        if self.pinned.is_none() {
+            self.pinned = Some(c.pin(self.rel, blkno));
+        }
         self.max_off = if page::is_new(&self.page[..]) {
             0
         } else {
             page::max_offset(&self.page[..])
         };
+        self.all_visible =
+            !self.in_recovery && page::header(&self.page[..]).flags & page::PD_ALL_VISIBLE != 0;
         self.off = 0;
         Ok(())
     }
@@ -1400,7 +1621,16 @@ impl<'a> HeapScan<'a> {
     /// its tuples.
     pub fn goto_block(&mut self, blk: u32) -> Result<()> {
         self.next_block = blk + 1;
-        self.load(blk)
+        self.load(blk, 0)
+    }
+
+    /// Every tuple of the current page is visible to every MVCC snapshot:
+    /// the page was all-visible when read (`page_collect_tuples`' shortcut;
+    /// not for snapshots taken during recovery, nor here for scans begun
+    /// in it).
+    // matches src/backend/access/heap/heapam.c heap_prepare_pagescan
+    pub fn page_all_visible(&self) -> bool {
+        self.all_visible
     }
 
     /// The highest line pointer of the current page.
@@ -1411,24 +1641,33 @@ impl<'a> HeapScan<'a> {
     /// The tuple at line pointer `off` of the current page (no visibility
     /// check), `None` if it is not a normal one.
     pub fn tuple_at(&self, off: u16) -> Result<Option<HeapTuple>> {
-        self.tuple_into(off, Vec::new())
+        let mut t = HeapTuple::empty();
+        let at = (self.next_block - 1, off);
+        Ok(Self::fill(&self.page[..], self.rel, at, &mut t)?.then_some(t))
     }
 
-    /// [`Self::tuple_at`] copying into `buf` (its allocation reused).
-    fn tuple_into(&self, off: u16, mut buf: Vec<u8>) -> Result<Option<HeapTuple>> {
-        let lp = page::item_id(&self.page[..], off);
+    /// Copy the tuple at line pointer `off` of `page` (block `blk` of
+    /// `rel`) into `t` (its allocation reused); `false` if it is not a
+    /// normal one.
+    fn fill(
+        page: &[u8],
+        rel: RelFileLocator,
+        (blk, off): (u32, u16),
+        t: &mut HeapTuple,
+    ) -> Result<bool> {
+        let lp = page::item_id(page, off);
         if lp.flags != LP_NORMAL {
-            return Ok(None);
+            return Ok(false);
         }
         let (start, len) = (lp.off as usize, lp.len as usize);
         if start < HEADER_SIZE || start + len > BLCKSZ || len < HEADER_LEN {
             return Err(corrupted(lp.off, len));
         }
-        buf.clear();
-        buf.extend_from_slice(&self.page[start..start + len]);
-        let mut t = HeapTuple::parse(buf, (self.next_block - 1, off), lp.off)?;
-        t.rel = Some(self.rel);
-        Ok(Some(t))
+        t.data.clear();
+        t.data.extend_from_slice(&page[start..start + len]);
+        (t.tid, t.lp_off, t.rel) = ((blk, off), lp.off, Some(rel));
+        t.read_header()?;
+        Ok(true)
     }
 
     /// Move to the next visible tuple ([`Self::current`]); `false` at
@@ -1437,12 +1676,16 @@ impl<'a> HeapScan<'a> {
         if self.done {
             return Ok(false);
         }
-        let r = self.step();
-        if !matches!(r, Ok(true)) {
-            self.done = true;
-            self.cur = None;
+        // (the common case builds its own `Ok`: a `Result` moved costs a
+        // copy of the whole `PgError`-sized value)
+        match self.step() {
+            Ok(true) => Ok(true),
+            r => {
+                self.done = true;
+                self.cur = None;
+                r
+            }
         }
-        r
     }
 
     /// The tuple the last successful [`Self::advance`] reached.
@@ -1453,32 +1696,41 @@ impl<'a> HeapScan<'a> {
     fn step(&mut self) -> Result<bool> {
         loop {
             if self.off >= self.max_off {
+                // (the blocks to read ahead: the rest of a parallel
+                // scan's chunk, which are consecutive)
                 let next = match &mut self.parallel {
-                    Some(p) => p.next(self.nblocks - p.start).map(|b| p.start + b),
-                    None => (self.next_block < self.nblocks).then_some(self.next_block),
+                    Some(p) => (p.next(self.nblocks - p.start)).map(|b| (p.start + b, p.remaining)),
+                    None => (self.next_block < self.nblocks).then_some((self.next_block, u32::MAX)),
                 };
-                let Some(blk) = next else {
+                let Some((blk, left)) = next else {
                     self.release();
                     self.unpin();
+                    self.unpin_ahead();
                     return Ok(false);
                 };
                 self.next_block = blk + 1;
-                self.load(blk)?;
+                let limit = self.cluster.buffers.read_ahead_limit();
+                self.load(blk, limit.min(left).min(self.nblocks - blk - 1))?;
                 continue;
             }
             self.off += 1;
-            let buf = self.cur.take().map(|t| t.data).unwrap_or_default();
-            self.cur = self.tuple_into(self.off, buf)?;
-            let Some(t) = &self.cur else {
-                continue;
+            // filled in place: no tuple moved, its buffer reused
+            let t = match &mut self.cur {
+                Some(t) => t,
+                None => (self.cur).insert(HeapTuple::empty()),
             };
+            let at = (self.next_block - 1, self.off);
+            if !Self::fill(&self.page[..], self.rel, at, t)? {
+                continue;
+            }
+            let t = &*t;
             let ok = match &self.vis {
                 Vis::Latest => {
                     let snap = &self.latest.as_ref().expect("Latest scan snapshot").0;
                     visible(t, snap, &self.cluster)?
                 }
                 Vis::Raw => true,
-                Vis::Mvcc(x, snap) => satisfies_mvcc(t, snap, x)?,
+                Vis::Mvcc(x, snap) => self.all_visible || satisfies_mvcc(t, snap, x)?,
                 Vis::Toast => satisfies_toast(t),
                 Vis::Historic(h) => satisfies_historic(t, self.rel, h, &self.cluster)?,
             };
@@ -1502,6 +1754,7 @@ impl Drop for HeapScan<'_> {
     fn drop(&mut self) {
         self.release();
         self.unpin();
+        self.unpin_ahead();
         if let Some((_, owner)) = self.latest.take() {
             self.cluster.forget_scan_snapshot(owner);
         }
@@ -1623,6 +1876,47 @@ mod tests {
             );
             let varwidth = vals[2].is_some() || vals[5].is_some();
             assert_eq!(t.infomask & HEAP_HASVARWIDTH != 0, varwidth);
+        }
+    }
+
+    /// Deforming in stages with one `DeformPos` for a whole scan (the
+    /// fixed-width prefix kept across tuples, overwritten by ones with
+    /// NULLs) gives what deforming all at once does.
+    #[test]
+    fn staged_deform_matches_whole() {
+        // two copies of the columns: more than eight
+        let d = [desc(), desc()].concat();
+        let row = || [first_row(), first_row()].concat();
+        let mut nulls = row();
+        nulls[1] = None;
+        nulls[11] = None;
+        let rows = [row(), nulls, row(), vec![None; 14], row()];
+        let mut pos = DeformPos::default();
+        let mut out = Vec::new();
+        for vals in &rows {
+            let t = tuple(form_tuple(&d, vals).unwrap());
+            pos.reset();
+            for stage in [
+                &[4][..],
+                &[1, 2, 9],
+                &[13, 6, 0],
+                &[3, 5, 8, 10, 12],
+                &[7, 11],
+            ] {
+                let mut need = [false; 14];
+                stage.iter().for_each(|&i| need[i] = true);
+                t.deform_into(
+                    &d,
+                    Some(&need),
+                    &mut |_| unreachable!(),
+                    &mut out,
+                    Some(&mut pos),
+                )
+                .unwrap();
+                stage
+                    .iter()
+                    .for_each(|&i| assert_eq!(out[i], vals[i], "column {i}"));
+            }
         }
     }
 
