@@ -312,7 +312,16 @@ impl HeapTuple {
     }
 }
 
-impl HeapTuple<&[u8]> {
+impl<'a> HeapTuple<&'a [u8]> {
+    /// [`HeapTuple::parse`] of a tuple on a page, borrowing its bytes (no
+    /// copy: pruning reads only headers).
+    pub fn parse_ref(data: &'a [u8], tid: (u32, u16), lp_off: u16) -> Result<Self> {
+        let mut t = HeapTuple::empty().with_data(data);
+        (t.tid, t.lp_off) = (tid, lp_off);
+        t.read_header()?;
+        Ok(t)
+    }
+
     /// A copy that owns its bytes.
     pub fn to_owned(&self) -> HeapTuple {
         self.with_data(self.data.to_vec())

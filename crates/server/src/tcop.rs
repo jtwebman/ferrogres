@@ -1394,11 +1394,13 @@ impl Session {
             self.catalog = c;
             self.search_path = None;
         }
-        self.sync_role();
-        self.role_synced = Some((
-            self.guc.str("role").to_string(),
-            self.guc.str("session_authorization").to_string(),
-        ));
+        // (the same role in the same catalogs: the same rolsuper)
+        if self.role_in_sync(true) {
+            self.sync_is_superuser();
+        } else {
+            self.sync_role();
+            self.mark_role_synced();
+        }
         let temp = (self.xact.tx().ok()).and_then(|tx| self.query.temp_namespace(tx));
         // Temp tables may have been read since: learn whether the local
         // buffers are made.
@@ -2387,6 +2389,8 @@ impl Session {
         match target.and_then(|t| self.catalog.authid_by_name(&t).map(|a| a.rolsuper)) {
             Some(su) => {
                 self.superuser = su;
+                // (looked up again at the next statement, should the SET fail)
+                self.role_synced = None;
                 self.sync_is_superuser();
             }
             None => self.sync_role(),
@@ -2458,6 +2462,24 @@ impl Session {
             self.superuser = a.rolsuper;
         }
         self.sync_is_superuser();
+    }
+
+    /// `role` and `session_authorization` are as [`Self::mark_role_synced`]
+    /// saw them (and, if `catalogs`, so are the catalogs).
+    pub(crate) fn role_in_sync(&self, catalogs: bool) -> bool {
+        self.role_synced.as_ref().is_some_and(|(r, a, c)| {
+            (!catalogs || Arc::ptr_eq(c, &self.catalog))
+                && r == self.guc.str("role")
+                && a == self.guc.str("session_authorization")
+        })
+    }
+
+    pub(crate) fn mark_role_synced(&mut self) {
+        self.role_synced = Some((
+            self.guc.str("role").to_string(),
+            self.guc.str("session_authorization").to_string(),
+            self.catalog.clone(),
+        ));
     }
 
     pub(crate) fn sync_is_superuser(&mut self) {

@@ -351,7 +351,7 @@ fn page_is_empty(p: &[u8]) -> bool {
 }
 
 /// `HeapTupleHeaderGetXmin` (frozen reads as `FrozenTransactionId`).
-fn xmin_of(t: &HeapTuple) -> TransactionId {
+fn xmin_of(t: &HeapTuple<impl Sized>) -> TransactionId {
     if t.infomask & HEAP_XMIN_FROZEN == HEAP_XMIN_FROZEN {
         crate::clog::FROZEN_XID
     } else {
@@ -556,7 +556,7 @@ fn freeze_multi(c: &Cluster, multi: u32, infomask: u16, st: &mut Plan) -> Result
 /// freeze" trackers `nf` back to its oldest.
 fn should_freeze(
     c: &Cluster,
-    t: &HeapTuple,
+    t: &HeapTuple<impl Sized>,
     k: &Cutoffs,
     nf: &mut (TransactionId, u32),
 ) -> Result<bool> {
@@ -594,7 +594,7 @@ type Freeze = (u16, TransactionId, u16, u16);
 /// heapam.c `heap_prepare_freeze_tuple`: adds `t`'s freeze plan to `st`
 /// if an xid or multixact of it is before `OldestXmin` / `OldestMxact`;
 /// whether it's then totally frozen.
-fn prepare_freeze(c: &Cluster, t: &HeapTuple, st: &mut Plan) -> Result<bool> {
+fn prepare_freeze(c: &Cluster, t: &HeapTuple<impl Sized>, st: &mut Plan) -> Result<bool> {
     let k = st.cutoffs;
     let (mut xmax, mut im2, mut im) = (t.xmax, t.infomask2, t.infomask);
     let xmin = xmin_of(t);
@@ -677,7 +677,7 @@ fn prepare_freeze(c: &Cluster, t: &HeapTuple, st: &mut Plan) -> Result<bool> {
 /// `t_infomask2` and `t_infomask` if it changes.
 pub(crate) fn freeze_tuple(
     c: &Cluster,
-    t: &HeapTuple,
+    t: &HeapTuple<impl Sized>,
     k: &Cutoffs,
 ) -> Result<Option<(TransactionId, u16, u16)>> {
     let lim = (k.freeze_limit, k.multixact_cutoff);
@@ -720,7 +720,7 @@ fn plan(
     let n = maxoff as usize + 1;
     let mut processed = vec![false; n];
     let mut htsv: Vec<Option<VacStatus>> = vec![None; n];
-    let mut tuples: Vec<Option<HeapTuple>> = vec![None; n];
+    let mut tuples: Vec<Option<HeapTuple<&[u8]>>> = vec![None; n];
     let mut roots = Vec::new();
     let mut heaponly = Vec::new();
     for off in (1..=maxoff).rev() {
@@ -743,7 +743,7 @@ fn plan(
                     st.hastup = true;
                     continue;
                 }
-                let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
+                let t = HeapTuple::parse_ref(&p[s..s + l], (blk, off), lp.off)?;
                 // heap_prune_satisfies_vacuum: RECENTLY_DEAD before the
                 // horizon is DEAD (satisfies_vacuum checks it already).
                 htsv[off as usize] = Some(heap::satisfies_vacuum(&t, c, oldest)?);
@@ -795,7 +795,7 @@ fn plan(
 /// `HeapTupleHeaderIsHotUpdated` for a DEAD or RECENTLY_DEAD tuple: an
 /// aborted HOT update's heap-only tuple (xmin aborted; stock's HTSV has set
 /// XMIN_INVALID by now, our copy may lack the hint) doesn't chain on.
-fn hot_updated(c: &Cluster, t: &HeapTuple) -> Result<bool> {
+fn hot_updated(c: &Cluster, t: &HeapTuple<&[u8]>) -> Result<bool> {
     if t.infomask2 & HEAP_HOT_UPDATED == 0 || t.infomask & HEAP_XMAX_INVALID != 0 {
         return Ok(false);
     }
@@ -807,7 +807,11 @@ fn hot_updated(c: &Cluster, t: &HeapTuple) -> Result<bool> {
 }
 
 /// `HeapTupleHeaderAdvanceConflictHorizon`.
-pub(crate) fn advance_horizon(c: &Cluster, t: &HeapTuple, h: &mut TransactionId) -> Result<()> {
+pub(crate) fn advance_horizon(
+    c: &Cluster,
+    t: &HeapTuple<impl Sized>,
+    h: &mut TransactionId,
+) -> Result<()> {
     let xmin = xmin_of(t);
     let xmax = heap::update_xid(t, c)?;
     let committed = t.infomask & crate::heap::HEAP_XMIN_COMMITTED != 0
@@ -824,7 +828,7 @@ pub(crate) fn advance_horizon(c: &Cluster, t: &HeapTuple, h: &mut TransactionId)
 fn unchanged_normal(
     c: &Cluster,
     st: &mut Plan,
-    t: &HeapTuple,
+    t: &HeapTuple<&[u8]>,
     status: VacStatus,
     _oldest: TransactionId,
 ) -> Result<()> {
@@ -877,7 +881,7 @@ fn prune_chain(
     st: &mut Plan,
     processed: &mut [bool],
     htsv: &[Option<VacStatus>],
-    tuples: &[Option<HeapTuple>],
+    tuples: &[Option<HeapTuple<&[u8]>>],
     mark_unused_now: bool,
 ) -> Result<()> {
     let rootlp = page::item_id(p, root);
@@ -1019,7 +1023,7 @@ pub(crate) fn set_hints(
         if lp.flags != LP_NORMAL || s + l > BLCKSZ || l < heap::HEADER_LEN {
             continue;
         }
-        let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
+        let t = HeapTuple::parse_ref(&p[s..s + l], (blk, off), lp.off)?;
         let bits = heap::durable_hints(c, &t, heap::vacuum_hints(&t, c)?);
         if bits & !t.infomask != 0 {
             sets.push((s, bits));
@@ -1771,7 +1775,7 @@ fn would_be_all_visible(
             return Ok((false, false, 0));
         }
         let (s, l) = (lp.off as usize, lp.len as usize);
-        let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
+        let t = HeapTuple::parse_ref(&p[s..s + l], (blk, off), lp.off)?;
         if heap::satisfies_vacuum(&t, c, oldest)? != VacStatus::Live {
             return Ok((false, false, 0));
         }

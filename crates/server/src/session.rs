@@ -11,7 +11,6 @@ use catalog::{CatalogSnapshot, SearchPath};
 use errors::{PgError, Severity, error, report, sqlstate};
 use guc::Guc;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -28,8 +27,12 @@ pub struct Session {
     pub superuser: bool,
     /// The authenticated (login) user's name.
     pub auth_user: String,
-    /// `role`, `session_authorization` and `is_superuser` as of the last statement's start.
-    pub(crate) role_synced: Option<(String, String)>,
+    /// `role` and `session_authorization` as of the last statement's
+    /// start, and the catalogs `superuser` was then looked up in
+    /// ([`Session::role_in_sync`]).
+    pub(crate) role_synced: Option<(String, String, Arc<CatalogSnapshot>)>,
+    /// This session's `pg_stat_activity` slot ([`Session::set_backend`]).
+    stat_slot: std::cell::OnceCell<Arc<std::sync::Mutex<query::pgstat::Backend>>>,
     pub catalog: Arc<CatalogSnapshot>,
     /// The search path and the (`search_path`, current user) it was
     /// computed for; recomputed when either changes.
@@ -48,8 +51,8 @@ pub struct Session {
     /// [`crate::xact::Xact::serial`], the catalogs, the settings' memo.
     pub lock_wait_for: Option<(u64, Arc<catalog::CatalogSnapshot>, Arc<()>)>,
     /// Prepared statements by name (the unnamed one under `b""`).
-    pub prepared: HashMap<Vec<u8>, tcop::Prepared>,
-    pub portals: HashMap<Vec<u8>, tcop::Portal>,
+    pub prepared: storage::FastMap<Vec<u8>, tcop::Prepared>,
+    pub portals: storage::FastMap<Vec<u8>, tcop::Portal>,
     /// A COPY FROM STDIN stopped at a message that wasn't COPY's: postgres
     /// has read only its type byte, so the connection can't go on
     /// (`pq_is_reading_msg`).
@@ -100,6 +103,15 @@ pub struct Session {
 }
 
 impl Session {
+    /// `pgstat_report_activity`'s update of this session's slot: kept, so
+    /// a statement doesn't take the slot map's lock (shared by all).
+    pub(crate) fn set_backend(&self, f: impl FnOnce(&mut query::pgstat::Backend)) {
+        let slot = self
+            .stat_slot
+            .get_or_init(|| self.shared.stats.backend(self.pid));
+        f(&mut slot.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
     /// `InitPostgres`' tail, once the login checks passed: the session of
     /// `pid` (proc number `proc`) in the database of `catalog` as `user`,
     /// with no client socket yet. Client backends and autovacuum workers.
@@ -200,6 +212,7 @@ impl Session {
             superuser,
             auth_user: user.into(),
             role_synced: None,
+            stat_slot: Default::default(),
             catalog,
             search_path: None,
             guc,
@@ -214,9 +227,9 @@ impl Session {
             no_snapshot: false,
             kept_snapshot: None,
             lock_wait_for: None,
-            prepared: HashMap::new(),
+            prepared: Default::default(),
             lost_sync: false,
-            portals: HashMap::new(),
+            portals: Default::default(),
             active_portal: None,
             notices: Vec::new(),
             flags,
@@ -262,6 +275,8 @@ pub(crate) struct Conn<S> {
     /// (its latch): waited on together while idle.
     pub(crate) fd: RawFd,
     wake_rx: Option<UnixStream>,
+    /// The idle wait on `fd` and `wake_rx`, made at the first wait.
+    waiter: Option<crate::signals::ReadWaiter>,
     /// The session id (its "process id"), and whether it ended with a FATAL
     /// (exit code 1).
     pub(crate) pid: i32,
@@ -337,6 +352,7 @@ pub fn serve<S: Read + Write + AsRawFd>(
     let mut c = Conn {
         fd: stream.as_raw_fd(),
         wake_rx: None,
+        waiter: None,
         r: BufReader::new(crate::tls::Stream::new(stream)),
         out: Vec::new(),
         proto: PROTOCOL_LATEST,
@@ -1451,7 +1467,10 @@ fn wait_for_message<S: Read + Write>(
         };
         // (each round: a notify sent below ends it)
         let w = sess.wait.start(storage::wait_event::CLIENT_READ);
-        let (msg, woken) = crate::signals::wait_readable(c.fd, rx, ms)?;
+        if c.waiter.as_ref().is_none_or(|w| w.fds() != (c.fd, rx)) {
+            c.waiter = Some(crate::signals::ReadWaiter::new(c.fd, rx));
+        }
+        let (msg, woken) = c.waiter.as_ref().unwrap().wait(ms)?;
         drop(w);
         if woken {
             let mut b = [0; 64];
@@ -1535,14 +1554,17 @@ fn idle_timeout(sess: &Session, status: wire::TransactionStatus) -> Option<(Inst
 fn report_active(sess: &Session, q: &str) {
     let now = types::datetime::current_timestamp();
     let idle = sess.xact.status() == wire::TransactionStatus::Idle;
-    let app = sess.guc.str("application_name").to_string();
+    let app = sess.guc.str("application_name");
     sess.query.stats.borrow_mut().no_track = !sess.guc.bool("track_counts");
-    sess.shared.stats.set_backend(sess.pid, |b| {
+    sess.set_backend(|b| {
         b.state = "active";
-        b.query = q.to_string();
+        b.query.clear();
+        b.query.push_str(q);
         b.query_start = now;
         b.state_change = now;
-        b.application_name = app;
+        if b.application_name != app {
+            b.application_name = app.to_string();
+        }
         if idle || b.xact_start == 0 {
             b.xact_start = now;
         }
@@ -1569,7 +1591,7 @@ pub(crate) fn refresh_log(sess: &Session, new_command: bool) {
     // xact.c StartTransaction (VirtualXactLockTableInsert): a transaction's
     // first command takes the next local xid; report_idle gives it up.
     let mut lxid = 0;
-    sess.shared.stats.set_backend(sess.pid, |b| {
+    sess.set_backend(|b| {
         if !b.vxid_active {
             b.vxid_active = true;
             b.lxid = b.lxid.wrapping_add(1).max(1);
@@ -1614,7 +1636,7 @@ pub(crate) fn refresh_log(sess: &Session, new_command: bool) {
 /// `pgstat_report_activity(STATE_IDLE...)` before ReadyForQuery.
 fn report_idle(sess: &Session, status: wire::TransactionStatus) {
     let now = types::datetime::current_timestamp();
-    sess.shared.stats.set_backend(sess.pid, |b| {
+    sess.set_backend(|b| {
         b.state = match status {
             wire::TransactionStatus::Idle => "idle",
             wire::TransactionStatus::InBlock => "idle in transaction",
@@ -1639,11 +1661,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             // is_superuser; a changed pg_authid row does not. Role settings
             // that a rollback gave back are assigned again; ones code set
             // and then reverted (SET LOCAL ROLE) put the old value back.
-            let names = (
-                sess.guc.str("role").to_string(),
-                sess.guc.str("session_authorization").to_string(),
-            );
-            if sess.role_synced.as_ref() != Some(&names) {
+            if !sess.role_in_sync(false) {
                 if let Ok(Some(c)) = sess.xact.catalog()
                     && !Arc::ptr_eq(&c, &sess.catalog)
                 {
@@ -1651,7 +1669,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     sess.search_path = None;
                 }
                 sess.sync_role();
-                sess.role_synced = Some(names);
+                sess.mark_role_synced();
             } else if sess.guc.bool("is_superuser") != sess.superuser {
                 sess.sync_is_superuser();
             }
@@ -1781,8 +1799,8 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             // (XX000), not the end of the connection thread.
             msg => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
                 F::Query(q) => {
-                    report_active(sess, &String::from_utf8_lossy(&q));
                     let sql = String::from_utf8_lossy(&q).into_owned();
+                    report_active(sess, &sql);
                     set_log_query(&sess.log, &sql);
                     sess.flags.cancel.store(false, Ordering::SeqCst);
                     sess.flags.timeout.store(false, Ordering::SeqCst);
