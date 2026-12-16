@@ -650,7 +650,9 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
             && h & 1 != 0
             && h != 0x01
         {
-            let b = tp.get(start + 1..start + (h >> 1) as usize).ok_or_else(corrupt)?;
+            let b = tp
+                .get(start + 1..start + (h >> 1) as usize)
+                .ok_or_else(corrupt)?;
             return Ok(Datum::from_slice(b));
         }
         self.value_at(tp, start, a, detoast)

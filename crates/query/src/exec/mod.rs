@@ -598,13 +598,17 @@ fn lock_row(
 /// [`ExprState::slots`] doesn't follow, or a text encoding conversion
 /// (which converts the whole buffer), gets all the rest at once.
 /// `direct`: the quals read the deformed tuple (attno - 1), not the row.
+/// A by-value column a later stage would read comes along with the first
+/// stage whose walk passes it (reading it there is one load, cheaper than
+/// another deform call; stock's slot has every value up to `tts_nvalid`).
 fn scan_stages(
     cols: &[i16],
-    maxatt: usize,
+    desc: &[Attr],
     qual: &[ExprState],
     convert: bool,
     direct: bool,
 ) -> Vec<(Vec<bool>, Vec<usize>)> {
+    let maxatt = desc.len();
     let mut stage = vec![qual.len(); cols.len()];
     for (k, q) in qual.iter().enumerate().rev() {
         let mut read = Vec::new();
@@ -617,6 +621,19 @@ fn scan_stages(
         }
         for j in read {
             stage[j] = k;
+        }
+    }
+    let byval = |j: usize| {
+        cols[j] > 0 && desc[cols[j] as usize - 1].len > 0 && desc[cols[j] as usize - 1].byval
+    };
+    let mut walked = 0;
+    for k in 0..qual.len() {
+        let att = |j: usize| (stage[j] == k).then_some(cols[j]).unwrap_or(0).max(0) as usize;
+        walked = (0..cols.len()).map(att).fold(walked, usize::max);
+        for j in 0..cols.len() {
+            if stage[j] > k && byval(j) && cols[j] as usize <= walked {
+                stage[j] = k;
+            }
         }
     }
     (0..=qual.len())
@@ -1471,7 +1488,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 layout.values_mut().for_each(|j| *j = cols[*j] as usize - 1);
             }
             let qual = quals(qual, &layout)?;
-            let stages = scan_stages(cols, maxatt, &qual, convert, direct);
+            let stages = scan_stages(cols, &desc, &qual, convert, direct);
             let mut scan = HeapScan::shared(cx.xact.cluster().clone(), loc)?;
             scan.prune_on_access(cx.prune_opt(*relid));
             if let Some(parallel::Shared::Blocks(b)) = cx.shared(plan) {
