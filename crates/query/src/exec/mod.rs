@@ -623,15 +623,14 @@ fn scan_stages(
             stage[j] = k;
         }
     }
-    let byval = |j: usize| {
-        cols[j] > 0 && desc[cols[j] as usize - 1].len > 0 && desc[cols[j] as usize - 1].byval
-    };
+    let byval = |a: i16| a > 0 && desc[a as usize - 1].len > 0 && desc[a as usize - 1].byval;
     let mut walked = 0;
     for k in 0..qual.len() {
-        let att = |j: usize| (stage[j] == k).then_some(cols[j]).unwrap_or(0).max(0) as usize;
-        walked = (0..cols.len()).map(att).fold(walked, usize::max);
+        for j in (0..cols.len()).filter(|&j| stage[j] == k) {
+            walked = walked.max(cols[j].max(0) as usize);
+        }
         for j in 0..cols.len() {
-            if stage[j] > k && byval(j) && cols[j] as usize <= walked {
+            if stage[j] > k && byval(cols[j]) && cols[j] as usize <= walked {
                 stage[j] = k;
             }
         }
