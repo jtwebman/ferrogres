@@ -29564,6 +29564,18 @@ fn agg_window_plans() {
     );
 }
 
+/// `sql/subquery_agg_scan.sql` (P5-39: a grouping over an aggregating
+/// subquery whose removed Subquery Scan projects: its cost, width and
+/// the parent's Group Key; TPC-H Q13).
+#[test]
+fn subquery_agg_scan() {
+    difftest_file(
+        "subquery_agg_scan.sql",
+        include_str!("sql/subquery_agg_scan.sql"),
+        10,
+    );
+}
+
 /// `sql/qfuzz_plans.sql` (P1-330: fuzzer-found planner errors: window
 /// functions const-folded away, LATERAL references to a partitioned
 /// table's pushed-qual column, Gather Merge sorted on an aggregate).

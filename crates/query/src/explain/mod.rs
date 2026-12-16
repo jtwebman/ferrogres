@@ -1012,6 +1012,34 @@ pub(crate) fn foreign_scan(p: &Plan) -> Option<&ForeignScan> {
     }
 }
 
+/// Column `c` of a projection over a folded Subquery Scan of `sh`, when
+/// it reads an aggregate of the subquery's: that target list entry
+/// (setrefs.c removed the scan, so the parent's keys are its subquery's
+/// columns, ruleutils.c naming an Aggref bare).
+fn folded_col<'a>(sh: &Shown<'a>, c: deparse::Col<'a>) -> Option<deparse::Col<'a>> {
+    let Expr::Var(v) = &*c.expr else { return None };
+    let (Plan::SubqueryScan {
+        scanrelid,
+        child,
+        level: Some(l),
+        ..
+    }, _) = sh.folded.first()?
+    else {
+        return None;
+    };
+    let ok = v.varno == *scanrelid && v.varlevelsup == 0 && std::ptr::eq(c.ctx, sh.folded[0].0);
+    let col = out_col(child, usize::try_from(v.varattno).ok()?.checked_sub(1)?, *l)?;
+    // (only an aggregate: a grouping expression is a Var of the
+    // aggregate's input there, parenthesized alike)
+    let agg = match (&*col.expr, col.ctx) {
+        (Expr::Var(a), Plan::Agg { group, .. }) => {
+            a.varno == AGG_VARNO && a.varattno as usize > group.len()
+        }
+        _ => false,
+    };
+    (ok && agg).then_some(col)
+}
+
 /// [`shown`]; `junk`: a subquery scan at `p` whose parent takes a physical
 /// target list is trivial though its subquery has resjunk columns
 /// (plancat.c build_physical_tlist keeps them; setrefs.c
@@ -2318,6 +2346,12 @@ impl<'a> Ex<'a> {
                     .filter(|c| matches!(*c.expr, Expr::Param(_) | Expr::SubPlan(_))),
                 false => None,
             };
+            // (over an aggregating subquery: the scan's column is the
+            // subquery's tlist entry, its aggregate named bare)
+            let c = c.or_else(|| match (group, sh.p) {
+                (true, Plan::Agg { .. }) => folded_col(&sh, out_col(child, col, lvl)?),
+                _ => None,
+            });
             let c = c
                 .or_else(|| out_col(child, col, lvl))
                 .or_else(|| out_col(sh.p, col, sh.lvl));
@@ -2616,13 +2650,15 @@ impl<'a> Ex<'a> {
         let est = match sh.folded.first() {
             Some((
                 Plan::SubqueryScan {
-                    projects: true,
+                    projects,
                     child,
                     level: Some(l),
                     ..
                 },
                 _,
-            )) => self.est(child, *l),
+            )) if *projects || shown(raw, lvl).proj.is_some_and(|p| p.2 == lvl) => {
+                self.est(child, *l)
+            }
             _ => self.est(raw, lvl),
         };
         let top = top || sh.lvl != lvl;
@@ -6856,7 +6892,7 @@ impl<'a> Estimator<'a> {
                 .sum();
             e.width = self.width(&keys, lvl) + aw;
         }
-        if let Some((tl, _, _)) = sh.proj {
+        if let Some((tl, _, plvl)) = sh.proj {
             // (a pushed grouping's target is in the scan's own cost)
             if !matches!(p, Plan::ForeignRel { tlist, .. } if !tlist.is_empty()) {
                 // create_agg_path: the grouping target's expressions cost
@@ -6916,6 +6952,15 @@ impl<'a> Estimator<'a> {
                     _ => tl.to_vec(),
                 };
                 e.width = self.width(&tl, lvl);
+            }
+            // a projection over a folded Subquery Scan: the scan's target
+            // isn't all its subquery's columns in order (set_subquery_pathlist
+            // trivial_pathtarget), so cost_subqueryscan charges a tuple's
+            // cost (setrefs.c removes the scan, its parent taking a
+            // physical target list); the width is that target's
+            if plvl != lvl {
+                e.total += cp.cpu_tuple_cost * e.rows;
+                e.width = self.width(tl, plvl);
             }
         }
         for (r, l) in [(Some(raw), lvl0), (sh.top, lvl)] {
