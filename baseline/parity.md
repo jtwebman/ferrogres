@@ -259,7 +259,7 @@ rest (locks, permissions, fold) 7%, rewrite 2% = 43% front end (crates/query pla
 crates/parser, P5-36b); executor startup (expression compile, index keys, `open_indexes`) 7%, index scan
 (btree descent, heap fetch, HOT chain) 7.5%, prune on access 4.4% (same prune rate as stock: 0.9 per
 transaction, most of it the `FPI_FOR_HINT` image), heap update + WAL record 4.7%, commit 6%, session and
-protocol 18% (the client socket read/write path is most of it). Allocator (malloc/free) is about 10% of all
+protocol 21% (message read and decode, `with_query_ctx`, statement start/finish, dropping the plan trees). Allocator (malloc/free) is about 10% of all
 samples, spread over everything; the parser's keyword binary search 1.2%.
 
 Landed (each a few tenths to 2% of samples; SipHash 2.1% -> 0.4%, `__fget_files` 1.7% -> 0.5%, ppoll 2.2% ->
