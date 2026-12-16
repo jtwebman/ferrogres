@@ -222,11 +222,16 @@ pub struct QueryCtx<'a> {
 /// invariant in its lifetime.)
 pub trait GucCell {
     fn guc(&self) -> RefMut<'_, guc::Guc>;
+    /// The settings, `None` while the caller's caller has them borrowed.
+    fn try_guc(&self) -> Option<RefMut<'_, guc::Guc>>;
 }
 
 impl GucCell for RefCell<&mut guc::Guc> {
     fn guc(&self) -> RefMut<'_, guc::Guc> {
         RefMut::map(self.borrow_mut(), |g| &mut **g)
+    }
+    fn try_guc(&self) -> Option<RefMut<'_, guc::Guc>> {
+        Some(RefMut::map(self.try_borrow_mut().ok()?, |g| &mut **g))
     }
 }
 
@@ -956,6 +961,28 @@ pub(crate) fn rel_changed(a: &CatalogSnapshot, b: &CatalogSnapshot, relid: Oid) 
         || a.indexes_of(relid).ne(b.indexes_of(relid))
         || a.constraints_of(relid).ne(b.constraints_of(relid))
         || a.triggers(relid) != b.triggers(relid)
+}
+
+/// `base` with the DateStyle, IntervalStyle and TimeZone set in `guc`
+/// (their assign hooks; what is not valid keeps `base`'s).
+pub(crate) fn datetime_config(
+    base: &types::DateTimeConfig,
+    guc: &guc::Guc,
+) -> types::DateTimeConfig {
+    let mut dt = base.clone();
+    let (style, order) = (dt.date_style, dt.date_order);
+    if let Ok((s, o, _)) =
+        types::datetime::check_datestyle(guc.str("DateStyle"), (style, order), "ISO, MDY")
+    {
+        (dt.date_style, dt.date_order) = (s, o);
+    }
+    if let Some(i) = types::datetime::interval_style(guc.enum_str("IntervalStyle")) {
+        dt.interval_style = i;
+    }
+    if let Ok(tz) = types::datetime::check_timezone(guc.str("TimeZone"), &dt.tzdb) {
+        dt.timezone = tz;
+    }
+    dt
 }
 
 /// The output settings from a session's GUCs.

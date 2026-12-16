@@ -4327,6 +4327,19 @@ fn plpgsql_xact_timestamp() {
     );
 }
 
+/// `sql/plpgsql_set_datetime.sql` (P1-66b): SET / set_config of DateStyle,
+/// TimeZone, IntervalStyle, extra_float_digits and bytea_output inside DO,
+/// functions (with and without SET clauses), SQL functions and procedures
+/// applies to the statements after it; exceptions roll it back.
+#[test]
+fn plpgsql_set_datetime() {
+    difftest_file(
+        "plpgsql_set_datetime.sql",
+        include_str!("sql/plpgsql_set_datetime.sql"),
+        50,
+    );
+}
+
 /// P8-7: `sql/testpl.sql` (the server-side cases of src/pl/plpython and
 /// src/pl/plperl: calls with IN/OUT/INOUT/VARIADIC, SETOF, composites,
 /// triggers modifying and skipping rows, event triggers, kept plans,
