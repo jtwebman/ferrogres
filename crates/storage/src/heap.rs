@@ -113,9 +113,10 @@ pub fn alignby(align: u8) -> usize {
     }
 }
 
-/// A heap tuple copied out of its page.
+/// A heap tuple copied out of its page, or (`D = &[u8]`, from
+/// [`HeapScan::current`]) a view of it in the scan's page.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeapTuple {
+pub struct HeapTuple<D = Vec<u8>> {
     /// Item pointer: (block, 1-based line pointer number).
     pub tid: (u32, u16),
     pub xmin: TransactionId,
@@ -127,7 +128,7 @@ pub struct HeapTuple {
     pub infomask: u16,
     pub hoff: u8,
     /// The whole tuple, header included (`lp_len` bytes).
-    pub data: Vec<u8>,
+    pub data: D,
     /// `lp_off`, for error messages.
     lp_off: u16,
     /// The relation it was read from (set by scans and fetches): where
@@ -305,9 +306,42 @@ impl HeapTuple {
         }
     }
 
+    /// A view of this tuple (no copy).
+    pub fn view(&self) -> HeapTuple<&[u8]> {
+        self.with_data(&self.data[..])
+    }
+}
+
+impl HeapTuple<&[u8]> {
+    /// A copy that owns its bytes.
+    pub fn to_owned(&self) -> HeapTuple {
+        self.with_data(self.data.to_vec())
+    }
+}
+
+impl<D> HeapTuple<D> {
+    /// The same header with other `data`.
+    fn with_data<E>(&self, data: E) -> HeapTuple<E> {
+        HeapTuple {
+            tid: self.tid,
+            xmin: self.xmin,
+            xmax: self.xmax,
+            cid: self.cid,
+            ctid: self.ctid,
+            infomask2: self.infomask2,
+            infomask: self.infomask,
+            hoff: self.hoff,
+            data,
+            lp_off: self.lp_off,
+            rel: self.rel,
+        }
+    }
+}
+
+impl<D: AsRef<[u8]>> HeapTuple<D> {
     /// Fill the header fields from `data`.
     fn read_header(&mut self) -> Result<()> {
-        let data = &self.data;
+        let data = self.data.as_ref();
         if data.len() < HEADER_LEN {
             return Err(corrupted(self.lp_off, data.len()));
         }
@@ -341,7 +375,8 @@ impl HeapTuple {
 
     /// `att_isnull` for a present attribute (0-based).
     fn is_null(&self, i: usize) -> bool {
-        self.infomask & HEAP_HASNULL != 0 && self.data[HEADER_LEN + (i >> 3)] & (1 << (i & 7)) == 0
+        self.infomask & HEAP_HASNULL != 0
+            && self.data.as_ref()[HEADER_LEN + (i >> 3)] & (1 << (i & 7)) == 0
     }
 
     /// `heap_deform_tuple`: one value per `desc` entry, `None` for NULL.
@@ -429,7 +464,7 @@ impl HeapTuple {
         out: &mut Vec<Option<Datum>>,
         pos: Option<&mut DeformPos>,
     ) -> Result<()> {
-        let tp = &self.data[self.hoff as usize..];
+        let tp = &self.data.as_ref()[self.hoff as usize..];
         let end = match need {
             Some(n) => {
                 out.resize(desc.len(), None);
@@ -558,7 +593,7 @@ impl HeapTuple {
             let start = align(off);
             return Ok((start, start + a.len as usize));
         }
-        let corrupt = || corrupted(self.lp_off, self.data.len());
+        let corrupt = || corrupted(self.lp_off, self.data.as_ref().len());
         let h = *tp.get(off).ok_or_else(corrupt)?;
         // A pad byte is 0 and a 1-byte header has its low bit set (0x01:
         // a TOAST pointer's).
@@ -588,7 +623,7 @@ impl HeapTuple {
         detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
     ) -> Result<Datum> {
         use types::varlena::Varlena;
-        let corrupt = || corrupted(self.lp_off, self.data.len());
+        let corrupt = || corrupted(self.lp_off, self.data.as_ref().len());
         if a.len > 0 {
             let n = a.len as usize;
             let b = tp.get(start..start + n).ok_or_else(corrupt)?;
@@ -677,7 +712,7 @@ pub(crate) fn xmax_locked_only(infomask: u16) -> bool {
 /// `MultiXactIdGetUpdateXid` for a tuple whose xmax is a multixact and
 /// not lock-only, else the plain xmax (`HeapTupleHeaderGetUpdateXid`
 /// once lock-only xmaxes are ruled out): the updater, 0 if none.
-pub fn update_xid(t: &HeapTuple, c: &Cluster) -> Result<TransactionId> {
+pub fn update_xid(t: &HeapTuple<impl Sized>, c: &Cluster) -> Result<TransactionId> {
     if t.infomask & HEAP_XMAX_IS_MULTI == 0 || xmax_locked_only(t.infomask) {
         return Ok(t.xmax);
     }
@@ -692,7 +727,7 @@ pub fn multi_update_xid(c: &Cluster, multi: u32) -> Result<TransactionId> {
 }
 
 /// `HeapTupleHeaderGetUpdateXid`: the xid a `TmFailure` names.
-pub(crate) fn header_update_xid(t: &HeapTuple, c: &Cluster) -> Result<TransactionId> {
+pub(crate) fn header_update_xid(t: &HeapTuple<impl Sized>, c: &Cluster) -> Result<TransactionId> {
     if t.infomask & HEAP_XMAX_INVALID == 0 {
         update_xid(t, c)
     } else {
@@ -709,7 +744,7 @@ pub(crate) fn header_update_xid(t: &HeapTuple, c: &Cluster) -> Result<Transactio
 /// not committed. Hint bits are read, never set.
 // matches src/backend/access/heap/heapam_visibility.c HeapTupleSatisfiesMVCC
 // (with no current transaction)
-pub fn visible(t: &HeapTuple, snap: &Snapshot, c: &Cluster) -> Result<bool> {
+pub fn visible(t: &HeapTuple<impl Sized>, snap: &Snapshot, c: &Cluster) -> Result<bool> {
     let m = t.infomask;
     let xmin_ok = if m & HEAP_XMIN_FROZEN == HEAP_XMIN_FROZEN {
         true
@@ -731,7 +766,7 @@ pub fn visible(t: &HeapTuple, snap: &Snapshot, c: &Cluster) -> Result<bool> {
     Ok(m & HEAP_XMAX_COMMITTED == 0 && !c.xid_did_commit(xmax)?)
 }
 
-impl HeapTuple {
+impl<D> HeapTuple<D> {
     /// `HeapTupleHeaderGetCmin` (only meaningful to the inserting xact).
     pub fn cmin(&self, x: &Transaction) -> CommandId {
         if self.infomask & HEAP_COMBOCID != 0 {
@@ -763,7 +798,7 @@ const HINT_BITS: u16 = 0x0F00;
 /// `SetHintBits` on `t` in its relation's buffer, for a tuple a scan or
 /// fetch read (`t.rel` set) whose page isn't held for change: see
 /// [`crate::bufmgr::Buffers::set_hint`].
-pub(crate) fn set_hint_bits(c: &Cluster, t: &HeapTuple, bits: u16) -> Result<()> {
+pub(crate) fn set_hint_bits(c: &Cluster, t: &HeapTuple<impl Sized>, bits: u16) -> Result<()> {
     let Some(rel) = t.rel else {
         return Ok(());
     };
@@ -784,7 +819,7 @@ pub(crate) fn set_hint_bits(c: &Cluster, t: &HeapTuple, bits: u16) -> Result<()>
 /// check; ponytail: without its page-LSN exception, which only lets a few
 /// more hints through sooner).
 // matches src/backend/access/heap/heapam_visibility.c SetHintBits
-pub(crate) fn durable_hints(c: &Cluster, t: &HeapTuple, mut bits: u16) -> u16 {
+pub(crate) fn durable_hints(c: &Cluster, t: &HeapTuple<impl Sized>, mut bits: u16) -> u16 {
     if bits & (HEAP_XMIN_COMMITTED | HEAP_XMAX_COMMITTED) == 0 {
         return bits;
     }
@@ -802,7 +837,7 @@ pub(crate) fn durable_hints(c: &Cluster, t: &HeapTuple, mut bits: u16) -> u16 {
 /// Set `bits` in the header of `t` on its page `p`, if it's still there
 /// (same line pointer, xmin, xmax and infomask but for hints): whether
 /// that changed the page.
-pub(crate) fn hint_tuple(p: &mut [u8; BLCKSZ], t: &HeapTuple, bits: u16) -> bool {
+pub(crate) fn hint_tuple(p: &mut [u8; BLCKSZ], t: &HeapTuple<impl Sized>, bits: u16) -> bool {
     let s = t.lp_off as usize;
     if page::is_new(&p[..]) || t.tid.1 == 0 || page::max_offset(&p[..]) < t.tid.1 {
         return false;
@@ -824,7 +859,7 @@ pub(crate) fn hint_tuple(p: &mut [u8; BLCKSZ], t: &HeapTuple, bits: u16) -> bool
 }
 
 /// `HeapTupleSatisfiesMVCC`, setting its hint bits.
-pub fn satisfies_mvcc(t: &HeapTuple, snap: &Snapshot, x: &Transaction) -> Result<bool> {
+pub fn satisfies_mvcc(t: &HeapTuple<impl Sized>, snap: &Snapshot, x: &Transaction) -> Result<bool> {
     let mut hint = 0;
     let r = mvcc(t, snap, x, &mut hint)?;
     set_hint_bits(x.cluster(), t, hint)?;
@@ -832,7 +867,12 @@ pub fn satisfies_mvcc(t: &HeapTuple, snap: &Snapshot, x: &Transaction) -> Result
 }
 
 // matches src/backend/access/heap/heapam_visibility.c HeapTupleSatisfiesMVCC
-fn mvcc(t: &HeapTuple, snap: &Snapshot, x: &Transaction, hint: &mut u16) -> Result<bool> {
+fn mvcc(
+    t: &HeapTuple<impl Sized>,
+    snap: &Snapshot,
+    x: &Transaction,
+    hint: &mut u16,
+) -> Result<bool> {
     let m = t.infomask;
     let c = x.cluster();
     if !xmin_committed(m) {
@@ -1057,7 +1097,7 @@ pub enum VacStatus {
 /// `HeapTupleSatisfiesVacuum` against `oldest_xmin`, setting its hint
 /// bits ([`vacuum_hints`]) on a tuple a scan or fetch read.
 pub fn satisfies_vacuum(
-    t: &HeapTuple,
+    t: &HeapTuple<impl Sized>,
     c: &Cluster,
     oldest_xmin: TransactionId,
 ) -> Result<VacStatus> {
@@ -1104,7 +1144,7 @@ pub fn satisfies_vacuum(
 /// `SetHintBits` calls; the result is the `t_infomask` bits to add).
 /// ponytail: no hints for multixact xmax (stock's `MultiXactIdIsRunning`
 /// checks), they stay unset.
-pub fn vacuum_hints(t: &HeapTuple, c: &Cluster) -> Result<u16> {
+pub fn vacuum_hints(t: &HeapTuple<impl Sized>, c: &Cluster) -> Result<u16> {
     let m = t.infomask;
     let mut bits = 0;
     if !xmin_committed(m) {
@@ -1239,7 +1279,7 @@ pub fn root_offsets(p: &[u8]) -> Vec<u16> {
 
 /// `HeapTupleSatisfiesToast` (matches heapam_visibility.c): the inserter
 /// isn't known aborted; xmax is ignored.
-pub fn satisfies_toast(t: &HeapTuple) -> bool {
+pub fn satisfies_toast(t: &HeapTuple<impl Sized>) -> bool {
     t.infomask & HEAP_XMIN_COMMITTED != 0
         || t.infomask & HEAP_XMIN_INVALID == 0 && t.xmin != INVALID_XID
 }
@@ -1266,7 +1306,7 @@ pub enum Vis<'a> {
 /// was when the change being decoded was made (no hint bits are set).
 // matches src/backend/access/heap/heapam_visibility.c HeapTupleSatisfiesHistoricMVCC
 pub fn satisfies_historic(
-    t: &HeapTuple,
+    t: &HeapTuple<impl Sized>,
     rel: RelFileLocator,
     s: &crate::logical::HistoricSnapshot,
     c: &Cluster,
@@ -1346,9 +1386,10 @@ pub struct HeapScan<'a> {
     /// [`Vis::Latest`]'s snapshot and the lock owner it is registered
     /// under ([`Cluster::scan_snapshot`]).
     latest: Option<(Snapshot, u64)>,
-    /// The tuple [`Self::advance`] reached; its buffer is reused for the
-    /// next one.
-    cur: Option<HeapTuple>,
+    /// The tuple [`Self::advance`] reached: its header, and where its
+    /// bytes are in `page` (not copied out: `heapgettup_pagemode` returns
+    /// tuples pointing into the page too).
+    cur: Option<HeapTuple<(usize, usize)>>,
     /// The current page was all-visible when read, and the scan didn't
     /// start during recovery ([`Self::page_all_visible`]).
     all_visible: bool,
@@ -1641,33 +1682,41 @@ impl<'a> HeapScan<'a> {
     /// The tuple at line pointer `off` of the current page (no visibility
     /// check), `None` if it is not a normal one.
     pub fn tuple_at(&self, off: u16) -> Result<Option<HeapTuple>> {
-        let mut t = HeapTuple::empty();
         let at = (self.next_block - 1, off);
-        Ok(Self::fill(&self.page[..], self.rel, at, &mut t)?.then_some(t))
+        Ok(Self::view_at(&self.page[..], self.rel, at)?.map(|t| t.to_owned()))
     }
 
-    /// Copy the tuple at line pointer `off` of `page` (block `blk` of
-    /// `rel`) into `t` (its allocation reused); `false` if it is not a
-    /// normal one.
-    fn fill(
+    /// The tuple at line pointer `off` of `page` (block `blk` of `rel`),
+    /// in place; `None` if it is not a normal one.
+    #[inline]
+    fn view_at(
         page: &[u8],
         rel: RelFileLocator,
         (blk, off): (u32, u16),
-        t: &mut HeapTuple,
-    ) -> Result<bool> {
+    ) -> Result<Option<HeapTuple<&[u8]>>> {
         let lp = page::item_id(page, off);
         if lp.flags != LP_NORMAL {
-            return Ok(false);
+            return Ok(None);
         }
         let (start, len) = (lp.off as usize, lp.len as usize);
         if start < HEADER_SIZE || start + len > BLCKSZ || len < HEADER_LEN {
             return Err(corrupted(lp.off, len));
         }
-        t.data.clear();
-        t.data.extend_from_slice(&page[start..start + len]);
-        (t.tid, t.lp_off, t.rel) = ((blk, off), lp.off, Some(rel));
+        let mut t = HeapTuple {
+            tid: (blk, off),
+            xmin: 0,
+            xmax: 0,
+            cid: 0,
+            ctid: (0, 0),
+            infomask2: 0,
+            infomask: 0,
+            hoff: 0,
+            data: &page[start..start + len],
+            lp_off: lp.off,
+            rel: Some(rel),
+        };
         t.read_header()?;
-        Ok(true)
+        Ok(Some(t))
     }
 
     /// Move to the next visible tuple ([`Self::current`]); `false` at
@@ -1688,9 +1737,13 @@ impl<'a> HeapScan<'a> {
         }
     }
 
-    /// The tuple the last successful [`Self::advance`] reached.
-    pub fn current(&self) -> &HeapTuple {
-        self.cur.as_ref().expect("HeapScan::current before advance")
+    /// The tuple the last successful [`Self::advance`] reached, in the
+    /// scan's copy of its page: valid until the next `advance` (copy it
+    /// with [`HeapTuple::to_owned`] to keep it).
+    #[inline]
+    pub fn current(&self) -> HeapTuple<&[u8]> {
+        let c = self.cur.as_ref().expect("HeapScan::current before advance");
+        c.with_data(&self.page[c.data.0..c.data.1])
     }
 
     fn step(&mut self) -> Result<bool> {
@@ -1714,16 +1767,11 @@ impl<'a> HeapScan<'a> {
                 continue;
             }
             self.off += 1;
-            // filled in place: no tuple moved, its buffer reused
-            let t = match &mut self.cur {
-                Some(t) => t,
-                None => (self.cur).insert(HeapTuple::empty()),
-            };
             let at = (self.next_block - 1, self.off);
-            if !Self::fill(&self.page[..], self.rel, at, t)? {
+            let Some(t) = Self::view_at(&self.page[..], self.rel, at)? else {
                 continue;
-            }
-            let t = &*t;
+            };
+            let t = &t;
             let ok = match &self.vis {
                 Vis::Latest => {
                     let snap = &self.latest.as_ref().expect("Latest scan snapshot").0;
@@ -1735,6 +1783,8 @@ impl<'a> HeapScan<'a> {
                 Vis::Historic(h) => satisfies_historic(t, self.rel, h, &self.cluster)?,
             };
             if ok {
+                let start = t.lp_off as usize;
+                self.cur = Some(t.with_data((start, start + t.data.len())));
                 return Ok(true);
             }
         }
@@ -1766,7 +1816,7 @@ impl Iterator for HeapScan<'_> {
 
     fn next(&mut self) -> Option<Result<HeapTuple>> {
         match self.advance() {
-            Ok(true) => self.cur.take().map(Ok),
+            Ok(true) => Some(Ok(self.current().to_owned())),
             Ok(false) => None,
             Err(e) => Some(Err(e)),
         }
