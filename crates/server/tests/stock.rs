@@ -14650,6 +14650,17 @@ fn semi_join_params() {
     );
 }
 
+/// `sql/gather_incremental.sql` (P5-12b: a partial merge join with both
+/// sides sorted; an Incremental Sort below a Gather Merge; TPC-H Q18).
+#[test]
+fn gather_incremental() {
+    difftest_file(
+        "gather_incremental.sql",
+        include_str!("sql/gather_incremental.sql"),
+        10,
+    );
+}
+
 /// `sql/cluster.sql` (P1-113: CLUSTER and REPACK of tables, partitions and
 /// toast tables, indisclustered, permissions, expression indexes, errors).
 #[test]

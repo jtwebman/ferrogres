@@ -1841,11 +1841,12 @@ enum Shape {
         Option<Rc<Vec<Pk>>>,
     ),
     /// A Gather over a partial path; with `merge` keys a Gather Merge
-    /// (the child sorted on them first if `sort`).
+    /// (the child sorted on them first if `Some`, incrementally on that
+    /// many presorted keys if more than 0).
     Gather {
         child: Rc<Shape>,
         workers: u32,
-        merge: Option<(Vec<Pk>, bool)>,
+        merge: Option<(Vec<Pk>, Option<usize>)>,
     },
     /// A semi join RHS made unique on `keys` (each with its btree
     /// opfamily and the join operator's collation): a hashed Agg, else a
@@ -5051,8 +5052,8 @@ impl<'a> Solver<'_, 'a> {
     /// its cheapest partial path, with the relation's rows, Gather Merges
     /// over its sorted partial paths and over the cheapest one sorted on
     /// the query's pathkeys (the leading ones the relation can compute,
-    /// parallel safe: `get_useful_pathkeys_for_relation`).
-    /// ponytail: no Incremental Sort below a Gather Merge.
+    /// parallel safe: `get_useful_pathkeys_for_relation`), and over the
+    /// partial paths presorted on some of them, incrementally sorted.
     /// `override_rows`: each Gather's rows are its input's
     /// (`compute_gather_rows`), not the relation's.
     fn gather_paths(&self, rel: &mut JoinRel, override_rows: bool) {
@@ -5062,7 +5063,7 @@ impl<'a> Solver<'_, 'a> {
         let cp = self.est.cp;
         let rows = (!override_rows).then_some(rel.rows);
         let deny = self.rel_advice(&rel.relids).0;
-        let gather = |p: &Path, merge: Option<(Vec<Pk>, bool)>| {
+        let gather = |p: &Path, merge: Option<(Vec<Pk>, Option<usize>)>| {
             let w = self.workers(&p.shape);
             let gm_off = (merge.is_some() && !self.en.gathermerge) as u64;
             let off = gm_off
@@ -5073,16 +5074,29 @@ impl<'a> Solver<'_, 'a> {
                     };
             let (est, disabled, keys) = match &merge {
                 None => (cp.gather(p.est, w, rows), p.disabled, Vec::new()),
-                Some((k, false)) => (cp.gather_merge(p.est, w, rows), p.disabled, k.clone()),
-                Some((k, true)) => (
-                    cp.gather_merge(
-                        cp.sort(p.est, None),
-                        w,
-                        rows.map(|r| cp.sorted_gather_rows(p.est.rows, w, r)),
-                    ),
-                    p.disabled + !self.en.sort as u32,
-                    k.clone(),
-                ),
+                Some((k, None)) => (cp.gather_merge(p.est, w, rows), p.disabled, k.clone()),
+                Some((k, Some(n))) => {
+                    let sorted = match *n {
+                        0 => cp.sort(p.est, None),
+                        n => {
+                            // (each class's first member: cost_incremental_sort)
+                            let owned: Vec<Expr> =
+                                k[..n].iter().map(|pk| self.first_member(pk)).collect();
+                            let exprs: Vec<&Expr> = owned.iter().collect();
+                            let (groups, _) = self.est.num_groups(&exprs, p.est.rows.max(2.0), LVL);
+                            cp.incremental_sort(p.est, Some(groups), None)
+                        }
+                    };
+                    (
+                        cp.gather_merge(
+                            sorted,
+                            w,
+                            rows.map(|r| cp.sorted_gather_rows(p.est.rows, w, r)),
+                        ),
+                        p.disabled + (*n == 0 && !self.en.sort) as u32,
+                        k.clone(),
+                    )
+                }
             };
             Path {
                 par_unsafe: true,
@@ -5098,7 +5112,7 @@ impl<'a> Solver<'_, 'a> {
         };
         let mut new = vec![gather(&cheapest, None)];
         for p in rel.partial.iter().filter(|p| !p.pathkeys.is_empty()) {
-            new.push(gather(p, Some((p.pathkeys.clone(), false))));
+            new.push(gather(p, Some((p.pathkeys.clone(), None))));
         }
         let ms = &self.members.0;
         let n = (self.qp.iter())
@@ -5110,8 +5124,20 @@ impl<'a> Solver<'_, 'a> {
             })
             .count();
         let keys = &self.qp[..n];
-        if !keys.is_empty() && !contained_in(keys, &cheapest.pathkeys) {
-            new.push(gather(&cheapest, Some((keys.to_vec(), true))));
+        // matches allpaths.c generate_useful_gather_paths: the cheapest
+        // partial path sorted, the presorted ones incrementally
+        for (k, p) in rel.partial.iter().enumerate().filter(|_| !keys.is_empty()) {
+            let pre = (keys.iter().zip(&p.pathkeys))
+                .take_while(|(a, b)| same_ec(a, b))
+                .count();
+            let incremental = pre > 0 && self.en.incremental_sort;
+            if pre == keys.len() || k > 0 && !incremental {
+                continue;
+            }
+            new.push(gather(
+                p,
+                Some((keys.to_vec(), Some(if incremental { pre } else { 0 }))),
+            ));
         }
         for g in new {
             self.add_path(&mut rel.paths, g);
@@ -10373,6 +10399,27 @@ impl Builder<'_> {
         }
     }
 
+    /// [`Self::sort`] below a Gather Merge: a join's keys on the columns
+    /// needed above it, its `reltarget` (prepare_sort_from_pathkeys reads
+    /// the tlist, not the columns only the join's own clauses read).
+    fn gather_sort(&self, mut child: Plan, keys: &[Pk], shape: &Shape) -> Plan {
+        if !matches!(shape, Shape::Join { .. }) {
+            return self.sort(child, keys);
+        }
+        let rels = shape_rels(shape);
+        let (sk, exprs) = self.sort_keys(&child.layout(), keys, |l| self.needed_above(l, &rels));
+        if sk.len() != keys.len() {
+            return self.sort(child, keys);
+        }
+        super::mark_sort_input(&mut child, &exprs);
+        Plan::Sort {
+            keys: sk,
+            exprs,
+            presorted: 0,
+            child: Box::new(child),
+        }
+    }
+
     /// The sort keys of `keys` over the columns `layout` (those `usable`),
     /// and the expressions computed after them for the others.
     fn sort_keys(
@@ -10502,12 +10549,13 @@ impl Builder<'_> {
                 workers,
                 merge,
             } => {
+                let child_shape = child;
                 let mut child = self.build(child);
                 // (a presorted child: its pathkeys as sort keys over its
                 // columns; computed ones the merge computes again)
                 let (mut keys, mut exprs) = (Vec::new(), Vec::new());
                 if let Some((k, sort)) = merge {
-                    let s = self.sort(child.clone(), k);
+                    let s = self.gather_sort(child.clone(), k, child_shape);
                     if let Plan::Sort {
                         keys: sk,
                         exprs: se,
@@ -10516,9 +10564,25 @@ impl Builder<'_> {
                     {
                         (keys, exprs) = (sk.clone(), se.clone());
                     }
-                    match *sort {
-                        true => child = s,
-                        false => super::mark_sort_input(&mut child, &exprs),
+                    match (*sort, s) {
+                        (
+                            Some(n),
+                            Plan::Sort {
+                                keys,
+                                exprs,
+                                child: c,
+                                ..
+                            },
+                        ) => {
+                            child = Plan::Sort {
+                                keys,
+                                exprs,
+                                presorted: n,
+                                child: c,
+                            }
+                        }
+                        (Some(_), s) => child = s,
+                        (None, _) => super::mark_sort_input(&mut child, &exprs),
                     }
                 }
                 Plan::Gather {
