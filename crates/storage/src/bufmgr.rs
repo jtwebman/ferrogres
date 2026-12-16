@@ -243,6 +243,8 @@ pub struct Buffers {
     /// `RecoveryInProgress()`: a standby replaying; no WAL may be written.
     pub(crate) recovery: std::sync::atomic::AtomicBool,
     pub(crate) min_recovery: Arc<MinRecovery>,
+    /// The I/O workers read streams hand their reads to ([`crate::aio`]).
+    aio: crate::aio::Workers,
 }
 
 impl std::fmt::Debug for Buffers {
@@ -919,21 +921,52 @@ impl Shared {
     /// Put back a page whose block is gone (its read failed, or it was
     /// dropped): the frame holds nothing after, and is unpinned.
     fn put_back_invalid(&self, i: usize, tag: Tag, page: Page) {
-        {
-            let mut part = wr(&self.parts[partition(&tag)]);
-            if part.get(&tag) == Some(&i) {
-                part.remove(&tag);
-            }
-            let mut s = wr(&self.slots[i]);
-            if s.tag == Some(tag) {
-                s.tag = None;
-            }
-            s.page = Some(page);
-            s.held = false;
-            self.state[i].fetch_and(!(BM_DIRTY | USAGE_MASK), Ordering::Release);
-        }
+        self.drop_page(i, tag, page);
         self.wake();
         self.unpin(i);
+    }
+
+    /// [`Self::put_back_invalid`] without the wake and unpin.
+    fn drop_page(&self, i: usize, tag: Tag, page: Page) {
+        let mut part = wr(&self.parts[partition(&tag)]);
+        if part.get(&tag) == Some(&i) {
+            part.remove(&tag);
+        }
+        let mut s = wr(&self.slots[i]);
+        if s.tag == Some(tag) {
+            s.tag = None;
+        }
+        s.page = Some(page);
+        s.held = false;
+        self.state[i].fetch_and(!(BM_DIRTY | USAGE_MASK), Ordering::Release);
+    }
+
+    /// An I/O worker's half of [`Buffers::start_reads`]: read `run`'s
+    /// pages (frames held for blocks `tag` on) with one vectored read and
+    /// put each back, or drop it from its frame if it couldn't be read or
+    /// fails its check (the scan then reads it again, which reports it).
+    // matches src/backend/storage/buffer/bufmgr.c buffer_readv_complete
+    fn complete_reads(&self, smgr: &Smgr, tag: Tag, mut run: Vec<(usize, Page)>) {
+        let (rel, fork, blk) = tag;
+        let got = {
+            let mut bufs: Vec<&mut [u8; BLCKSZ]> = run.iter_mut().map(|(_, p)| &mut **p).collect();
+            smgr.read_blocks(&rel, fork, blk, &mut bufs).unwrap_or(0)
+        };
+        self.jitter();
+        // (all back, then one wake for the lot: `TerminateBufferIO` each)
+        let frames: Vec<usize> = run.iter().map(|r| r.0).collect();
+        for (k, (v, page)) in run.into_iter().enumerate() {
+            let t = (rel, fork, blk + k as u32);
+            if k < got && page::verify(&page[..], t.2, self.checksums).is_ok() {
+                let mut s = wr(&self.slots[v]);
+                s.page = Some(page);
+                s.held = false;
+            } else {
+                self.drop_page(v, t, page);
+            }
+        }
+        self.wake();
+        frames.into_iter().for_each(|v| self.unpin(v));
     }
 
     /// A block held without a frame is let go.
@@ -2447,7 +2480,21 @@ impl Buffers {
             wakeup: Default::default(),
             recovery: Default::default(),
             min_recovery: Default::default(),
+            // io_method=worker, io_max_workers=8 until told otherwise
+            aio: crate::aio::Workers::new(8),
         }
+    }
+
+    /// `io_method` / `io_max_workers`: read streams hand their reads to
+    /// up to `n` I/O worker threads; 0 (`io_method=sync`) reads in the
+    /// backend.
+    pub fn set_io_workers(&self, n: usize) {
+        self.aio.set(n)
+    }
+
+    /// Whether read streams read asynchronously ([`Self::start_reads`]).
+    pub fn async_reads(&self) -> bool {
+        self.aio.enabled()
     }
 
     /// Replay's pool on the shared frames (hot standby): each record's
@@ -2985,6 +3032,101 @@ impl Buffers {
         }
         frames.push(i);
         Ok(true)
+    }
+
+    /// `StartReadBuffers` without the wait: pin blocks `blk..blk + n` of
+    /// a shared relation's `fork` for a read stream, into `frames` in
+    /// block order with whether each was in the pool. Blocks that weren't
+    /// get frames held for them (`BM_IO_IN_PROGRESS`), read by the I/O
+    /// workers in combined runs of up to `io_combine_limit`
+    /// ([`crate::aio`]); [`Self::read_frame`] waits for them. Stops early
+    /// if every frame is pinned. Returns how many blocks need reading.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_reads(
+        &self,
+        io: &SessionIo,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+        n: u32,
+        st: Option<&Strategy>,
+        frames: &mut Vec<(usize, bool)>,
+    ) -> Result<u32> {
+        let sh = self.shared();
+        let st = st.unwrap_or(&io.ring);
+        let ctx = st.ctx();
+        let combine = self.read_ahead_limit() as usize + 1;
+        let mut run: Vec<(usize, Page)> = Vec::new();
+        let mut run_blk = blk;
+        let mut misses = 0;
+        let mut jobs: Vec<crate::aio::Job> = Vec::new();
+        let mut submit = |run: &mut Vec<(usize, Page)>, at: u32| {
+            if run.is_empty() {
+                return;
+            }
+            let (sh, smgr, run) = (sh.clone(), smgr.clone(), std::mem::take(run));
+            jobs.push(Box::new(move || {
+                sh.complete_reads(&smgr, (rel, fork, at), run)
+            }));
+        };
+        let mut r = Ok(());
+        for b in blk..blk.saturating_add(n) {
+            let t = (rel, fork, b);
+            let hit = match sh.lookup_pin(io, &t, ctx.is_some()) {
+                Some(i) => Some(i),
+                // (a block held without a frame may wait for ours)
+                None if sh.frameless_n.load(Ordering::SeqCst) != 0 => break,
+                None => match sh.alloc(io, smgr, t, false, st) {
+                    Err(e) => {
+                        r = Err(e);
+                        break;
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(j)) => {
+                        io.hits.fetch_add(1, Ordering::Relaxed);
+                        Some(j)
+                    }
+                    Ok(Ok(Some((v, page)))) => {
+                        if run.is_empty() {
+                            run_blk = b;
+                        }
+                        sh.pin_raw(v); // the scan's; the read's goes with its put_back
+                        frames.push((v, false));
+                        run.push((v, page));
+                        misses += 1;
+                        if let Some(c) = ctx {
+                            lk(&sh.counters).ctx[c].reads += 1;
+                        }
+                        io.count_usage(|u| u.reads += 1);
+                        if run.len() == combine || (b + 1) % crate::RELSEG_SIZE == 0 {
+                            submit(&mut run, run_blk);
+                        }
+                        None
+                    }
+                },
+            };
+            if let Some(i) = hit {
+                submit(&mut run, run_blk);
+                if let Some(c) = ctx {
+                    lk(&sh.counters).ctx[c].hits += 1;
+                }
+                frames.push((i, true));
+            }
+        }
+        submit(&mut run, run_blk);
+        self.aio.submit(jobs);
+        r.map(|()| misses)
+    }
+
+    /// How many blocks a read stream keeps pinned ahead at most: four
+    /// combined reads, within `st`'s ring less one read and the block
+    /// being read (`GetAccessStrategyPinLimit`).
+    pub fn read_stream_max(&self, st: Option<&Strategy>) -> u32 {
+        let combine = self.read_ahead_limit() + 1;
+        let ring = st.and_then(|s| lk(&s.ring).as_ref().map(|r| r.slots.len() as u32));
+        let cap = ring.map_or(u32::MAX, |r| r.saturating_sub(combine + 1));
+        (4 * combine).min(cap).max(combine)
     }
 
     pub fn unpin_frame(&self, i: usize) {

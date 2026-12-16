@@ -52,6 +52,7 @@
 //! stock's. [`Cluster::open`] alone never recovers, and refuses to write to
 //! a folder that wasn't shut down cleanly.
 
+mod aio;
 pub mod backup;
 pub mod bootstrap;
 pub mod brin;
@@ -527,6 +528,11 @@ impl Cluster {
         self.buffers.set_size(n)
     }
 
+    /// `io_method` / `io_max_workers` ([`bufmgr::Buffers::set_io_workers`]).
+    pub fn set_io_workers(&self, n: usize) {
+        self.buffers.set_io_workers(n)
+    }
+
     /// Stress tests: [`bufmgr::Buffers::set_jitter`].
     pub fn set_stress_jitter(&self, max_us: u32) {
         self.buffers.set_jitter(max_us)
@@ -599,20 +605,46 @@ impl Cluster {
         blk: u32,
         ahead: u32,
         st: Option<&bufmgr::Strategy>,
-        pins: &mut std::collections::VecDeque<BufPin>,
+        pins: &mut std::collections::VecDeque<(BufPin, bool)>,
     ) -> Result<bool> {
         let mut frames = Vec::new();
         let (io, smgr) = (&self.io, &self.smgr);
         let hit = (self.buffers).pin_run(io, smgr, rel, Fork::Main, blk, ahead, st, &mut frames)?;
-        for (b, i) in (blk..).zip(frames) {
-            io.note_pin((rel, Fork::Main, b), true);
-            pins.push_back(BufPin {
-                rel,
-                blk: b,
-                frame: Some(i),
-            });
-        }
+        let hits = std::iter::once(hit).chain(std::iter::repeat(false));
+        self.push_pins(rel, blk, frames.into_iter().zip(hits), pins);
         Ok(hit)
+    }
+
+    /// [`Self::pin_run`] reading asynchronously
+    /// ([`bufmgr::Buffers::start_reads`]): pins of blocks `blk..blk + n`
+    /// with whether each was in the pool; how many weren't.
+    pub(crate) fn start_reads(
+        &self,
+        rel: RelFileLocator,
+        blk: u32,
+        n: u32,
+        st: Option<&bufmgr::Strategy>,
+        pins: &mut std::collections::VecDeque<(BufPin, bool)>,
+    ) -> Result<u32> {
+        let mut frames = Vec::new();
+        let (io, smgr) = (&self.io, &self.smgr);
+        let r = (self.buffers).start_reads(io, smgr, rel, Fork::Main, blk, n, st, &mut frames);
+        self.push_pins(rel, blk, frames, pins);
+        r
+    }
+
+    fn push_pins(
+        &self,
+        rel: RelFileLocator,
+        blk: u32,
+        frames: impl IntoIterator<Item = (usize, bool)>,
+        pins: &mut std::collections::VecDeque<(BufPin, bool)>,
+    ) {
+        for (b, (i, hit)) in (blk..).zip(frames) {
+            self.io.note_pin((rel, Fork::Main, b), true);
+            let frame = Some(i);
+            pins.push_back((BufPin { rel, blk: b, frame }, hit));
+        }
     }
 
     pub fn unpin(&self, pin: BufPin) {
