@@ -1445,17 +1445,25 @@ impl CatalogSnapshot {
         ncols: usize,
         pred: impl Fn(&[Option<Datum>]) -> bool,
     ) -> Result<Vec<Vec<Option<Datum>>>> {
+        self.delete_where_via(x, relid, ncols, &[], pred)
+    }
+
+    /// [`Self::delete_where`] reading only the rows `probes` lead to, as
+    /// stock's `systable_beginscan` with the catalog's index does: each
+    /// probe is the leading index columns and the key values to look up;
+    /// every row `pred` accepts must match some probe. With no probes, or
+    /// no usable index on the columns, the whole catalog is scanned.
+    pub(crate) fn delete_where_via(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        ncols: usize,
+        probes: &[(&[i16], Vec<Vec<Oid>>)],
+        pred: impl Fn(&[Option<Datum>]) -> bool,
+    ) -> Result<Vec<Vec<Option<Datum>>>> {
         let loc = self.write_locator(x, relid)?;
         let desc = self.tuple_desc(relid);
-        let snap = x.snapshot();
-        let mut hits = Vec::new();
-        for t in x.scan(loc, &snap)? {
-            let t = t?;
-            let vals = t.deform(x.cluster(), self, &desc[..ncols])?;
-            if pred(&vals) {
-                hits.push((t.tid, vals));
-            }
-        }
+        let hits = self.select_via(x, loc, relid, ncols, probes, pred)?;
         let mut out = Vec::new();
         for (tid, vals) in hits {
             // simple_heap_delete
@@ -1471,6 +1479,81 @@ impl CatalogSnapshot {
             out.push(vals);
         }
         Ok(out)
+    }
+
+    /// The visible rows `pred` accepts, with their tids: through the
+    /// index as [`Self::delete_where_via`] says, else by a full scan.
+    pub(crate) fn select_via(
+        &self,
+        x: &Transaction,
+        loc: RelFileLocator,
+        relid: Oid,
+        ncols: usize,
+        probes: &[(&[i16], Vec<Vec<Oid>>)],
+        pred: impl Fn(&[Option<Datum>]) -> bool,
+    ) -> Result<Vec<(storage::Tid, Vec<Option<Datum>>)>> {
+        let desc = self.tuple_desc(relid);
+        let snap = x.snapshot();
+        let mut hits = Vec::new();
+        let ixs: Option<Vec<Oid>> = probes
+            .iter()
+            .map(|(cols, _)| {
+                self.indexes_of(relid)
+                    .find(|i| {
+                        i.indisvalid
+                            && i.indisready
+                            && !self.rows.pending_reindex.contains(&i.indexrelid)
+                            && i.indkey.starts_with(cols)
+                    })
+                    .map(|i| i.indexrelid)
+            })
+            .collect();
+        match ixs.filter(|v| !v.is_empty()) {
+            None => {
+                for t in x.scan(loc, &snap)? {
+                    let t = t?;
+                    let vals = t.deform(x.cluster(), self, &desc[..ncols])?;
+                    if pred(&vals) {
+                        hits.push((t.tid, vals));
+                    }
+                }
+            }
+            Some(ixs) => {
+                use storage::nbtree::scan::{BT_EQUAL, BtScan, ScanKey};
+                let fetch = heapam::IndexFetch::new(x.cluster().clone(), loc);
+                let mut seen = HashSet::new();
+                for ((cols, keys), ix) in probes.iter().zip(ixs) {
+                    let bt = self.btree(x.cluster(), ix)?;
+                    for key in keys {
+                        debug_assert_eq!(key.len(), cols.len());
+                        let sk = key
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &k)| ScanKey {
+                                attno: i + 1,
+                                strategy: BT_EQUAL,
+                                arg: Some(Datum::from_oid(k)),
+                                cmp: bt.keys[i].cmp.clone(),
+                            })
+                            .collect();
+                        for e in BtScan::new(x.cluster(), &bt, sk, false).tids_only() {
+                            let (itid, _) = e?;
+                            let Some(t) = x.fetch_hot(&fetch, itid, &snap)? else {
+                                continue;
+                            };
+                            if !seen.insert(t.tid) {
+                                continue;
+                            }
+                            let vals = t.deform(x.cluster(), self, &desc[..ncols])?;
+                            if pred(&vals) {
+                                hits.push((t.tid, vals));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(hits)
     }
 
     /// The tables that would go with `roots` (dependency.c
@@ -1594,34 +1677,46 @@ impl CatalogSnapshot {
                 "\"%s\" is not a table", &relname
             ));
         }
-        // All pg_depend rows: (classid, objid, objsubid, refclassid, refobjid, refobjsubid, deptype)
+        // pg_depend rows referencing `obj` (pg_depend_reference_index):
+        // (classid, objid, refclassid, refobjid, deptype)
         let depend_loc = self.locator(x.cluster(), PG_DEPEND)?;
-        let ddesc = self.tuple_desc(PG_DEPEND);
-        let snap = x.snapshot();
-        let mut deps = Vec::new();
-        for t in x.scan(depend_loc, &snap)? {
-            let v = t?.deform(x.cluster(), self, &ddesc)?;
-            let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
-            deps.push((
-                g(0),
-                g(1),
-                g(3),
-                g(4),
-                v[6].as_ref().map_or(0, |d| d.as_char()),
-            ));
-        }
+        let refs = |obj: (Oid, Oid)| -> Result<Vec<_>> {
+            let rows = self.select_via(
+                x,
+                depend_loc,
+                PG_DEPEND,
+                7,
+                &[(&[4, 5], vec![vec![obj.0, obj.1]])],
+                |v| {
+                    let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+                    (g(3), g(4)) == obj
+                },
+            )?;
+            Ok(rows
+                .into_iter()
+                .map(|(_, v)| {
+                    let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+                    (
+                        g(0),
+                        g(1),
+                        g(3),
+                        g(4),
+                        v[6].as_ref().map_or(0, |d| d.as_char()),
+                    )
+                })
+                .collect())
+        };
         // Objects to delete: the table and everything auto/internal on it.
         let mut doomed: Vec<(Oid, Oid)> = vec![(PG_CLASS, relid)];
+        let mut deps = Vec::new();
         let mut i = 0;
         while i < doomed.len() {
-            let obj = doomed[i];
-            for &(c, o, rc, ro, t) in &deps {
-                if (rc, ro) == obj
-                    && matches!(t, b'a' | b'i' | b'P' | b'S')
-                    && !doomed.contains(&(c, o))
-                {
+            for d in refs(doomed[i])? {
+                let (c, o, _, _, t) = d;
+                if matches!(t, b'a' | b'i' | b'P' | b'S') && !doomed.contains(&(c, o)) {
                     doomed.push((c, o));
                 }
+                deps.push(d);
             }
             i += 1;
         }
@@ -1731,18 +1826,84 @@ impl CatalogSnapshot {
                 x.drop_storage(self.locator(x.cluster(), *r)?);
             }
         }
-        self.delete_where(x, PG_CLASS, 1, |v| rels.contains(&o(v, 0)))?;
-        self.delete_where(x, PG_ATTRIBUTE, 1, |v| rels.contains(&o(v, 0)))?;
-        self.delete_where(x, PG_INDEX, 1, |v| rels.contains(&o(v, 0)))?;
-        self.delete_where(x, crate::PG_SEQUENCE, 1, |v| rels.contains(&o(v, 0)))?;
-        self.delete_where(x, PG_STATISTIC, 1, |v| rels.contains(&o(v, 0)))?;
+        self.delete_where_via(
+            x,
+            PG_CLASS,
+            1,
+            &[(&[1], rels.iter().map(|&r| vec![r]).collect())],
+            |v| rels.contains(&o(v, 0)),
+        )?;
+        self.delete_where_via(
+            x,
+            PG_ATTRIBUTE,
+            1,
+            &[(&[1], rels.iter().map(|&r| vec![r]).collect())],
+            |v| rels.contains(&o(v, 0)),
+        )?;
+        self.delete_where_via(
+            x,
+            PG_INDEX,
+            1,
+            &[(&[1], rels.iter().map(|&r| vec![r]).collect())],
+            |v| rels.contains(&o(v, 0)),
+        )?;
+        self.delete_where_via(
+            x,
+            crate::PG_SEQUENCE,
+            1,
+            &[(&[1], rels.iter().map(|&r| vec![r]).collect())],
+            |v| rels.contains(&o(v, 0)),
+        )?;
+        self.delete_where_via(
+            x,
+            PG_STATISTIC,
+            1,
+            &[(&[1], rels.iter().map(|&r| vec![r]).collect())],
+            |v| rels.contains(&o(v, 0)),
+        )?;
         self.delete_where(x, crate::PG_FOREIGN_TABLE, 1, |v| rels.contains(&o(v, 0)))?;
-        self.delete_where(x, PG_INHERITS, 1, |v| rels.contains(&o(v, 0)))?;
-        self.delete_where(x, PG_PARTITIONED_TABLE, 1, |v| rels.contains(&o(v, 0)))?;
-        self.delete_where(x, PG_TYPE, 1, |v| types.contains(&o(v, 0)))?;
-        self.delete_where(x, PG_CONSTRAINT, 1, |v| cons.contains(&o(v, 0)))?;
-        self.delete_where(x, PG_ATTRDEF, 1, |v| defs.contains(&o(v, 0)))?;
-        self.delete_where(x, PG_REWRITE, 1, |v| rules.contains(&o(v, 0)))?;
+        self.delete_where_via(
+            x,
+            PG_INHERITS,
+            1,
+            &[(&[1], rels.iter().map(|&r| vec![r]).collect())],
+            |v| rels.contains(&o(v, 0)),
+        )?;
+        self.delete_where_via(
+            x,
+            PG_PARTITIONED_TABLE,
+            1,
+            &[(&[1], rels.iter().map(|&r| vec![r]).collect())],
+            |v| rels.contains(&o(v, 0)),
+        )?;
+        self.delete_where_via(
+            x,
+            PG_TYPE,
+            1,
+            &[(&[1], types.iter().map(|&r| vec![r]).collect())],
+            |v| types.contains(&o(v, 0)),
+        )?;
+        self.delete_where_via(
+            x,
+            PG_CONSTRAINT,
+            1,
+            &[(&[1], cons.iter().map(|&r| vec![r]).collect())],
+            |v| cons.contains(&o(v, 0)),
+        )?;
+        self.delete_where_via(
+            x,
+            PG_ATTRDEF,
+            1,
+            &[(&[1], defs.iter().map(|&r| vec![r]).collect())],
+            |v| defs.contains(&o(v, 0)),
+        )?;
+        self.delete_where_via(
+            x,
+            PG_REWRITE,
+            1,
+            &[(&[1], rules.iter().map(|&r| vec![r]).collect())],
+            |v| rules.contains(&o(v, 0)),
+        )?;
         let trigs = ids(crate::PG_TRIGGER);
         self.delete_where(x, crate::PG_TRIGGER, 1, |v| trigs.contains(&o(v, 0)))?;
         let pols = ids(crate::PG_POLICY);
@@ -1756,15 +1917,29 @@ impl CatalogSnapshot {
         self.delete_where(x, crate::PG_PUBLICATION_REL, 1, |v| {
             prels.contains(&o(v, 0))
         })?;
-        self.delete_where(x, PG_DEPEND, 5, |v| {
-            doomed.contains(&(o(v, 0), o(v, 1))) || doomed.contains(&(o(v, 3), o(v, 4)))
-        })?;
-        self.delete_where(x, PG_DESCRIPTION, 2, |v| {
+        // (pg_depend_depender_index, pg_depend_reference_index,
+        // pg_description_o_c_o_index, pg_shdepend_depender_index)
+        let pairs = |swap: bool| -> Vec<Vec<Oid>> {
+            let d = doomed.iter();
+            d.map(|&(c, i)| if swap { vec![i, c] } else { vec![c, i] })
+                .collect()
+        };
+        self.delete_where_via(
+            x,
+            PG_DEPEND,
+            5,
+            &[(&[1, 2], pairs(false)), (&[4, 5], pairs(false))],
+            |v| doomed.contains(&(o(v, 0), o(v, 1))) || doomed.contains(&(o(v, 3), o(v, 4))),
+        )?;
+        self.delete_where_via(x, PG_DESCRIPTION, 2, &[(&[1, 2], pairs(true))], |v| {
             doomed.contains(&(o(v, 1), o(v, 0)))
         })?;
         self.delete_seclabels(x, |c, i, _| doomed.contains(&(c, i)))?;
         self.delete_init_privs(x, &doomed)?;
-        self.delete_where(x, PG_SHDEPEND, 3, |v| {
+        let sh = (doomed.iter())
+            .map(|&(c, i)| vec![self.db.oid, c, i])
+            .collect();
+        self.delete_where_via(x, PG_SHDEPEND, 3, &[(&[1, 2, 3], sh)], |v| {
             o(v, 0) == self.db.oid && doomed.contains(&(o(v, 1), o(v, 2)))
         })?;
 
