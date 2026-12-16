@@ -10,6 +10,8 @@
 # SF1 .tbl files in build/tpch/sf1; each server gets one `tpch` database (~2 GB); the data dirs
 # build/stock-54391 and build/ferro-bench-54392 stay for the next run (delete them when done).
 # tpch also compares the md5 of every query's output between the two servers.
+# Env: FERRO_OURS_OPTS: extra options for ours (e.g. "-c io_method=sync"; pass it with
+# FERRO_LINUX_ARGS="-e FERRO_OURS_OPTS=..." through linux-check.sh).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
@@ -18,7 +20,8 @@ what=pgbench
 case "${1:-}" in pgbench|tpch) what=$1; shift ;; esac
 cargo build -q --release -p server
 "$root/scripts/stock-server.sh" start 54391 > /dev/null
-"$root/scripts/ferro-server.sh" start 54392 > /dev/null
+# shellcheck disable=SC2086
+"$root/scripts/ferro-server.sh" start 54392 ${FERRO_OURS_OPTS:-} > /dev/null
 trap '"$root/scripts/ferro-server.sh" stop 54392; "$root/scripts/stock-server.sh" stop 54391' EXIT
 psql() { "$bin/psql" -X -q -h "$build/sock" -U postgres "$@"; }
 

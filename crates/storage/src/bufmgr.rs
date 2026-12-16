@@ -921,32 +921,24 @@ impl Shared {
     /// Put back a page whose block is gone (its read failed, or it was
     /// dropped): the frame holds nothing after, and is unpinned.
     fn put_back_invalid(&self, i: usize, tag: Tag, page: Page) {
-        {
-            let mut part = wr(&self.parts[partition(&tag)]);
-            if part.get(&tag) == Some(&i) {
-                part.remove(&tag);
-            }
-            let mut s = wr(&self.slots[i]);
-            if s.tag == Some(tag) {
-                s.tag = None;
-            }
-            s.page = Some(page);
-            s.held = false;
-            self.state[i].fetch_and(!(BM_DIRTY | USAGE_MASK), Ordering::Release);
-        }
+        self.drop_page(i, tag, page);
         self.wake();
         self.unpin(i);
     }
 
-    /// [`Self::put_back`] of a page read in, unchanged (an I/O worker's).
-    fn put_back_clean(&self, i: usize, page: Page) {
-        {
-            let mut s = wr(&self.slots[i]);
-            s.page = Some(page);
-            s.held = false;
+    /// [`Self::put_back_invalid`] without the wake and unpin.
+    fn drop_page(&self, i: usize, tag: Tag, page: Page) {
+        let mut part = wr(&self.parts[partition(&tag)]);
+        if part.get(&tag) == Some(&i) {
+            part.remove(&tag);
         }
-        self.wake();
-        self.unpin(i);
+        let mut s = wr(&self.slots[i]);
+        if s.tag == Some(tag) {
+            s.tag = None;
+        }
+        s.page = Some(page);
+        s.held = false;
+        self.state[i].fetch_and(!(BM_DIRTY | USAGE_MASK), Ordering::Release);
     }
 
     /// An I/O worker's half of [`Buffers::start_reads`]: read `run`'s
@@ -961,13 +953,20 @@ impl Shared {
             smgr.read_blocks(&rel, fork, blk, &mut bufs).unwrap_or(0)
         };
         self.jitter();
+        // (all back, then one wake for the lot: `TerminateBufferIO` each)
+        let frames: Vec<usize> = run.iter().map(|r| r.0).collect();
         for (k, (v, page)) in run.into_iter().enumerate() {
             let t = (rel, fork, blk + k as u32);
-            match k < got && page::verify(&page[..], t.2, self.checksums).is_ok() {
-                true => self.put_back_clean(v, page),
-                false => self.put_back_invalid(v, t, page),
+            if k < got && page::verify(&page[..], t.2, self.checksums).is_ok() {
+                let mut s = wr(&self.slots[v]);
+                s.page = Some(page);
+                s.held = false;
+            } else {
+                self.drop_page(v, t, page);
             }
         }
+        self.wake();
+        frames.into_iter().for_each(|v| self.unpin(v));
     }
 
     /// A block held without a frame is let go.
