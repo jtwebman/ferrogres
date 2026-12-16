@@ -869,6 +869,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             req: &kd.req,
             top_partial: RefCell::default(),
             outer_prels: RefCell::default(),
+            semi_on: RefCell::default(),
             top_param: RefCell::default(),
             scoped: &[],
             restricted: RefCell::default(),

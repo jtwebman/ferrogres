@@ -2375,6 +2375,10 @@ struct Solver<'s, 'a> {
     /// be parameterized by (stock joins the RHS in the same search), and
     /// the RHS relation's parameterized paths when solved.
     outer_prels: RefCell<BTreeSet<usize>>,
+    /// While solving a semi or anti join's RHS: the ON conjuncts of the
+    /// joins it is the RHS of (in its tables' `joininfo`, so in their
+    /// parameterized paths).
+    semi_on: RefCell<Vec<usize>>,
     top_param: RefCell<Vec<PPath>>,
     /// [`JoinSearch::scoped`].
     scoped: &'s [(usize, BTreeSet<usize>)],
@@ -5519,18 +5523,21 @@ impl<'a> Solver<'_, 'a> {
         // (a semi join's RHS may be parameterized by the relations outside
         // it: stock's RHS joins are in the same search)
         let outer = self.outer_prels.borrow().clone();
+        let semi_on = self.semi_on.borrow().clone();
         let mut all = outer.clone();
         problem_rels(p, &mut all);
         let mut semi_param: Vec<Vec<PPath>> = Vec::new();
         let base: Vec<_> = (p.items.iter())
             .map(|it| {
-                if let Item::Semi(_) = it {
+                if let Item::Semi(sj) = it {
                     let mut own = BTreeSet::new();
                     item_rels(it, &mut own);
                     *self.outer_prels.borrow_mut() = &all - &own;
+                    *self.semi_on.borrow_mut() = semi_on.iter().chain(&sj.on).copied().collect();
                 }
                 let r = self.item(it);
                 self.outer_prels.take();
+                *self.semi_on.borrow_mut() = semi_on.clone();
                 semi_param.push(self.top_param.take());
                 Ok((r?, self.top_pw.take(), self.top_fdw.take()))
             })
@@ -8542,6 +8549,7 @@ impl Planner<'_, '_> {
                     req: &req,
                     top_partial: RefCell::default(),
                     outer_prels: RefCell::default(),
+                    semi_on: RefCell::default(),
                     top_param: RefCell::default(),
                     scoped: &scoped,
                     restricted: RefCell::default(),

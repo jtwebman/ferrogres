@@ -78,7 +78,10 @@ impl<'a> Solver<'_, 'a> {
         unparam: &[Path],
     ) -> Vec<PPath> {
         let ji = self.joininfo.borrow();
-        let ji: &[(usize, Option<usize>)] = ji.as_deref().unwrap_or_default();
+        // (and the ON conjuncts of the semi joins this is the RHS of)
+        let ji: Vec<(usize, Option<usize>)> = (ji.iter().flatten().copied())
+            .chain(self.semi_on.borrow().iter().map(|&c| (c, None)))
+            .collect();
         let rset = BTreeSet::from([r]);
         let mut cands: Vec<BTreeSet<usize>> = Vec::new();
         let push = |cands: &mut Vec<BTreeSet<usize>>, v: BTreeSet<usize>| {

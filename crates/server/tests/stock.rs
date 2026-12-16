@@ -14627,7 +14627,8 @@ fn or_restriction() {
 }
 
 /// `sql/semi_anti_parallel.sql` (P5-12b: partial nested loop semi and anti
-/// joins over the inner side's parameterized paths, TPC-H Q21).
+/// joins over the inner side's parameterized paths, a semi join's ON
+/// conjuncts in its RHS tables' parameterized paths, TPC-H Q21).
 #[test]
 fn semi_anti_parallel() {
     difftest_file(
