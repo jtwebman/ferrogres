@@ -38,6 +38,8 @@ enum Trans {
         f: Option<Support>,
         call: Option<Call>,
         strict: bool,
+        /// `int8inc` / `int8inc_any` (count): adds 1 inline.
+        count: bool,
     },
     /// `int2_sum` / `int4_sum`: non-strict, int8 state.
     IntSum,
@@ -515,7 +517,13 @@ impl AggRun {
                 } else {
                     None
                 };
-                Trans::Generic { f, call, strict }
+                let count = matches!(proc_src(cat, transfn), "int8inc" | "int8inc_any");
+                Trans::Generic {
+                    f,
+                    call,
+                    strict,
+                    count,
+                }
             }
         };
         let fin = match (finalfn, proc_src(cat, finalfn)) {
@@ -747,7 +755,15 @@ impl AggRun {
         }
         let io = &cx.io;
         match (&self.trans, st) {
-            (Trans::Generic { f, call, strict }, State::Value { v, no_value }) => {
+            (
+                Trans::Generic {
+                    f,
+                    call,
+                    strict,
+                    count,
+                },
+                State::Value { v, no_value },
+            ) => {
                 if *strict {
                     if a.iter().any(Option::is_none) {
                         return Ok(());
@@ -763,6 +779,15 @@ impl AggRun {
                     }
                 }
                 let nulls = v.is_none() || a.iter().any(Option::is_none);
+                // count: int8inc's work without the call (its overflow
+                // error comes from the call below)
+                if *count
+                    && !nulls
+                    && let Some(n) = v.as_ref().and_then(|s| s.as_i64().checked_add(1))
+                {
+                    *v = Some(Datum::from_i64(n));
+                    return Ok(());
+                }
                 match (f, call) {
                     (Some(f), _) if !nulls => {
                         // No Vec per row for the usual zero/one-argument case.
@@ -1491,9 +1516,12 @@ impl<'a> AggNode {
             {
                 continue;
             }
-            if a.order.is_empty() && a.args.len() == 1 {
-                // The common one-argument case: no Vec per row.
-                let v = [a.args[0].eval(r, cx, None)?];
+            if a.order.is_empty() && a.args.len() <= 1 {
+                // The common zero/one-argument cases: no Vec per row.
+                let v = match a.args.first() {
+                    Some(e) => [e.eval(r, cx, None)?],
+                    None => [None],
+                };
                 a.advance(cx, g.state.as_mut().unwrap(), &v[..a.nargs])?;
                 continue;
             }

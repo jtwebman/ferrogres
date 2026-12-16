@@ -633,6 +633,26 @@ fn scan_stages(
         .collect()
 }
 
+/// A seq scan's visible tuples not yet in its table's counts: added at
+/// each block, at the end, and when the scan is dropped (a LIMIT stops
+/// pulling rows), not per row (a table lookup each).
+pub struct Returned {
+    n: crate::pgstat::Counter,
+    relid: Oid,
+    stats: Option<Rc<RefCell<crate::pgstat::Local>>>,
+}
+
+impl Drop for Returned {
+    fn drop(&mut self) {
+        if self.n > 0
+            && let Some(s) = &self.stats
+            && let Ok(mut s) = s.try_borrow_mut()
+        {
+            s.count_returned(self.relid, self.n);
+        }
+    }
+}
+
 /// A plan node's run-time state (`PlanState`).
 pub enum Node {
     Result {
@@ -662,9 +682,8 @@ pub enum Node {
         row: Row,
         /// How far the stages deformed the current tuple.
         pos: storage::heap::DeformPos,
-        /// Tuples returned not yet counted (`pgstat_count_heap_getnext`,
-        /// counted as a row leaves, a block is read, or the scan ends).
-        returned: i64,
+        /// Tuples returned not yet counted (`pgstat_count_heap_getnext`).
+        returned: Returned,
         /// The tuple returned last (`ss_ScanTupleSlot`'s).
         last: Option<storage::Tid>,
         /// A Sample Scan's sampler.
@@ -1458,7 +1477,11 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 vals: Vec::new(),
                 row: Vec::new(),
                 pos: Default::default(),
-                returned: 0,
+                returned: Returned {
+                    n: 0,
+                    relid: *relid,
+                    stats: cx.io.env.map(|e| e.session.stats.clone()),
+                },
                 last: None,
                 sample: sample
                     .as_ref()
@@ -2323,7 +2346,7 @@ impl<'a> Node {
                 };
                 let (h, r) = scan.take_blocks();
                 if h + r > 0 || !matches!(more, Ok(true)) {
-                    let n = std::mem::take(returned);
+                    let n = std::mem::take(&mut returned.n);
                     cx.stat(|s, _| {
                         s.count_blocks(*relid, h, r);
                         s.count_returned(*relid, n)
@@ -2360,7 +2383,7 @@ impl<'a> Node {
                 if !visible {
                     continue;
                 }
-                *returned += 1;
+                returned.n += 1;
                 let natts = t.natts();
                 if !*direct {
                     row.clear();
@@ -2406,8 +2429,6 @@ impl<'a> Node {
                 }
                 if pass {
                     *last = Some(t.tid);
-                    let n = std::mem::take(returned);
-                    cx.stat(|s, _| s.count_returned(*relid, n));
                     if *direct {
                         let take = |&a: &i16| std::mem::take(&mut vals[a as usize - 1]);
                         return Ok(Some(cols.iter().map(take).collect()));
