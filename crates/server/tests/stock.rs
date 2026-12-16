@@ -3588,6 +3588,17 @@ fn ext_stats_build() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }
 
+/// `sql/sao_param_sel.sql` (`= ANY` / `<> ALL` over a non-constant array:
+/// per-element selectivity from the column's stats, 10 elements assumed).
+#[test]
+fn sao_param_sel() {
+    difftest_file(
+        "sao_param_sel.sql",
+        include_str!("sql/sao_param_sel.sql"),
+        4,
+    );
+}
+
 /// `sql/extstats_estimates.sql` (P1-236: extended statistics in row
 /// estimates: dependencies, MCV lists, ndistinct, expressions).
 #[test]
