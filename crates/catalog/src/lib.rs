@@ -434,51 +434,106 @@ type TypeIos = (
     std::sync::Arc<HashMap<Oid, Oid>>,
 );
 
+/// The part of [`type_ios_of`] that depends on the built-in types only.
+struct BuiltinIos {
+    by_funcs: HashMap<IoKey, TypeIo>,
+    by_src: HashMap<(String, String, String, String), TypeIo>,
+    by_text_io: HashMap<(String, String), TypeIo>,
+    type_io: HashMap<Oid, TypeIo>,
+}
+
+type IoKey = (Oid, Oid, Oid, Oid);
+/// What [`BuiltinIos`] was built from: pg_proc and the built-in types' I/O functions.
+type BuiltinKey = (Cat<PgProc>, Vec<(Oid, IoKey)>);
+
+fn io_key(t: &PgType) -> IoKey {
+    (t.typinput, t.typoutput, t.typreceive, t.typsend)
+}
+
 /// The types of `typs` with native I/O, and those I/O functions' types.
-fn type_ios_of(typs: &[PgType], procs: &[PgProc]) -> TypeIos {
-    let io_key = |t: &PgType| (t.typinput, t.typoutput, t.typreceive, t.typsend);
-    let by_funcs: HashMap<_, TypeIo> = typs
-        .iter()
-        .filter_map(|t| Some((io_key(t), types::type_io(t.oid)?)))
-        .collect();
+/// `memo` keeps the built-in types' share (CREATE TABLE adds only user
+/// types, so the 600 rows of pg_type aren't hashed again each time).
+fn type_ios_of(
+    typs: &[PgType],
+    procs: &[PgProc],
+    proc_oid: &Ix<Oid>,
+    memo: &Memo<BuiltinKey, std::sync::Arc<BuiltinIos>>,
+    procs_cat: &Cat<PgProc>,
+) -> TypeIos {
+    let builtin = |t: &&PgType| t.oid < storage::xact::FIRST_NORMAL_OBJECT_ID;
     // A user-defined type whose I/O functions are built-ins (citext's
     // are `textin` and friends) uses that built-in's I/O.
-    let prosrc: HashMap<Oid, &str> = procs
-        .iter()
-        .filter(|p| p.prolang == INTERNAL_LANGUAGE_ID)
-        .map(|p| (p.oid, p.prosrc.as_str()))
-        .collect();
-    let src_key = |t: &PgType| {
-        let s = |f: Oid| prosrc.get(&f).copied().unwrap_or("");
-        (s(t.typinput), s(t.typoutput), s(t.typreceive), s(t.typsend))
+    let prosrc = |f: Oid| -> &str {
+        match proc_oid.get(&f).map(|&i| &procs[i]) {
+            Some(p) if p.prolang == INTERNAL_LANGUAGE_ID => p.prosrc.as_str(),
+            _ => "",
+        }
     };
-    let by_src: HashMap<_, TypeIo> = typs
+    let src_key = |t: &PgType| {
+        (
+            prosrc(t.typinput).to_string(),
+            prosrc(t.typoutput).to_string(),
+            prosrc(t.typreceive).to_string(),
+            prosrc(t.typsend).to_string(),
+        )
+    };
+    let fingerprint: Vec<_> = typs
         .iter()
-        .filter(|t| t.oid < storage::xact::FIRST_NORMAL_OBJECT_ID && t.typtype == b'b')
-        .filter_map(|t| Some((src_key(t), *by_funcs.get(&io_key(t))?)))
-        .filter(|(k, _)| !k.0.is_empty() && !k.0.starts_with("array_"))
+        .filter(builtin)
+        .map(|t| (t.oid, io_key(t)))
         .collect();
-    // CREATE TYPE without RECEIVE/SEND (foreign_key's ri_ctext, LIKE = text):
-    // match on the text I/O functions alone.
-    let by_text_io: HashMap<_, TypeIo> = by_src.iter().map(|(k, io)| ((k.0, k.1), *io)).collect();
-    let type_io: HashMap<Oid, TypeIo> = typs
-        .iter()
-        .filter_map(|t| {
-            let io = by_funcs.get(&io_key(t)).or_else(|| {
-                (t.oid >= storage::xact::FIRST_NORMAL_OBJECT_ID && t.typtype == b'b')
-                    .then(|| {
-                        let k = src_key(t);
-                        by_src.get(&k).or_else(|| {
-                            (k.2.is_empty() && k.3.is_empty())
-                                .then(|| by_text_io.get(&(k.0, k.1)))
-                                .flatten()
-                        })
+    let b = memo.get(
+        |k| k.0.same(procs_cat) && k.1 == fingerprint,
+        (procs_cat.clone(), fingerprint.clone()),
+        || {
+            let by_funcs: HashMap<_, TypeIo> = typs
+                .iter()
+                .filter_map(|t| Some((io_key(t), types::type_io(t.oid)?)))
+                .collect();
+            let by_src: HashMap<_, TypeIo> = typs
+                .iter()
+                .filter(builtin)
+                .filter(|t| t.typtype == b'b')
+                .filter_map(|t| Some((src_key(t), *by_funcs.get(&io_key(t))?)))
+                .filter(|(k, _)| !k.0.is_empty() && !k.0.starts_with("array_"))
+                .collect();
+            // CREATE TYPE without RECEIVE/SEND (foreign_key's ri_ctext, LIKE = text):
+            // match on the text I/O functions alone.
+            let by_text_io = by_src
+                .iter()
+                .map(|(k, io)| ((k.0.clone(), k.1.clone()), *io))
+                .collect();
+            let type_io = typs
+                .iter()
+                .filter(builtin)
+                .filter_map(|t| Some((t.oid, *by_funcs.get(&io_key(t))?)))
+                .collect();
+            std::sync::Arc::new(BuiltinIos {
+                by_funcs,
+                by_src,
+                by_text_io,
+                type_io,
+            })
+        },
+    );
+    let mut type_io = b.type_io.clone();
+    for t in typs.iter().filter(|t| !builtin(t)) {
+        let io = b.by_funcs.get(&io_key(t)).or_else(|| {
+            (t.typtype == b'b')
+                .then(|| {
+                    let k = src_key(t);
+                    b.by_src.get(&k).or_else(|| {
+                        (k.2.is_empty() && k.3.is_empty())
+                            .then(|| b.by_text_io.get(&(k.0, k.1)))
+                            .flatten()
                     })
-                    .flatten()
-            });
-            Some((t.oid, *io?))
-        })
-        .collect();
+                })
+                .flatten()
+        });
+        if let Some(io) = io {
+            type_io.insert(t.oid, *io);
+        }
+    }
     let mut io_procs = HashMap::new();
     for t in typs.iter().filter(|t| type_io.contains_key(&t.oid)) {
         for f in [t.typinput, t.typoutput, t.typreceive, t.typsend] {
@@ -1281,10 +1336,11 @@ impl CatalogSnapshot {
         // SQL_ASCII: a byte is a character (P1-350f)
         let sql_ascii =
             this_db.is_some_and(|d| types::mb::encoding_name(d.encoding) == "SQL_ASCII");
-        let (proc_oid, proc_name, natives) = r.proc.indexed(|v| {
+        let (proc_oid, proc_name, natives, builtin_ios) = r.proc.indexed(|v| {
             (
                 ix(v, |p| p.oid),
                 multi(v, |p| p.proname.clone()),
+                std::sync::Arc::new(Memo::default()),
                 std::sync::Arc::new(Memo::default()),
             )
         });
@@ -1295,19 +1351,14 @@ impl CatalogSnapshot {
             (ext_db, sql_ascii, r.libraries.clone()),
             || natives_of(&r.proc, ext_db, sql_ascii, &r.libraries),
         );
-        let (type_oid, type_name_nsp, type_ios) = r.typ.indexed(|v| {
+        let (type_oid, type_name_nsp) = r.typ.indexed(|v| {
             (
                 ix(v, |t| t.oid),
                 ix(v, |t| (t.typname.clone(), t.typnamespace)),
-                std::sync::Arc::new(Memo::default()),
             )
         });
-        // type I/O depends on pg_proc too: kept for the pg_proc it was built from
-        let (type_io, io_procs) = type_ios.get(
-            |p: &Cat<PgProc>| p.same(&r.proc),
-            r.proc.clone(),
-            || type_ios_of(&r.typ, &r.proc),
-        );
+        // type I/O depends on pg_proc too
+        let (type_io, io_procs) = type_ios_of(&r.typ, &r.proc, &proc_oid, &builtin_ios, &r.proc);
         let (database_oid, database_name) =
             (r.database).indexed(|v| (ix(v, |d| d.oid), ix(v, |d| d.datname.clone())));
         let (auth_oid, auth_name) =
