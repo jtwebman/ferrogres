@@ -578,16 +578,24 @@ impl Smgr {
                 error!(code, "could not create directory \"%s\": %m", &dir, m)
             })?;
         }
-        self.fds().forget(&path);
-        OpenOptions::new()
+        let mut fds = self.fds();
+        fds.forget(&path);
+        // Read-write, and kept in the fd cache: the first write follows
+        // right away and would otherwise open the file again.
+        let f = OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(self.root.join(&path))
-            .map(drop)
             .map_err(|e| {
                 let (code, m) = file_error(&e);
                 error!(code, "could not create file \"%s\": %m", &path, m)
-            })
+            })?;
+        while fds.files.len() >= fds.max && fds.release_lru() {}
+        let now = fds.clock.load(Relaxed);
+        fds.files
+            .insert(path, (Arc::new(f), AtomicU64::new(now), 0));
+        Ok(())
     }
 
     /// Remove every fork and segment of a relation (`mdunlink`). Upstream
