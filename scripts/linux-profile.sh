@@ -74,9 +74,9 @@ if [ "$mode" = offcpu ]; then
   perf script -i "$out-offcpu.data" -F tid,time,ip,sym --show-switch-events 2>/dev/null | perl -e '
     my $total = 0; my (%out, %stk, %ms, $cur, @fr);
     sub flush { return unless defined $cur;
-      my @u = grep { !/^(__|el0|do_|invoke_|futex_|schedule|ret_|arch_|wait_woken|sk_wait|inet_|tcp_|unix_|sock_|_raw|preempt|\[unknown\]|syscall$)/ } @fr;
+      my @u = grep { !/^(__|el0|do_|invoke_|futex_|schedule|ret_|arch_|wait_woken|sk_wait|inet_|tcp_|unix_|sock_|_raw|preempt|\[unknown\]|syscall$|<?(std|core|alloc)::|<(std|core|alloc)|<<)/ } @fr;
       my ($sys) = map { /^__arm64_sys_(\w+)/ ? $1 : () } @fr; $sys //= "?";
-      $stk{$cur} = join(" < ", $sys, grep { defined } @u[0..7]); @fr = (); undef $cur; }
+      $stk{$cur} = join(" < ", $sys, grep { defined } @u[0..9]); @fr = (); undef $cur; }
     while (<STDIN>) {
       if (/^\s*(\d+)\s+(\d+\.\d+):\s*PERF_RECORD_SWITCH (IN|OUT)\s*(\S*)/) { flush(); my ($tid, $t) = ($1, $2);
         if ($3 eq "OUT") { $out{$tid} = [$t, $4 eq "preempt" ? "[preempted]" : $stk{$tid} // "?"]; }

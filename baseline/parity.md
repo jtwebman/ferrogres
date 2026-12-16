@@ -172,6 +172,62 @@ latency (an SSD/EBS Linux box), not measured.
 pgbench tpcb c=8 (30 s, 2 rounds each order; tpcb has no seq scans): worker 9987/9149/7860/6620 tps,
 sync 9522/9110/6178/4576, stock 6500-12473: worker never below sync.
 
+## tpcb concurrency (P5-38)
+
+Linux container, 2026-12-16, host load 6-21 (another agent), pgbench tpcb scale 100. Tools: `FERRO_PROFILE_MODE=waits`
+(pg_stat_activity every 10 ms, `FERRO_PROFILE_SERVER=stock` for stock) and `FERRO_PROFILE_MODE=offcpu` (context-switch
+stacks weighted by time off CPU) in `scripts/linux-profile.sh`; `FERRO_BENCH_MODES`/`FERRO_BENCH_ROUNDS` in linux-bench.sh.
+
+Where active sessions are (share of samples; ours from off-CPU time, so "CPU" includes run-queue time):
+
+| | stock c=8 | ours c=8 | stock c=32 | ours c=32 |
+|---|---|---|---|---|
+| WAL flush (stock WALWrite + WalSync, ours WalSync / `lock_or_wait` + fdatasync) | 41% | 50-59% | 51% | 55-59% |
+| waiting for the client (ClientRead) | 17% | 14% | 26% | 17-21% |
+| row lock (Lock transactionid / tuple, ours `xact_wait`) | 19% | 2% | 11% | 9-11% |
+| CPU / run queue | 14% | 24% | 11% | 11% + 8% preempted |
+| data file read/write | <1% | 13% (stale bloated data dir) / <1% fresh | 1% | 2% |
+
+Per transaction (`pg_stat_wal`, `pg_stat_io`, /proc CPU of the server, 15 s runs, alternating):
+
+| | stock c=1 | ours c=1 | stock c=8 | ours c=8 | stock c=32 | ours c=32 |
+|---|---|---|---|---|---|---|
+| WAL bytes | 8267 | 8402 | 7135-7388 | 7023-7220 | 7143-7306 | 6891-7266 |
+| WAL fsyncs (1 / commits per flush) | 1.00 | 1.00 | 0.46-0.48 | 0.58-0.59 | 0.13-0.17 | 0.21-0.24 |
+| server CPU, us | 199 | 276 | 207-210 | 349-386 | 169-216 | 303-377 |
+
+Both servers are bound by the WAL fsync (the flush pipeline is busy 75-80% of the time in the fdatasync itself, mean
+gap between flushes 43-72 us, about 3400-3600 flushes/s for both at c=32). The WAL bytes per commit are the same. So
+the tps gap is the batch size: ours puts 4.3 commits in a flush at c=32 where stock puts 6.1. Ours has as many
+sessions waiting on the flush (about 17 of 32), but each one waits longer (Little's law: 1.14 ms against 0.73 ms,
+nearly 4 flush cycles against 2.5). Ours uses 1.4x (c=1) to 1.8x (c=8/32) the server CPU per transaction, and that
+overhead grows with clients, where stock's stays flat. At c=32 ours plus pgbench fill the container's 6 CPUs, so
+woken waiters sit in the run queue (8% preempted), and the time between "my flush is done" and "running again" is
+counted inside the commit wait.
+
+Fixed (matches xlog.c XLogFlush / lwlock.c LWLockAcquireOrWait, lmgr.c XactLockTableWait):
+- WAL write lock: a waiter returned only once it saw the lock *free*. Under load the next writer already holds it again,
+  so a waiter whose commit had just been flushed sat through one more flush. It now returns at the next release (a
+  release counter), as stock's waiters do.
+- `XactLockTableWait` checked the xid, then waited on the condvar without the lock the ender notifies under. An end in
+  between was missed until the 10 ms poll. It now checks again under `ended_lock`, and `notify_ended` takes that lock.
+- Tried and dropped: taking a fresh WAL copy after getting the write lock (try-lock of the WAL mutex). Commits per flush
+  did not change.
+
+Before/after (ours only, same container run, alternating, 15 s, 3 rounds; tps): c=1 1477/1868/1463 → 1718/1682/1785,
+c=8 9914/4981/10199 → 10437/7488/7926, c=32 8238/14087/11256 → 14511/5307/14474. Against stock (linux-bench, 20 s,
+best of 3): before 0.92 / 0.78 / 0.68 (c=1/8/32), after 0.64-0.62 / 0.81-0.83 / 0.69-0.72. Stock c=1 rose from 1920
+to 3640 tps between those runs as fsyncs got faster on the host, and a faster fsync leaves more of the c=1 time to
+CPU. The fsync latency of the Docker VM's disk (a file on the busy Mac) moves tps by up to +-50% from one run to the
+next. So neither fix is measurable here: both are correctness and latency fixes.
+
+Left (by size): CPU per transaction, which is the lever at c=8/32 because batch size follows how fast sessions get
+back to COMMIT. Next come the contention-only costs. bufmgr's page waits (a page out for change) share one global
+`io` mutex and condvar: every put-back takes the mutex and wakes all waiters while anyone waits (1.8% of session time
+off CPU at c=32). Every transaction end wakes all `XactLockTableWait` waiters. Unix-socket sends to pgbench are 10% of
+server CPU at c=8 (the wakeup), probably the same for stock (not profiled: no frame pointers). Measuring the gap
+properly needs a Linux box with a real disk.
+
 ## Linux-specific checks against stock
 
 - `io_method`: stock 20 defaults to `worker` (async reads in IO worker processes, `io_combine_limit` 16 = 128 kB reads);
