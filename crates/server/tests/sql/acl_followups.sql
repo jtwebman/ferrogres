@@ -52,6 +52,25 @@ create function fu_f7() returns text language plpgsql as $$ begin execute 'set r
 select fu_f7();
 reset role;
 begin; select fu_f1(); select current_user; rollback; select current_user;
+create function fu_g1() returns text language plpgsql as $$ declare r text; begin
+  set role fu_b; r := current_user;
+  reset role; r := r || ',' || current_user;
+  set role fu_b; set role none; r := r || ',' || current_user;
+  begin set role fu_b; r := r || ',' || current_user; raise exception 'x'; exception when others then r := r || ',' || current_user; end;
+  set session authorization fu_b; r := r || ',' || session_user || ',' || current_user;
+  set session authorization default; r := r || ',' || session_user;
+  begin set role nonexistent_role; exception when others then r := r || ',' || sqlerrm; end;
+  return r; end $$;
+select fu_g1();
+select current_user, session_user;
+create function fu_g2() returns text language plpgsql as $$ begin
+  set role fu_b;
+  return (select string_agg(rolname, ',') from pg_roles where rolname = current_user) || (select count(*)::text from fu_t); end $$;
+select fu_g2();
+reset role;
+set role fu_c;
+select fu_g1();
+reset role;
 -- 3. folding IMMUTABLE without EXECUTE
 create function fu_imm(int) returns int language sql immutable as 'select $1 + 1';
 create function fu_imm2(int) returns int language plpgsql immutable as 'begin return $1 + 1; end';
