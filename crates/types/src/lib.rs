@@ -1027,3 +1027,25 @@ pub(crate) fn getmsgtext<'a>(buf: &mut &'a [u8]) -> Result<&'a str> {
         hex.join(" ")
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_datums_equal_their_byref_form() {
+        for n in [0, 1, Inline::MAX, Inline::MAX + 1, 40] {
+            let b: Vec<u8> = (0..n as u8).collect();
+            let d = Datum::from_slice(&b);
+            assert_eq!(matches!(d, Datum::Inline(_)), n <= Inline::MAX);
+            assert_eq!(d.as_bytes(), &b[..]);
+            assert_eq!(d, Datum::from_bytes(b.clone()));
+            let h = |d: &Datum| {
+                use std::hash::{BuildHasher, BuildHasherDefault};
+                BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
+                    .hash_one(d)
+            };
+            assert_eq!(h(&d), h(&Datum::from_bytes(b)));
+        }
+    }
+}
