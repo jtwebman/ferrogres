@@ -352,13 +352,24 @@ pub struct Guc {
     memo: Memo,
 }
 
-/// [`Guc::memo`]'s cache; a clone starts empty.
+/// [`Guc::memo`]'s cache; a clone starts empty. Also counts the value
+/// changes ([`Guc::changes`]).
 #[derive(Default)]
-struct Memo(std::sync::Mutex<Vec<(std::any::TypeId, Box<dyn std::any::Any + Send>)>>);
+struct Memo(
+    std::sync::Mutex<Vec<(std::any::TypeId, Box<dyn std::any::Any + Send>)>>,
+    u64,
+);
+
+impl Memo {
+    fn clear(&mut self) {
+        self.0.get_mut().unwrap().clear();
+        self.1 += 1;
+    }
+}
 
 impl Clone for Memo {
     fn clone(&self) -> Memo {
-        Memo::default()
+        Memo(Default::default(), self.1)
     }
 }
 
@@ -529,7 +540,7 @@ impl Guc {
     /// Where the time zone files are (`PGSHAREDIR`); clones of this
     /// `Guc` share the zone cache.
     pub fn set_share_dir(&mut self, dir: PathBuf) {
-        self.memo.0.get_mut().unwrap().clear();
+        self.memo.clear();
         self.tzdb = Some(std::sync::Arc::new(types::datetime::TzDb::new(
             dir.join("timezone"),
         )));
@@ -1166,7 +1177,7 @@ impl Guc {
             }
             let old = self.var(id).source;
             if self.var(id).val != newval {
-                self.memo.0.get_mut().unwrap().clear();
+                self.memo.clear();
             }
             let var = self.var_mut(id);
             var.val = newval.clone();
@@ -1361,7 +1372,7 @@ impl Guc {
             }
         }
         if val_changed {
-            self.memo.0.get_mut().unwrap().clear();
+            self.memo.clear();
         }
         self.nest_level = level.saturating_sub(1);
         self.stacked =
@@ -1399,7 +1410,7 @@ impl Guc {
             self.push_old_value(id, Action::Set);
             let old = self.var(id).source;
             if self.var(id).val != self.var(id).reset {
-                self.memo.0.get_mut().unwrap().clear();
+                self.memo.clear();
             }
             let var = self.var_mut(id);
             var.val = var.reset.clone();
@@ -1628,6 +1639,13 @@ impl Guc {
     /// that is a bug in the caller.
     pub fn value(&self, name: &str) -> &Val {
         &self.var(self.lookup(name).expect("unknown GUC")).val
+    }
+
+    /// How many times a value changed so far: code that keeps settings
+    /// derived from values (the date/time config procedural code runs
+    /// with) rereads them when this moves (upstream's GUC assign hooks).
+    pub fn changes(&self) -> u64 {
+        self.memo.1
     }
 
     /// `f(self)`, computed once and kept until some value changes: for

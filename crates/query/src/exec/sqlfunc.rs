@@ -701,23 +701,8 @@ pub(crate) fn as_definer<T>(
             names.iter().any(|x| n.eq_ignore_ascii_case(x))
         })
     };
-    let dt = touches(&["datestyle", "intervalstyle", "timezone", "time zone"]).then(|| {
-        let g = env.guc.guc();
-        let mut dt = cx.io.dt.clone();
-        let (style, order) = (dt.date_style, dt.date_order);
-        if let Ok((s, o, _)) =
-            types::datetime::check_datestyle(g.str("DateStyle"), (style, order), "ISO, MDY")
-        {
-            (dt.date_style, dt.date_order) = (s, o);
-        }
-        if let Some(i) = types::datetime::interval_style(g.enum_str("IntervalStyle")) {
-            dt.interval_style = i;
-        }
-        if let Ok(tz) = types::datetime::check_timezone(g.str("TimeZone"), &dt.tzdb) {
-            dt.timezone = tz;
-        }
-        dt
-    });
+    let dt = touches(&["datestyle", "intervalstyle", "timezone", "time zone"])
+        .then(|| crate::datetime_config(cx.io.dt, &env.guc.guc()));
     let cfg = touches(&["extra_float_digits", "bytea_output"])
         .then(|| crate::output_config(&env.guc.guc()));
     let r = if sp.is_some() || dt.is_some() || cfg.is_some() {

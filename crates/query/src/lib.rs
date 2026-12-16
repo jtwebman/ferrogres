@@ -958,6 +958,25 @@ pub(crate) fn rel_changed(a: &CatalogSnapshot, b: &CatalogSnapshot, relid: Oid) 
         || a.triggers(relid) != b.triggers(relid)
 }
 
+/// `base` with the DateStyle, IntervalStyle and TimeZone set in `guc`
+/// (their assign hooks; what is not valid keeps `base`'s).
+pub(crate) fn datetime_config(base: &types::DateTimeConfig, guc: &guc::Guc) -> types::DateTimeConfig {
+    let mut dt = base.clone();
+    let (style, order) = (dt.date_style, dt.date_order);
+    if let Ok((s, o, _)) =
+        types::datetime::check_datestyle(guc.str("DateStyle"), (style, order), "ISO, MDY")
+    {
+        (dt.date_style, dt.date_order) = (s, o);
+    }
+    if let Some(i) = types::datetime::interval_style(guc.enum_str("IntervalStyle")) {
+        dt.interval_style = i;
+    }
+    if let Ok(tz) = types::datetime::check_timezone(guc.str("TimeZone"), &dt.tzdb) {
+        dt.timezone = tz;
+    }
+    dt
+}
+
 /// The output settings from a session's GUCs.
 pub fn output_config(guc: &guc::Guc) -> OutputConfig {
     guc.memo(read_output_config)

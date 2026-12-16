@@ -326,6 +326,81 @@ pub(crate) fn spi_error_context(mut e: PgError, mode: RawParseMode, sql: &str) -
     )
 }
 
+/// The date/time configs a [`Spi`] runs statements with: the caller's,
+/// then one per combination of DateStyle, IntervalStyle and TimeZone that
+/// procedural code SET since (kept until the call ends, so references
+/// handed out stay good; a loop switching between zones makes one each).
+struct DtConfigs<'a> {
+    base: &'a types::DateTimeConfig,
+    /// The settings `base` goes with (as the GUCs were at connect).
+    base_key: u64,
+    more: std::cell::OnceCell<Box<DtNode>>,
+    /// 0: `base`, n: the nth of `more`.
+    cur: Cell<usize>,
+}
+
+struct DtNode {
+    key: u64,
+    dt: types::DateTimeConfig,
+    next: std::cell::OnceCell<Box<DtNode>>,
+}
+
+impl<'a> DtConfigs<'a> {
+    fn new(base: &'a types::DateTimeConfig, g: &guc::Guc) -> DtConfigs<'a> {
+        DtConfigs {
+            base,
+            base_key: dt_key(g),
+            more: Default::default(),
+            cur: Cell::new(0),
+        }
+    }
+
+    fn current(&self) -> &types::DateTimeConfig {
+        let mut node = &self.more;
+        let mut dt = self.base;
+        for _ in 0..self.cur.get() {
+            let n = node.get().expect("config made");
+            (dt, node) = (&n.dt, &n.next);
+        }
+        dt
+    }
+
+    /// Switch to the config for the settings in `g`, made if new.
+    fn refresh(&self, g: &guc::Guc, xact: &Transaction) {
+        let key = dt_key(g);
+        if key == self.base_key {
+            self.cur.set(0);
+            return;
+        }
+        let mut slot = &self.more;
+        let mut i = 1;
+        while let Some(n) = slot.get() {
+            if n.key == key {
+                break;
+            }
+            (slot, i) = (&n.next, i + 1);
+        }
+        let n = slot.get_or_init(|| {
+            Box::new(DtNode {
+                key,
+                dt: crate::datetime_config(self.base, g),
+                next: Default::default(),
+            })
+        });
+        // a COMMIT may have happened since it was made
+        n.dt.xact_start.set(xact.start_timestamp());
+        self.cur.set(i);
+    }
+}
+
+/// What a date/time config is built from (see [`crate::datetime_config`]).
+fn dt_key(g: &guc::Guc) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (g.str("DateStyle"), g.enum_str("IntervalStyle"), g.str("TimeZone")).hash(&mut h);
+    h.finish()
+}
+
 /// A connection to the executor for procedural code (`SPI_connect`).
 pub struct Spi<'a> {
     pub xact: &'a Transaction,
@@ -336,8 +411,11 @@ pub struct Spi<'a> {
     /// snapshots, and no writes.
     pub readonly_func: Cell<bool>,
     sp: Cell<&'a SearchPath>,
-    pub cfg: OutputConfig,
-    pub dt: &'a types::DateTimeConfig,
+    cfg: Cell<OutputConfig>,
+    /// The caller's date/time config, and the ones SET made since ([`Self::dt`]).
+    dt: DtConfigs<'a>,
+    /// [`guc::Guc::changes`] when the settings were last read.
+    seen: Cell<u64>,
     pub env: Env<'a>,
     pub cancel: &'a AtomicBool,
     snapshot: RefCell<Snapshot>,
@@ -361,14 +439,22 @@ pub struct Spi<'a> {
 impl<'a> Spi<'a> {
     /// For a function called by the executor (`None` without a session).
     pub fn from_exec(cx: &ExecCx<'a>, readonly_func: bool) -> Option<Spi<'a>> {
+        let g = cx.io.env?.guc.guc();
+        let (dt, seen, sp) = (
+            DtConfigs::new(cx.io.dt, &g),
+            g.changes(),
+            g.str("search_path").to_string(),
+        );
+        drop(g);
         Some(Spi {
             xact: cx.xact,
             xact_snapshot: Cell::new(cx.xact_snapshot),
             read_only: cx.read_only,
             readonly_func: Cell::new(readonly_func),
             sp: Cell::new(cx.io.sp),
-            cfg: cx.io.cfg,
-            dt: cx.io.dt,
+            cfg: Cell::new(cx.io.cfg),
+            dt,
+            seen: Cell::new(seen),
             env: cx.io.env?,
             cancel: cx.cancel,
             snapshot: RefCell::new(cx.snapshot.clone()),
@@ -376,7 +462,7 @@ impl<'a> Spi<'a> {
             nonatomic: Cell::new(false),
             snapshot_set: Cell::new(true),
             partial: Cell::new(false),
-            sp_setting: RefCell::new(cx.io.env?.guc.guc().str("search_path").to_string()),
+            sp_setting: RefCell::new(sp),
             fast_plan: Cell::new(false),
         })
     }
@@ -387,14 +473,22 @@ impl<'a> Spi<'a> {
         let env = io.env?;
         let mut snap = env.xact.snapshot();
         snap.curcid = env.xact.command_id(false);
+        let g = env.guc.guc();
+        let (dt, seen, sp) = (
+            DtConfigs::new(io.dt, &g),
+            g.changes(),
+            g.str("search_path").to_string(),
+        );
+        drop(g);
         Some(Spi {
             xact: env.xact,
             xact_snapshot: Cell::new(false),
             read_only: env.read_only,
             readonly_func: Cell::new(true),
             sp: Cell::new(io.sp),
-            cfg: io.cfg,
-            dt: io.dt,
+            cfg: Cell::new(io.cfg),
+            dt,
+            seen: Cell::new(seen),
             env,
             cancel: env.cancel,
             snapshot: RefCell::new(snap),
@@ -402,21 +496,29 @@ impl<'a> Spi<'a> {
             nonatomic: Cell::new(false),
             snapshot_set: Cell::new(true),
             partial: Cell::new(false),
-            sp_setting: RefCell::new(env.guc.guc().str("search_path").to_string()),
+            sp_setting: RefCell::new(sp),
             fast_plan: Cell::new(false),
         })
     }
 
     /// For a statement of the session (DO, CALL).
     pub fn from_ctx(ctx: &QueryCtx<'a>) -> Spi<'a> {
+        let g = ctx.guc.guc();
+        let (dt, seen, sp) = (
+            DtConfigs::new(ctx.dt, &g),
+            g.changes(),
+            g.str("search_path").to_string(),
+        );
+        drop(g);
         Spi {
             xact: ctx.xact,
             xact_snapshot: Cell::new(ctx.xact_snapshot),
             read_only: ctx.read_only,
             readonly_func: Cell::new(false),
             sp: Cell::new(ctx.search_path),
-            cfg: ctx.output,
-            dt: ctx.dt,
+            cfg: Cell::new(ctx.output),
+            dt,
+            seen: Cell::new(seen),
             env: Env {
                 guc: ctx.guc,
                 session: ctx.session,
@@ -433,7 +535,7 @@ impl<'a> Spi<'a> {
             nonatomic: Cell::new(false),
             snapshot_set: Cell::new(true),
             partial: Cell::new(false),
-            sp_setting: RefCell::new(ctx.guc.guc().str("search_path").to_string()),
+            sp_setting: RefCell::new(sp),
             fast_plan: Cell::new(false),
         }
     }
@@ -443,18 +545,32 @@ impl<'a> Spi<'a> {
         self.sp.get()
     }
 
-    /// Pick up settings procedural code may have changed (SET, a
-    /// transaction or subtransaction rolling back): the search path and
-    /// the isolation level.
+    /// Pick up settings procedural code may have changed (SET,
+    /// set_config(), a function's SET items ending, a transaction or
+    /// subtransaction rolling back): the search path, the isolation level,
+    /// the output settings and the date/time config.
+    ///
+    /// Upstream's GUC assign hooks set globals (`session_timezone`,
+    /// `DateStyle`, ...) that the next statement reads. Here statements
+    /// get these from the config they run with, built per top-level
+    /// statement, so procedural code checks [`guc::Guc::changes`] before
+    /// each statement, expression or I/O call ([`Self::io`], [`Self::dt`])
+    /// and, when settings moved, rebuilds its own config ([`DtConfigs`]).
+    /// The top-level statement's own executor keeps its config: a value it
+    /// computes after a function call in the same statement that SETs the
+    /// zone still uses the old one (stock: the new one).
     pub fn refresh_settings(&self) {
+        let g = self.env.guc.guc();
+        let changes = g.changes();
+        if self.seen.replace(changes) == changes {
+            return;
+        }
+        self.cfg.set(crate::output_config(&g));
+        self.dt.refresh(&g, self.xact);
+        let setting = g.get("search_path").unwrap_or_default();
+        let iso = g.get("transaction_isolation");
+        drop(g);
         let s = self.session();
-        let (setting, iso) = {
-            let g = self.env.guc.guc();
-            (
-                g.get("search_path").unwrap_or_default(),
-                g.get("transaction_isolation"),
-            )
-        };
         self.xact_snapshot.set(matches!(
             iso.as_deref(),
             Some("repeatable read" | "serializable")
@@ -489,12 +605,18 @@ impl<'a> Spi<'a> {
         })
     }
 
+    /// The date/time config now in force.
+    pub fn dt(&self) -> &types::DateTimeConfig {
+        self.refresh_settings();
+        self.dt.current()
+    }
+
     pub fn io<'c>(&'c self, cat: &'c CatalogSnapshot) -> IoCx<'c> {
         IoCx {
             cat,
             sp: self.sp(),
-            cfg: self.cfg,
-            dt: self.dt,
+            dt: self.dt(),
+            cfg: self.cfg.get(),
             env: Some(self.env),
         }
     }
@@ -620,7 +742,10 @@ impl<'a> Spi<'a> {
         s.xact_gen.set(s.xact_gen.get() + 1);
         s.xact_restarts.set(s.xact_restarts.get() + 1);
         // StartTransaction inside a non-atomic context: the new start time
-        self.dt.xact_start.set(self.xact.start_timestamp());
+        // (the caller's config too: it is the one a CALL's caller reads)
+        let start = self.xact.start_timestamp();
+        self.dt.base.xact_start.set(start);
+        self.dt().xact_start.set(start);
         self.fresh.set(false);
         self.snapshot_set.set(false);
         self.refresh_settings();
@@ -758,7 +883,7 @@ impl<'a> Spi<'a> {
         let cx = Cx {
             cat,
             sp: self.sp(),
-            dt: self.dt,
+            dt: self.dt(),
             sql,
             params: hooks,
             warnings: Default::default(),
@@ -796,7 +921,7 @@ impl<'a> Spi<'a> {
         let span = (raw.stmt_location, raw.stmt_len);
         let query_id = crate::modules::analyzed(&self.io(cat), sql, span, &query)?;
         let rls = crate::rowsecurity::RlsEnv::of(self.env.guc, self.env.role);
-        crate::rewrite::rewrite(cat, self.sp(), self.dt, Some(rls), &mut query)?;
+        crate::rewrite::rewrite(cat, self.sp(), self.dt(), Some(rls), &mut query)?;
         // parserOpenTable, AcquireRewriteLocks
         self.lock_query(&query)?;
         let perms = crate::aclchk::perms_of(&query);
@@ -1092,11 +1217,11 @@ impl<'a> Spi<'a> {
             superuser: self.env.superuser,
             catalog: &cat,
             search_path: self.sp(),
-            output: self.cfg,
+            output: self.cfg.get(),
             cancel: self.cancel,
             guc: self.env.guc,
             session: self.env.session,
-            dt: self.dt,
+            dt: self.dt(),
         };
         f(&ctx)
     }
@@ -1437,7 +1562,7 @@ impl<'a> Spi<'a> {
         let cx = Cx {
             cat,
             sp: self.sp(),
-            dt: self.dt,
+            dt: self.dt(),
             sql: "",
             params: None,
             warnings: Default::default(),
