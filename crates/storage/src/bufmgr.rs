@@ -2695,8 +2695,13 @@ impl Buffers {
                 xlog::set_page_lsn(&mut h.page[..], lsn);
             }
             h.dirty = true;
-            let logged = copy_page(&h.page);
-            pool.touched.insert(tag, Some(logged));
+            // (the copy as logged, into the one taken at hand-out if any)
+            match pool.touched.get_mut(&tag) {
+                Some(Some(before)) => before.copy_from_slice(&h.page[..]),
+                _ => {
+                    pool.touched.insert(tag, Some(copy_page(&h.page)));
+                }
+            }
         }
         Ok(lsn)
     }
