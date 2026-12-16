@@ -3158,7 +3158,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Q18 default ratio closer to its serial ratio; stock binary + isolation green.
 
 ### P5-45 hash join batch files cost (Q2, 25%); EXPLAIN ANALYZE loops squared under SubPlan
-- status: todo
+- status: doing (p5-45 agent, macOS only)
 - deps: none
 - owns: crates/query/src/exec/ (hash join batching, explain instrumentation)
 - do: from P5-40: Q2 with 8 batches spends ~25% writing/reading batch files and freeing rows between batches (nodeHashjoin.c ExecHashJoinSaveTuple / buffile: write minimal tuples, bulk reset with a per-batch arena). Bug (display only): under a SubPlan, EXPLAIN ANALYZE reports inner node loops squared (Q2 loops=1456849 = 1207^2) -- instrumentation counted per rescan of the parent as well.
