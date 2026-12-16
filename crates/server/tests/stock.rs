@@ -30256,4 +30256,3 @@ fn group_presorted() {
         40,
     );
 }
-
