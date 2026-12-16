@@ -462,17 +462,33 @@ impl HeapTuple {
             return Ok(());
         };
         self.walk(tp, desc, end, p)?;
-        for (i, a) in desc[..end].iter().enumerate() {
-            if need.is_some_and(|n| !n[i]) {
-                continue;
-            }
+        let mut one = |i: usize, out: &mut Vec<Option<Datum>>| {
             let v = match i >= natts || self.is_null(i) {
                 true => None,
-                false => Some(self.value_at(tp, p.starts[i] as usize, a, detoast)?),
+                false => Some(self.value_at(tp, p.starts[i] as usize, &desc[i], detoast)?),
             };
             put(out, i, v);
+            Ok(())
+        };
+        // (a loop per case: this runs for every column of every tuple)
+        match need {
+            Some(n) => {
+                // eight flags at a time: most columns aren't needed
+                let (words, rest) = n[..end].as_chunks::<8>();
+                for (k, w) in words.iter().enumerate() {
+                    let mut bits = u64::from_le_bytes(w.map(u8::from));
+                    while bits != 0 {
+                        one(k * 8 + bits.trailing_zeros() as usize / 8, out)?;
+                        bits &= bits - 1;
+                    }
+                }
+                let base = words.len() * 8;
+                (rest.iter().enumerate())
+                    .filter(|(_, b)| **b)
+                    .try_for_each(|(i, _)| one(base + i, out))
+            }
+            None => (0..end).try_for_each(|i| one(i, out)),
         }
-        Ok(())
     }
 
     /// Record the starts of columns up to `end` in `p`, after those an
@@ -1840,18 +1856,26 @@ mod tests {
     /// NULLs) gives what deforming all at once does.
     #[test]
     fn staged_deform_matches_whole() {
-        let d = desc();
-        let mut nulls = first_row();
+        // two copies of the columns: more than eight
+        let d = [desc(), desc()].concat();
+        let row = || [first_row(), first_row()].concat();
+        let mut nulls = row();
         nulls[1] = None;
-        nulls[4] = None;
-        let rows = [first_row(), nulls, first_row(), vec![None; 7], first_row()];
+        nulls[11] = None;
+        let rows = [row(), nulls, row(), vec![None; 14], row()];
         let mut pos = DeformPos::default();
         let mut out = Vec::new();
         for vals in &rows {
             let t = tuple(form_tuple(&d, vals).unwrap());
             pos.reset();
-            for stage in [&[4][..], &[1, 2], &[6, 0], &[3, 5]] {
-                let mut need = [false; 7];
+            for stage in [
+                &[4][..],
+                &[1, 2, 9],
+                &[13, 6, 0],
+                &[3, 5, 8, 10, 12],
+                &[7, 11],
+            ] {
+                let mut need = [false; 14];
                 stage.iter().for_each(|&i| need[i] = true);
                 t.deform_into(
                     &d,
