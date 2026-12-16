@@ -18474,6 +18474,10 @@ fn damaged_page_gucs() {
         )),
         "{out}"
     );
+    // the ERROR path counts too (stock: one failure, last failure set)
+    let q = "select checksum_failures, checksum_last_failure is not null \
+             from pg_stat_database where datname = 'postgres'";
+    assert_eq!(ours.psql(&["-At", "-c", q]), "1|t\n");
     let out = ours.psql(&["-At", "-c", "set ignore_checksum_failure = on", "-c", count]);
     for l in [
         format!("WARNING:  ignoring checksum failure in block 0 of relation \"{rel}\""),
@@ -18506,6 +18510,9 @@ fn damaged_page_gucs() {
         "{out}"
     );
     let q = "select checksum_failures >= 2 from pg_stat_database where datname = 'postgres'";
+    assert_eq!(ours.psql(&["-At", "-c", q]), "t\n");
+    let q = "select checksum_last_failure is not null from pg_stat_database \
+             where datname = 'postgres'";
     assert_eq!(ours.psql(&["-At", "-c", q]), "t\n");
     stop(&bin, &mut ours);
 }
