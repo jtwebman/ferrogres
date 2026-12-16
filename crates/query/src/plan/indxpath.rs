@@ -1590,6 +1590,17 @@ impl<'a> Rel<'a, '_> {
         list
     }
 
+    /// A sorted Gather Merge's rows: the relation's
+    /// (generate_useful_gather_paths), or create_ordered_paths'
+    /// (`compute_gather_rows`) when fewer and this table is the query's
+    /// only one, with no grouping above.
+    fn gather_merge_rows(&self, sub: &Path) -> f64 {
+        match self.want.gather.is_none() && self.want.unordered.is_empty() {
+            true => (self.cp).sorted_gather_rows(sub.rows, sub.workers, self.rows),
+            false => self.rows,
+        }
+    }
+
     /// `generate_useful_gather_paths`: a Gather over the cheapest partial
     /// path, Gather Merges over the sorted ones and the cheapest one sorted
     /// on `query_pathkeys` (when they're over this table and parallel
@@ -1620,11 +1631,7 @@ impl<'a> Rel<'a, '_> {
                     self.cp.sort(est(sub), None)
                 };
                 (
-                    self.cp.gather_merge(
-                        sorted,
-                        sub.workers,
-                        Some(self.cp.sorted_gather_rows(sub.rows, sub.workers, self.rows)),
-                    ),
+                    self.cp.gather_merge(sorted, sub.workers, Some(self.gather_merge_rows(sub))),
                     sub.disabled + !self.en.sort as u32,
                 )
             } else {
@@ -4046,7 +4053,8 @@ impl<'a> Rel<'a, '_> {
                     workers: sub.workers,
                     single_copy: false,
                     invisible: false,
-                    rows: None,
+                    // (the relation's or compute_gather_rows, as chosen)
+                    rows: Some(p.rows),
                 }
             }
             Kind::Index(ip) => {

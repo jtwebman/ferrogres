@@ -14714,6 +14714,18 @@ fn join_rel_size() {
     );
 }
 
+/// `sql/gather_rows_ties.sql` (P5-39: a grouping input's Gather Merge has
+/// its relation's rows, grouped paths tied on cost keep the fewer rows,
+/// partial join paths compare startup costs under a LIMIT; TPC-H Q10).
+#[test]
+fn gather_rows_ties() {
+    difftest_file(
+        "gather_rows_ties.sql",
+        include_str!("sql/gather_rows_ties.sql"),
+        15,
+    );
+}
+
 /// `sql/semi_anti_parallel.sql` (P5-12b: partial nested loop semi and anti
 /// joins over the inner side's parameterized paths, a semi join's ON
 /// conjuncts in its RHS tables' parameterized paths, TPC-H Q21).
