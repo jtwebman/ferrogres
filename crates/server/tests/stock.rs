@@ -3609,6 +3609,36 @@ fn disabled_gather() {
     );
 }
 
+/// `sql/grouped_partial_bitmap.sql` (P5-12a: a grouped lone table's
+/// partial paths come from the pass with its useful orders: no parallel
+/// bitmap scan from an index path sorted for the grouping).
+#[test]
+fn grouped_partial_bitmap() {
+    difftest_file(
+        "grouped_partial_bitmap.sql",
+        include_str!("sql/grouped_partial_bitmap.sql"),
+        8,
+    );
+}
+
+/// `sql/parallel_tie.sql` (P5-12a: a plan with a Gather fuzzily as cheap
+/// as a parallel-safe one loses, add_path's parallel_safe tie-break).
+#[test]
+fn parallel_tie() {
+    difftest_file("parallel_tie.sql", include_str!("sql/parallel_tie.sql"), 8);
+}
+
+/// `sql/gather_merge_tie.sql` (P5-12a: partial grouping's Gather Merge
+/// fuzzily as cheap as the Gather drops it before the Finalize step).
+#[test]
+fn gather_merge_tie() {
+    difftest_file(
+        "gather_merge_tie.sql",
+        include_str!("sql/gather_merge_tie.sql"),
+        8,
+    );
+}
+
 /// `sql/actual_range.sql` (P1-389: range estimates beyond a stale
 /// histogram read the actual min/max from a btree index).
 #[test]

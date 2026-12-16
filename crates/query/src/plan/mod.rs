@@ -5827,6 +5827,16 @@ struct Path {
     total: f64,
     /// Ends in sorted grouping (has its pathkeys).
     sorted: bool,
+    /// `parallel_safe`: no Gather in it.
+    // ponytail: ignores consider_parallel (a parallel-restricted target
+    // with a Gather below compares as safe vs unsafe, stock: both unsafe)
+    safe: bool,
+}
+
+/// Whether a Gather (or Gather Merge) is anywhere in `p`.
+fn has_gather(p: &Plan) -> bool {
+    matches!(p, Plan::Gather { .. })
+        || (crate::explain::plan_children(p).into_iter()).any(has_gather)
 }
 
 /// Sort clauses without those repeating an earlier one's expression and
@@ -6125,11 +6135,17 @@ fn add_path_by(
             None => None,
             Some(_) => cmp_keys(list[i].0),
         };
+        // (a parallel-safe path wins a tie, and only one at least as
+        // parallel safe beats another)
         match (cost, keys) {
             (None, _) | (_, None) => {}
             (Some(None), Some(keys)) => match keys {
-                Some(true) => remove = true,
-                Some(false) => accept = false,
+                Some(true) => remove = n.safe || !old.safe,
+                Some(false) => accept = n.safe && !old.safe,
+                None if n.safe != old.safe => {
+                    remove = n.safe;
+                    accept = n.safe;
+                }
                 None => {
                     if fuzzy_better(&n, &old, 1.0000000001, startup) == Some(Some(true)) {
                         remove = true;
@@ -6138,8 +6154,8 @@ fn add_path_by(
                     }
                 }
             },
-            (Some(Some(true)), Some(keys)) => remove = keys != Some(false),
-            (Some(Some(false)), Some(keys)) => accept = keys == Some(true),
+            (Some(Some(true)), Some(keys)) => remove = keys != Some(false) && (n.safe || !old.safe),
+            (Some(Some(false)), Some(keys)) => accept = keys == Some(true) || (n.safe && !old.safe),
         }
         if remove {
             list.remove(i);
@@ -6471,6 +6487,7 @@ impl Planner<'_, '_> {
                 startup: e.startup,
                 total: e.total,
                 sorted: s.as_ref().is_some_and(|k| !k.is_empty()),
+                safe: !has_gather(p),
             };
             let nk = keys(s);
             add_path_by(
@@ -8063,6 +8080,7 @@ impl Planner<'_, '_> {
                 startup: e.startup,
                 total: e.total,
                 sorted: has_pathkeys(c),
+                safe: !has_gather(c),
             };
             add_path(&mut kept, (i, new), consider_startup);
         }
@@ -9717,14 +9735,17 @@ impl Planner<'_, '_> {
                             if let Some(jw) = self.join_wants.get(&rti)
                                 && want.is_none()
                             {
-                                if single {
-                                    self.partial =
-                                        indxpath::cheapest_partial(self.cat, env, &w, &sr)?;
-                                }
                                 let mut jw = jw.clone();
                                 jw.partial_workers = workers;
                                 jw.parallel = consider;
                                 jw.advice_deny = deny;
+                                // (the same useful orders: an index path
+                                // sorted for the grouping makes no bitmap
+                                // path, partial or not)
+                                if single {
+                                    self.partial =
+                                        indxpath::cheapest_partial(self.cat, env, &jw, &sr)?;
+                                }
                                 let paths = indxpath::scan_paths(self.cat, env, &jw, &sr)?;
                                 let plan = paths[0].0.clone();
                                 self.param_scans

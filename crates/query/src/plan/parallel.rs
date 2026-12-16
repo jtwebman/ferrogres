@@ -680,12 +680,20 @@ impl super::Planner<'_, '_> {
                 merged.push(gather(sort(p), group.clone()));
             }
         }
-        let cheapest = self.cheapest_plan(unsorted);
-        if can_sort {
-            for g in merged {
-                out.push((finalize(g, None), Some(gc.clone())));
+        // the partially grouped rel's add_path: a Gather Merge fuzzily as
+        // cheap as the Gather drops it (better pathkeys)
+        let mut pg = vec![(self.cheapest_plan(unsorted), None)];
+        pg.extend(merged.into_iter().map(|g| (g, Some(gc.clone()))));
+        let pg = self.prune_grouped(pg);
+        let cheapest = self.cheapest_plan(pg.iter().map(|p| p.0.clone()).collect());
+        let (merged, unsorted): (Vec<_>, Vec<_>) = pg.into_iter().partition(|p| p.1.is_some());
+        for (g, _) in merged {
+            out.push((finalize(g, None), Some(gc.clone())));
+        }
+        for (g, _) in unsorted {
+            if can_sort && g == cheapest {
+                out.push((finalize(sort(g), None), Some(gc.clone())));
             }
-            out.push((finalize(sort(cheapest.clone()), None), Some(gc.clone())));
         }
         if let Some(h) = hash {
             out.push((finalize(cheapest, Some(h)), None));
