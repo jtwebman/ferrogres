@@ -1370,8 +1370,8 @@ impl<'a> Rel<'a, '_> {
                 Some(bt)
             };
             let nkey = ind.indnkeyatts as usize;
-            let mut opfamily = Vec::new();
-            let mut collation = Vec::new();
+            let mut opfamily = Vec::with_capacity(nkey);
+            let mut collation = Vec::with_capacity(nkey);
             for i in 0..nkey {
                 let Some(opc) = cat.opclass(ind.indclass[i]) else {
                     continue;

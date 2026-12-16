@@ -505,10 +505,8 @@ impl Ece<'_, '_> {
             }
             let mut nulled = BTreeSet::new();
             (q.jointree.fromlist.iter()).for_each(|n| super::nullable(n, &mut nulled));
-            self.notnull = (base.iter())
-                .filter(|(r, _)| !nulled.contains(r))
-                .copied()
-                .collect();
+            base.retain(|(r, _)| !nulled.contains(r));
+            self.notnull = base;
             self.fold_qual(&mut q.jointree.quals)?;
             // grouping sets null the grouped columns above them; else a
             // grouped column is its expression
