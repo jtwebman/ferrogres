@@ -71,7 +71,8 @@ impl Ret for u64 {
 /// palloc's size check on a varlena result (`len` + the 4-byte header).
 fn varlena_ret(v: Vec<u8>) -> Result<Datum> {
     array::palloc_check(v.len() + 4)?;
-    Ok(Datum::from_bytes(v))
+    // (a Vec becomes an Arc by copying anyway: short ones go inline)
+    Ok(Datum::from_slice(&v))
 }
 impl Ret for String {
     fn ret(self) -> Result<Datum> {
@@ -80,7 +81,7 @@ impl Ret for String {
 }
 impl<const N: usize> Ret for [u8; N] {
     fn ret(self) -> Result<Datum> {
-        Ok(Datum::from_bytes(self.to_vec()))
+        Ok(Datum::from_slice(&self))
     }
 }
 impl Ret for Vec<u8> {
@@ -93,9 +94,28 @@ impl Ret for std::sync::Arc<[u8]> {
         Ok(Datum::ByRef(self))
     }
 }
+/// A by-reference result built straight into a datum (inline if short,
+/// [`Datum::from_slice`]), for functions generic over their output
+/// buffer (`numeric_add_to`).
+struct Short(Datum);
+impl From<&[u8]> for Short {
+    fn from(b: &[u8]) -> Short {
+        Short(Datum::from_slice(b))
+    }
+}
+impl From<Vec<u8>> for Short {
+    fn from(v: Vec<u8>) -> Short {
+        Short(Datum::from_slice(&v))
+    }
+}
+impl Ret for Short {
+    fn ret(self) -> Result<Datum> {
+        Ok(self.0)
+    }
+}
 impl Ret for &[u8] {
     fn ret(self) -> Result<Datum> {
-        Ok(Datum::from_bytes(self))
+        Ok(Datum::from_slice(self))
     }
 }
 /// btree comparison support: -1, 0, 1.
@@ -949,8 +969,8 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "numeric_sign" => f1!(numeric_sign), "numeric_round" => f2!(numeric_round),
         "numeric_trunc" => f2!(numeric_trunc), "numeric_ceil" => f1!(numeric_ceil),
         "numeric_floor" => f1!(numeric_floor), "numeric_inc" => f1!(numeric_inc),
-        "numeric_add" => f2!(numeric_add_to::<Arc<[u8]>>), "numeric_sub" => f2!(numeric_sub_to::<Arc<[u8]>>),
-        "numeric_mul" => f2!(numeric_mul_to::<Arc<[u8]>>), "numeric_div" => f2!(numeric_div),
+        "numeric_add" => f2!(numeric_add_to::<Short>), "numeric_sub" => f2!(numeric_sub_to::<Short>),
+        "numeric_mul" => f2!(numeric_mul_to::<Short>), "numeric_div" => f2!(numeric_div),
         "numeric_div_trunc" => f2!(numeric_div_trunc), "numeric_mod" => f2!(numeric_mod),
         "numeric_smaller" => f2!(numeric_smaller), "numeric_larger" => f2!(numeric_larger),
         "numeric_gcd" => f2!(numeric_gcd), "numeric_lcm" => f2!(numeric_lcm),
