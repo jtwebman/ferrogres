@@ -1945,8 +1945,8 @@ impl<'a> Rel<'a, '_> {
             None => self.tid_quals_from(&quals),
         };
         let (cp, rows) = (&self.cp, self.rows);
-        let all = self.qual_cost(&self.r.quals);
         if !tidquals.is_empty() {
+            let all = self.qual_cost(&self.r.quals);
             // cost_tidscan
             let ntuples: f64 = tidquals
                 .iter()
