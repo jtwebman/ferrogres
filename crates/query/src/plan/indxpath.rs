@@ -4012,6 +4012,7 @@ impl<'a> Rel<'a, '_> {
                 invisible: false,
                 merge: Vec::new(),
                 exprs: Vec::new(),
+                rows: None,
             },
             Kind::GatherMerge(sub) => {
                 let mut child = self.create_plan(sub);
@@ -4045,6 +4046,7 @@ impl<'a> Rel<'a, '_> {
                     workers: sub.workers,
                     single_copy: false,
                     invisible: false,
+                    rows: None,
                 }
             }
             Kind::Index(ip) => {

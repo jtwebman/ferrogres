@@ -1850,6 +1850,8 @@ enum Shape {
         child: Rc<Shape>,
         workers: u32,
         merge: Option<(Vec<Pk>, Option<usize>)>,
+        /// The path's rows, for the plan.
+        rows: Option<f64>,
     },
     /// A semi join RHS made unique on `keys` (each with its btree
     /// opfamily and the join operator's collation): a hashed Agg, else a
@@ -2452,6 +2454,14 @@ type ScanselCache = RefCell<HashMap<(usize, bool, (Oid, bool, bool), u8), (f64, 
 impl<'a> Solver<'_, 'a> {
     /// [`add_path`] into a relation's (not partial) path list.
     fn add_path(&self, list: &mut Vec<Path>, new: Path) {
+        add_path(list, new, self.limit.is_some())
+    }
+
+    /// `add_partial_path`: [`add_path`] into a relation's partial path
+    /// list, whose fuzzy cost comparison counts startup costs too where
+    /// the relation's `consider_startup` (a LIMIT: tuple_fraction > 0).
+    // matches src/backend/optimizer/util/pathnode.c add_partial_path
+    fn add_partial_path(&self, list: &mut Vec<Path>, new: Path) {
         add_path(list, new, self.limit.is_some())
     }
 
@@ -4944,7 +4954,7 @@ impl<'a> Solver<'_, 'a> {
                         off,
                         pathkeys.clone(),
                     );
-                    add_path(plist, p, false);
+                    self.add_partial_path(plist, p);
                 }
                 for (r, _, pp) in &pps {
                     let ip = Path {
@@ -4984,7 +4994,7 @@ impl<'a> Solver<'_, 'a> {
                         off,
                         pathkeys.clone(),
                     );
-                    add_path(plist, p, false);
+                    self.add_partial_path(plist, p);
                     // consider_parallel_nestloop: and a Memoize over it
                     // (get_memoize_path, as add_paths)
                     let blocked = (!rest.is_empty() || !s.filter.is_empty()) && s.unique;
@@ -5011,7 +5021,7 @@ impl<'a> Solver<'_, 'a> {
                             off,
                             pathkeys.clone(),
                         );
-                        add_path(plist, p, false);
+                        self.add_partial_path(plist, p);
                     }
                 }
                 if let Some(m) = matpath {
@@ -5025,7 +5035,7 @@ impl<'a> Solver<'_, 'a> {
                         false,
                     );
                     let p = self.join_path(s, Method::NestMat, o, &ci, Vec::new(), e, 0, pathkeys);
-                    add_path(plist, p, false);
+                    self.add_partial_path(plist, p);
                 }
             }
         }
@@ -5080,7 +5090,7 @@ impl<'a> Solver<'_, 'a> {
                 && self.env.par.hash
             {
                 let p = self.hash_path(s, &h, co, pi, true);
-                add_path(plist, p, false);
+                self.add_partial_path(plist, p);
             }
             if !matches!(
                 s.jointype,
@@ -5088,7 +5098,7 @@ impl<'a> Solver<'_, 'a> {
             ) && let Some(si) = safe_inner
             {
                 let p = self.hash_path(s, &h, co, si, false);
-                add_path(plist, p, false);
+                self.add_partial_path(plist, p);
             }
         }
     }
@@ -5132,12 +5142,15 @@ impl<'a> Solver<'_, 'a> {
                             cp.incremental_sort(p.est, Some(groups), None)
                         }
                     };
+                    // (create_ordered_paths' Gather Merge only for the final
+                    // ORDER BY: a grouping's input is
+                    // generate_useful_gather_paths', the relation's rows)
+                    let rows = match self.unordered.is_empty() {
+                        true => rows.map(|r| cp.sorted_gather_rows(p.est.rows, w, r)),
+                        false => rows,
+                    };
                     (
-                        cp.gather_merge(
-                            sorted,
-                            w,
-                            rows.map(|r| cp.sorted_gather_rows(p.est.rows, w, r)),
-                        ),
+                        cp.gather_merge(sorted, w, rows),
                         p.disabled + (*n == 0 && !self.en.sort) as u32,
                         k.clone(),
                     )
@@ -5151,6 +5164,7 @@ impl<'a> Solver<'_, 'a> {
                     child: p.shape.clone(),
                     workers: w,
                     merge,
+                    rows: Some(est.rows),
                 }),
                 pathkeys: keys,
             }
@@ -5251,7 +5265,7 @@ impl<'a> Solver<'_, 'a> {
         let (partial, paths): (Vec<Path>, Vec<Path>) =
             paths.into_iter().partition(|p| self.workers(&p.shape) > 0);
         for p in partial {
-            add_path(&mut plist, p, false);
+            self.add_partial_path(&mut plist, p);
         }
         if self.gate_unsafe(&rels) {
             plist.clear();
@@ -7345,7 +7359,7 @@ impl<'a> Solver<'_, 'a> {
             && super::parallel::safe(cat, key_refs.iter().copied())
         {
             let mut partial = Vec::new();
-            let prows = unique(&x.partial, &mut |p| add_path(&mut partial, p, false));
+            let prows = unique(&x.partial, &mut |p| self.add_partial_path(&mut partial, p));
             if !partial.is_empty() {
                 let mut pu = JoinRel {
                     fdw: None,
@@ -10602,6 +10616,7 @@ impl Builder<'_> {
                 child,
                 workers,
                 merge,
+                rows,
             } => {
                 let child_shape = child;
                 let mut child = self.build(child);
@@ -10646,6 +10661,7 @@ impl Builder<'_> {
                     invisible: false,
                     merge: keys,
                     exprs,
+                    rows: *rows,
                 }
             }
             Shape::Memo(c, m) => Plan::Memoize {

@@ -2877,6 +2877,8 @@ pub enum Plan {
         invisible: bool,
         merge: Vec<SortKey>,
         exprs: Vec<Expr>,
+        /// The planner's rows (none: EXPLAIN works them out).
+        rows: Option<f64>,
     },
     /// The window functions of one window (`WindowAgg`, nodeWindowAgg.c).
     /// The child's rows come sorted on `partition` then `order`; each

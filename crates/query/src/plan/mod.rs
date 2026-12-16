@@ -5526,12 +5526,14 @@ fn project_below_gather(cat: &CatalogSnapshot, plan: Plan) -> Plan {
                 single_copy,
                 invisible,
                 merge,
+                rows,
                 ..
             } = *c
             else {
                 unreachable!()
             };
             Plan::Gather {
+                rows: rows.filter(|_| qual.is_empty()),
                 child: Box::new(Plan::Result {
                     tlist,
                     qual,
@@ -5595,6 +5597,7 @@ fn sort_input_below_gather(plan: Plan) -> Plan {
             single_copy,
             invisible,
             exprs: gexprs,
+            rows,
         } = &*c
         && let Plan::Sort {
             keys,
@@ -5624,6 +5627,7 @@ fn sort_input_below_gather(plan: Plan) -> Plan {
             workers: *workers,
             single_copy: *single_copy,
             invisible: *invisible,
+            rows: *rows,
         };
     }
     Plan::Result {
@@ -5896,6 +5900,7 @@ struct Path {
     // ponytail: ignores consider_parallel (a parallel-restricted target
     // with a Gather below compares as safe vs unsafe, stock: both unsafe)
     safe: bool,
+    rows: f64,
 }
 
 /// Whether a Gather (or Gather Merge) is anywhere in `p`.
@@ -6157,8 +6162,8 @@ fn fuzzy_better(a: &Path, b: &Path, fuzz: f64, startup: bool) -> Option<Option<b
     Some(None)
 }
 
-/// `add_path` among plans with the same row estimate, whose pathkeys
-/// are the grouping's (`sorted`) or none.
+/// `add_path` among plans whose pathkeys are the grouping's (`sorted`)
+/// or none.
 fn add_path(list: &mut Vec<(usize, Path)>, new: (usize, Path), startup: bool) {
     let sorted = |i: usize| {
         if i == new.0 {
@@ -6210,6 +6215,11 @@ fn add_path_by(
                 None if n.safe != old.safe => {
                     remove = n.safe;
                     accept = n.safe;
+                }
+                // (then the fewer rows)
+                None if n.rows != old.rows => {
+                    remove = n.rows < old.rows;
+                    accept = remove;
                 }
                 None => {
                     if fuzzy_better(&n, &old, 1.0000000001, startup) == Some(Some(true)) {
@@ -6553,6 +6563,7 @@ impl Planner<'_, '_> {
                 total: e.total,
                 sorted: s.as_ref().is_some_and(|k| !k.is_empty()),
                 safe: !has_gather(p),
+                rows: e.rows,
             };
             let nk = keys(s);
             add_path_by(
@@ -7938,6 +7949,7 @@ impl Planner<'_, '_> {
             },
             child: Box::new(child),
             single_copy: false,
+            rows: None,
             invisible: false,
             merge,
             exprs: Vec::new(),
@@ -8158,6 +8170,7 @@ impl Planner<'_, '_> {
                 total: e.total,
                 sorted: has_pathkeys(c),
                 safe: !has_gather(c),
+                rows: e.rows,
             };
             add_path(&mut kept, (i, new), consider_startup);
         }
@@ -9439,6 +9452,7 @@ impl Planner<'_, '_> {
                 invisible: false,
                 merge: Vec::new(),
                 exprs: Vec::new(),
+                rows: None,
             };
             let pair = [cands[0].clone(), gather];
             let off = (

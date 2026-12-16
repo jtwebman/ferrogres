@@ -6154,6 +6154,7 @@ impl<'a> Estimator<'a> {
                 workers,
                 merge,
                 single_copy,
+                rows: planned,
                 ..
             } => {
                 let sub = self.est(child, lvl);
@@ -6174,6 +6175,7 @@ impl<'a> Estimator<'a> {
                         c = child;
                     }
                     let rows = match c {
+                        _ if planned.is_some() => *planned,
                         // (and a partial DISTINCT's)
                         Plan::Agg { .. } | Plan::Unique { .. } | Plan::Limit { .. } => None,
                         // (a Parallel Append of partial aggregates)

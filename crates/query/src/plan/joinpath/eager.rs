@@ -633,6 +633,7 @@ impl Solver<'_, '_> {
                     child: p.shape.clone(),
                     workers: w,
                     merge,
+                    rows: None,
                 }),
                 pathkeys: keys,
             }
@@ -1271,6 +1272,7 @@ fn project(plan: Plan, tlist: &[Expr]) -> Plan {
         invisible,
         merge,
         exprs: gexprs,
+        rows,
     } = plan
     else {
         return result(plan);
@@ -1290,6 +1292,7 @@ fn project(plan: Plan, tlist: &[Expr]) -> Plan {
             invisible,
             merge,
             exprs: gexprs,
+            rows,
         });
     };
     let child = match (sort, *child) {
@@ -1316,5 +1319,6 @@ fn project(plan: Plan, tlist: &[Expr]) -> Plan {
         invisible,
         merge: merge_keys,
         exprs: gexprs,
+        rows,
     }
 }
