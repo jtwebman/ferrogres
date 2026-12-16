@@ -1766,7 +1766,7 @@ impl<'a> Rel<'a, '_> {
                     if let Expr::Param(p) = e {
                         out.push(p.paramid);
                     }
-                    e.children().into_iter().for_each(|c| ids(c, out));
+                    e.children().for_each(|c| ids(c, out));
                 }
                 let (mut own, mut base) = (Vec::new(), Vec::new());
                 ids(&c.rinfo, &mut own);
@@ -1945,8 +1945,8 @@ impl<'a> Rel<'a, '_> {
             None => self.tid_quals_from(&quals),
         };
         let (cp, rows) = (&self.cp, self.rows);
-        let all = self.qual_cost(&self.r.quals);
         if !tidquals.is_empty() {
+            let all = self.qual_cost(&self.r.quals);
             // cost_tidscan
             let ntuples: f64 = tidquals
                 .iter()
@@ -3455,7 +3455,7 @@ impl<'a> Rel<'a, '_> {
             return None;
         }
         let (l, r) = (&o.args[0], &o.args[1]);
-        let novars = |x: &Expr| x.vars().is_empty() && !cost::func_volatility(self.cat, x, b'v');
+        let novars = |x: &Expr| !x.has_vars() && !cost::func_volatility(self.cat, x, b'v');
         let (opno, commuted) = if self.matches_col(ix, col, l) && novars(r) {
             (o.opno, false)
         } else if self.matches_col(ix, col, r) && novars(l) {
@@ -3645,6 +3645,9 @@ impl<'a> Rel<'a, '_> {
     /// `add_predicate_to_index_quals`' extra clauses: the predicate's
     /// parts `quals` don't imply.
     fn pred_extra<'e>(&'e self, ix: &'e IndexOpt, quals: &[&Expr]) -> Vec<&'e Expr> {
+        if ix.pred.is_empty() {
+            return Vec::new();
+        }
         let owned: Vec<Expr> = quals.iter().map(|q| (*q).clone()).collect();
         ix.pred
             .iter()

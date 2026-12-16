@@ -25,6 +25,7 @@ use crate::exec::typeio::IoCx;
 use crate::nodes::*;
 use crate::plan::Planned;
 use crate::plan::cost::{self, Est, Params, QualCost, clamp_row_est};
+use crate::plan::{HashMap, HashSet};
 use crate::utility::UtilityResult;
 use crate::{Column, QueryCtx};
 use catalog::{CatalogSnapshot, SearchPath};
@@ -34,7 +35,7 @@ use errors::{Result, error, sqlstate};
 use format::{Format, Out};
 use parser::ast::{DefElem, ExplainStmt, JoinType, Node, RawStmt};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 
 /// The options of an `ExplainState`.
 #[derive(Clone, Debug)]
@@ -873,7 +874,7 @@ struct Shown<'a> {
 }
 
 fn has_vars(e: &Expr) -> bool {
-    !e.vars().is_empty() || {
+    e.has_vars() || {
         // an InitPlan's output is a Param (pseudoconstant)
         let mut sps = Vec::new();
         subplans(e, &mut sps);
@@ -1547,18 +1548,18 @@ impl<'a> Estimator<'a> {
             inh_rels: RefCell::default(),
             values_rels: RefCell::default(),
             subqs: RefCell::default(),
-            roots: HashSet::new(),
-            pruned: HashMap::new(),
-            pruned_rtis: HashSet::new(),
+            roots: HashSet::default(),
+            pruned: HashMap::default(),
+            pruned_rtis: HashSet::default(),
             reltargets: Vec::new(),
             group_keys: Vec::new(),
             reltarget_cur: None,
             members: Vec::new(),
             members_cur: None,
             expr_stats_denied: &[],
-            phv_params: HashMap::new(),
-            phv_vars: HashMap::new(),
-            phv_consts: HashMap::new(),
+            phv_params: HashMap::default(),
+            phv_vars: HashMap::default(),
+            phv_consts: HashMap::default(),
             fdw: None,
         }
     }
@@ -1760,8 +1761,8 @@ impl<'a> Ex<'a> {
             opts: opts.clone(),
             enable: Default::default(),
             out: Out::new(opts.format),
-            names: HashMap::new(),
-            scanned: HashSet::new(),
+            names: HashMap::default(),
+            scanned: HashSet::default(),
             ret_alias: match &p.plan {
                 Plan::ModifyTable {
                     returning_aliases, ..
@@ -1776,25 +1777,25 @@ impl<'a> Ex<'a> {
                 .levels
                 .iter()
                 .map(|l| match l.dead {
-                    true => l.rtes.iter().filter(|r| r.relid != 0).count(),
-                    false => l.rtes.len() - l.pruned,
+                    true => l.rtes().iter().filter(|r| r.relid != 0).count(),
+                    false => l.rtes().len() - l.pruned,
                 })
                 .sum::<usize>()
-                - p.levels.iter().flat_map(|l| &l.rtes).any(|r| r.group) as usize,
+                - p.levels.iter().flat_map(|l| l.rtes()).any(|r| r.group) as usize,
             params: RefCell::default(),
             param_refs: RefCell::default(),
-            printed: HashSet::new(),
-            hash_sps: HashMap::new(),
-            sort_inputs: HashMap::new(),
-            minmax_levels: HashSet::new(),
+            printed: HashSet::default(),
+            hash_sps: HashMap::default(),
+            sort_inputs: HashMap::default(),
+            minmax_levels: HashSet::default(),
             cur_window: std::cell::Cell::new(std::ptr::null()),
             win_args: std::cell::Cell::new(false),
             index_exprs: RefCell::default(),
-            trivial: HashSet::new(),
-            epq_tlists: HashMap::new(),
-            hooks_disabled: HashSet::new(),
+            trivial: HashSet::default(),
+            epq_tlists: HashMap::default(),
+            hooks_disabled: HashSet::default(),
             nl_outer: RefCell::default(),
-            windows: HashMap::new(),
+            windows: HashMap::default(),
             ctx,
             stats: None,
             hooks: crate::modules::explain_hooks(&ctx.catalog.rows.libraries, &ctx.guc.guc()),
@@ -1817,9 +1818,9 @@ impl<'a> Ex<'a> {
         ex.roots.extend(p.ctes.iter().map(|c| c as *const Plan));
         // ExplainPreScanNode: the entries scans read (not those of
         // subquery scans setrefs.c removes).
-        let mut used = HashSet::new();
+        let mut used = HashSet::default();
         let top = p.levels.len().saturating_sub(1);
-        let mut trivial = HashSet::new();
+        let mut trivial = HashSet::default();
         ex.junk_trivial(shown_root(&p.plan), top, true, CP_EXACT_TLIST, &mut trivial);
         ex.trivial = trivial;
         ex.prescan(&p.plan, top, &mut used);
@@ -1844,9 +1845,9 @@ impl<'a> Ex<'a> {
         let mut order = vec![top];
         scanned(&p.plan, &mut order);
         order.extend((0..top).filter(|l| !order.contains(l)).collect::<Vec<_>>());
-        let mut taken: HashSet<String> = HashSet::new();
+        let mut taken: HashSet<String> = HashSet::default();
         for lvl in order {
-            let rtes = &p.levels[lvl].rtes;
+            let rtes = p.levels[lvl].rtes();
             // a childless parent scanned itself is named where stock's
             // scan of its member entry is (see RteName::member)
             let moved = |i: usize| {
@@ -2046,7 +2047,7 @@ impl<'a> Ex<'a> {
             | Plan::IndexScan { scanrelid, .. }
             | Plan::BitmapHeapScan { scanrelid, .. }
             | Plan::TidScan { scanrelid, .. } => (self.p.levels.get(lvl))
-                .and_then(|l| l.rtes.get(scanrelid - 1))
+                .and_then(|l| l.rtes().get(scanrelid - 1))
                 .map_or(&[], |r| &r.security_quals[..]),
             _ => &[],
         }
@@ -2074,7 +2075,7 @@ impl<'a> Ex<'a> {
         let user = (quals.first())
             .and_then(|q| self.p.levels.get(q.2))
             .map_or(0, |l| {
-                (l.rtes.iter())
+                (l.rtes().iter())
                     .map(|r| r.security_quals.len())
                     .max()
                     .unwrap_or(0)
@@ -2520,7 +2521,7 @@ impl<'a> Ex<'a> {
                 (*scanrelid, None, "")
             }
             Plan::CteScan { scanrelid, .. } | Plan::WorkTableScan { scanrelid, .. } => {
-                let rte = self.p.levels[lvl].rtes.get(scanrelid - 1);
+                let rte = self.p.levels[lvl].rtes().get(scanrelid - 1);
                 (*scanrelid, rte.and_then(|r| r.ctename.clone()), "CTE Name")
             }
             _ => return,
@@ -2560,7 +2561,7 @@ impl<'a> Ex<'a> {
             .cloned()
             .or_else(|| {
                 self.p.levels[lvl]
-                    .rtes
+                    .rtes()
                     .get(rti - 1)
                     .and_then(|r| r.refname.clone())
             })
@@ -3020,7 +3021,7 @@ impl<'a> Ex<'a> {
         // steps), shown after its members: only those no member shows
         let here = prune_subplans(p);
         if !here.is_empty() {
-            let mut below = HashSet::new();
+            let mut below = HashSet::default();
             for (c, l, _) in self.children(&sh) {
                 self.subtree_subplans(c, l, self.opts.analyze, &mut below);
             }
@@ -3907,9 +3908,7 @@ impl<'a> Ex<'a> {
                     *e = t.clone();
                     return;
                 }
-                e.children_mut()
-                    .into_iter()
-                    .for_each(|c| subst(c, keys, tl));
+                e.children_mut().for_each(|c| subst(c, keys, tl));
             }
             for e in exprs.iter() {
                 let keys = sh
@@ -4450,14 +4449,14 @@ impl<'a> Ex<'a> {
                     && let Ok(r) = crate::fdw::routine_by_relid(self.cat, *relid)
                 {
                     let names = |rti: usize| {
-                        let rte = self.p.levels[lvl].rtes.get(rti.wrapping_sub(1));
+                        let rte = self.p.levels[lvl].rtes().get(rti.wrapping_sub(1));
                         let refname = (self.names.get(&(lvl, rti)).cloned())
                             .or_else(|| rte.and_then(|r| r.refname.clone()))
                             .unwrap_or_default();
                         (rte.map_or(0, |r| r.relid), refname)
                     };
                     let rtes: Vec<(storage::Oid, String)> =
-                        (1..=self.p.levels[lvl].rtes.len()).map(names).collect();
+                        (1..=self.p.levels[lvl].rtes().len()).map(names).collect();
                     self.ext_fdw_explain(r, *relid, scan, false, &|rti| {
                         rtes.get(rti.wrapping_sub(1)).cloned().unwrap_or_default()
                     });
@@ -5145,7 +5144,7 @@ impl<'a> Estimator<'a> {
                 fn inits<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
                     match e {
                         Expr::SubPlan(sp) if is_init_plan(sp) => out.push(e),
-                        _ => e.children().into_iter().for_each(|c| inits(c, out)),
+                        _ => e.children().for_each(|c| inits(c, out)),
                     }
                 }
                 let mut found = Vec::new();
@@ -5616,7 +5615,7 @@ impl<'a> Estimator<'a> {
         };
         let mut rtis = Vec::new();
         children.iter().for_each(|c| scans(c, &mut rtis));
-        let mut parents: HashMap<usize, RelStat> = HashMap::new();
+        let mut parents: HashMap<usize, RelStat> = HashMap::default();
         {
             let rels = self.rels.borrow();
             for r in rtis {

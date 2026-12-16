@@ -576,7 +576,7 @@ pub(crate) fn planning_level(
     cat: &catalog::CatalogSnapshot,
     q: &crate::nodes::Query,
     plan_name: Option<&str>,
-    inh: &std::collections::HashMap<usize, Vec<crate::nodes::InhChild>>,
+    inh: &crate::plan::HashMap<usize, Vec<crate::nodes::InhChild>>,
 ) -> eh::QueryLevel {
     use crate::nodes::RteKind as K;
     let mut rtable: Vec<eh::LevelRte> = (q.rtable.iter())
@@ -662,7 +662,7 @@ pub(crate) fn disabled_nodes(
     hooks: &PlannerState,
     tree: &eh::PlanTree,
     ptrs: &[*const crate::nodes::Plan],
-) -> std::collections::HashSet<*const crate::nodes::Plan> {
+) -> crate::plan::HashSet<*const crate::nodes::Plan> {
     (hooks.iter())
         .flat_map(|(_, h)| h.disabled_nodes(tree))
         .filter_map(|id| ptrs.get(id).copied())

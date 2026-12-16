@@ -15,13 +15,14 @@
 //! subqueries pulled up later); prosupport simplification only for range element operators, no simplify_aggref; SQL functions are inlined before
 //! this by the `inline` module, so their bodies fold here too.
 
+use super::HashSet;
 use crate::exec::ExecCx;
 use crate::exec::expr::{Layout, compile, expand_function_arguments};
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use errors::Result;
 use parser::ast::{BoolExprType, BoolTestType, CoercionForm, NullTestType};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use storage::Oid;
 use types::{Datum, typoid};
 
@@ -36,7 +37,7 @@ pub(crate) fn fold_query(cx: &ExecCx, q: &mut Query) -> Result<()> {
         cx,
         case_val: None,
         bound: None,
-        notnull: HashSet::new(),
+        notnull: HashSet::default(),
         split: false,
     }
     .query(q)
@@ -56,7 +57,7 @@ pub(crate) fn refold_query(
         cx,
         case_val: None,
         bound,
-        notnull: HashSet::new(),
+        notnull: HashSet::default(),
         split: true,
     }
     .query(q)
@@ -68,7 +69,7 @@ pub(crate) fn fold_expr(cx: &ExecCx, e: Expr) -> Result<Expr> {
         cx,
         case_val: None,
         bound: None,
-        notnull: HashSet::new(),
+        notnull: HashSet::default(),
         split: false,
     }
     .fold(e)
@@ -81,7 +82,7 @@ pub(crate) fn fold_query_bound(cx: &ExecCx, q: &mut Query, bound: &[Option<Datum
         cx,
         case_val: None,
         bound: Some(bound),
-        notnull: HashSet::new(),
+        notnull: HashSet::default(),
         split: false,
     }
     .query(q)
@@ -462,7 +463,7 @@ impl Ece<'_, '_> {
             let cat = self.cx.io.cat;
             // preprocess_relation_rtes: the NOT NULL columns of tables
             // without inheritance children
-            let mut base = HashSet::new();
+            let mut base = HashSet::default();
             for (i, rte) in q.rtable.iter().enumerate() {
                 if let RteKind::Relation {
                     relid,
@@ -1358,7 +1359,7 @@ impl Ece<'_, '_> {
 /// e.g. in an error message), or contains a node that might.
 pub(crate) fn contain_leaked_vars(cat: &CatalogSnapshot, e: &Expr) -> bool {
     let leaky = |f: Oid| !cat.proc(f).is_some_and(|p| p.proleakproof);
-    let has_var = |e: &Expr| !e.vars().is_empty();
+    let has_var = |e: &Expr| e.has_vars();
     let here = match e {
         Expr::Var(_)
         | Expr::Const(_)

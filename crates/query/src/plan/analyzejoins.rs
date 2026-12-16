@@ -7,12 +7,13 @@
 //! self-joins (analyzejoins.c `remove_useless_self_joins`, matched against
 //! upstream's jointree-based version).
 
+use super::HashMap;
 use super::equivclass::{self, Ecs, Em};
 use super::wincond::{equality_compatible, nondeterministic};
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use parser::ast::JoinType;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use storage::Oid;
 
 const BTREE_AM_OID: Oid = 403;
@@ -949,7 +950,7 @@ fn remove_self_join_rel(cat: &CatalogSnapshot, q: &Query, k: usize, r: usize) ->
     // ChangeVarNodes; a PlaceHolderVar computed at `r`'s scan becomes one
     // of `k`'s
     let base = q.placeholders.iter().filter(|p| p.rti == k).count() as i16;
-    let mut attnos = HashMap::new();
+    let mut attnos = HashMap::default();
     for p in &mut q.placeholders {
         if p.rti == r && p.eval_at.is_empty() {
             let a = PHV_ATTNO + base + attnos.len() as i16;

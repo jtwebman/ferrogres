@@ -1130,8 +1130,8 @@ impl Expr {
     }
 
     /// The direct sub-expressions.
-    pub fn children(&self) -> Vec<&Expr> {
-        match self {
+    pub fn children(&self) -> Kids<std::slice::Iter<'_, Expr>> {
+        let v: Vec<&Expr> = match self {
             Expr::Var(_)
             | Expr::Const(_)
             | Expr::CaseTest(_)
@@ -1139,21 +1139,21 @@ impl Expr {
             | Expr::SqlValueFunction(_)
             | Expr::Param(_)
             | Expr::MergeSupportFunc(_)
-            | Expr::NextValue(_) => vec![],
-            Expr::CurrentOf(c) => c.args.iter().collect(),
-            Expr::XmlExpr(x) => x.args.iter().collect(),
+            | Expr::NextValue(_) => return Kids::One(None),
+            Expr::CurrentOf(c) => return Kids::Slice(c.args.iter()),
+            Expr::XmlExpr(x) => return Kids::Slice(x.args.iter()),
             Expr::SubLink(s) => s.testexpr.iter().collect(),
             Expr::SubPlan(s) => s.testexpr.iter().chain(&s.args).collect(),
-            Expr::Func(f) => f.args.iter().collect(),
-            Expr::NamedArg(n) => vec![&n.arg],
-            Expr::Op(o) => o.args.iter().collect(),
-            Expr::ScalarArrayOp(o) => o.args.iter().collect(),
-            Expr::Bool(b) => b.args.iter().collect(),
-            Expr::Relabel(r) => vec![&r.arg],
-            Expr::Collate(c) => vec![&c.arg],
-            Expr::Returning(r) => vec![&r.retexpr],
-            Expr::CoerceViaIO(c) => vec![&c.arg],
-            Expr::ConvertRowtype(c) => vec![&c.arg],
+            Expr::Func(f) => return Kids::Slice(f.args.iter()),
+            Expr::NamedArg(n) => return Kids::One(Some(&n.arg)),
+            Expr::Op(o) => return Kids::Slice(o.args.iter()),
+            Expr::ScalarArrayOp(o) => return Kids::Slice(o.args.iter()),
+            Expr::Bool(b) => return Kids::Slice(b.args.iter()),
+            Expr::Relabel(r) => return Kids::One(Some(&*r.arg)),
+            Expr::Collate(c) => return Kids::One(Some(&*c.arg)),
+            Expr::Returning(r) => return Kids::One(Some(&r.retexpr)),
+            Expr::CoerceViaIO(c) => return Kids::One(Some(&*c.arg)),
+            Expr::ConvertRowtype(c) => return Kids::One(Some(&c.arg)),
             Expr::ArrayCoerce(c) => vec![&c.arg, &c.elemexpr],
             Expr::Case(c) => {
                 let mut v: Vec<&Expr> = c.arg.iter().map(|a| &**a).collect();
@@ -1164,11 +1164,11 @@ impl Expr {
                 v.push(&c.defresult);
                 v
             }
-            Expr::Coalesce(c) => c.args.iter().collect(),
-            Expr::MinMax(m) => m.args.iter().collect(),
-            Expr::Array(a) => a.elements.iter().collect(),
-            Expr::Row(r) => r.args.iter().collect(),
-            Expr::FieldSelect(f) => vec![&f.arg],
+            Expr::Coalesce(c) => return Kids::Slice(c.args.iter()),
+            Expr::MinMax(m) => return Kids::Slice(m.args.iter()),
+            Expr::Array(a) => return Kids::Slice(a.elements.iter()),
+            Expr::Row(r) => return Kids::Slice(r.args.iter()),
+            Expr::FieldSelect(f) => return Kids::One(Some(&f.arg)),
             Expr::FieldStore(f) => std::iter::once(&f.arg).chain(&f.newvals).collect(),
             Expr::RowCompare(r) => r.largs.iter().chain(&r.rargs).collect(),
             Expr::SubscriptingRef(r) => r
@@ -1179,57 +1179,41 @@ impl Expr {
                 .chain([&r.refexpr])
                 .chain(&r.refassgnexpr)
                 .collect(),
-            Expr::NullTest(n) => vec![&n.arg],
-            Expr::BooleanTest(n) => vec![&n.arg],
-            Expr::CoerceToDomain(c) => vec![&c.arg],
+            Expr::NullTest(n) => return Kids::One(Some(&*n.arg)),
+            Expr::BooleanTest(n) => return Kids::One(Some(&*n.arg)),
+            Expr::CoerceToDomain(c) => return Kids::One(Some(&*c.arg)),
             Expr::Aggref(a) => a
                 .aggdirectargs
                 .iter()
                 .chain(a.args.iter().map(|t| &t.expr))
                 .chain(&a.aggfilter)
                 .collect(),
-            Expr::GroupingFunc(g) => g.args.iter().collect(),
+            Expr::GroupingFunc(g) => return Kids::Slice(g.args.iter()),
             Expr::WindowFunc(w) => w.args.iter().chain(&w.aggfilter).collect(),
             Expr::JsonConstructor(c) => c.args.iter().chain(&c.func).chain(&c.coercion).collect(),
             Expr::JsonValueExpr(j) => [&j.raw_expr].into_iter().chain(&j.formatted_expr).collect(),
-            Expr::JsonIsPredicate(p) => vec![&p.expr],
+            Expr::JsonIsPredicate(p) => return Kids::One(Some(&p.expr)),
             Expr::JsonExpr(j) => [&j.formatted_expr, &j.path_spec]
                 .into_iter()
                 .chain(&j.passing_values)
                 .chain(j.on_empty.iter().filter_map(|b| b.expr.as_ref()))
                 .chain(j.on_error.iter().filter_map(|b| b.expr.as_ref()))
                 .collect(),
-        }
+        };
+        Kids::Vec(v.into_iter())
     }
 
     /// `f` on each of [`children`](Self::children), in order, without
     /// collecting them (the common nodes; the tree walkers run per
     /// statement).
     #[inline]
-    pub fn for_each_child<'a>(&'a self, mut f: impl FnMut(&'a Expr)) {
-        match self {
-            Expr::Var(_)
-            | Expr::Const(_)
-            | Expr::CaseTest(_)
-            | Expr::CoerceToDomainValue(_)
-            | Expr::SqlValueFunction(_)
-            | Expr::Param(_) => {}
-            Expr::Func(x) => x.args.iter().for_each(f),
-            Expr::Op(x) => x.args.iter().for_each(f),
-            Expr::ScalarArrayOp(x) => x.args.iter().for_each(f),
-            Expr::Bool(x) => x.args.iter().for_each(f),
-            Expr::Coalesce(x) => x.args.iter().for_each(f),
-            Expr::Relabel(x) => f(&x.arg),
-            Expr::CoerceViaIO(x) => f(&x.arg),
-            Expr::NullTest(x) => f(&x.arg),
-            Expr::BooleanTest(x) => f(&x.arg),
-            _ => self.children().into_iter().for_each(f),
-        }
+    pub fn for_each_child<'a>(&'a self, f: impl FnMut(&'a Expr)) {
+        self.children().for_each(f)
     }
 
     /// The direct sub-expressions, mutable (in [`children`](Self::children) order).
-    pub fn children_mut(&mut self) -> Vec<&mut Expr> {
-        match self {
+    pub fn children_mut(&mut self) -> Kids<std::slice::IterMut<'_, Expr>> {
+        let v: Vec<&mut Expr> = match self {
             Expr::Var(_)
             | Expr::Const(_)
             | Expr::CaseTest(_)
@@ -1237,9 +1221,9 @@ impl Expr {
             | Expr::SqlValueFunction(_)
             | Expr::Param(_)
             | Expr::MergeSupportFunc(_)
-            | Expr::NextValue(_) => vec![],
-            Expr::CurrentOf(c) => c.args.iter_mut().collect(),
-            Expr::XmlExpr(x) => x.args.iter_mut().collect(),
+            | Expr::NextValue(_) => return Kids::One(None),
+            Expr::CurrentOf(c) => return Kids::Slice(c.args.iter_mut()),
+            Expr::XmlExpr(x) => return Kids::Slice(x.args.iter_mut()),
             Expr::SubLink(s) => s.testexpr.iter_mut().collect(),
             Expr::SubPlan(s) => {
                 let s = &mut **s;
@@ -1247,16 +1231,16 @@ impl Expr {
                     .chain(s.alt.iter_mut().flat_map(|a| a.testexpr.iter_mut()))
                     .collect()
             }
-            Expr::Func(f) => f.args.iter_mut().collect(),
-            Expr::NamedArg(n) => vec![&mut n.arg],
-            Expr::Op(o) => o.args.iter_mut().collect(),
-            Expr::ScalarArrayOp(o) => o.args.iter_mut().collect(),
-            Expr::Bool(b) => b.args.iter_mut().collect(),
-            Expr::Relabel(r) => vec![&mut r.arg],
-            Expr::Collate(c) => vec![&mut c.arg],
-            Expr::Returning(r) => vec![&mut r.retexpr],
-            Expr::CoerceViaIO(c) => vec![&mut c.arg],
-            Expr::ConvertRowtype(c) => vec![&mut c.arg],
+            Expr::Func(f) => return Kids::Slice(f.args.iter_mut()),
+            Expr::NamedArg(n) => return Kids::One(Some(&mut n.arg)),
+            Expr::Op(o) => return Kids::Slice(o.args.iter_mut()),
+            Expr::ScalarArrayOp(o) => return Kids::Slice(o.args.iter_mut()),
+            Expr::Bool(b) => return Kids::Slice(b.args.iter_mut()),
+            Expr::Relabel(r) => return Kids::One(Some(&mut *r.arg)),
+            Expr::Collate(c) => return Kids::One(Some(&mut *c.arg)),
+            Expr::Returning(r) => return Kids::One(Some(&mut r.retexpr)),
+            Expr::CoerceViaIO(c) => return Kids::One(Some(&mut *c.arg)),
+            Expr::ConvertRowtype(c) => return Kids::One(Some(&mut c.arg)),
             Expr::ArrayCoerce(c) => vec![&mut c.arg, &mut c.elemexpr],
             Expr::Case(c) => {
                 let mut v: Vec<&mut Expr> = c.arg.iter_mut().map(|a| &mut **a).collect();
@@ -1267,11 +1251,11 @@ impl Expr {
                 v.push(&mut c.defresult);
                 v
             }
-            Expr::Coalesce(c) => c.args.iter_mut().collect(),
-            Expr::MinMax(m) => m.args.iter_mut().collect(),
-            Expr::Array(a) => a.elements.iter_mut().collect(),
-            Expr::Row(r) => r.args.iter_mut().collect(),
-            Expr::FieldSelect(f) => vec![&mut f.arg],
+            Expr::Coalesce(c) => return Kids::Slice(c.args.iter_mut()),
+            Expr::MinMax(m) => return Kids::Slice(m.args.iter_mut()),
+            Expr::Array(a) => return Kids::Slice(a.elements.iter_mut()),
+            Expr::Row(r) => return Kids::Slice(r.args.iter_mut()),
+            Expr::FieldSelect(f) => return Kids::One(Some(&mut f.arg)),
             Expr::FieldStore(f) => std::iter::once(&mut f.arg).chain(&mut f.newvals).collect(),
             Expr::RowCompare(r) => {
                 let r = &mut **r;
@@ -1287,9 +1271,9 @@ impl Expr {
                     .chain(&mut r.refassgnexpr)
                     .collect()
             }
-            Expr::NullTest(n) => vec![&mut n.arg],
-            Expr::BooleanTest(n) => vec![&mut n.arg],
-            Expr::CoerceToDomain(c) => vec![&mut c.arg],
+            Expr::NullTest(n) => return Kids::One(Some(&mut *n.arg)),
+            Expr::BooleanTest(n) => return Kids::One(Some(&mut *n.arg)),
+            Expr::CoerceToDomain(c) => return Kids::One(Some(&mut *c.arg)),
             Expr::Aggref(a) => {
                 let a = &mut **a;
                 a.aggdirectargs
@@ -1298,7 +1282,7 @@ impl Expr {
                     .chain(&mut a.aggfilter)
                     .collect()
             }
-            Expr::GroupingFunc(g) => g.args.iter_mut().collect(),
+            Expr::GroupingFunc(g) => return Kids::Slice(g.args.iter_mut()),
             Expr::WindowFunc(w) => {
                 let w = &mut **w;
                 w.args.iter_mut().chain(&mut w.aggfilter).collect()
@@ -1318,7 +1302,7 @@ impl Expr {
                     .chain(&mut j.formatted_expr)
                     .collect()
             }
-            Expr::JsonIsPredicate(p) => vec![&mut p.expr],
+            Expr::JsonIsPredicate(p) => return Kids::One(Some(&mut p.expr)),
             Expr::JsonExpr(j) => {
                 let j = &mut **j;
                 [&mut j.formatted_expr, &mut j.path_spec]
@@ -1328,7 +1312,8 @@ impl Expr {
                     .chain(j.on_error.iter_mut().filter_map(|b| b.expr.as_mut()))
                     .collect()
             }
-        }
+        };
+        Kids::Vec(v.into_iter())
     }
 
     /// The first aggregate call in the tree, depth first (`locate_agg_of_level`).
@@ -1340,6 +1325,12 @@ impl Expr {
     }
 
     /// Every `Var` in the tree, depth first, left to right.
+    /// Whether the tree has a `Var` ([`vars`](Self::vars) non-empty), without
+    /// collecting them.
+    pub fn has_vars(&self) -> bool {
+        matches!(self, Expr::Var(_)) || self.children().any(Expr::has_vars)
+    }
+
     pub fn vars(&self) -> Vec<&Var> {
         let mut out = Vec::new();
         fn walk<'a>(e: &'a Expr, out: &mut Vec<&'a Var>) {
@@ -1352,6 +1343,46 @@ impl Expr {
         out
     }
 }
+
+/// [`Expr::children`] / [`Expr::children_mut`]: the common nodes'
+/// children without collecting them into a Vec (the tree walkers run
+/// many times per statement).
+pub enum Kids<I: Iterator> {
+    One(Option<I::Item>),
+    Slice(I),
+    Vec(std::vec::IntoIter<I::Item>),
+}
+
+impl<I: Iterator> Iterator for Kids<I> {
+    type Item = I::Item;
+    #[inline]
+    fn next(&mut self) -> Option<I::Item> {
+        match self {
+            Kids::One(o) => o.take(),
+            Kids::Slice(i) => i.next(),
+            Kids::Vec(v) => v.next(),
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Kids::One(o) => (o.is_some() as usize, Some(o.is_some() as usize)),
+            Kids::Slice(i) => i.size_hint(),
+            Kids::Vec(v) => v.size_hint(),
+        }
+    }
+}
+
+impl<I: DoubleEndedIterator> DoubleEndedIterator for Kids<I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        match self {
+            Kids::One(o) => o.take(),
+            Kids::Slice(i) => i.next_back(),
+            Kids::Vec(v) => v.next_back(),
+        }
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Kids<I> {}
 
 /// `CmdType`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2139,7 +2170,8 @@ impl Query {
                 out.extend(&mut j.quals);
             }
         }
-        let mut out: Vec<&mut Expr> = self.target_list.iter_mut().map(|t| &mut t.expr).collect();
+        let mut out: Vec<&mut Expr> = Vec::with_capacity(self.target_list.len() + 8);
+        out.extend(self.target_list.iter_mut().map(|t| &mut t.expr));
         out.extend(self.with_check_options.iter_mut().flat_map(|w| &mut w.qual));
         out.extend(self.returning_list.iter_mut().map(|t| &mut t.expr));
         for n in &mut self.jointree.fromlist {

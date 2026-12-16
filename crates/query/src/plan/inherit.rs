@@ -5,12 +5,13 @@
 //! descendants breadth-first), each its own range table entry named like
 //! the parent, with the parent's columns translated to the child's by name.
 
+use super::HashMap;
 use super::Planner;
 use crate::analyze::var;
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 const OIDOID: storage::Oid = 26;
 const BOOLOID: storage::Oid = 16;
@@ -37,10 +38,10 @@ pub(super) fn expand_inherited_tables(
     flat: Option<usize>,
 ) -> Result<Expanded> {
     let temp_nsp = env.map(|e| e.temp_nsp);
-    let no_pins = HashMap::new();
+    let no_pins = std::collections::HashMap::new();
     let pins = env.map_or(&no_pins, |e| &e.inh_pins);
-    let mut out: HashMap<usize, Vec<InhChild>> = HashMap::new();
-    let mut mid_out = HashMap::new();
+    let mut out: HashMap<usize, Vec<InhChild>> = HashMap::default();
+    let mut mid_out = HashMap::default();
     let unions = match env {
         Some(_) => add_union_leaves(cat, q, flat),
         None => Vec::new(),
@@ -63,7 +64,7 @@ pub(super) fn expand_inherited_tables(
         {
             own_quals(q)
         }
-        _ => HashMap::new(),
+        _ => HashMap::default(),
     };
     for rti in 1..=q.rtable.len() {
         // (the target's row identity before the later parents' marks)
@@ -218,7 +219,7 @@ pub(super) fn expand_inherited_tables(
     // a UNION ALL appendrel's members: its leaves' tables, an inheritance
     // parent's members in its place (accumulate_append_subpath flattens
     // the nested Appends)
-    let mut parts = UnionParts::new();
+    let mut parts = UnionParts::default();
     for (rti, kids) in unions {
         let mut members = Vec::new();
         for (lrti, exprs) in kids {
@@ -333,7 +334,7 @@ fn own_quals(q: &Query) -> HashMap<usize, Vec<Expr>> {
         walk(&j.larg, out);
         walk(&j.rarg, out);
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let mut scope = BTreeSet::new();
     q.jointree
         .fromlist
@@ -694,9 +695,7 @@ pub(super) fn set_own_varno(e: &mut Expr, rti: usize) {
     {
         v.varno = rti;
     }
-    e.children_mut()
-        .into_iter()
-        .for_each(|c| set_own_varno(c, rti));
+    e.children_mut().for_each(|c| set_own_varno(c, rti));
 }
 
 /// A partition key expression's Vars (varno 1) as `rti`'s.
@@ -704,7 +703,7 @@ pub(super) fn set_varno(e: &mut Expr, rti: usize) {
     if let Expr::Var(v) = e {
         v.varno = rti;
     }
-    e.children_mut().into_iter().for_each(|c| set_varno(c, rti));
+    e.children_mut().for_each(|c| set_varno(c, rti));
 }
 
 /// `make_inh_translation_list`: per parent column, the child's attnum.
@@ -1798,7 +1797,7 @@ impl Planner<'_, '_> {
                     Expr::Var(v) if v.varno == rti && v.varlevelsup == 0 => {
                         cols.iter().position(|&a| a == v.varattno)
                     }
-                    e if !e.vars().is_empty()
+                    e if e.has_vars()
                         && (e.vars().iter()).all(|v| {
                             v.varno == rti && v.varlevelsup == 0 && cols.contains(&v.varattno)
                         })
