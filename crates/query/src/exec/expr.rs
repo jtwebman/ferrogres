@@ -34,7 +34,15 @@ fn func(f: Builtin, strict: bool, args: Vec<ExprState>) -> ExprState {
     {
         return ExprState::FuncLeaves(f, [a, b]);
     }
-    ExprState::Func { f, strict, args }
+    match <[ExprState; 2]>::try_from(args) {
+        Ok(ab) if strict => ExprState::Func2(f, Box::new(ab)),
+        Ok(ab) => ExprState::Func {
+            f,
+            strict,
+            args: ab.into(),
+        },
+        Err(args) => ExprState::Func { f, strict, args },
+    }
 }
 
 /// A compiled expression (`ExprState`).
@@ -54,6 +62,9 @@ pub enum ExprState {
     /// general-path checks per row (execExprInterp.c's `ExecJust*` fast
     /// paths). Built by [`func`].
     FuncLeaves(Builtin, [Leaf; 2]),
+    /// Any other strict built-in of two arguments (`a * (1 - b)`), also
+    /// evaluated in [`ExprState::eval`]. Built by [`func`].
+    Func2(Builtin, Box<[ExprState; 2]>),
     /// A string comparison under an ICU collation (`collated_builtin`), or
     /// a strict function on the extension API.
     Collated {
@@ -2002,7 +2013,9 @@ impl ExprState {
             ExprState::Not(e) | ExprState::NullTest(e, _) | ExprState::BoolTest(e, _) => {
                 e.slots(out)
             }
-            ExprState::Distinct(_, p) | ExprState::NullIf(_, p) => all(&p[..], out),
+            ExprState::Distinct(_, p) | ExprState::NullIf(_, p) | ExprState::Func2(_, p) => {
+                all(&p[..], out)
+            }
             ExprState::ScalarArrayOp {
                 sql: None,
                 scalar,
@@ -2047,6 +2060,17 @@ impl ExprState {
                 }
                 r.map(Some)
             }
+            // strict: NULL without evaluating the rest (as call_strict);
+            // as deep as the compile that checked the stack
+            ExprState::Func2(f, ab) => {
+                let Some(x) = ab[0].eval(row, cx, case)? else {
+                    return Ok(None);
+                };
+                let Some(y) = ab[1].eval(row, cx, case)? else {
+                    return Ok(None);
+                };
+                f(&[x, y]).map(Some)
+            }
             _ => self.eval_node(row, cx, case),
         }
     }
@@ -2076,7 +2100,10 @@ impl ExprState {
         let io = &cx.io;
         let ev = |e: &ExprState| e.eval(row, cx, case);
         Ok(match self {
-            ExprState::Slot(_) | ExprState::Const(_) | ExprState::FuncLeaves(..) => unreachable!(),
+            ExprState::Slot(_)
+            | ExprState::Const(_)
+            | ExprState::FuncLeaves(..)
+            | ExprState::Func2(..) => unreachable!(),
             ExprState::Func { f, strict, args } => call_strict(args, *strict, ev, f)?,
             ExprState::Collated { f, strict, args } => {
                 call_strict(args, *strict, ev, |v| f.call(v))?
