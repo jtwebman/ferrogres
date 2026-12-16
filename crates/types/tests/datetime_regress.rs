@@ -464,8 +464,8 @@ impl Db {
             "postgres_verbose",
             "America/Los_Angeles",
         );
-        cfg.xact_start = current_timestamp();
-        cfg.stmt_start = cfg.xact_start;
+        cfg.xact_start.set(current_timestamp());
+        cfg.stmt_start = cfg.xact_start.get();
         Db {
             cat: Cat::load(),
             cfg,
@@ -1885,7 +1885,7 @@ fn statement(sql: &str, db: &mut Db) -> R<Res> {
     // Outside a transaction block every statement starts a new one.
     let now = current_timestamp();
     if db.xact.is_none() {
-        db.cfg.xact_start = now;
+        db.cfg.xact_start.set(now);
     }
     db.cfg.stmt_start = now;
     let words: Vec<String> = sql

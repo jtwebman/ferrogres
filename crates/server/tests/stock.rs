@@ -4273,6 +4273,19 @@ fn plpgsql_proconfig() {
     );
 }
 
+/// P1-66a: after COMMIT/ROLLBACK inside a procedure or DO block,
+/// now()/transaction_timestamp() give the new transaction's start, the
+/// statement timestamp stays; a statement's transaction starts at its
+/// message's start time (now() = statement_timestamp()).
+#[test]
+fn plpgsql_xact_timestamp() {
+    difftest_file(
+        "plpgsql_xact_timestamp.sql",
+        include_str!("sql/plpgsql_xact_timestamp.sql"),
+        8,
+    );
+}
+
 /// P8-7: `sql/testpl.sql` (the server-side cases of src/pl/plpython and
 /// src/pl/plperl: calls with IN/OUT/INOUT/VARIADIC, SETOF, composites,
 /// triggers modifying and skipping rows, event triggers, kept plans,

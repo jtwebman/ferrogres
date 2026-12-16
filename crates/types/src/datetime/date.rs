@@ -1085,9 +1085,11 @@ pub fn timetz_zone(zone: &[u8], t: TimeTz, cfg: &DateTimeConfig) -> Result<TimeT
     let tzname = String::from_utf8_lossy(zone);
     let tz = match decode_timezone_name(&tzname, cfg)? {
         TzName::Fixed(east) => -east,
-        TzName::Dynamic(z) => determine_timezone_abbrev_offset_ts(cfg.xact_start, &tzname, &z)?.0,
+        TzName::Dynamic(z) => {
+            determine_timezone_abbrev_offset_ts(cfg.xact_start.get(), &tzname, &z)?.0
+        }
         TzName::Zone(z) => {
-            timestamp2tm(cfg.xact_start, Some(&z))
+            timestamp2tm(cfg.xact_start.get(), Some(&z))
                 .map_err(|_| ts_out_of_range())?
                 .2
         }

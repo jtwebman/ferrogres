@@ -941,9 +941,17 @@ impl Session {
         )
     }
 
-    /// `start_xact_command`.
+    /// `SetCurrentStatementStartTimestamp` (once per protocol message),
+    /// then `start_xact_command`.
     pub(crate) fn start_xact_command(&mut self) {
         self.xact.stmt_start = types::datetime::current_timestamp();
+        self.start_xact_command_same_ts();
+    }
+
+    /// `start_xact_command` for the next statement of the same message:
+    /// its statement (and a transaction it starts) keep the message's
+    /// start time.
+    fn start_xact_command_same_ts(&mut self) {
         self.arm_timeout();
         self.sync_keepalives();
         let c = self.shared.cluster();
@@ -1067,7 +1075,7 @@ impl Session {
             if self.xact.is_aborted() && !is_exit(&raw.stmt) {
                 return Err(aborted());
             }
-            self.start_xact_command();
+            self.start_xact_command_same_ts();
             if implicit {
                 self.xact.begin_implicit();
             }
@@ -1341,10 +1349,11 @@ impl Session {
         dt.encoding = self.catalog.encoding();
         errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);
         dt.stmt_start = self.xact.stmt_start;
-        dt.xact_start = self
-            .xact
-            .tx()
-            .map_or(dt.stmt_start, |t| t.start_timestamp());
+        (dt.xact_start).set(
+            self.xact
+                .tx()
+                .map_or(dt.stmt_start, |t| t.start_timestamp()),
+        );
         dt
     }
 

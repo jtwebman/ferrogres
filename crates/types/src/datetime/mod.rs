@@ -266,6 +266,29 @@ pub enum IntervalStyle {
     Iso8601,
 }
 
+/// [`DateTimeConfig::xact_start`]: a timestamptz the statement's code may
+/// move on (a COMMIT inside a procedure) through a shared reference.
+#[derive(Debug, Default)]
+pub struct XactStart(std::sync::atomic::AtomicI64);
+
+impl XactStart {
+    pub fn new(ts: TimestampTz) -> XactStart {
+        XactStart(std::sync::atomic::AtomicI64::new(ts))
+    }
+    pub fn get(&self) -> TimestampTz {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set(&self, ts: TimestampTz) {
+        self.0.store(ts, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Clone for XactStart {
+    fn clone(&self) -> XactStart {
+        XactStart::new(self.get())
+    }
+}
+
 /// The session state date/time functions read: the DateStyle,
 /// IntervalStyle, TimeZone and timezone_abbreviations GUCs, plus the
 /// transaction and statement start times (`now()`, `statement_timestamp()`,
@@ -281,8 +304,9 @@ pub struct DateTimeConfig {
     pub tzdb: Arc<TzDb>,
     /// The `timezone_abbreviations` set.
     pub abbrevs: Arc<AbbrevTable>,
-    /// `GetCurrentTransactionStartTimestamp()`.
-    pub xact_start: TimestampTz,
+    /// `GetCurrentTransactionStartTimestamp()` (set again when a procedure
+    /// ends the transaction mid-statement).
+    pub xact_start: XactStart,
     /// `GetCurrentStatementStartTimestamp()`.
     pub stmt_start: TimestampTz,
     /// The `max_stack_depth` GUC in kB: how deep json/jsonpath input may
@@ -323,7 +347,7 @@ impl Default for DateTimeConfig {
             timezone: tzdb.gmt(),
             tzdb,
             abbrevs: AbbrevTable::default_set(),
-            xact_start: 0,
+            xact_start: XactStart::default(),
             stmt_start: 0,
             max_stack_depth_kb: 2048,
             custom_gucs: Vec::new(),
@@ -521,7 +545,7 @@ impl DateTimeConfig {
             timezone,
             tzdb,
             abbrevs,
-            xact_start: 0,
+            xact_start: XactStart::default(),
             stmt_start: 0,
             max_stack_depth_kb: 2048,
             custom_gucs: Vec::new(),

@@ -710,7 +710,7 @@ fn float8_fits_in_int64(x: f64) -> bool {
 
 /// `now()` / `transaction_timestamp()`.
 pub fn now(cfg: &DateTimeConfig) -> TimestampTz {
-    cfg.xact_start
+    cfg.xact_start.get()
 }
 /// `statement_timestamp()`.
 pub fn statement_timestamp(cfg: &DateTimeConfig) -> TimestampTz {
@@ -723,7 +723,7 @@ pub fn clock_timestamp() -> TimestampTz {
 
 /// `GetSQLCurrentTimestamp` (CURRENT_TIMESTAMP[(p)]; `typmod` -1 = none).
 pub fn get_sql_current_timestamp(typmod: i32, cfg: &DateTimeConfig) -> Result<TimestampTz> {
-    let mut ts = cfg.xact_start;
+    let mut ts = cfg.xact_start.get();
     if typmod >= 0 {
         adjust_timestamp_for_typmod(&mut ts, typmod)?;
     }
@@ -732,7 +732,7 @@ pub fn get_sql_current_timestamp(typmod: i32, cfg: &DateTimeConfig) -> Result<Ti
 
 /// `GetSQLLocalTimestamp` (LOCALTIMESTAMP[(p)]).
 pub fn get_sql_local_timestamp(typmod: i32, cfg: &DateTimeConfig) -> Result<Timestamp> {
-    let mut ts = timestamptz2timestamp(cfg.xact_start, cfg)?;
+    let mut ts = timestamptz2timestamp(cfg.xact_start.get(), cfg)?;
     if typmod >= 0 {
         adjust_timestamp_for_typmod(&mut ts, typmod)?;
     }

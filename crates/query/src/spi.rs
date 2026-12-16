@@ -619,6 +619,8 @@ impl<'a> Spi<'a> {
         end.started(gc.guc().int("transaction_timeout"));
         s.xact_gen.set(s.xact_gen.get() + 1);
         s.xact_restarts.set(s.xact_restarts.get() + 1);
+        // StartTransaction inside a non-atomic context: the new start time
+        self.dt.xact_start.set(self.xact.start_timestamp());
         self.fresh.set(false);
         self.snapshot_set.set(false);
         self.refresh_settings();

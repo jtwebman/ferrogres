@@ -26,7 +26,7 @@ fn offset(secs: i64) -> Option<Datum> {
 
 /// Unix time of the transaction start.
 fn now_unix(cx: &FnCx) -> i64 {
-    cx.io.dt.xact_start.div_euclid(1_000_000) + 946_684_800
+    cx.io.dt.xact_start.get().div_euclid(1_000_000) + 946_684_800
 }
 
 fn zone_abbrevs(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {

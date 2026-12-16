@@ -253,8 +253,8 @@ fn setup(r: &mut Rng, c: &mut Client, cfg: &mut DateTimeConfig, db: &Arc<TzDb>) 
     let now: i64 = query(c, "select (extract(epoch from now()) * 1000000)::bigint")
         .parse()
         .unwrap();
-    cfg.xact_start = now - 946_684_800_000_000;
-    cfg.stmt_start = cfg.xact_start;
+    cfg.xact_start.set(now - 946_684_800_000_000);
+    cfg.stmt_start = cfg.xact_start.get();
 }
 
 #[test]
