@@ -1714,7 +1714,7 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
         return Ok(());
     }
     let ntl = q.target_list.len();
-    let mut es = q.exprs_mut();
+    let mut es = q.exprs_mut().to_vec();
     let mut i = 0;
     while i < es.len() {
         let j = if i == 0 && ntl > 0 { ntl } else { i + 1 };
@@ -8248,7 +8248,7 @@ impl Planner<'_, '_> {
                 }
             }
         };
-        let all = q.exprs();
+        let all = q.exprs().to_vec();
         let head = q.target_list.len()
             + (q.with_check_options.iter())
                 .map(|w| w.qual.iter().count())

@@ -2107,8 +2107,8 @@ impl Query {
 
     /// This query's own expressions, not those of queries nested in its
     /// range table or WITH list (`query_tree_walker`'s expression part).
-    pub fn exprs(&self) -> Vec<&Expr> {
-        fn join<'a>(n: &'a JoinNode, out: &mut Vec<&'a Expr>) {
+    pub fn exprs(&self) -> ExprList<&Expr> {
+        fn join<'a>(n: &'a JoinNode, out: &mut ExprList<&'a Expr>) {
             if let JoinNode::Join(j) = n {
                 join(&j.larg, out);
                 join(&j.rarg, out);
@@ -2117,8 +2117,7 @@ impl Query {
         }
         // (subquery_planner's preprocess_expression order, which numbers
         // the SubPlans)
-        // (room for the usual few quals: no regrowing)
-        let mut out: Vec<&Expr> = Vec::with_capacity(self.target_list.len() + 8);
+        let mut out = ExprList::default();
         out.extend(self.target_list.iter().map(|t| &t.expr));
         out.extend(self.with_check_options.iter().flat_map(|w| &w.qual));
         out.extend(self.returning_list.iter().map(|t| &t.expr));
@@ -2161,8 +2160,8 @@ impl Query {
     }
 
     /// [`exprs`](Self::exprs), mutable.
-    pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
-        fn join<'a>(n: &'a mut JoinNode, out: &mut Vec<&'a mut Expr>) {
+    pub fn exprs_mut(&mut self) -> ExprList<&mut Expr> {
+        fn join<'a>(n: &'a mut JoinNode, out: &mut ExprList<&'a mut Expr>) {
             if let JoinNode::Join(j) = n {
                 let j = &mut **j;
                 join(&mut j.larg, out);
@@ -2170,7 +2169,7 @@ impl Query {
                 out.extend(&mut j.quals);
             }
         }
-        let mut out: Vec<&mut Expr> = Vec::with_capacity(self.target_list.len() + 8);
+        let mut out = ExprList::default();
         out.extend(self.target_list.iter_mut().map(|t| &mut t.expr));
         out.extend(self.with_check_options.iter_mut().flat_map(|w| &mut w.qual));
         out.extend(self.returning_list.iter_mut().map(|t| &mut t.expr));
@@ -2210,6 +2209,58 @@ impl Query {
         }
         out.extend(self.placeholders.iter_mut().map(|p| &mut p.expr));
         out
+    }
+}
+
+/// [`Query::exprs`]' list: the first few in place, no allocation for a
+/// simple statement's (P5-36c: one per call was 2% of planning).
+pub struct ExprList<T> {
+    head: [Option<T>; 12],
+    len: usize,
+    rest: Vec<T>,
+}
+
+impl<T> Default for ExprList<T> {
+    fn default() -> Self {
+        ExprList {
+            head: Default::default(),
+            len: 0,
+            rest: Vec::new(),
+        }
+    }
+}
+
+impl<T> ExprList<T> {
+    fn push(&mut self, e: T) {
+        match self.head.get_mut(self.len) {
+            Some(slot) => {
+                *slot = Some(e);
+                self.len += 1;
+            }
+            None => self.rest.push(e),
+        }
+    }
+
+    /// The list as a `Vec` (for indexing).
+    pub fn to_vec(self) -> Vec<T> {
+        self.into_iter().collect()
+    }
+}
+
+impl<T> Extend<T> for ExprList<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, it: I) {
+        it.into_iter().for_each(|e| self.push(e));
+    }
+}
+
+impl<T> IntoIterator for ExprList<T> {
+    type Item = T;
+    type IntoIter = std::iter::Chain<
+        std::iter::Flatten<std::array::IntoIter<Option<T>, 12>>,
+        std::vec::IntoIter<T>,
+    >;
+    fn into_iter(self) -> Self::IntoIter {
+        self.head.into_iter().flatten().chain(self.rest)
     }
 }
 
