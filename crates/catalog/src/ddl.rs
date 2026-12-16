@@ -1463,6 +1463,36 @@ impl CatalogSnapshot {
     ) -> Result<Vec<Vec<Option<Datum>>>> {
         let loc = self.write_locator(x, relid)?;
         let desc = self.tuple_desc(relid);
+        let hits = self.select_via(x, loc, relid, ncols, probes, pred)?;
+        let mut out = Vec::new();
+        for (tid, vals) in hits {
+            // simple_heap_delete
+            x.count_catalog_write(relid, 2);
+            if let Err(f) = heapam::delete_toasted(x, loc, tid, &desc)? {
+                return Err(match f {
+                    storage::TmFailure::SelfModified { .. } => {
+                        error!(sqlstate::INTERNAL_ERROR, "tuple already updated by self")
+                    }
+                    _ => error!(sqlstate::INTERNAL_ERROR, "tuple concurrently updated"),
+                });
+            }
+            out.push(vals);
+        }
+        Ok(out)
+    }
+
+    /// The visible rows `pred` accepts, with their tids: through the
+    /// index as [`Self::delete_where_via`] says, else by a full scan.
+    pub(crate) fn select_via(
+        &self,
+        x: &Transaction,
+        loc: RelFileLocator,
+        relid: Oid,
+        ncols: usize,
+        probes: &[(&[i16], Vec<Vec<Oid>>)],
+        pred: impl Fn(&[Option<Datum>]) -> bool,
+    ) -> Result<Vec<(storage::Tid, Vec<Option<Datum>>)>> {
+        let desc = self.tuple_desc(relid);
         let snap = x.snapshot();
         let mut hits = Vec::new();
         let ixs: Option<Vec<Oid>> = probes
@@ -1523,21 +1553,7 @@ impl CatalogSnapshot {
                 }
             }
         }
-        let mut out = Vec::new();
-        for (tid, vals) in hits {
-            // simple_heap_delete
-            x.count_catalog_write(relid, 2);
-            if let Err(f) = heapam::delete_toasted(x, loc, tid, &desc)? {
-                return Err(match f {
-                    storage::TmFailure::SelfModified { .. } => {
-                        error!(sqlstate::INTERNAL_ERROR, "tuple already updated by self")
-                    }
-                    _ => error!(sqlstate::INTERNAL_ERROR, "tuple concurrently updated"),
-                });
-            }
-            out.push(vals);
-        }
-        Ok(out)
+        Ok(hits)
     }
 
     /// The tables that would go with `roots` (dependency.c
@@ -1661,34 +1677,46 @@ impl CatalogSnapshot {
                 "\"%s\" is not a table", &relname
             ));
         }
-        // All pg_depend rows: (classid, objid, objsubid, refclassid, refobjid, refobjsubid, deptype)
+        // pg_depend rows referencing `obj` (pg_depend_reference_index):
+        // (classid, objid, refclassid, refobjid, deptype)
         let depend_loc = self.locator(x.cluster(), PG_DEPEND)?;
-        let ddesc = self.tuple_desc(PG_DEPEND);
-        let snap = x.snapshot();
-        let mut deps = Vec::new();
-        for t in x.scan(depend_loc, &snap)? {
-            let v = t?.deform(x.cluster(), self, &ddesc)?;
-            let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
-            deps.push((
-                g(0),
-                g(1),
-                g(3),
-                g(4),
-                v[6].as_ref().map_or(0, |d| d.as_char()),
-            ));
-        }
+        let refs = |obj: (Oid, Oid)| -> Result<Vec<_>> {
+            let rows = self.select_via(
+                x,
+                depend_loc,
+                PG_DEPEND,
+                7,
+                &[(&[4, 5], vec![vec![obj.0, obj.1]])],
+                |v| {
+                    let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+                    (g(3), g(4)) == obj
+                },
+            )?;
+            Ok(rows
+                .into_iter()
+                .map(|(_, v)| {
+                    let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+                    (
+                        g(0),
+                        g(1),
+                        g(3),
+                        g(4),
+                        v[6].as_ref().map_or(0, |d| d.as_char()),
+                    )
+                })
+                .collect())
+        };
         // Objects to delete: the table and everything auto/internal on it.
         let mut doomed: Vec<(Oid, Oid)> = vec![(PG_CLASS, relid)];
+        let mut deps = Vec::new();
         let mut i = 0;
         while i < doomed.len() {
-            let obj = doomed[i];
-            for &(c, o, rc, ro, t) in &deps {
-                if (rc, ro) == obj
-                    && matches!(t, b'a' | b'i' | b'P' | b'S')
-                    && !doomed.contains(&(c, o))
-                {
+            for d in refs(doomed[i])? {
+                let (c, o, _, _, t) = d;
+                if matches!(t, b'a' | b'i' | b'P' | b'S') && !doomed.contains(&(c, o)) {
                     doomed.push((c, o));
                 }
+                deps.push(d);
             }
             i += 1;
         }
@@ -1908,7 +1936,10 @@ impl CatalogSnapshot {
         })?;
         self.delete_seclabels(x, |c, i, _| doomed.contains(&(c, i)))?;
         self.delete_init_privs(x, &doomed)?;
-        self.delete_where(x, PG_SHDEPEND, 3, |v| {
+        let sh = (doomed.iter())
+            .map(|&(c, i)| vec![self.db.oid, c, i])
+            .collect();
+        self.delete_where_via(x, PG_SHDEPEND, 3, &[(&[1, 2, 3], sh)], |v| {
             o(v, 0) == self.db.oid && doomed.contains(&(o(v, 1), o(v, 2)))
         })?;
 
