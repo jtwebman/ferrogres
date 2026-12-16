@@ -492,7 +492,9 @@ mod tests {
         assert_eq!(bpchar(b"abcde", 4 + 4, true, false).unwrap(), b"abcd");
         assert_eq!(bpchar_cmp(b"a  ", b"a"), Ordering::Equal);
         assert!(bpchar_eq(b"a  ", b"a") && bpchar_eq(b"", b"  ") && bpchar_eq(b"ab", b"ab"));
-        assert!(!bpchar_eq(b"a ", b"ab") && !bpchar_eq(b"a\t", b"a") && !bpchar_eq(b"MAIL  ", b"SHIP"));
+        assert!(
+            !bpchar_eq(b"a ", b"ab") && !bpchar_eq(b"a\t", b"a") && !bpchar_eq(b"MAIL  ", b"SHIP")
+        );
         assert_eq!(bpcharlen(b"ab  "), 2);
         assert_eq!(rtrim1(b"ab  "), b"ab");
     }

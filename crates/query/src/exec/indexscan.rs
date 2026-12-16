@@ -192,20 +192,20 @@ impl HeapCols {
         let mut out = std::mem::take(&mut *self.spare.borrow_mut());
         out.clear();
         out.extend(self.cols.iter().map(|&a| match a {
-                a if a > 0 => {
-                    let i = a as usize - 1;
-                    if i >= natts {
-                        self.missing[i].clone()
-                    } else {
-                        vals[i].clone()
-                    }
+            a if a > 0 => {
+                let i = a as usize - 1;
+                if i >= natts {
+                    self.missing[i].clone()
+                } else {
+                    vals[i].clone()
                 }
-                -1 => Some(modify::tid_datum(t.tid)),
-                -2 => Some(Datum::from_oid(t.xmin)),
-                -3 | -5 => Some(Datum::from_oid(t.cid)),
-                -4 => Some(Datum::from_oid(t.xmax)),
-                _ => Some(Datum::from_oid(self.relid)),
-            }));
+            }
+            -1 => Some(modify::tid_datum(t.tid)),
+            -2 => Some(Datum::from_oid(t.xmin)),
+            -3 | -5 => Some(Datum::from_oid(t.cid)),
+            -4 => Some(Datum::from_oid(t.xmax)),
+            _ => Some(Datum::from_oid(self.relid)),
+        }));
         Ok(out)
     }
 
@@ -770,14 +770,14 @@ impl IndexCols {
         let vals = &mut *self.vals.borrow_mut();
         bt.deform_into(itup, self.natts, vals)?;
         out.extend((self.cols.iter()).map(|&(j, name)| match (&vals[j], name) {
-                (Some(d), true) => {
-                    // namestrcpy: NUL-padded to NAMEDATALEN
-                    let mut b = d.as_bytes().to_vec();
-                    b.resize(types::NAMEDATALEN, 0);
-                    Some(Datum::from_bytes(b))
-                }
-                (v, _) => v.clone(),
-            }));
+            (Some(d), true) => {
+                // namestrcpy: NUL-padded to NAMEDATALEN
+                let mut b = d.as_bytes().to_vec();
+                b.resize(types::NAMEDATALEN, 0);
+                Some(Datum::from_bytes(b))
+            }
+            (v, _) => v.clone(),
+        }));
         Ok(out)
     }
 }
