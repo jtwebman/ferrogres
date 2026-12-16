@@ -185,6 +185,11 @@ fn save_chars(guc: &Guc) -> Chars {
 // ever shows.
 fn restore_chars(guc: &mut Guc, c: &Chars) {
     for (n, v) in CHARS.iter().zip(c) {
+        // (a set to what it already is changes nothing: skipped, it is
+        // per transaction)
+        if guc.source(n) == Some(Source::Session) && guc.get(n).as_ref() == Some(v) {
+            continue;
+        }
         let _ = guc.set(n, Some(v), Context::Suset, Source::Session, Action::Set);
     }
 }
@@ -867,14 +872,24 @@ impl Xact {
     /// else the `default_transaction_*` settings.
     fn start_transaction(&mut self, guc: &mut Guc, chars: Option<Chars>) {
         self.pipelining = false;
+        // the settings read per transaction, kept until one changes
         #[derive(Clone)]
-        struct Defaults(Chars);
-        let mut chars = chars.unwrap_or_else(|| {
-            let d = |g: &Guc| {
-                Defaults(CHARS.map(|n| g.get(&format!("default_{n}")).unwrap_or_default()))
-            };
-            guc.memo(d).0
+        struct Defaults {
+            chars: Chars,
+            lz4: bool,
+            wal_compression: u8,
+        }
+        let d = guc.memo(|g| Defaults {
+            chars: CHARS.map(|n| g.get(&format!("default_{n}")).unwrap_or_default()),
+            // default_toast_compression: pglz or lz4 (the boot value)
+            lz4: g
+                .get("default_toast_compression")
+                .is_none_or(|v| v != "pglz"),
+            wal_compression: storage::xlog::wal_compression(
+                &g.get("wal_compression").unwrap_or_default(),
+            ),
         });
+        let mut chars = chars.unwrap_or(d.chars);
         // XactReadOnly = DefaultXactReadOnly || RecoveryInProgress()
         if self
             .storage
@@ -896,17 +911,13 @@ impl Xact {
             if let Some(b) = &self.binary_upgrade {
                 tx.set_binary_upgrade(b.clone());
             }
-            // default_toast_compression: pglz or lz4 (the boot value)
-            let lz4 = guc
-                .get("default_toast_compression")
-                .is_none_or(|v| v != "pglz");
-            tx.set_default_toast_compression(if lz4 { b'l' } else { b'p' });
+            tx.set_default_toast_compression(if d.lz4 { b'l' } else { b'p' });
             // (a procedure's COMMIT ends it with these)
             tx.set_commit_wait(commit_wait(guc));
             // ponytail: a SET wal_compression applies from the next
             // transaction on
-            let m = storage::xlog::wal_compression(&guc.get("wal_compression").unwrap_or_default());
-            (s.cluster.io.wal_compression).store(m, std::sync::atomic::Ordering::Relaxed);
+            (s.cluster.io.wal_compression)
+                .store(d.wal_compression, std::sync::atomic::Ordering::Relaxed);
         }
         self.snapshot = None;
         self.ddl = None;
@@ -1273,6 +1284,10 @@ impl Xact {
 /// `synchronous_commit`, `commit_delay`, `commit_siblings` for a commit;
 /// `SyncRepRequested()` and `SyncRepWaitMode`.
 fn commit_wait(guc: &Guc) -> storage::CommitWait {
+    guc.memo(read_commit_wait)
+}
+
+fn read_commit_wait(guc: &Guc) -> storage::CommitWait {
     use storage::syncrep::{WAIT_APPLY, WAIT_FLUSH, WAIT_WRITE};
     let mode = guc.get("synchronous_commit");
     let remote = match mode.as_deref() {

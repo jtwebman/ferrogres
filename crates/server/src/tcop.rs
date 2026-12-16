@@ -2735,13 +2735,17 @@ impl Session {
         let mut p = p;
         let mut rest = || {
             if p.plan.is_some() {
-                let plan = self
-                    .with_query_ctx_retry(|ctx| query::preparecmds::bind_plan(&p, &params, ctx))?;
-                self.with_query_ctx(|ctx| query::check_view_permissions(&plan, ctx))?;
-                plan.check_planned()?;
-                if plan.starts_at_bind() {
-                    self.with_query_ctx(|ctx| query::check_permissions(&plan, ctx))?;
-                }
+                // (one query context for all of it: setting one up is
+                // per-statement work)
+                let plan = self.with_query_ctx_retry(|ctx| {
+                    let plan = query::preparecmds::bind_plan(&p, &params, ctx)?;
+                    query::check_view_permissions(&plan, ctx)?;
+                    plan.check_planned()?;
+                    if plan.starts_at_bind() {
+                        query::check_permissions(&plan, ctx)?;
+                    }
+                    Ok(plan)
+                })?;
                 p.plan = Some(plan);
             }
             // (PortalDefineQuery)
