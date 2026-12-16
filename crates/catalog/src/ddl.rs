@@ -1934,7 +1934,7 @@ impl CatalogSnapshot {
         self.delete_where_via(x, PG_DESCRIPTION, 2, &[(&[1, 2], pairs(true))], |v| {
             doomed.contains(&(o(v, 1), o(v, 0)))
         })?;
-        self.delete_seclabels(x, |c, i, _| doomed.contains(&(c, i)))?;
+        self.delete_seclabels_of(x, &doomed)?;
         self.delete_init_privs(x, &doomed)?;
         let sh = (doomed.iter())
             .map(|&(c, i)| vec![self.db.oid, c, i])
