@@ -1182,18 +1182,40 @@ impl CatalogSnapshot {
     /// type relations, functions, casts and columns of tables (dropped as
     /// columns), with their pg_depend rows. Other classes are an error.
     pub fn drop_type_objects(&self, x: &Transaction, plan: &DropPlan) -> Result<CatalogSnapshot> {
-        let mut snap = (self
-            .drop_op_objects(x, plan)?
-            .drop_ts_objects(x, plan)?
-            .drop_statext_objects(x, plan)?)
-        .drop_collation_objects(x, plan)?
-        .drop_conversion_objects(x, plan)?
-        .drop_transform_objects(x, plan)?
-        .drop_foreign_objects(x, plan)?
-        .drop_event_trigger_objects(x, plan)?
-        .drop_misc_objects(x, plan)?
-        .drop_default_acl_objects(x, plan)?
-        .drop_publication_objects(x, plan)?;
+        // The classes below are handled further down; with only those in
+        // the plan the chain would rebuild the snapshot for nothing.
+        let plain = plan.objects.iter().all(|p| {
+            matches!(
+                p.0.0,
+                PG_CLASS
+                    | PG_TYPE
+                    | PG_PROC
+                    | PG_CAST
+                    | PG_CONSTRAINT
+                    | PG_ATTRDEF
+                    | crate::PG_TRIGGER
+                    | crate::PG_POLICY
+                    | 2618
+                    | 2615
+                    | crate::PG_EXTENSION
+            )
+        });
+        let mut snap = if plain {
+            CatalogSnapshot::new(self.db, self.rows.clone())
+        } else {
+            (self
+                .drop_op_objects(x, plan)?
+                .drop_ts_objects(x, plan)?
+                .drop_statext_objects(x, plan)?)
+            .drop_collation_objects(x, plan)?
+            .drop_conversion_objects(x, plan)?
+            .drop_transform_objects(x, plan)?
+            .drop_foreign_objects(x, plan)?
+            .drop_event_trigger_objects(x, plan)?
+            .drop_misc_objects(x, plan)?
+            .drop_default_acl_objects(x, plan)?
+            .drop_publication_objects(x, plan)?
+        };
         x.command_counter_increment()?;
         let ids = |class: Oid| -> Vec<Oid> {
             plan.objects
