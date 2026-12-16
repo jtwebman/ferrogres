@@ -1395,6 +1395,10 @@ impl Session {
             self.search_path = None;
         }
         self.sync_role();
+        self.role_synced = Some((
+            self.guc.str("role").to_string(),
+            self.guc.str("session_authorization").to_string(),
+        ));
         let temp = (self.xact.tx().ok()).and_then(|tx| self.query.temp_namespace(tx));
         // Temp tables may have been read since: learn whether the local
         // buffers are made.
@@ -2456,7 +2460,7 @@ impl Session {
         self.sync_is_superuser();
     }
 
-    fn sync_is_superuser(&mut self) {
+    pub(crate) fn sync_is_superuser(&mut self) {
         if self.guc.bool("is_superuser") != self.superuser {
             let _ = self.guc.set(
                 "is_superuser",
