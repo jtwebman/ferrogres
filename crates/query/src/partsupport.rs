@@ -168,7 +168,7 @@ pub(crate) fn btree(
     c: &storage::Cluster,
     index: Oid,
 ) -> Result<storage::nbtree::BtIndex> {
-    cat.btree_with(c, index, &|p| sql_support(cat, p))
+    cat.btree_cached(c, index, &|p| sql_support(cat, p))
 }
 
 /// The support function `proc` (a SQL function of `nargs` arguments of

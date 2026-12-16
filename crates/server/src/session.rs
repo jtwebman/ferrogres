@@ -42,6 +42,9 @@ pub struct Session {
     /// The running EXECUTE keeps its snapshot when a lock wait restarts it
     /// (`Some(None)`: none taken yet).
     pub kept_snapshot: Option<Option<storage::Snapshot>>,
+    /// What the transaction's lock wait settings were made for: its
+    /// [`crate::xact::Xact::serial`], the catalogs, the settings' memo.
+    pub lock_wait_for: Option<(u64, Arc<catalog::CatalogSnapshot>, Arc<()>)>,
     /// Prepared statements by name (the unnamed one under `b""`).
     pub prepared: HashMap<Vec<u8>, tcop::Prepared>,
     pub portals: HashMap<Vec<u8>, tcop::Portal>,
@@ -207,6 +210,7 @@ impl Session {
             xact_started: false,
             no_snapshot: false,
             kept_snapshot: None,
+            lock_wait_for: None,
             prepared: HashMap::new(),
             lost_sync: false,
             portals: HashMap::new(),
@@ -1565,19 +1569,38 @@ pub(crate) fn refresh_log(sess: &Session, new_command: bool) {
         }
         lxid = b.lxid;
     });
+    // (per protocol message: read once until a setting changes)
+    struct Settings {
+        app: String,
+        verbosity: u8,
+        min_error_statement: Severity,
+        min_messages: String,
+        sample_rate: f64,
+    }
+    let m = g.memo(|g| {
+        Arc::new(Settings {
+            app: g.str("application_name").to_string(),
+            verbosity: crate::elog::verbosity_of(g),
+            min_error_statement: crate::elog::severity_of(g.enum_str("log_min_error_statement")),
+            min_messages: g.str("log_min_messages").to_string(),
+            sample_rate: g.real("log_transaction_sample_rate"),
+        })
+    });
     sess.log.with(|x| {
-        x.app = g.str("application_name").to_string();
-        x.verbosity = Some(crate::elog::verbosity_of(g));
-        x.min_error_statement = Some(crate::elog::severity_of(
-            g.enum_str("log_min_error_statement"),
-        ));
-        x.min_messages = Some(g.str("log_min_messages").to_string());
+        if x.app != m.app {
+            x.app = m.app.clone();
+        }
+        x.verbosity = Some(m.verbosity);
+        x.min_error_statement = Some(m.min_error_statement);
+        if x.min_messages.as_deref() != Some(m.min_messages.as_str()) {
+            x.min_messages = Some(m.min_messages.clone());
+        }
         x.xid = xid.unwrap_or(0);
         x.vxid = Some((sess.query.proc_number, lxid));
     });
     // the start of a transaction decides whether it is sampled
     if idle && new_command {
-        sess.log.sample_xact(g.real("log_transaction_sample_rate"));
+        sess.log.sample_xact(m.sample_rate);
     }
 }
 
@@ -1796,8 +1819,12 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     );
                     if let (Ok(()), Ok(sql)) = (&r, &sql) {
                         let max = sess.guc.int("log_parameter_max_length");
-                        let p = crate::stmtlog::param_string(&params, &param_formats, max);
-                        sess.log.set_portal(&pn, &sn, p);
+                        let b = crate::elog::Bound {
+                            values: params,
+                            formats: param_formats,
+                            max,
+                        };
+                        sess.log.set_portal(&pn, &sn, b);
                         crate::stmtlog::duration(sess, t0, false, Kind::Bind(&sn, &pn, sql));
                     }
                     if r.is_ok() {
@@ -1812,7 +1839,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     set_log_query(&sess.log, &q);
                     let t0 = Instant::now();
                     let pn = String::from_utf8_lossy(&portal).into_owned();
-                    let sn = sess.log.portal_params(&pn).map_or(String::new(), |p| p.0);
+                    let sn = sess.log.portal_stmt(&pn).unwrap_or_default();
                     let logged = crate::stmtlog::execute(sess, &sn, &pn, &q);
                     let u = stats_start(sess);
                     let r = sess.execute_message(out, &mut c.r, &portal, max_rows);
@@ -1994,7 +2021,7 @@ impl Session {
     /// [`Self::sync_xact_timeout`]: guc has no assign hooks to reach the socket).
     pub(crate) fn sync_keepalives(&mut self) {
         let Some(mut ka) = self.ka.take() else { return };
-        let want = crate::sockopt::NAMES.map(|n| self.guc.int(n));
+        let want = self.stmt_settings().keepalives;
         if want != ka.want {
             let mut log = Vec::new();
             for (i, v) in want.into_iter().enumerate() {
@@ -2013,8 +2040,8 @@ impl Session {
 /// `log_statement_stats` read before the message runs (postgres.c
 /// save_log_statement_stats + ResetUsage).
 fn stats_start(sess: &Session) -> Option<crate::rusage::Usage> {
-    sess.guc
-        .bool("log_statement_stats")
+    sess.stmt_settings()
+        .log_statement_stats
         .then(crate::rusage::Usage::now)
 }
 

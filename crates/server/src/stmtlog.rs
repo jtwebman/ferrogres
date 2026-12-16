@@ -200,7 +200,7 @@ fn params_detail(sess: &Session, portal: &str) -> Option<String> {
         return None;
     }
     let p = sess.log.portal_params(portal)?;
-    (!p.1.is_empty()).then(|| format!("Parameters: {}", p.1))
+    (!p.is_empty()).then(|| format!("Parameters: {p}"))
 }
 
 /// `check_log_duration` and the "duration: ..." lines. `t0` is when the

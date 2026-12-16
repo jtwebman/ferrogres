@@ -35,7 +35,7 @@ pub(crate) mod xlog;
 
 use crate::bufmgr::Pool;
 use crate::{Attr, BLCKSZ, Cluster, Fork, RelFileLocator, Result, Tid, page, u16_at, u32_at};
-use errors::{error, sqlstate};
+use errors::{PgError, error, sqlstate};
 use types::Datum;
 
 // btpo_flags
@@ -152,6 +152,17 @@ impl BtIndex {
                 values,
             )?,
             tid,
+        )
+    }
+
+    /// Column `i`'s value as read from disk, text back in UTF8.
+    fn decode_col(&self, i: usize, v: &mut Option<Datum>) -> Result<()> {
+        crate::dbenc::from_disk(
+            || self.enc,
+            None,
+            &crate::dbenc::shapes_types(&self.shapes),
+            &self.atts[i..=i],
+            std::slice::from_mut(v),
         )
     }
 
@@ -478,29 +489,50 @@ pub fn form_tuple(atts: &[Attr], values: &[Option<Datum>], tid: Tid) -> Result<V
 /// `index_deform_tuple` of the first `n` columns (detoasted: compressed
 /// values are decompressed).
 pub fn deform(t: &[u8], atts: &[Attr], n: usize) -> Result<Vec<Option<Datum>>> {
-    use types::varlena::Varlena;
-    let bad = || {
-        error!(
-            sqlstate::INDEX_CORRUPTED,
-            "corrupted index tuple of size %zu",
-            t.len()
-        )
-    };
-    let hasnull = t_info(t) & INDEX_NULL_MASK != 0;
-    let hoff = if hasnull { 16 } else { 8 };
-    let tp = t.get(hoff..).ok_or_else(bad)?;
-    let mut off = 0usize;
-    let mut out = Vec::with_capacity(n);
-    for (i, a) in atts.iter().take(n).enumerate() {
-        if hasnull && t[ITUP_HDR + i / 8] & (1 << (i % 8)) == 0 {
-            out.push(None);
-            continue;
+    let mut cur = AttCursor::new(t)?;
+    atts.iter().take(n).map(|a| cur.next(a)).collect()
+}
+
+/// `index_getattr` one column after another: the next column of an index
+/// tuple, no vector of all of them (`_bt_compare` reads only up to the
+/// first unequal key).
+pub(crate) struct AttCursor<'a> {
+    t: &'a [u8],
+    tp: &'a [u8],
+    hasnull: bool,
+    off: usize,
+    i: usize,
+}
+
+impl<'a> AttCursor<'a> {
+    pub(crate) fn new(t: &'a [u8]) -> Result<AttCursor<'a>> {
+        let hasnull = t_info(t) & INDEX_NULL_MASK != 0;
+        let hoff = if hasnull { 16 } else { 8 };
+        let tp = t.get(hoff..).ok_or_else(|| corrupted(t))?;
+        Ok(AttCursor {
+            t,
+            tp,
+            hasnull,
+            off: 0,
+            i: 0,
+        })
+    }
+
+    /// Column `self.i` (described by `a`), then on to the next.
+    pub(crate) fn next(&mut self, a: &Attr) -> Result<Option<Datum>> {
+        use types::varlena::Varlena;
+        let (t, tp, i) = (self.t, self.tp, self.i);
+        self.i += 1;
+        let bad = || corrupted(t);
+        if self.hasnull && t[ITUP_HDR + i / 8] & (1 << (i % 8)) == 0 {
+            return Ok(None);
         }
+        let off = &mut self.off;
         let v = if a.len > 0 {
-            off = off.next_multiple_of(crate::heap::alignby(a.align));
+            *off = off.next_multiple_of(crate::heap::alignby(a.align));
             let len = a.len as usize;
-            let b = tp.get(off..off + len).ok_or_else(bad)?;
-            off += len;
+            let b = tp.get(*off..*off + len).ok_or_else(bad)?;
+            *off += len;
             if a.byval {
                 let mut w = [0u8; 8];
                 w[..len.min(8)].copy_from_slice(&b[..len.min(8)]);
@@ -509,13 +541,13 @@ pub fn deform(t: &[u8], atts: &[Attr], n: usize) -> Result<Vec<Option<Datum>>> {
                 Datum::from_bytes(b)
             }
         } else if a.len == -1 {
-            if *tp.get(off).ok_or_else(bad)? & 1 == 0 {
-                off = off.next_multiple_of(crate::heap::alignby(a.align));
+            if *tp.get(*off).ok_or_else(bad)? & 1 == 0 {
+                *off = off.next_multiple_of(crate::heap::alignby(a.align));
             }
-            let rest = tp.get(off..).ok_or_else(bad)?;
+            let rest = tp.get(*off..).ok_or_else(bad)?;
             let size = types::varlena::total_size(rest).ok_or_else(bad)?;
             let (v, _) = types::varlena::parse(rest)?;
-            off += size;
+            *off += size;
             match v {
                 Varlena::Plain(p) => Datum::from_bytes(p),
                 Varlena::Compressed { tcinfo, data } => {
@@ -524,14 +556,21 @@ pub fn deform(t: &[u8], atts: &[Attr], n: usize) -> Result<Vec<Option<Datum>>> {
                 Varlena::External(_) => return Err(bad()),
             }
         } else {
-            let rest = tp.get(off..).ok_or_else(bad)?;
+            let rest = tp.get(*off..).ok_or_else(bad)?;
             let len = rest.iter().position(|&c| c == 0).ok_or_else(bad)?;
-            off += len + 1;
+            *off += len + 1;
             Datum::from_bytes(&rest[..len])
         };
-        out.push(Some(v));
+        Ok(Some(v))
     }
-    Ok(out)
+}
+
+fn corrupted(t: &[u8]) -> PgError {
+    error!(
+        sqlstate::INDEX_CORRUPTED,
+        "corrupted index tuple of size %zu",
+        t.len()
+    )
 }
 
 /// `datum_image_eq`.
@@ -840,9 +879,12 @@ pub fn compare(ix: &BtIndex, key: &ScanInsert, p: &[u8], off: u16) -> Result<i32
     let t = item(p, off);
     let ntupatts = tuple_natts(t, ix);
     let ncmp = ntupatts.min(key.keys.len());
-    let vals = ix.deform(t, ncmp)?;
-    for (i, (k, v)) in ix.keys.iter().zip(&vals).enumerate().take(ncmp) {
-        let r = match (&key.keys[i], v) {
+    // column by column, like index_getattr: no vector per compare
+    let mut cur = AttCursor::new(t)?;
+    for (i, k) in ix.keys.iter().enumerate().take(ncmp) {
+        let mut v = cur.next(&ix.atts[i])?;
+        ix.decode_col(i, &mut v)?;
+        let r = match (&key.keys[i], &v) {
             (None, None) => 0,
             (None, Some(_)) => {
                 if k.nulls_first {
