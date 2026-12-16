@@ -278,12 +278,41 @@ pub(crate) fn fill_data(
 impl HeapTuple {
     /// Check and parse the header of a tuple found at `lp_off` on a page.
     pub fn parse(data: Vec<u8>, tid: (u32, u16), lp_off: u16) -> Result<HeapTuple> {
-        let corrupt = || corrupted(lp_off, data.len());
-        if data.len() < HEADER_LEN {
-            return Err(corrupt());
+        let mut t = HeapTuple {
+            tid,
+            data,
+            lp_off,
+            ..HeapTuple::empty()
+        };
+        t.read_header()?;
+        Ok(t)
+    }
+
+    /// A tuple to fill (no data, header fields zero).
+    fn empty() -> HeapTuple {
+        HeapTuple {
+            tid: (0, 0),
+            xmin: 0,
+            xmax: 0,
+            cid: 0,
+            ctid: (0, 0),
+            infomask2: 0,
+            infomask: 0,
+            hoff: 0,
+            data: Vec::new(),
+            lp_off: 0,
+            rel: None,
         }
-        let infomask2 = u16_at(&data, 18);
-        let infomask = u16_at(&data, 20);
+    }
+
+    /// Fill the header fields from `data`.
+    fn read_header(&mut self) -> Result<()> {
+        let data = &self.data;
+        if data.len() < HEADER_LEN {
+            return Err(corrupted(self.lp_off, data.len()));
+        }
+        let infomask2 = u16_at(data, 18);
+        let infomask = u16_at(data, 20);
         let hoff = data[22];
         let natts = (infomask2 & HEAP_NATTS_MASK) as usize;
         let bitmap = if infomask & HEAP_HASNULL != 0 {
@@ -292,24 +321,17 @@ impl HeapTuple {
             0
         };
         if (hoff as usize) < HEADER_LEN + bitmap || hoff as usize > data.len() {
-            return Err(corrupt());
+            return Err(corrupted(self.lp_off, data.len()));
         }
-        Ok(HeapTuple {
-            tid,
-            xmin: u32_at(&data, 0),
-            xmax: u32_at(&data, 4),
-            cid: u32_at(&data, 8),
-            ctid: (
-                (u16_at(&data, 12) as u32) << 16 | u16_at(&data, 14) as u32,
-                u16_at(&data, 16),
-            ),
-            infomask2,
-            infomask,
-            hoff,
-            data,
-            lp_off,
-            rel: None,
-        })
+        self.xmin = u32_at(data, 0);
+        self.xmax = u32_at(data, 4);
+        self.cid = u32_at(data, 8);
+        self.ctid = (
+            (u16_at(data, 12) as u32) << 16 | u16_at(data, 14) as u32,
+            u16_at(data, 16),
+        );
+        (self.infomask2, self.infomask, self.hoff) = (infomask2, infomask, hoff);
+        Ok(())
     }
 
     /// Attributes physically present (`HeapTupleHeaderGetNatts`).
@@ -405,10 +427,8 @@ impl HeapTuple {
         need: Option<&[bool]>,
         detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
         out: &mut Vec<Option<Datum>>,
-        mut pos: Option<&mut DeformPos>,
+        pos: Option<&mut DeformPos>,
     ) -> Result<()> {
-        use types::varlena::Varlena;
-        let corrupt = || corrupted(self.lp_off, self.data.len());
         let tp = &self.data[self.hoff as usize..];
         let end = match need {
             Some(n) => {
@@ -425,13 +445,43 @@ impl HeapTuple {
             Some(_) => out[i] = v,
             None => out.push(v),
         };
-        // the columns walked before, and the offset after the last of them;
-        // with no NULLs, the leading fixed-width columns' starts are known
-        // (attcacheoff)
-        if let Some(p) = pos.as_mut()
-            && p.starts.is_empty()
-            && self.infomask & HEAP_HASNULL == 0
-        {
+        let Some(p) = pos else {
+            // one pass: each column's start is needed only once
+            let mut off = 0usize;
+            for (i, a) in desc[..end].iter().enumerate() {
+                if i >= natts || self.is_null(i) {
+                    put(out, i, None);
+                    continue;
+                }
+                let start;
+                (start, off) = self.step(tp, off, a)?;
+                if need.is_none_or(|n| n[i]) {
+                    put(out, i, Some(self.value_at(tp, start, a, detoast)?));
+                }
+            }
+            return Ok(());
+        };
+        self.walk(tp, desc, end, p)?;
+        for (i, a) in desc[..end].iter().enumerate() {
+            if need.is_some_and(|n| !n[i]) {
+                continue;
+            }
+            let v = match i >= natts || self.is_null(i) {
+                true => None,
+                false => Some(self.value_at(tp, p.starts[i] as usize, a, detoast)?),
+            };
+            put(out, i, v);
+        }
+        Ok(())
+    }
+
+    /// Record the starts of columns up to `end` in `p`, after those an
+    /// earlier call on this tuple recorded (a slot's `tts_nvalid`).
+    fn walk(&self, tp: &[u8], desc: &[Attr], end: usize, p: &mut DeformPos) -> Result<()> {
+        let natts = self.natts();
+        // with no NULLs, the leading fixed-width columns' starts are the
+        // same in every tuple (attcacheoff)
+        if p.starts.is_empty() && self.infomask & HEAP_HASNULL == 0 {
             let fixed = p.fixed.get_or_insert_with(|| {
                 let mut off = 0usize;
                 let starts = (desc.iter().take_while(|a| a.len > 0))
@@ -448,105 +498,103 @@ impl HeapTuple {
                 p.next = fixed.1;
             }
         }
-        let (known, mut off) = pos.as_ref().map_or((0, 0), |p| (p.starts.len(), p.next));
-        for (i, a) in desc[..end].iter().enumerate() {
-            let null = i >= natts || self.is_null(i);
-            // the column's start (att_align_pointer), and the walk past it
-            // (att_addlength_pointer)
-            let start = match pos.as_ref() {
-                Some(p) if i < known => p.starts[i] as usize,
-                _ => {
-                    let start = if null {
-                        off
-                    } else if a.len == -1 {
-                        // A pad byte is 0 and a 1-byte header has its low bit set.
-                        match tp.get(off).ok_or_else(corrupt)? & 1 {
-                            0 => off.next_multiple_of(alignby(a.align)),
-                            _ => off,
-                        }
-                    } else {
-                        off.next_multiple_of(alignby(a.align))
-                    };
-                    off = match (null, a.len) {
-                        (true, _) => start,
-                        (_, n) if n > 0 => start + n as usize,
-                        (_, -1) => {
-                            let rest = tp.get(start..).ok_or_else(corrupt)?;
-                            start + types::varlena::total_size(rest).ok_or_else(corrupt)?
-                        }
-                        (_, -2) => {
-                            let rest = tp.get(start..).ok_or_else(corrupt)?;
-                            start + rest.iter().position(|&c| c == 0).ok_or_else(corrupt)? + 1
-                        }
-                        _ => return Err(corrupt()),
-                    };
-                    if let Some(p) = pos.as_mut() {
-                        p.starts.push(start as u32);
-                        p.next = off;
-                    }
+        let mut off = p.next;
+        let known = p.starts.len();
+        for (a, i) in desc[known.min(end)..end].iter().zip(known..) {
+            let start = match i >= natts || self.is_null(i) {
+                true => off,
+                false => {
+                    let start;
+                    (start, off) = self.step(tp, off, a)?;
                     start
                 }
             };
-            if null {
-                put(out, i, None);
-                continue;
-            }
-            if need.is_some_and(|n| !n[i]) {
-                continue;
-            }
-            let v = if a.len > 0 {
-                let n = a.len as usize;
-                let b = tp.get(start..start + n).ok_or_else(corrupt)?;
-                if a.byval {
-                    if !matches!(n, 1 | 2 | 4 | 8) {
-                        return Err(corrupt());
-                    }
-                    let mut w = [0u8; 8];
-                    w[..n].copy_from_slice(b);
-                    Datum::ByVal(u64::from_le_bytes(w))
-                } else {
-                    Datum::from_bytes(b)
-                }
-            } else if a.len == -1 {
-                let rest = tp.get(start..).ok_or_else(corrupt)?;
-                let n = types::varlena::total_size(rest).ok_or_else(corrupt)?;
-                let (v, _) = types::varlena::parse(rest)?;
-                // Detoasted, but remembering the stored form (Datum::Toasted)
-                // for varlena.c pg_column_compression / pg_column_size.
-                let toasted = |bytes: Vec<u8>, size, method, ext: Option<(Oid, Oid)>| {
-                    Datum::Toasted(std::sync::Arc::new(types::Toasted {
-                        bytes: bytes.into(),
-                        size: size as u32,
-                        method,
-                        chunk_id: ext.map(|e| e.0),
-                        toastrelid: ext.map_or(0, |e| e.1),
-                    }))
-                };
-                let method = |info: u32| Some((info >> types::varlena::EXTSIZE_BITS) as u8);
-                match v {
-                    Varlena::Plain(p) => Datum::from_bytes(p),
-                    Varlena::Compressed { tcinfo, data } => toasted(
-                        types::varlena::decompress(tcinfo, data)?,
-                        n,
-                        method(tcinfo),
-                        None,
-                    ),
-                    Varlena::External(ptr) => toasted(
-                        detoast(&ptr)?,
-                        ptr.extsize(),
-                        ptr.is_compressed().then(|| method(ptr.extinfo)).flatten(),
-                        Some((ptr.valueid, ptr.toastrelid)),
-                    ),
-                }
-            } else {
-                // (a.len == -2, checked by the walk)
-                let rest = tp.get(start..).ok_or_else(corrupt)?;
-                let n = rest.iter().position(|&c| c == 0).ok_or_else(corrupt)?;
-                Datum::from_bytes(&rest[..n])
-            };
-            put(out, i, Some(v));
+            p.starts.push(start as u32);
         }
+        p.next = off;
         Ok(())
+    }
+
+    /// A present column at `off` (after the one before it): where it starts
+    /// (`att_align_pointer`) and where the next one may (`att_addlength_pointer`).
+    #[inline(always)]
+    fn step(&self, tp: &[u8], off: usize, a: &Attr) -> Result<(usize, usize)> {
+        let corrupt = || corrupted(self.lp_off, self.data.len());
+        if a.len > 0 {
+            let start = off.next_multiple_of(alignby(a.align));
+            return Ok((start, start + a.len as usize));
+        }
+        let start = match a.len {
+            // A pad byte is 0 and a 1-byte header has its low bit set.
+            -1 if tp.get(off).ok_or_else(corrupt)? & 1 != 0 => off,
+            -1 | -2 => off.next_multiple_of(alignby(a.align)),
+            _ => return Err(corrupt()),
+        };
+        let rest = tp.get(start..).ok_or_else(corrupt)?;
+        let n = match a.len {
+            -1 => types::varlena::total_size(rest).ok_or_else(corrupt)?,
+            _ => rest.iter().position(|&c| c == 0).ok_or_else(corrupt)? + 1,
+        };
+        Ok((start, start + n))
+    }
+
+    /// The value of a present column starting at `start` (`fetchatt`, then
+    /// detoasted).
+    fn value_at(
+        &self,
+        tp: &[u8],
+        start: usize,
+        a: &Attr,
+        detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
+    ) -> Result<Datum> {
+        use types::varlena::Varlena;
+        let corrupt = || corrupted(self.lp_off, self.data.len());
+        if a.len > 0 {
+            let n = a.len as usize;
+            let b = tp.get(start..start + n).ok_or_else(corrupt)?;
+            if !a.byval {
+                return Ok(Datum::from_bytes(b));
+            }
+            return Ok(Datum::ByVal(match *b {
+                [x] => x as u64,
+                [x, y] => u16::from_le_bytes([x, y]) as u64,
+                [x, y, z, w] => u32::from_le_bytes([x, y, z, w]) as u64,
+                _ => u64::from_le_bytes(b.try_into().map_err(|_| corrupt())?),
+            }));
+        }
+        let rest = tp.get(start..).ok_or_else(corrupt)?;
+        if a.len == -2 {
+            let n = rest.iter().position(|&c| c == 0).ok_or_else(corrupt)?;
+            return Ok(Datum::from_bytes(&rest[..n]));
+        }
+        let (v, n) = types::varlena::parse(rest)?;
+        // Detoasted, but remembering the stored form (Datum::Toasted)
+        // for varlena.c pg_column_compression / pg_column_size.
+        let toasted = |bytes: Vec<u8>, size, method, ext: Option<(Oid, Oid)>| {
+            Datum::Toasted(std::sync::Arc::new(types::Toasted {
+                bytes: bytes.into(),
+                size: size as u32,
+                method,
+                chunk_id: ext.map(|e| e.0),
+                toastrelid: ext.map_or(0, |e| e.1),
+            }))
+        };
+        let method = |info: u32| Some((info >> types::varlena::EXTSIZE_BITS) as u8);
+        Ok(match v {
+            Varlena::Plain(p) => Datum::from_bytes(p),
+            Varlena::Compressed { tcinfo, data } => toasted(
+                types::varlena::decompress(tcinfo, data)?,
+                n,
+                method(tcinfo),
+                None,
+            ),
+            Varlena::External(ptr) => toasted(
+                detoast(&ptr)?,
+                ptr.extsize(),
+                ptr.is_compressed().then(|| method(ptr.extinfo)).flatten(),
+                Some((ptr.valueid, ptr.toastrelid)),
+            ),
+        })
     }
 }
 
@@ -1533,24 +1581,33 @@ impl<'a> HeapScan<'a> {
     /// The tuple at line pointer `off` of the current page (no visibility
     /// check), `None` if it is not a normal one.
     pub fn tuple_at(&self, off: u16) -> Result<Option<HeapTuple>> {
-        self.tuple_into(off, Vec::new())
+        let mut t = HeapTuple::empty();
+        let at = (self.next_block - 1, off);
+        Ok(Self::fill(&self.page[..], self.rel, at, &mut t)?.then_some(t))
     }
 
-    /// [`Self::tuple_at`] copying into `buf` (its allocation reused).
-    fn tuple_into(&self, off: u16, mut buf: Vec<u8>) -> Result<Option<HeapTuple>> {
-        let lp = page::item_id(&self.page[..], off);
+    /// Copy the tuple at line pointer `off` of `page` (block `blk` of
+    /// `rel`) into `t` (its allocation reused); `false` if it is not a
+    /// normal one.
+    fn fill(
+        page: &[u8],
+        rel: RelFileLocator,
+        (blk, off): (u32, u16),
+        t: &mut HeapTuple,
+    ) -> Result<bool> {
+        let lp = page::item_id(page, off);
         if lp.flags != LP_NORMAL {
-            return Ok(None);
+            return Ok(false);
         }
         let (start, len) = (lp.off as usize, lp.len as usize);
         if start < HEADER_SIZE || start + len > BLCKSZ || len < HEADER_LEN {
             return Err(corrupted(lp.off, len));
         }
-        buf.clear();
-        buf.extend_from_slice(&self.page[start..start + len]);
-        let mut t = HeapTuple::parse(buf, (self.next_block - 1, off), lp.off)?;
-        t.rel = Some(self.rel);
-        Ok(Some(t))
+        t.data.clear();
+        t.data.extend_from_slice(&page[start..start + len]);
+        (t.tid, t.lp_off, t.rel) = ((blk, off), lp.off, Some(rel));
+        t.read_header()?;
+        Ok(true)
     }
 
     /// Move to the next visible tuple ([`Self::current`]); `false` at
@@ -1593,11 +1650,16 @@ impl<'a> HeapScan<'a> {
                 continue;
             }
             self.off += 1;
-            let buf = self.cur.take().map(|t| t.data).unwrap_or_default();
-            self.cur = self.tuple_into(self.off, buf)?;
-            let Some(t) = &self.cur else {
-                continue;
+            // filled in place: no tuple moved, its buffer reused
+            let t = match &mut self.cur {
+                Some(t) => t,
+                None => (self.cur).insert(HeapTuple::empty()),
             };
+            let at = (self.next_block - 1, self.off);
+            if !Self::fill(&self.page[..], self.rel, at, t)? {
+                continue;
+            }
+            let t = &*t;
             let ok = match &self.vis {
                 Vis::Latest => {
                     let snap = &self.latest.as_ref().expect("Latest scan snapshot").0;
