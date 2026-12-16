@@ -168,15 +168,25 @@ impl BtIndex {
 
     /// [`deform`], text back in UTF8.
     pub fn deform(&self, t: &[u8], n: usize) -> Result<Vec<Option<Datum>>> {
-        let mut v = deform(t, &self.atts, n)?;
+        let mut v = Vec::with_capacity(n);
+        self.deform_into(t, n, &mut v)?;
+        Ok(v)
+    }
+
+    /// [`Self::deform`] into `out` (cleared first), reusing its room.
+    pub fn deform_into(&self, t: &[u8], n: usize, out: &mut Vec<Option<Datum>>) -> Result<()> {
+        out.clear();
+        let mut cur = AttCursor::new(t)?;
+        for a in self.atts.iter().take(n) {
+            out.push(cur.next(a)?);
+        }
         crate::dbenc::from_disk(
             || self.enc,
             None,
             &crate::dbenc::shapes_types(&self.shapes),
             &self.atts,
-            &mut v,
-        )?;
-        Ok(v)
+            out,
+        )
     }
 
     fn nkeyatts(&self) -> usize {

@@ -724,8 +724,9 @@ struct HashNode {
 /// `name_ops`: `ioss_NameCStringAttNums`).
 struct IndexCols {
     cols: Vec<(usize, bool)>,
-    /// The index columns to deform.
+    /// The index columns to deform, and the buffer they go to.
     natts: usize,
+    vals: std::cell::RefCell<Row>,
 }
 
 impl IndexCols {
@@ -746,11 +747,19 @@ impl IndexCols {
             })
             .collect::<Option<Vec<_>>>()?;
         let natts = cols.iter().map(|&(j, _)| j + 1).max().unwrap_or(0);
-        Some(IndexCols { cols, natts })
+        Some(IndexCols {
+            cols,
+            natts,
+            vals: Default::default(),
+        })
     }
 
     fn row(&self, bt: &BtIndex, itup: &[u8]) -> Result<Row> {
-        let vals = bt.deform(itup, self.natts)?;
+        if self.natts == 0 {
+            return Ok(Vec::new());
+        }
+        let vals = &mut *self.vals.borrow_mut();
+        bt.deform_into(itup, self.natts, vals)?;
         Ok((self.cols.iter())
             .map(|&(j, name)| match (&vals[j], name) {
                 (Some(d), true) => {
@@ -927,7 +936,8 @@ impl<'a> IndexScanNode {
             } else {
                 let n = keys.searches(cx, sets.len());
                 cx.instr(|i| i.searches += n as f64);
-                cx.stat(|s, _| s.count_index_scan(id, n as i64));
+                // (its pages counted as read)
+                cx.stat(|s, _| s.count_scan(id, n as i64));
                 self.sets = sets.into_iter();
             }
         }
@@ -953,7 +963,8 @@ impl<'a> IndexScanNode {
                     keys,
                     self.backward,
                 );
-                if self.itup.is_none() {
+                // (no columns from the index: count(*))
+                if self.itup.as_ref().is_none_or(|ic| ic.natts == 0) {
                     scan = scan.tids_only();
                 }
                 let scan = scan.predicate(cx.xact);
@@ -963,6 +974,10 @@ impl<'a> IndexScanNode {
                 });
             }
             let r = self.cur.as_mut().unwrap().next();
+            let (hits, reads) = self.cur.as_mut().unwrap().take_pages();
+            if hits + reads > 0 {
+                cx.stat(|s, _| s.count_blocks(id, hits, reads));
+            }
             if self.par.is_some() {
                 // _bt_first's pgstat_count_index_scan, by whoever descends
                 let d = self.cur.as_mut().unwrap().take_descents();
@@ -970,7 +985,7 @@ impl<'a> IndexScanNode {
                 let keys = self.keys.as_ref().unwrap();
                 if d > 0 && (self.par_set == 0 || keys.searches(cx, n) == n) {
                     cx.instr(|i| i.searches += d as f64);
-                    cx.stat(|s, _| s.count_index_scan(id, d as i64));
+                    cx.stat(|s, _| s.count_scan(id, d as i64));
                 }
             }
             let Some(r) = r else {
