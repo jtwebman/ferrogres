@@ -547,17 +547,27 @@ impl HeapTuple {
 
     /// A present column at `off` (after the one before it): where it starts
     /// (`att_align_pointer`) and where the next one may (`att_addlength_pointer`).
+    /// Unchecked against the tuple's end: reading a value checks.
     #[inline(always)]
     fn step(&self, tp: &[u8], off: usize, a: &Attr) -> Result<(usize, usize)> {
-        let corrupt = || corrupted(self.lp_off, self.data.len());
+        let align = |off: usize| {
+            let m = alignby(a.align) - 1;
+            (off + m) & !m
+        };
         if a.len > 0 {
-            let start = off.next_multiple_of(alignby(a.align));
+            let start = align(off);
             return Ok((start, start + a.len as usize));
         }
+        let corrupt = || corrupted(self.lp_off, self.data.len());
+        let h = *tp.get(off).ok_or_else(corrupt)?;
+        // A pad byte is 0 and a 1-byte header has its low bit set (0x01:
+        // a TOAST pointer's).
+        if a.len == -1 && h & 1 != 0 && h != 0x01 {
+            return Ok((off, off + (h >> 1) as usize));
+        }
         let start = match a.len {
-            // A pad byte is 0 and a 1-byte header has its low bit set.
-            -1 if tp.get(off).ok_or_else(corrupt)? & 1 != 0 => off,
-            -1 | -2 => off.next_multiple_of(alignby(a.align)),
+            -1 if h & 1 != 0 => off,
+            -1 | -2 => align(off),
             _ => return Err(corrupt()),
         };
         let rest = tp.get(start..).ok_or_else(corrupt)?;
