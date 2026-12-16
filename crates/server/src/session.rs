@@ -28,8 +28,10 @@ pub struct Session {
     pub superuser: bool,
     /// The authenticated (login) user's name.
     pub auth_user: String,
-    /// `role`, `session_authorization` and `is_superuser` as of the last statement's start.
-    pub(crate) role_synced: Option<(String, String)>,
+    /// `role` and `session_authorization` as of the last statement's
+    /// start, and the catalogs `superuser` was then looked up in
+    /// ([`Session::role_in_sync`]).
+    pub(crate) role_synced: Option<(String, String, Arc<CatalogSnapshot>)>,
     pub catalog: Arc<CatalogSnapshot>,
     /// The search path and the (`search_path`, current user) it was
     /// computed for; recomputed when either changes.
@@ -1639,11 +1641,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             // is_superuser; a changed pg_authid row does not. Role settings
             // that a rollback gave back are assigned again; ones code set
             // and then reverted (SET LOCAL ROLE) put the old value back.
-            let names = (
-                sess.guc.str("role").to_string(),
-                sess.guc.str("session_authorization").to_string(),
-            );
-            if sess.role_synced.as_ref() != Some(&names) {
+            if !sess.role_in_sync(false) {
                 if let Ok(Some(c)) = sess.xact.catalog()
                     && !Arc::ptr_eq(&c, &sess.catalog)
                 {
@@ -1651,7 +1649,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     sess.search_path = None;
                 }
                 sess.sync_role();
-                sess.role_synced = Some(names);
+                sess.mark_role_synced();
             } else if sess.guc.bool("is_superuser") != sess.superuser {
                 sess.sync_is_superuser();
             }

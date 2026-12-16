@@ -13,7 +13,6 @@
 
 use crate::{BLCKSZ, Smgr, TransactionId, smgr::file_error};
 use errors::{Result, args, error, sqlstate};
-use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 pub const SLRU_PAGES_PER_SEGMENT: u32 = 32;
@@ -58,11 +57,11 @@ fn bits(xid: TransactionId) -> (usize, u32) {
 
 #[derive(Default)]
 struct Pages {
-    pages: HashMap<u32, Box<[u8; BLCKSZ]>>,
-    dirty: HashSet<u32>,
+    pages: crate::FastMap<u32, Box<[u8; BLCKSZ]>>,
+    dirty: crate::FastSet<u32>,
     /// The latest async commit LSN of each xid group (xid / 32) whose WAL
     /// may not be flushed yet; groups whose LSN is flushed are dropped.
-    lsns: HashMap<u32, u64>,
+    lsns: crate::FastMap<u32, u64>,
 }
 
 impl Pages {

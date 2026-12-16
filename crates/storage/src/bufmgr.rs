@@ -175,47 +175,7 @@ fn wr<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     m.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// An FxHash-style hasher for the buffer tables: their keys are our own
-/// tags, so SipHash's flood resistance buys nothing, and it cost ~13% of
-/// an index scan's heap fetches.
-#[derive(Default, Clone, Copy)]
-struct TagHasher(u64);
-
-impl TagHasher {
-    fn add(&mut self, x: u64) {
-        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-impl std::hash::Hasher for TagHasher {
-    fn write(&mut self, b: &[u8]) {
-        for c in b.chunks(8) {
-            let mut w = [0u8; 8];
-            w[..c.len()].copy_from_slice(c);
-            self.add(u64::from_le_bytes(w));
-        }
-    }
-    fn write_u8(&mut self, x: u8) {
-        self.add(x.into())
-    }
-    fn write_u16(&mut self, x: u16) {
-        self.add(x.into())
-    }
-    fn write_u32(&mut self, x: u32) {
-        self.add(x.into())
-    }
-    fn write_u64(&mut self, x: u64) {
-        self.add(x)
-    }
-    fn write_usize(&mut self, x: usize) {
-        self.add(x as u64)
-    }
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-type TagMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<TagHasher>>;
+use crate::{FastMap as TagMap, FastSet};
 
 /// `BufTableHashPartition`.
 fn partition(t: &Tag) -> usize {
@@ -295,7 +255,7 @@ struct Shared {
     page_cv: Condvar,
     /// Blocks a pool holds with no frame (every frame was pinned): others
     /// wait for them to be written out.
-    frameless: Mutex<HashSet<Tag>>,
+    frameless: Mutex<FastSet<Tag>>,
     /// `frameless`'s size, so a miss skips its lock when it's empty
     /// (changed for a tag under the tag's partition lock, then read there).
     frameless_n: AtomicUsize,
@@ -1610,13 +1570,13 @@ pub struct Pool {
     /// them for, and the I/O done on them since.
     local: RefCell<Option<(u32, Box<LocalBuffers>)>>,
     local_io: RefCell<LocalCounters>,
-    held: HashMap<Tag, Held>,
+    held: TagMap<Tag, Held>,
     /// Pages handed out for change under the current guard, with their
     /// content as of then or as last logged (`None`: a new block).
-    touched: HashMap<Tag, Option<Page>>,
+    touched: TagMap<Tag, Option<Page>>,
     /// Relations whose touched pages are logged as standard pages, holes
     /// left out whatever they hold (`log_newpage_range`'s `page_std`).
-    std_pages: HashSet<RelFileLocator>,
+    std_pages: FastSet<RelFileLocator>,
     /// Extending under a `BulkInsertState` (BAS_BULKWRITE), for the
     /// extends' I/O context.
     pub(crate) bulk: bool,
@@ -1741,9 +1701,9 @@ impl Pool {
             share,
             local: RefCell::new(None),
             local_io: RefCell::default(),
-            held: HashMap::new(),
-            touched: HashMap::new(),
-            std_pages: HashSet::new(),
+            held: TagMap::default(),
+            touched: TagMap::default(),
+            std_pages: FastSet::default(),
             bulk: false,
         }
     }
