@@ -2400,11 +2400,14 @@ impl<'f> Estate<'f> {
                 if !p.plan.returns_tuples {
                     return Err(spi_error(not_tuples(&p.plan), e.mode, &e.query));
                 }
-                if let Some(cols) = &p.plan.columns {
-                    (self.check_by_position(cols, &want, msg, true))
-                        .map_err(|err| spi_error(err, e.mode, &e.query))?;
-                }
-                self.exec_plan(q, &p, 0)?
+                // ponytail: checked after the run: the cached plan's columns
+                // are stale until it is revalidated (a column dropped since);
+                // stock checks at executor start
+                let r = self.exec_plan(q, &p, 0)?;
+                let e = &self.func.exprs[q];
+                (self.check_by_position(&r.columns, &want, msg, true))
+                    .map_err(|err| spi_error(err, e.mode, &e.query))?;
+                r
             }
             (None, Some(d)) => self.dynamic(d, params, 0, true, Some(&want))?,
             _ => unreachable!(),
