@@ -14615,6 +14615,17 @@ fn join_planning() {
     );
 }
 
+/// `sql/or_restriction.sql` (P5-12b: a join OR clause's selectivity divided
+/// by the restrictions extracted from it, TPC-H Q7's nation pair).
+#[test]
+fn or_restriction() {
+    difftest_file(
+        "or_restriction.sql",
+        include_str!("sql/or_restriction.sql"),
+        10,
+    );
+}
+
 /// `sql/cluster.sql` (P1-113: CLUSTER and REPACK of tables, partitions and
 /// toast tables, indisclustered, permissions, expression indexes, errors).
 #[test]

@@ -7898,9 +7898,9 @@ impl Planner<'_, '_> {
     /// clause whose every arm has a restriction of one table gives that
     /// table the OR of them as a scan qual (unless it removes almost
     /// nothing), so it can use an index.
-    /// ponytail: plain tables only, the join clause's selectivity isn't
-    /// corrected for the restriction (stock's `norm_selec` hack), no outer
-    /// joins' clauses.
+    /// The join clause's selectivity is divided by the restriction's
+    /// ([`super::OrSels`], stock's `norm_selec` hack).
+    /// ponytail: plain tables only, no outer joins' clauses.
     // matches src/backend/optimizer/util/orclauses.c extract_restriction_or_clauses
     fn extract_restriction_or_clauses(
         &mut self,
@@ -7912,7 +7912,7 @@ impl Planner<'_, '_> {
         let Some(env) = self.g.env else { return };
         let mut cands = Vec::new();
         or_candidates(top, &mut cands);
-        let mut found: Vec<(usize, Expr)> = Vec::new();
+        let mut found: Vec<(usize, Expr, usize, f64)> = Vec::new();
         for (c, nullable) in cands {
             let e = &clauses[c];
             if !matches!(e, Expr::Bool(b) if b.boolop == parser::ast::BoolExprType::Or) {
@@ -7949,15 +7949,22 @@ impl Planner<'_, '_> {
                         }
                     })
                 };
-                if cost::clause_selectivity(cat, &or, &col) > 0.9 {
+                let sel = cost::clause_selectivity(cat, &or, &col);
+                if sel > 0.9 {
                     continue;
                 }
-                found.push((r, or));
+                found.push((r, or, c, sel));
             }
         }
         found.sort_by_key(|f| f.0);
-        for (r, or) in found {
+        for (r, or, c, sel) in found {
             self.pushed.entry(r).or_default().push(or);
+            if sel > 0.0 {
+                match self.or_sels.iter_mut().find(|o| o.0 == clauses[c]) {
+                    Some(o) => o.1.push(sel),
+                    None => self.or_sels.push((clauses[c].clone(), vec![sel])),
+                }
+            }
         }
     }
 
@@ -8478,6 +8485,8 @@ impl Planner<'_, '_> {
             est.reltarget_cur = Some(&self.upper_needed);
             est.members = g.done_levels.iter().map(|l| &l.members).collect();
             est.members_cur = Some(&self.members);
+            est.or_sels = g.done_levels.iter().map(|l| &l.or_sels).collect();
+            est.or_sels_cur = Some(&self.or_sels);
             let hashop: Vec<bool> = clauses.iter().map(|c| hashable_op(cat, c)).collect();
             let pvars = RefCell::default();
             let next_param = Cell::new(g.nparams);
