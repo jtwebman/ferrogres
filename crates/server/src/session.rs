@@ -275,6 +275,8 @@ pub(crate) struct Conn<S> {
     /// (its latch): waited on together while idle.
     pub(crate) fd: RawFd,
     wake_rx: Option<UnixStream>,
+    /// The idle wait on `fd` and `wake_rx`, made at the first wait.
+    waiter: Option<crate::signals::ReadWaiter>,
     /// The session id (its "process id"), and whether it ended with a FATAL
     /// (exit code 1).
     pub(crate) pid: i32,
@@ -350,6 +352,7 @@ pub fn serve<S: Read + Write + AsRawFd>(
     let mut c = Conn {
         fd: stream.as_raw_fd(),
         wake_rx: None,
+        waiter: None,
         r: BufReader::new(crate::tls::Stream::new(stream)),
         out: Vec::new(),
         proto: PROTOCOL_LATEST,
@@ -1464,7 +1467,10 @@ fn wait_for_message<S: Read + Write>(
         };
         // (each round: a notify sent below ends it)
         let w = sess.wait.start(storage::wait_event::CLIENT_READ);
-        let (msg, woken) = crate::signals::wait_readable(c.fd, rx, ms)?;
+        if c.waiter.as_ref().is_none_or(|w| w.fds() != (c.fd, rx)) {
+            c.waiter = Some(crate::signals::ReadWaiter::new(c.fd, rx));
+        }
+        let (msg, woken) = c.waiter.as_ref().unwrap().wait(ms)?;
         drop(w);
         if woken {
             let mut b = [0; 64];

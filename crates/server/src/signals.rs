@@ -3,7 +3,7 @@
 //! rules apply, because no code runs inside a signal handler. Also
 //! [`process_alive`] for the lock file, and [`wait_readable`] for a
 //! session's idle wait.
-// unsafe-ffi-only: libc calls on a local sigset, kill(pid, 0), kill(self), umask and poll on two fds; no input data to fuzz.
+// unsafe-ffi-only: libc calls on a local sigset, kill(pid, 0), kill(self), umask, and poll / epoll on two fds; no input data to fuzz.
 
 use std::io;
 
@@ -46,6 +46,112 @@ unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn umask(mask: ModeT) -> ModeT;
     fn poll(fds: *mut PollFd, n: NFds, timeout: i32) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn epoll_create1(flags: i32) -> i32;
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: *mut EpollEvent) -> i32;
+    fn epoll_wait(ep: i32, evs: *mut EpollEvent, n: i32, timeout: i32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+/// `struct epoll_event` (packed on x86_64 only).
+#[cfg(target_os = "linux")]
+#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+#[derive(Clone, Copy)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+/// [`wait_readable`] on the same two fds, again and again: a session's
+/// idle wait. On Linux an epoll set made once (latch.c's WaitEventSet with
+/// epoll), so a wait doesn't look both fds up again (`poll`'s per-call
+/// fdget showed at 1.5% of a write transaction's CPU); `poll` elsewhere.
+pub struct ReadWaiter {
+    fds: (i32, i32),
+    /// The epoll fd (-1: none, use `poll`).
+    #[cfg(target_os = "linux")]
+    ep: i32,
+}
+
+impl ReadWaiter {
+    pub fn new(a: i32, b: i32) -> ReadWaiter {
+        #[cfg(target_os = "linux")]
+        {
+            const EPOLL_CLOEXEC: i32 = 0o2000000;
+            const EPOLL_CTL_ADD: i32 = 1;
+            const EPOLLIN: u32 = 1;
+            // SAFETY: plain calls; `ev` lives across each epoll_ctl call.
+            let ep = unsafe { epoll_create1(EPOLL_CLOEXEC) };
+            let added = ep >= 0
+                && [a, b].into_iter().enumerate().all(|(i, fd)| {
+                    let mut ev = EpollEvent {
+                        events: EPOLLIN,
+                        data: i as u64,
+                    };
+                    unsafe { epoll_ctl(ep, EPOLL_CTL_ADD, fd, &mut ev) == 0 }
+                });
+            if ep >= 0 && !added {
+                // SAFETY: our own fd.
+                unsafe { close(ep) };
+            }
+            ReadWaiter {
+                fds: (a, b),
+                ep: if added { ep } else { -1 },
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        ReadWaiter { fds: (a, b) }
+    }
+
+    /// The fds it waits on.
+    pub fn fds(&self) -> (i32, i32) {
+        self.fds
+    }
+
+    /// [`wait_readable`] of the two fds.
+    pub fn wait(&self, ms: i32) -> io::Result<(bool, bool)> {
+        #[cfg(target_os = "linux")]
+        if self.ep >= 0 {
+            let mut evs = [EpollEvent { events: 0, data: 0 }; 2];
+            loop {
+                // SAFETY: `evs` is a live array of two events for the call.
+                let n = unsafe { epoll_wait(self.ep, evs.as_mut_ptr(), 2, ms) };
+                if n >= 0 {
+                    let mut r = (false, false);
+                    for e in &evs[..n as usize] {
+                        let (data, events) = (e.data, e.events);
+                        if events != 0 {
+                            if data == 0 {
+                                r.0 = true;
+                            } else {
+                                r.1 = true;
+                            }
+                        }
+                    }
+                    return Ok(r);
+                }
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+        wait_readable(self.fds.0, self.fds.1, ms)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ReadWaiter {
+    fn drop(&mut self) {
+        if self.ep >= 0 {
+            // SAFETY: our own fd, closed once.
+            unsafe { close(self.ep) };
+        }
+    }
 }
 
 #[repr(C)]
