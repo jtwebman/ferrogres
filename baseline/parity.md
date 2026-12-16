@@ -142,6 +142,36 @@ Q7 (5.7x) and Q21 (6.0x) default-mode plans still differ from stock's (checked w
 is a serial nested-loop chain from nation (no parallel hash joins), Q21 ours has Gather below the Semi Join with a Sort and
 Gather Merge above the anti join where stock has Gather Merge on top of the whole join: P5-12.
 
+## Asynchronous reads (P5-37a, io_method=worker)
+
+Seq scans hand their look-ahead reads to I/O worker threads (design note in `crates/storage/src/aio.rs`);
+`io_method=sync` keeps P5-17's synchronous combined reads, so one binary compares both. Linux container,
+2026-12-16, load 5-38 (another agent on the host), runs alternating stock/ours, ratio = ours/stock time.
+
+| run | serial total (22 q) | default total (22 q) |
+|---|---|---|
+| io_method=sync (= before), best of 3 | 25.47 s, 2.43x | 13.95 s, 2.51x |
+| io_method=worker, first version, best of 3 | 26.09 s, 2.30x (stock ran 8% slower) | 14.02 s, 2.54x |
+
+Q1/Q6/Q14/Q12 best of 5 after batching wakeups and reading into the next parallel chunk (final code):
+
+| run | serial (4 q) | default (4 q) | Q1 serial / default | Q6 serial / default |
+|---|---|---|---|---|
+| sync | 6.88 s, 2.06x | 2.37 s, 1.94x | 3.63 / 1.26 s | 0.68 / 0.24 s |
+| worker | 6.83 s, 2.04x | 2.36 s, 1.86x | about the same | 0.65 / 0.25 s |
+
+So with SF1 in the OS page cache (lineitem 0.9 GB against 128 MB shared_buffers) the gain is within noise:
+a Q6 serial profile shows the read (copy_to_user 6.4%) and checksum (2.4%) moved to the `io worker`
+threads (16.8% of samples), but the session pays the futex wakeup instead (3.5% before batching two reads
+per wakeup). A cold cache was tried by dropping the Docker VM's page cache (`echo 3 >
+/proc/sys/vm/drop_caches` from a `--privileged --user root` container) before each run: times stayed
+the warm ones for stock and ours (Q6 serial stock 0.26-0.28 s, ours 0.68-0.72 s), because the VM's disk
+image is cached by macOS, so even a "cold" read is a memory copy here. The benefit needs real storage
+latency (an SSD/EBS Linux box), not measured.
+
+pgbench tpcb c=8 (30 s, 2 rounds each order; tpcb has no seq scans): worker 9987/9149/7860/6620 tps,
+sync 9522/9110/6178/4576, stock 6500-12473: worker never below sync.
+
 ## Linux-specific checks against stock
 
 - `io_method`: stock 20 defaults to `worker` (async reads in IO worker processes, `io_combine_limit` 16 = 128 kB reads);
