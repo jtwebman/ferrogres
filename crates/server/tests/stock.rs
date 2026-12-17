@@ -20391,6 +20391,25 @@ fn wal_records_match_stock() {
     assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
 }
 
+/// P5-15: `sql/wal_stats.sql`: pg_stat_wal's full page image counts and
+/// the per-node WAL lines of EXPLAIN (ANALYZE, WAL) are stock's.
+#[test]
+fn wal_stats() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/wal_stats.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let sum = difftest::compare(&mut a, &mut b, &script, "wal_stats.sql", &opts, &mut out).unwrap();
+    assert!(sum.statements > 15, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// P4-3: the hash index records (and the bucket pages' `FPI`s) a build,
 /// inserts with splits and overflow pages, VACUUM of an aborted insert
 /// and an unlogged index's init fork write, as `pg_waldump` shows them
@@ -30543,6 +30562,14 @@ fn work_mem_spill() {
 #[test]
 fn hash_skew() {
     difftest_file("hash_skew.sql", include_str!("sql/hash_skew.sql"), 20);
+}
+
+/// `sql/hash_tlist.sql` (P5-50: a Hash keeps only the inner columns needed
+/// above the join: EXPLAIN ANALYZE Memory Usage and Batches, and rows, in
+/// memory, in batches, outer joins, Parallel Hash); both protocols.
+#[test]
+fn hash_tlist() {
+    difftest_file("hash_tlist.sql", include_str!("sql/hash_tlist.sql"), 10);
 }
 
 /// `sql/work_mem_spill_store.sql` (P2-57: tuplestores and hash aggregates

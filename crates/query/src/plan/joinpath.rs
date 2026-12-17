@@ -7989,8 +7989,16 @@ impl Planner<'_, '_> {
             };
             add(&p.expr, &at);
         }
+        // (a WHERE or inner join clause over Vars an outer join nulls is
+        // evaluated above that join: its `required_relids` have the
+        // `ojrelid`; an outer join's own ON clause goes by its scope, which
+        // may commute below it)
+        let nulled = null_scopes(q);
         for (i, c) in clauses.iter().enumerate() {
             let mut at = phv_varnos(c, phvs);
+            if !scopes.contains_key(&i) {
+                at.extend(nulled_rels(c, &nulled));
+            }
             at.extend(req.get(&i).into_iter().flatten());
             at.extend(scopes.get(&i).into_iter().flatten());
             add(c, &at);
@@ -8980,6 +8988,7 @@ impl Planner<'_, '_> {
             ec_made: &ec_made,
             join_order: &self.join_order,
             attr_needed: &self.attr_needed,
+            reltarget: &self.upper_needed,
             top: (&top_rels, &top_order),
             scoped: &scoped,
         };
@@ -9589,6 +9598,8 @@ struct Builder<'b> {
     rels: &'b HashMap<usize, (Oid, bool)>,
     /// [`super::Level::attr_needed`].
     attr_needed: &'b super::AttrNeeded,
+    /// [`super::Level::reltarget`].
+    reltarget: &'b HashMap<usize, super::AttSet>,
     /// The level's relations and its final target list's Vars.
     top: (&'b BTreeSet<usize>, &'b [(usize, i16)]),
     /// [`JoinSearch::scoped`].
@@ -10122,6 +10133,56 @@ impl Builder<'_> {
     /// Column `c` is needed above the join of `rels` (`build_joinrel_tlist`).
     fn needed_above(&self, c: &(usize, i16), rels: &BTreeSet<usize>) -> bool {
         needed_above(self.attr_needed, self.scan_only, self.kid, c, rels)
+    }
+
+    /// [`Plan::Hash`]'s `cols` over `inner` (of `rels`): its columns
+    /// needed above it, in its target list's order (a join's relation
+    /// order); `None` if that's all of them, or `inner` isn't a scan or join
+    /// (createplan.c create_hashjoin_plan's CP_SMALL_TLIST inner plan).
+    /// The columns the hash join's own clauses `read` stay whatever
+    /// `attr_needed` says.
+    fn hash_cols(
+        &self,
+        inner: &Plan,
+        rels: &BTreeSet<usize>,
+        read: super::HashSet<(usize, i16)>,
+    ) -> Option<Vec<(usize, i16)>> {
+        let is_join = |p: &Plan| {
+            matches!(
+                p,
+                Plan::NestLoop { .. } | Plan::HashJoin { .. } | Plan::MergeJoin { .. }
+            )
+        };
+        let join = match inner {
+            Plan::Project { child, .. } => is_join(child),
+            p => is_join(p),
+        };
+        let scan = matches!(
+            inner,
+            Plan::SeqScan { .. }
+                | Plan::IndexScan { .. }
+                | Plan::BitmapHeapScan { .. }
+                | Plan::TidScan { .. }
+                | Plan::Append { apprelid: 1.., .. }
+        );
+        if !join && !scan {
+            return None;
+        }
+        // (a scan's columns read above it, as EXPLAIN shows them)
+        let rt = |&c: &(usize, i16)| {
+            let (r, a) = self.kid.map_or(c, |k| k.parent_col(c, rels).0);
+            self.reltarget.get(&r).is_some_and(|s| s.contains(&a))
+        };
+        let keys = inner.layout();
+        let order = match join {
+            true => self.join_order.order(rels, &keys),
+            false => (0..keys.len()).collect(),
+        };
+        let cols: Vec<(usize, i16)> = (order.into_iter())
+            .map(|i| keys[i])
+            .filter(|c| read.contains(c) || self.needed_above(c, rels) || scan && rt(c))
+            .collect();
+        (cols != keys).then_some(cols)
     }
 
     /// The Var of column `a` of relation `r` a join returns, typed (a
@@ -10907,6 +10968,13 @@ impl Builder<'_> {
                         jointype: *jointype,
                         outer: Box::new(outer),
                         inner: Box::new(Plan::Hash {
+                            cols: self.hash_cols(&inner, &shape_rels(si), {
+                                (conds.iter().chain(&joinqual).chain(&qual))
+                                    .flat_map(|e| e.vars())
+                                    .filter(|v| v.varlevelsup == 0)
+                                    .map(|v| (v.varno, v.varattno))
+                                    .collect()
+                            }),
                             child: Box::new(inner),
                             parallel: *parallel,
                             rows: size.0,

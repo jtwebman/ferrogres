@@ -349,6 +349,9 @@ pub struct HashJoin {
     qual: Vec<ExprState>,
     outer_width: usize,
     inner_width: usize,
+    /// The inner columns the table keeps (positions in the inner row, the
+    /// Hash's `cols`); `None`: all, in order.
+    inner_cols: Option<Vec<usize>>,
     /// The Hash node's estimate: parallel, rows, width, other workers.
     size: (bool, f64, i32, u32),
     /// The planner named a column for skew buckets.
@@ -445,12 +448,22 @@ impl<'t> Tab<'t> {
         NONE
     }
 
-    /// Append row `j`'s columns to `out`.
-    fn append(&self, j: usize, out: &mut Row) {
+    /// Append row `j`'s columns to `out`: with `cols` (the kept columns'
+    /// positions), as an inner row of `width` columns, NULL where not kept.
+    fn append(&self, j: usize, out: &mut Row, cols: Option<&[usize]>, width: usize) {
+        let base = out.len();
+        if cols.is_some() {
+            out.resize(base + width, None);
+        }
         match self {
             Tab::Own(t) if j & SKEW_ID != 0 => out.extend_from_slice(&t.skew.rows[j ^ SKEW_ID]),
             Tab::Own(t) => spill::decode_into(&t.arena[j + REC_ROW..rec_end(&t.arena, j)], out),
             Tab::Shared(t) => out.extend_from_slice(&t.rows[j]),
+        }
+        if let Some(cols) = cols {
+            for &c in cols.iter().rev() {
+                out[base + c] = out.pop().unwrap();
+            }
         }
     }
 
@@ -561,7 +574,7 @@ impl<'a> HashJoin {
         };
         let cat = cx.io.cat;
         let hash_plan: &Plan = inner;
-        let (inner, size, skew_col): (&Plan, _, _) = match &**inner {
+        let (inner, size, skew_col, keep): (&Plan, _, _, _) = match &**inner {
             Plan::Hash {
                 child,
                 parallel,
@@ -569,9 +582,26 @@ impl<'a> HashJoin {
                 width,
                 workers,
                 skew,
-            } => (child, (*parallel, *rows, *width, *workers), *skew),
-            other => (other, (false, 0.0, 0, 0), None),
+                cols,
+            } => (
+                child,
+                (*parallel, *rows, *width, *workers),
+                *skew,
+                cols.as_ref(),
+            ),
+            other => (other, (false, 0.0, 0, 0), None, None),
         };
+        // (a column the plan names that the inner rows lack, or has twice:
+        // keep all)
+        let inner_cols = keep.and_then(|ks| {
+            let l = inner.layout();
+            let at: Vec<usize> = (ks.iter())
+                .map(|k| l.iter().position(|c| c == k))
+                .collect::<Option<_>>()?;
+            (at.iter().enumerate())
+                .all(|(i, a)| !at[..i].contains(a))
+                .then_some(at)
+        });
         let (ol, il) = (layout_of(&outer.layout()), layout_of(&inner.layout()));
         let jl = layout_of(&plan.layout());
         let quals = |q: &[Expr], l: &Layout| {
@@ -652,6 +682,7 @@ impl<'a> HashJoin {
             qual: quals(qual, &jl)?,
             outer_width: outer.layout().len(),
             inner_width: inner.layout().len(),
+            inner_cols,
             size,
             useskew,
             t,
@@ -818,12 +849,13 @@ impl<'a> HashJoin {
         let keep = self.fill_inner();
         if let Some(p) = &mut self.par {
             let (keys, nulls) = (&self.inner_keys, &mut self.nulls);
+            let cols = self.inner_cols.as_deref();
             let dims = (self.size.1, self.size.2, self.size.3);
             p.build(cx, dims, self.useskew, || {
                 while let Some(r) = inner.next(cx)? {
                     cx.check_cancel()?;
                     match hash_value(keys, &r, cx)? {
-                        Some(h) => return Ok(Some((r, h))),
+                        Some(h) => return Ok(Some((project(r, cols), h))),
                         None if keep => nulls.push(r),
                         None => {}
                     }
@@ -839,6 +871,7 @@ impl<'a> HashJoin {
             cx.check_cancel()?;
             match hash_value(&self.inner_keys, &r, cx)? {
                 Some(h) => {
+                    let r = project(r, self.inner_cols.as_deref());
                     match self.t.skew.bucket(h) {
                         Some(b) => self.skew_insert(r, b)?,
                         None => {
@@ -1065,7 +1098,9 @@ impl<'a> HashJoin {
                     let tab = Tab::of(&self.t, &self.par);
                     let mut row = vec![None; self.outer_width];
                     match u {
-                        UnmatchedRef::Table(j) if !tab.matched(j) => tab.append(j, &mut row),
+                        UnmatchedRef::Table(j) if !tab.matched(j) => {
+                            tab.append(j, &mut row, self.inner_cols.as_deref(), self.inner_width)
+                        }
                         UnmatchedRef::Table(_) => continue,
                         UnmatchedRef::Null(j) => row.extend_from_slice(&self.nulls[j]),
                         UnmatchedRef::OuterNull(j) => {
@@ -1128,7 +1163,7 @@ impl<'a> HashJoin {
                 // (one allocation of the joined width, not a clone that regrows)
                 let mut row = Vec::with_capacity(outer.len() + self.inner_width);
                 row.extend_from_slice(outer);
-                tab.append(j, &mut row);
+                tab.append(j, &mut row, self.inner_cols.as_deref(), self.inner_width);
                 if qual_n(&self.hashclauses, &row, cx, 0)? && qual_n(&self.joinqual, &row, cx, 1)? {
                     *matched = true;
                     // matches nodeHashjoin.c ExecHashJoinImpl HJ_SCAN_BUCKET
@@ -1174,6 +1209,14 @@ pub(super) const PTR: usize = 8;
 pub(super) const HASH_CHUNK_SIZE: usize = 32 * 1024;
 pub(super) const HASH_CHUNK_HEADER_SIZE: usize = 32;
 pub(super) const HASH_CHUNK_THRESHOLD: usize = HASH_CHUNK_SIZE / 4;
+
+/// The columns of inner row `r` the table keeps (at positions `cols`).
+fn project(mut r: Row, cols: Option<&[usize]>) -> Row {
+    match cols {
+        Some(cols) => cols.iter().map(|&i| r[i].take()).collect(),
+        None => r,
+    }
+}
 
 /// `HJTUPLE_OVERHEAD + t_len` of a minimal tuple of `r`.
 pub(super) fn hash_tuple_size(r: &[Option<types::Datum>]) -> usize {

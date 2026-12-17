@@ -322,6 +322,65 @@ What is left is mostly in storage (not P5-40's paths), from the profiles after:
 4. `smgr::db_path` formats the relation path on every block read (`format_inner` ~1% of Q18/Q3).
 5. Hash join batches (Q2, 8 batches): spill encode/decode and freeing rows per batch (`Table::reset`) ~25% of Q2.
 
+## P5-50 Hash target lists (columns needed above the join)
+
+Linux container, 2026-12-16, `FERRO_BENCH='tpch 5 1 2 9 12 21 3' scripts/linux-check.sh bench`, best of 5, before =
+main (d4498e06) and after = p5-50 run back to back; ours/stock (ours seconds). Output md5 identical to stock in every
+run. The host was busy (stock's own times moved by up to 10% between the runs; Q12 has no hash join and moved 6%).
+
+| query | serial before | serial after | default before | default after |
+|---|---|---|---|---|
+| Q1 | 1.49 (3.59) | 1.52 (3.58) | 1.24 (1.02) | 1.24 (1.02) |
+| Q2 | 1.24 (0.205) | 1.17 (0.190) | 1.35 (0.187) | 1.22 (0.187) |
+| Q9 | 1.13 (1.55) | 1.23 (1.55) | 1.09 (0.92) | 1.04 (0.90) |
+| Q12 | 1.32 (0.82) | 1.52 (0.87) | 1.12 (0.25) | 1.15 (0.27) |
+| Q21 | 1.85 (0.92) | 1.87 (0.94) | 1.79 (0.39) | 1.67 (0.37) |
+| Q3 | 1.39 (0.60) | 1.56 (0.66) | 1.57 (0.30) | 1.49 (0.28) |
+
+No speed change beyond the noise: the batch files and the table got smaller, not the per-row work. What it fixes
+is EXPLAIN ANALYZE: Buckets/Batches/Memory Usage of every Hash in the TPC-H queries (macOS SF1, serial, Q15 not
+run) now match stock, e.g. Q2 5547kB -> 4543kB (stock 4543kB), Q21 47kB -> 34kB (34kB), Q9's lineitem Hash 8
+batches -> 4 (6232kB, as stock); only Q9's part Hash prints `Buckets: 16384` where stock's grew to it from 8192
+(the row estimate below). On Linux Q2 and Q21 match in both modes; Q9 doesn't, for another reason: `p_name like
+'%green%'` is estimated at 16162 rows against stock's 6061 (macOS: 12121 vs 8081), so the planner sizes that Hash
+for 8 batches from the start and the default plan differs. Same width estimate (31); a LIKE selectivity or ANALYZE
+sample question, not this task's.
+
+What landed:
+
+- `Plan::Hash` has `cols`: the inner columns the table keeps, in stock's target list order. The planner
+  (`Builder::hash_cols`, at create_hashjoin_plan time) keeps a column of the inner scan or join if it is needed above
+  the inner relation (`attr_needed`, build_joinrel_tlist's test; for a scan also its reltarget) or the hash join's
+  own clauses read it; the order is a join's relation order (`JoinOrder::order`, what EXPLAIN prints) or the scan's.
+  Other inner plans (unique-ified, subquery, function scans) keep everything.
+- The executor projects each inner row to those columns before it is hashed (own table, skew buckets, Parallel
+  Hash, batch files) and puts a matched row's values back at their positions in the joined row (the others NULL):
+  the join's layout stays outer ++ inner, so nothing above changes.
+- `attr_needed` gap: a WHERE (or inner join) clause over Vars an outer join nulls is needed at that join's
+  relations, not just its own (stock: the `ojrelid` in its required relids). It said `{t2}` for `coalesce(t2.b, 0)
+  < 10` above `t1 full join t2`, so the Hash dropped `t2.b` (partitionwise_join caught it). An outer join's own ON
+  clause keeps going by its scope (it can commute below the join that nulls it: join_tlist).
+- Stock test `hash_tlist`: Memory Usage/Batches with filter-only and lower-join-only inner columns, a partitioned
+  inner side, batches with skew, outer joins' unmatched rows, a full join's WHERE clause, Parallel Hash.
+
+Not so: the P5-46 note that `count(*)` and Q1 deform all 16 lineitem columns. `count(*)` is an index-only scan in
+both servers, and Q1's seq scan deforms its 7 columns (`scan_cols` are the columns the query reads, P5-42's stages).
+
+Left:
+
+1. Joins still return every column of both inputs (`Plan::layout` = outer ++ inner), and scans their qual-only
+   columns (last in `cols`). Only the Hash drops them now; a Sort, Material (the nested loop's inner tuplestore),
+   Memoize or Agg above a join still stores the wider rows, so their EXPLAIN memory can differ (Q12's Sort over the
+   orders/lineitem join: 2221kB vs 1737kB, part of that is our accounting). The next step: a join output list
+   (`needed_above(c, join rels)`, as `hash_cols` without the scan case) as a `Plan::Project` over the join at build
+   time, which EXPLAIN already prints as the join with that list (`with_phvs` does it for PlaceHolderVars), and the
+   executor fusing a Project over a join into the join (quals over outer ++ inner, the output picked from the
+   candidate row) so it costs no extra node. Watch the positional consumers built over the join's layout (Sort and
+   Gather Merge keys, LockRows copies, ModifyTable's row layout, partitionwise children's Projects to the parent
+   join's columns): they must be built over the narrowed layout.
+2. `attr_needed` is still trusted for join inputs (EXPLAIN VERBOSE prints the same lists, so regress checks them);
+   one gap was fixed here, others would show as a Hash dropping a column read above.
+
 ## P5-48 in-memory hash join table (macOS)
 
 macOS, shared Mac (load 13-37 during the runs: read the ratios, not the seconds), 2026-12-16, SF1 as loaded by
@@ -744,3 +803,45 @@ and the fuzz target `alloc_ops` (shadow model, alignments to 1 MiB, frees from a
 thread's exit; ~400k runs with coverage and overflow checks) found nothing; the whole stock binary passes with it.
 Not done: a quiet-host rerun of the pgbench table; purge is count-based (2 MiB per heap), not time-based like
 mimalloc's, so an idle session keeps up to 2 MiB of free pages plus its spare segment's header.
+
+## P5-15 data-page reads and eviction writes at tpcb c=1 (macOS)
+
+macOS (36 GB, load 8-16 from other work), 2026-12-16, pgbench tpcb scale 100, c=1, 25 s runs, stock and ours alternating,
+same `postgresql.conf` (initdb default, `wal_sync_method=open_datasync`, data checksums on, `shared_buffers=128MB`).
+`sample` of the session (ours) / backend (stock) for 18 s of each run; per-transaction counts from `pg_stat_io` and
+`pg_stat_wal`. "Warm" runs: `max_wal_size=16GB`, `checkpoint_timeout=30min`, a `CHECKPOINT` and a `cat` of both data
+folders right before each run, so no checkpoint falls in the window and the data files are in the OS cache.
+
+| warm run | stock 1 | ours 1 | stock 2 | ours 2 |
+|---|---|---|---|---|
+| tps | 3250 | 2366 | 3726 | 1055 (WAL flush 60% of the session) |
+| reads / xact | 1.672 | 1.747 | ~1.67 | 1.757 |
+| backend writes / xact (+ bgwriter) | 0.933 (+0.156) | 0.917 | ? (+0.133) | 0.645 |
+| extends / xact | 0.0105 | 0.0090 | | 0.0084 |
+| WAL bytes / FPI per xact | 8327 / 0.987 | 8399 / 0.993 | | 8959 / 1.061 |
+| `pread` per read (samples / reads in window) | 1.24 us | 1.40 us | 1.25 us | 2.1 us (70 samples) |
+| read path, share of session time | `pread` 0.9%, `StartReadBuffer` 5.5% (incl. victim writes) | `read_block` 0.9% | 1.0%, 6.2% | 0.6% |
+| eviction writes, share of session time | `FlushBuffer` 3.7% | `write_page` 3.2% | 4.0% | 0.7% |
+
+So the data-page read is no longer significant: one `pread` of 8 kB on a cached descriptor per block (no open per read,
+no seek, no readahead hint; stock has none on macOS either), about the same time per read as stock, and 4.5% more reads
+per transaction (not chased). P5-2's "slow reads" were the OS cache: in runs where the host had dropped the data files
+from its cache, both servers paid 0.1-0.4 ms per read (stock 661 tps with `pread` 62% of the backend, stock 1711 tps 38%,
+ours 574 tps 50%); a `cat` of the files brings them back to ~1.3 us.
+
+Extends: in runs with a checkpoint's sync phase in the window, ours spent 9.5% of the session in `Smgr::zero_extend`
+(about 1.4 ms per extend), against 0-0.4% without. APFS makes a write that extends a file wait while another thread or
+process fsyncs that file (Python microbenchmark on this Mac: extend mean 6 ms, p99 64 ms under a concurrent fsync loop;
+an overwrite or a read of the same file 14-16 us). Stock is exposed the same way (its checkpointer fsyncs each file once
+in the sync phase, as ours does: `sync files=10-44, longest=0.03-0.5 s` in both logs).
+
+Eviction writes and the bgwriter: stock's bgwriter takes 0.13-0.55 of 0.78-1.09 dirty-page writes per transaction at c=1,
+yet stock's backend still spends 3.7-4.0% in `FlushBuffer`; ours writes every dirty victim itself in 0.7-3.2% of the
+session. A bgwriter would move at most ~3% of c=1 session time to another thread: not worth it at c=1 (proposed task below
+for c>=8 on Linux, where it was not measured).
+
+Fixed here: `pg_stat_wal.wal_fpi`/`wal_fpi_bytes` were always 0 (the per-session `WalUsage` counted images, the cluster's
+`WalStats` did not; now counted at insert like xlog.c `XLogInsertRecord`), and EXPLAIN (ANALYZE, WAL) printed no WAL lines
+(now each node's records, fpi, bytes, fpi bytes as explain.c `show_wal_usage`; stock test `wal_stats`). Gaps:
+`wal_buffers_full` stays 0 (ours writes the WAL tail at a fixed 1 MB, not by `wal_buffers`); parallel workers' WAL is not
+added to their nodes' WAL lines.

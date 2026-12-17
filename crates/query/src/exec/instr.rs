@@ -91,6 +91,9 @@ pub struct Instr {
     // ponytail: no dirtied/written/local/temp counts (storage keeps no
     // per-session ones); those print as 0.
     pub blocks: (i64, i64),
+    /// WAL records, full page images, bytes and image bytes written under
+    /// this node (`walusage`, children included).
+    pub wal: [i64; 4],
     pub extra: Extra,
     /// Gather: the workers its last run launched (`nworkers_launched`).
     pub launched: u32,
@@ -118,6 +121,9 @@ impl Instr {
         }
         self.blocks.0 += o.blocks.0;
         self.blocks.1 += o.blocks.1;
+        for (a, b) in self.wal.iter_mut().zip(o.wal) {
+            *a += b;
+        }
     }
 }
 
@@ -134,6 +140,8 @@ pub struct TrigStat {
 
 pub struct Instrumentation {
     pub timing: bool,
+    /// `INSTRUMENT_WAL`: count each node's WAL ([`Instr::wal`]).
+    pub wal: bool,
     map: RefCell<HashMap<usize, Instr>>,
     /// The node whose `next` is running.
     cur: Cell<usize>,
@@ -162,6 +170,7 @@ impl Instrumentation {
     pub fn new(timing: bool) -> Self {
         Instrumentation {
             timing,
+            wal: false,
             map: RefCell::default(),
             cur: Cell::new(0),
             alias: RefCell::default(),
@@ -294,6 +303,24 @@ impl ExecCx<'_> {
         r
     }
 
+    /// The session's WAL usage so far (`pgWalUsage`) if WAL is counted,
+    /// as [`Instr::wal`] keeps it.
+    pub(crate) fn wal_usage(&self) -> Option<[i64; 4]> {
+        self.instr.as_ref().filter(|i| i.wal)?;
+        let w = self.xact.cluster().io.wal_usage();
+        Some([w.records, w.fpi, w.bytes, w.fpi_bytes].map(|n| n as i64))
+    }
+
+    /// Add what the WAL usage grew by since `w0` ([`Self::wal_usage`]) to
+    /// `i`.
+    pub(crate) fn add_wal(&self, w0: Option<[i64; 4]>, i: &mut Instr) {
+        if let (Some(w0), Some(w1)) = (w0, self.wal_usage()) {
+            for k in 0..4 {
+                i.wal[k] += w1[k] - w0[k];
+            }
+        }
+    }
+
     /// `nfiltered1` (`which` 1) or `nfiltered2` (2) of the running node.
     pub fn filtered(&self, which: u8) {
         self.instr(|i| {
@@ -339,6 +366,7 @@ impl<'a> InstrNode {
         let prev = ins.cur.replace(self.key);
         let t = ins.timing.then(Instant::now);
         let b0 = cx.blocks();
+        let w0 = cx.wal_usage();
         let first = !std::mem::replace(&mut self.started, true);
         if first {
             ins.with(self.key, |i| i.nloops += 1.0);
@@ -350,6 +378,7 @@ impl<'a> InstrNode {
         ins.with(self.key, |i| {
             i.blocks.0 += (b1.0 - b0.0).max(0);
             i.blocks.1 += (b1.1 - b0.1).max(0);
+            cx.add_wal(w0, i);
             if first {
                 i.startup += el;
             }

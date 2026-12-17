@@ -562,6 +562,9 @@ pub(crate) fn insert_counted(
         a = assemble_for(rec, pages, io);
     }
     let lsn = w.insert_crc(smgr, a.bytes, a.crc)?;
+    // xlog.c XLogInsertRecord: `pgWalUsage.wal_fpi += num_fpi`
+    w.stats.fpi += a.usage.fpi;
+    w.stats.fpi_bytes += a.usage.fpi_bytes;
     let mut u = a.usage;
     u.records = w.last.records;
     u.bytes = w.last.bytes;
@@ -574,6 +577,8 @@ pub(crate) fn insert_counted(
 pub struct WalStats {
     pub records: u64,
     pub bytes: u64,
+    pub fpi: u64,
+    pub fpi_bytes: u64,
     pub writes: u64,
     pub fsyncs: u64,
 }
