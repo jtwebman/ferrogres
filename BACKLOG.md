@@ -391,7 +391,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q22/Q21/Q2 serial ratios before/after closer to 1.0x; Q2 SubPlan buffer counts match stock; stock binary + isolation green.
 
 ### P5-56 length(text) and other hot text builtins 2-3x stock
-- status: todo
+- status: doing (p5-56 agent, macOS only)
 - deps: none
 - owns: crates/types (text functions), crates/query/src/exec/funcs.rs (their wrappers)
 - do: from P5-48/P5-49: `length(text)` is ~0.3 s vs stock ~0.1 on 2M md5 strings (24% of a synthetic join); check the call path (Datum clone/detoast per call, char counting via chars() instead of pg_mbstrlen fast path for ASCII/UTF-8, encoding lookup per call). Also profile substring/position/upper/lower/concat on TPC-H-style data and fix the same patterns.
