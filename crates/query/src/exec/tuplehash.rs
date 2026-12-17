@@ -198,7 +198,6 @@ impl SimpleHash {
                 } else {
                     size + cur - optimal
                 } as u32;
-                let sparse = (self.members as f64 / size as f64) < GROW_MIN_FILLFACTOR;
                 if insertdist > curdist {
                     let mut empty = cur;
                     let mut emptydist: u32 = 0;
@@ -208,7 +207,7 @@ impl SimpleHash {
                             break;
                         }
                         emptydist += 1;
-                        if emptydist > GROW_MAX_MOVE && !sparse {
+                        if emptydist > GROW_MAX_MOVE && !self.sparse() {
                             self.grow_threshold = 0;
                             continue 'restart;
                         }
@@ -225,12 +224,17 @@ impl SimpleHash {
                 }
                 cur = (cur + 1) & mask;
                 insertdist += 1;
-                if insertdist > GROW_MAX_DIB && !sparse {
+                if insertdist > GROW_MAX_DIB && !self.sparse() {
                     self.grow_threshold = 0;
                     continue 'restart;
                 }
             }
         }
+    }
+
+    /// Too few members to grow for long probes (only asked then: a division).
+    fn sparse(&self) -> bool {
+        (self.members as f64 / self.data.len() as f64) < GROW_MIN_FILLFACTOR
     }
 
     /// `SH_LOOKUP_HASH`: the group of the entry `eq` matches.

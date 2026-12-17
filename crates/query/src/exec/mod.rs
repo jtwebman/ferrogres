@@ -655,6 +655,8 @@ fn scan_stages(
                     need[cols[j] as usize - 1] = true;
                 }
             }
+            // (up to the last column wanted: where the deform stops)
+            need.truncate(need.iter().rposition(|&b| b).map_or(0, |i| i + 1));
             (need, fill)
         })
         .collect()
@@ -2496,7 +2498,7 @@ impl<'a> Node {
                     t.deform_some(cx.cluster, cx.io.cat, desc, n, *convert, vals, Some(pos))?;
                     if *direct {
                         // columns added after the tuple was written
-                        for i in natts..desc.len() {
+                        for i in natts..need.len() {
                             if need[i] {
                                 vals[i] = missing[i].clone();
                             }
