@@ -650,7 +650,12 @@ impl Ece<'_, '_> {
 
     /// `evaluate_function`: `node` is a call of `funcid` with (simplified)
     /// `args`; a constant if it can be computed now.
-    fn eval_function(&self, funcid: Oid, args: &[Expr], node: Expr) -> Result<Expr> {
+    fn eval_function(&self, funcid: Oid, node: Expr) -> Result<Expr> {
+        let args: &[Expr] = match &node {
+            Expr::Func(f) => &f.args,
+            Expr::Op(o) => &o.args,
+            _ => &[],
+        };
         let Some(p) = self.cat().proc(funcid) else {
             return Ok(node);
         };
@@ -767,10 +772,10 @@ impl Ece<'_, '_> {
                     f.args = expand_function_arguments(self.cat(), &f)?;
                 }
                 f.args = self.fold_all(std::mem::take(&mut f.args))?;
-                let (id, args) = (f.funcid, f.args.clone());
-                let e = self.eval_function(id, &args, Expr::Func(f))?;
-                match (&e, self.simplify_support(id, &args)) {
-                    (Expr::Func(_), Some(s)) => s,
+                let id = f.funcid;
+                let e = self.eval_function(id, Expr::Func(f))?;
+                match &e {
+                    Expr::Func(f) => self.simplify_support(id, &f.args).unwrap_or(e),
                     _ => e,
                 }
             }
@@ -1180,10 +1185,10 @@ impl Ece<'_, '_> {
         if o.opretset {
             return Ok(Expr::Op(o));
         }
-        let (f, args) = (o.opfuncid, o.args.clone());
-        let e = self.eval_function(f, &args, Expr::Op(o))?;
+        let f = o.opfuncid;
+        let e = self.eval_function(f, Expr::Op(o))?;
         let Expr::Op(o) = e else { return Ok(e) };
-        if let Some(s) = self.simplify_support(f, &args) {
+        if let Some(s) = self.simplify_support(f, &o.args) {
             return Ok(s);
         }
         // simplify_boolean_equality: `x = true` is `x`, `x = false` is `NOT x`
