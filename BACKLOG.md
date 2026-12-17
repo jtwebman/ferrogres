@@ -3196,7 +3196,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Q9 default ratio before/after closer to its serial ratio; md5 identical; stock binary + isolation green.
 
 ### P5-50 planner: per-join output columns (joins pass through every input column)
-- status: todo
+- status: doing (p5-50 agent)
 - deps: none
 - owns: crates/query/src/plan/ (create_plan targetlists), crates/query/src/exec/ (use them)
 - do: from P5-45/P5-48: our joins carry every input column; stock's create_plan gives each join/Hash node only the columns its parent needs (build_path_tlist, use_physical_tlist). So Hash rows are wider (Q2 15 vs 8 columns), Memory Usage and batch counts differ (Q21 Hash 47kB vs 34kB, Q9 lineitem Hash 8 batches vs 4), and copies cost more. Put the needed-column list in the plan and have the executor build join rows / Hash rows with only those.
