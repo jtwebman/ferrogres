@@ -350,8 +350,9 @@ container, before and after back to back:
 Buckets/Batches/Memory Usage as stock's in every case (16 batches: 5984kB and 6016kB). The spilling join now costs
 ours about what the 1-batch one does; stock's gets faster with batches (cache). What's left in its profile is not
 the batch files (encode 1.4%, decode 2.5%, building a batch's table 0.8%): `length(text)` 24% (the builtin, P5-48),
-row clones and frees, the scans. Q9 off-CPU (20 s, `FERRO_PROFILE_MODE=offcpu`): no batch file lock or `open(2)`
-left; Parallel Hash waits are the barriers (~130 ms over ~28 runs) and the state lock per 32kB chunk while loading
+row clones and frees, the scans. Q9 off-CPU (20 s, `FERRO_PROFILE_MODE=offcpu`): no batch file lock left, `open(2)`
+only where a participant creates its file of a batch (8 ms); Parallel Hash waits are the barriers (~180 ms over
+~28 runs) and the state lock per 32kB chunk while loading
 a batch (119 ms).
 
 What landed:
