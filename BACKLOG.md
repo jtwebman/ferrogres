@@ -365,7 +365,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Linux select-only c=1/c=8, tpcb c=1/c=8 CPU/xact and TPC-H serial total measured against glibc and mimalloc (scripts/alloc-bench.sh) with ours at least close to mimalloc; RSS not worse than mimalloc; check.sh --regress --isolation green with it on.
 
 ### P5-52 bgwriter: measure eviction-write share at tpcb c=8/32 on Linux first
-- status: todo
+- status: done (p5-52: measured, not built. Linux tpcb scale 100 after P5-59/60, best of 3, very noisy (load 1.5-12.5, tps swings 1.5-2x; CPU/xact +-10%): tps ours/stock c=1 860/1083 (0.79), c=8 3894/4158 (0.94), c=32 6120/10911 (0.56); CPU us/xact 468/310 (1.51x), 454/338 (1.34x), 466/249 (1.87x). Eviction writes ours: on-CPU 2.2% (c=8) / 2.25% (c=32), wall 0.55% / 0.66% (stock 0.54% / 0.34%); dirty writes/xact ours 1.05-1.26 (c=8), stock backends 0.87-1.01 + bgwriter 0.04-0.15; stock's bgwriter takes 27-58% of dirty writes at c=1 but 4-15% at c=8/32 (pages ahead of the hand are hot), stock with bgwriter off = same tps. A bgwriter would move ~0.1-0.3% of session CPU. Noted: c=8 data-file read wait 19% vs stock 4% on a reused bloated dir (fresh dirs: evictions/xact = stock); c=32 gap = WAL fsync wait 45% + CPU/xact 1.87x -> P5-63)
 - deps: none
 - owns: crates/storage (bgwriter, if built)
 - do: from P5-15: ours has no bgwriter; at macOS tpcb c=1 backends spend 0.7-3.2% writing dirty victims vs stock's 3.7-4.0% even with its bgwriter (which takes 14-70% of dirty writes), so at c=1 a bgwriter saves at most ~3%. Measure backend eviction-write time at tpcb c=8/32 on Linux (pg_stat_io writes per context + profile); build a bgwriter (bgwriter.c BgBufferSync, bgwriter_delay/lru_maxpages/lru_multiplier, pg_stat_bgwriter) only if over ~5%.
@@ -440,6 +440,13 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: crates/query planner scan_cols / tlist, crates/query/src/exec hash join probe
 - do: from P5-58: Q13 carries o_comment (a heap allocation per row) through the join although only the scan's NOT LIKE reads it: scan_cols appends filter columns to the scan's output, so the executor can't drop them; stock's scan tlist holds only columns needed above (use_physical_tlist aside). Q17 deforms l_quantity/l_extendedprice for all 6M rows while stock deforms only l_partkey until a probe matches (slot_getattr lazily). Also Q13's hash agg: whole first row plus Vec<Group> per group, three pointer hops vs stock's two.
 - done when: Q13/Q17 serial and default before/after on Linux; EXPLAIN VERBOSE output still = stock; md5 = stock; stock binary + regress green.
+
+### P5-63 tpcb CPU per transaction grows with clients (1.5x stock at c=1, 1.9x at c=32)
+- status: doing (p5-63 agent, Linux)
+- deps: none
+- owns: crates/storage (lock manager, WAL insert/flush, clog/xact, procarray/snapshots, bufmgr mapping), crates/server session hot path
+- do: from P5-52 (Linux, after P5-59/60): tpcb CPU us/xact ours/stock c=1 468/310 (1.51x), c=8 454/338 (1.34x), c=32 466/249 (1.87x); stock's CPU per xact falls with clients (group commit, batching) while ours stays flat or rises; at c=32 ours waits on WAL fsync 45% and gets 0.56x tps (fewer commits per flush, P5-38). Find what grows with concurrency: spinning/yield loops (on-CPU waits), cache-line ping-pong on shared atomics (procarray, WAL insert position, buffer mapping, lock manager partitions), snapshot building cost vs number of backends, commit path (group commit / flush batching like XLogFlush's "write as much as is ready", CommitDelay off). perf on-CPU + off-CPU (FERRO_PROFILE_MODE=offcpu) at c=1 vs c=32, compare per-xact symbol shares.
+- done when: the growing items named with numbers; top ones fixed; tpcb c=8/c=32 CPU/xact and tps before/after on Linux; check.sh --regress --isolation + crashtest green.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -528,7 +535,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: check.sh --regress --isolation and contrib pass on Linux; an image runs pgbench.
 
 ### P9-55 flaky stock tests under load: logical_replication_conflict_disable_skip, ferro_standby_pin_conflicts
-- status: doing (p9-55 agent, macOS)
+- status: doing (p9-55 agent, macOS; first merge attempt broke 32 TAP subscription tests (026_stats, 029_on_error, 035_conflicts, 100_bugs): back with the agent)
 - deps: none
 - owns: crates/server/tests/stock.rs (those tests), maybe logical apply worker / recovery conflict code
 - do: (1) logical_replication_conflict_disable_skip failed once in a full stock run 2026-12-16 (poll_until 60 s deadline at stock.rs ~17137) while check.sh and an agent ran; passes 3/3 alone. Find what it waits on (apply worker restart after disable/skip?) and whether ours is slow there vs stock or the deadline is just short under load. (2) ferro_standby_pin_conflicts failed once 2026-12-17 in a full stock run under load: a recovery-conflict counter read 2 where 1 was expected; passes alone. Find whether we count a conflict twice (a real bug: stock counts once per cancelled backend) or the test races.
@@ -571,6 +578,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P5-52: bgwriter not needed (eviction writes ~2% at tpcb c=8/32 Linux); new Linux tpcb baseline 0.79/0.94/0.56 tps, CPU/xact 1.51x/1.34x/1.87x -> P5-63.
 - 2026-12-17 P5-60: heap update/delete/lock/prune change held pages in place, WAL = main; check.sh --regress --isolation green (stock 571, regress 243/243, isolation 139/139, contrib 197/197), crashtest 20/20.
 - 2026-12-17 P5-58: hash join row recycling, inline int4 keys; Linux serial Q17 1.82x -> 1.67x, Q13 1.87x -> 1.65x stock; check.sh --regress --isolation green (stock 571, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-20d: deferred unlink (tombstones), catalog OID-index updates, pg_attribute system/user split; macOS create/drop ~2.3x -> 1.4-1.8x stock; check.sh --regress --isolation green (stock 571, regress 243/243, isolation 139/139, contrib 197/197), crashtest 20/20.
