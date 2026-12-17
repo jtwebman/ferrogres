@@ -2,7 +2,7 @@
 //! destructor abandons a thread's heap. Under Miri the mappings come from
 //! `System` (Miri cannot unmap part of a mapping).
 #![cfg_attr(miri, allow(dead_code))] // the real mappings
-// unsafe-ffi-only: mmap/munmap/mremap of anonymous memory, pthread_key_create/setspecific; no input data to fuzz.
+// unsafe-ffi-only: mmap/munmap/mremap/madvise of anonymous memory, pthread_key_create/setspecific; no input data to fuzz.
 
 use core::ffi::c_void;
 
@@ -17,6 +17,7 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, len: usize) -> i32;
     #[cfg(target_os = "linux")]
     fn mremap(old: *mut c_void, old_len: usize, new_len: usize, flags: i32, ...) -> *mut c_void;
+    fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
     fn pthread_key_create(key: *mut Key, dtor: unsafe extern "C" fn(*mut c_void)) -> i32;
     fn pthread_setspecific(key: Key, value: *const c_void) -> i32;
 }
@@ -99,4 +100,18 @@ pub fn key_create(dtor: unsafe extern "C" fn(*mut c_void)) -> Option<usize> {
 
 pub fn set_specific(key: usize, value: *const c_void) {
     unsafe { pthread_setspecific(key as Key, value) };
+}
+
+#[cfg(target_os = "linux")]
+const MADV_PURGE: i32 = 4; // MADV_DONTNEED: RSS drops now
+#[cfg(not(target_os = "linux"))]
+const MADV_PURGE: i32 = 5; // MADV_FREE
+
+/// Gives the memory's pages back to the OS (contents undefined after).
+pub unsafe fn purge(p: *mut u8, len: usize) {
+    #[cfg(not(miri))]
+    unsafe {
+        madvise(p.cast(), len, MADV_PURGE)
+    };
+    let _ = (p, len);
 }

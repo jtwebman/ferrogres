@@ -35,6 +35,8 @@ const SLICES: usize = 64;
 const SEGMENT: usize = SLICE * SLICES;
 const ALL_FREE: u64 = !1; // slice 0 is the header
 const MAX_SMALL: usize = 256 << 10;
+/// Free slices a heap keeps resident before giving them back to the OS.
+const PURGE_AT: usize = 32;
 const CLASSES: usize = 57;
 /// Large mappings are rounded up to this (a multiple of every OS page size).
 const LARGE_UNIT: usize = 64 << 10;
@@ -84,6 +86,7 @@ struct Segment {
     remote_frees: AtomicUsize,
     collected: usize, // remote frees collected; behind remote_frees = pending
     free: u64,        // bit i: slice i is free
+    dirty: u64,       // free slices not yet given back to the OS
     next: *mut Segment,
     prev: *mut Segment,
     pages: [Page; SLICES],
@@ -94,6 +97,7 @@ struct Heap {
     pages: [*mut Page; CLASSES],
     segments: *mut Segment,
     spare: *mut Segment, // one empty segment kept back
+    dirty: usize,        // dirty slices in `segments`
     next: *mut Heap,     // in the pool of unused heaps
     adopts: bool,
 }
@@ -116,9 +120,10 @@ fn class_of(size: usize) -> usize {
     9 + (b - 6) * 4 + ((s >> (b - 2)) & 3)
 }
 
-/// Slices per page: room for at least 8 blocks.
+/// Slices per page: room for at least 8 blocks, 4 above 8 KiB.
 const fn span_of(c: usize) -> usize {
-    let bytes = class_size(c) * 8;
+    let size = class_size(c);
+    let bytes = size * if size <= 8192 { 8 } else { 4 };
     if bytes <= SLICE {
         1
     } else {
@@ -200,6 +205,7 @@ impl Heap {
         pages: [null_mut(); CLASSES],
         segments: null_mut(),
         spare: null_mut(),
+        dirty: 0,
         next: null_mut(),
         adopts: false,
     };
@@ -329,17 +335,45 @@ unsafe fn release_page(h: *mut Heap, seg: *mut Segment, page: *mut Page) -> bool
             unlink_page(h, page);
         }
         (*page).state = FREE;
-        (*seg).free |= slice_mask((*page).head as usize, (*page).span as usize);
+        let mask = slice_mask((*page).head as usize, (*page).span as usize);
+        (*seg).free |= mask;
+        (*seg).dirty |= mask;
+        (*h).dirty += (*page).span as usize;
         if (*seg).free != ALL_FREE {
+            if (*h).dirty > PURGE_AT {
+                purge(h);
+            }
             return false;
         }
         unlink_segment(h, seg);
+        (*h).dirty -= (*seg).dirty.count_ones() as usize;
+        (*seg).dirty = 0;
         if (*h).spare.is_null() {
+            os::purge(seg.cast::<u8>().add(SLICE), SEGMENT - SLICE);
             (*h).spare = seg;
         } else {
             unmap_segment(seg);
         }
         true
+    }
+}
+
+/// Gives the dirty free slices of the heap's segments back to the OS.
+unsafe fn purge(h: *mut Heap) {
+    unsafe {
+        let mut seg = (*h).segments;
+        while !seg.is_null() {
+            let mut d = (*seg).dirty;
+            while d != 0 {
+                let i = d.trailing_zeros() as usize;
+                let n = (!(d >> i)).trailing_zeros() as usize;
+                os::purge(seg.cast::<u8>().add(i * SLICE), n * SLICE);
+                d &= !slice_mask(i, n);
+            }
+            (*seg).dirty = 0;
+            seg = (*seg).next;
+        }
+        (*h).dirty = 0;
     }
 }
 
@@ -394,6 +428,7 @@ unsafe fn adopt(h: *mut Heap) -> bool {
         }
         (*seg).owner.store(h.addr(), Relaxed);
         push_segment(h, seg);
+        (*h).dirty += (*seg).dirty.count_ones() as usize;
         for i in 1..SLICES {
             let page = &raw mut (*seg).pages[i];
             if (*page).state != FREE && (*page).head as usize == i {
@@ -436,7 +471,10 @@ unsafe fn new_page(h: *mut Heap, c: usize) -> *mut Page {
             push_segment(h, seg);
         }
         let idx = fit((*seg).free, span).trailing_zeros() as usize;
-        (*seg).free &= !slice_mask(idx, span);
+        let mask = slice_mask(idx, span);
+        (*seg).free &= !mask;
+        (*h).dirty -= ((*seg).dirty & mask).count_ones() as usize;
+        (*seg).dirty &= !mask;
         for i in idx..idx + span {
             (*seg).pages[i].head = idx as u8;
         }
@@ -526,6 +564,7 @@ unsafe extern "C" fn thread_exit(arg: *mut c_void) {
         let h = arg.cast::<Heap>();
         HEAP.set(DEAD);
         sweep(h, true);
+        purge(h);
         let s = shared();
         let mut seg = (*h).segments;
         while !seg.is_null() {
@@ -620,7 +659,10 @@ unsafe fn local_free_slow(h: *mut Heap, seg: *mut Segment, page: *mut Page) {
     unsafe {
         // keep a class's only page, so one block allocated and freed in a
         // loop does not set up and release a page each time
-        let sole = (*page).state == LISTED && (*page).prev.is_null() && (*page).next.is_null();
+        let sole = (*page).span == 1
+            && (*page).state == LISTED
+            && (*page).prev.is_null()
+            && (*page).next.is_null();
         if !sole {
             tidy_page(h, seg, page);
         }
@@ -712,7 +754,7 @@ mod tests {
                     c
                 }
             );
-            assert!(span_of(c) <= 32 && span_of(c) * SLICE / class_size(c) >= 8);
+            assert!(span_of(c) <= 32 && span_of(c) * SLICE / class_size(c) >= 4);
         }
         for size in 1..=MAX_SMALL {
             let c = class_of(size);
