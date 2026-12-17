@@ -61,6 +61,10 @@ impl std::ops::Deref for Itup {
     }
 }
 
+/// A match of the current page: heap TID, where its index tuple is in
+/// [`BtScan::spare`] and how long (0: a TIDs-only scan's), its offset.
+type Match = (Tid, u16, u16, u16);
+
 /// An open scan. Iterating gives each matching heap TID with its index
 /// tuple (for index-only scans: [`deform`] it with [`BtIndex::atts`]).
 pub struct BtScan<'a> {
@@ -68,8 +72,8 @@ pub struct BtScan<'a> {
     ix: Cow<'a, BtIndex>,
     keys: Vec<Key>,
     backward: bool,
-    /// Matches of the current page: heap TID, index tuple, its offset.
-    buf: VecDeque<(Tid, Itup, u16)>,
+    /// Matches of the current page (`so->currPos.items`).
+    buf: VecDeque<Match>,
     /// The item last returned, and those [`BtScan::kill_prior`] marked
     /// (`kill_prior_tuple`, `killedItems`), on page `cur`.
     last: Option<(u16, Tid)>,
@@ -99,8 +103,9 @@ pub struct BtScan<'a> {
     pages: std::cell::Cell<(u32, u32)>,
     /// [`BtScan::near`]: a leaf to try starting on before descending.
     hint: Option<u32>,
-    /// The room matched tuples are copied into (`so->currTuples`), kept
-    /// for the next page once no [`Itup`] holds it any more.
+    /// The room the current page's matched tuples are copied into
+    /// (`so->currTuples`), reused for the next page once no [`Itup`] holds
+    /// it any more.
     spare: std::cell::Cell<Option<Arc<[u8]>>>,
     /// [`Self::first`]'s insertion key columns, reused.
     ins_keys: Vec<Option<Datum>>,
@@ -758,7 +763,7 @@ impl<'a> BtScan<'a> {
         &self,
         p: &[u8],
         off: u16,
-        buf: &mut VecDeque<(Tid, Itup, u16)>,
+        buf: &mut VecDeque<Match>,
     ) -> Result<PageRead> {
         let next = if self.backward {
             opaque_prev(p)
@@ -769,9 +774,7 @@ impl<'a> BtScan<'a> {
         let maxoff = page::max_offset(p);
         let natts = self.ix.natts();
         let mut cont = true;
-        // Matched tuples go into `room` (`so->currTuples`), shared by this
-        // page's matches once the page is read.
-        let start = buf.len();
+        // Matched tuples go into `room` (`so->currTuples`).
         let mut room = None;
         let mut used = 0;
         let (mut o, end) = match self.backward {
@@ -789,19 +792,15 @@ impl<'a> BtScan<'a> {
             let t = item(p, at);
             let (ok, c) = self.checkkeys(t, natts)?;
             if ok {
-                let shared = match self.tids_only {
-                    true => Itup::default(),
+                let (at_room, len) = match self.tids_only {
+                    true => (0, 0),
                     false => {
                         let room = room.get_or_insert_with(|| self.room());
                         let len = tuple_size(t);
-                        // (unique: no Itup has it before the loop ends)
+                        // (unique: no Itup has it until the page is read)
                         Arc::get_mut(room).unwrap()[used..used + len].copy_from_slice(&t[..len]);
                         used += len;
-                        Itup {
-                            page: None,
-                            at: (used - len) as u16,
-                            len: len as u16,
-                        }
+                        ((used - len) as u16, len as u16)
                     }
                 };
                 // (heap_tids, without a Vec per tuple)
@@ -814,7 +813,7 @@ impl<'a> BtScan<'a> {
                     } else {
                         read_tid(t, 0)
                     };
-                    buf.push_back((tid, shared.clone(), at));
+                    buf.push_back((tid, at_room, len, at));
                 }
             }
             if !c {
@@ -822,11 +821,8 @@ impl<'a> BtScan<'a> {
                 break;
             }
         }
-        if let Some(room) = room {
-            for m in buf.range_mut(start..) {
-                m.1.page = Some(room.clone());
-            }
-            self.spare.set(Some(room));
+        if room.is_some() {
+            self.spare.set(room);
         }
         // No page to the right when its high key shows no match can be
         // there (`_bt_readpage`'s `_bt_checkkeys` of P_HIKEY).
@@ -1003,6 +999,20 @@ impl<'a> BtScan<'a> {
         }
     }
 
+    /// Return match `m`.
+    fn give(&mut self, (tid, at, len, off): Match) -> (Tid, Itup) {
+        self.last = Some((off, tid));
+        let t = match len {
+            0 => Itup::default(),
+            _ => Itup {
+                page: self.spare.get_mut().clone(),
+                at,
+                len,
+            },
+        };
+        (tid, t)
+    }
+
     fn step(&mut self) -> Result<Option<(Tid, Itup)>> {
         if self.par.is_some() {
             return self.parallel_step();
@@ -1013,9 +1023,8 @@ impl<'a> BtScan<'a> {
             self.first()?;
         }
         loop {
-            if let Some((tid, t, off)) = self.buf.pop_front() {
-                self.last = Some((off, tid));
-                return Ok(Some((tid, t)));
+            if let Some(m) = self.buf.pop_front() {
+                return Ok(Some(self.give(m)));
             }
             if self.done {
                 self.killitems()?;
@@ -1032,9 +1041,8 @@ impl BtScan<'_> {
     /// participant seized, a page at a time.
     fn parallel_step(&mut self) -> Result<Option<(Tid, Itup)>> {
         loop {
-            if let Some((tid, t, off)) = self.buf.pop_front() {
-                self.last = Some((off, tid));
-                return Ok(Some((tid, t)));
+            if let Some(m) = self.buf.pop_front() {
+                return Ok(Some(self.give(m)));
             }
             self.killitems()?;
             self.done = false;
