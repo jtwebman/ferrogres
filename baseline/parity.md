@@ -910,8 +910,10 @@ EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF), serial, shared hit+read of th
 | | stock | before | after |
 |---|---|---|---|
 | Q22 Index Only Scan orders_o_custkey_idx (19000 loops) | 57001 | 69696 | 57001 |
-| Q21 Index Scan lineitem l3 (156739 loops) | 556027 | 629244 | 556027 |
-| Q21 Index Scan lineitem l2 (13859 loops) | 54705 | 55489 | 54705 |
+| Q21 Index Scan lineitem l3 (156739 loops) | 556027 | 629244* | 556027 |
+| Q21 Index Scan lineitem l2 (13859 loops) | 54705 | 55489* | 54705 |
+
+(* not main: this branch before the heap block stayed pinned across rescans.)
 
 Q22 parallel: 57003 against stock's 57005. Q18's and Q2's index scan totals match stock too, except Q2's correlated
 SubPlan (below).
