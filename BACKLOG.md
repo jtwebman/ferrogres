@@ -4451,7 +4451,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: cause known; 10 runs under a parallel full stock run pass.
 
 ### P9-56 flaky stock tests: buffer_eviction ctid, timeouts_extended_functions_locks CONTEXT
-- status: doing (p9-56 agent)
+- status: done (p9-56: (1) bufmgr complete_reads published the page before dropping the read's own pin, so a seq scan's prune_opt saw 2 pins, failed the cleanup-lock check and skipped the opportunistic prune -> later versions placed differently (stock unpins in buffer_readv_complete before waking waiters); now unpins first; buffer_eviction dumps heap_page_items on mismatch. (2) statement timeout raised only when the timer thread ran (late), so a timeout due at a pg_sleep's end hit the gap between statements; Flags carry the statement deadline, pg_sleep calls XactEnd::poll_timeout, fire_timeout once per arming; pg_sleep rounds to whole ms like WaitLatch. Both 20/20 alone and 10-30/30 under CPU hogs; full stock 568/568 + isolation 139/139 on the merge. Left: other waits (pg_wait_until_termination etc.) don't poll_timeout yet)
 - deps: none
 - owns: crates/server/tests/stock.rs (those tests), crates/query/src/exec/funcs.rs (pg_sleep), whatever the cause needs
 - do: (1) timeouts_extended_functions_locks fails ~1/3 even alone (2026-12-16): `do $$ ... loop perform pg_sleep(0.05) ...` with statement_timeout 200ms gives CONTEXT "PL/pgSQL function inline_code_block line 1 at PERFORM" where stock gives "SQL statement \"SELECT pg_sleep(0.05)\"" first: our pg_sleep polls env.cancel every 10 ms but the statement timeout seems to be raised elsewhere (after pg_sleep returns), so it races the statement end. Stock: the timeout sets the latch, pg_sleep's WaitLatch wakes and CHECK_FOR_INTERRUPTS raises inside the statement. Make pg_sleep (and other waits) see a pending statement/lock timeout. (2) buffer_eviction (shared_buffers 1MB): ctid of id 25999 (808,8) vs stock (808,4), once in a slow full run and once in an agent's first run after autovacuum was turned off on its table; passes 11+ times alone. Find the nondeterminism (bgwriter/checkpointer timing vs FSM updates? opportunistic prune horizon? hint bits on evicted pages?) and whether it is a real placement difference from stock.
@@ -4975,6 +4975,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-16 P9-56: two stock flakes fixed at the cause (AIO completion pin order skipped prunes; statement timeout raised late between statements); stock 568/568, isolation 139/139.
 - 2026-12-16 P5-46: inline qual comparisons + compact deform walk, macOS serial Q6 0.82x, Q12 0.93x, Q21 1.27x, Q1 1.01x stock; stock 567 + buffer_eviction flake (P9-56).
 - 2026-12-16 P5-44: Q18 parallel slowdown was a shared static Arc refcount in btree TID scans (not bufmgr), Linux Q18 default 2.34 -> 1.63 s; batch check on the merge: regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66, qfuzz clean, stock 567 + timeouts_extended_functions_locks flake (P9-56).
 - 2026-12-16 P5-48: hash join bucket array over packed records, macOS Q13 serial 2.39x -> 1.70x, others small; stock 568 (buffer_eviction flaked under load: autovacuum now off on its table).
