@@ -1310,11 +1310,10 @@ impl Apply<'_> {
             // run_tablesync_worker: the copy, then the stream from the
             // table's own slot and origin up to the apply worker's position
             self.applying = true;
-            let slot = self.table_sync_start(relid);
-            self.applying = false;
-            let Some(slot) = slot? else {
+            let Some(slot) = self.table_sync_start(relid)? else {
                 return Ok(Stop::Exit);
             };
+            self.applying = false;
             (slot.clone(), slot)
         } else {
             let Some(slot) = self.sub.subslotname.clone() else {
