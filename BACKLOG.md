@@ -575,6 +575,21 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: (audit 2026-12-13: all pg_replication_origin_* functions exist, exec/originfuncs.rs; CREATE SUBSCRIPTION ... SERVER goes through the FDW connection function in subscriptioncmds.rs; pg_available_wal_summaries etc. listed in exec/adminfuncs.rs) left: the WAL summarizer itself (summarize_wal GUC is value-only, no summaries are written to pg_wal/summaries), and pg_combinebackup / incremental BASE_BACKUP on top of it.
 - done when: upstream subscription and pg_combinebackup TAP tests for these pass (P9-1 runner).
 
+### P9-57 TAP recovery/038_save_logical_slots_shutdown flaky (slot confirmed_flush vs shutdown checkpoint)
+- status: todo
+- deps: none
+- owns: crates/storage (checkpointer shutdown, logical slot save), crates/server walsender shutdown
+- do: fails ~3 of 4 runs on main (2026-12-17): "not ok 2 - Check that the slot's confirmed_flush LSN is the same as the latest_checkpoint location". Stock's shutdown waits for walsenders to send all WAL up to the shutdown checkpoint and the subscriber to confirm it, then CheckPointReplicationSlots(is_shutdown=true) saves slots whose confirmed_flush moved (slot.c last_saved_confirmed_flush). Find which step we skip or order differently.
+- done when: 10/10 runs pass; TAP recovery suite no worse.
+
+### P9-58 TAP subscription/100_bugs: injection point logical-replication-relation-received
+- status: todo
+- deps: none
+- owns: crates/server logical apply worker (logicalrep_relation open), ext injection points
+- do: 100_bugs times out after #20 on main: it attaches injection point 'logical-replication-relation-received' with callback logicalrep_relation_redirect (test_decoding? see upstream src/test/subscription/t/100_bugs.pl and the injection_points module) and waits for 'cannot use relation "pg_catalog.pg_class" as logical replication target'. We don't have that injection point. Add it at the matching place (upstream logical/relation.c) and the check that refuses a catalog relation as target.
+- done when: 100_bugs passes all its tests; tap-passlist updated by the lead.
+
+
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
@@ -613,17 +628,3 @@ Newest first; the last 20 here, the full log in docs/backlog-done.md.
 - 2026-12-16 P5-37a: io_method=worker async seq-scan reads via I/O worker threads (storage aio.rs); flat in the container (cached reads), needs real disk; stock 557, isolation 139/139.
 - 2026-12-15 batch check green on 43b00715: regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66.
 - 2026-12-15 P5-23: disabled nodes counted through Gather and upper paths; crashtest plan check fixed.
-
-### P9-57 TAP recovery/038_save_logical_slots_shutdown flaky (slot confirmed_flush vs shutdown checkpoint)
-- status: todo
-- deps: none
-- owns: crates/storage (checkpointer shutdown, logical slot save), crates/server walsender shutdown
-- do: fails ~3 of 4 runs on main (2026-12-17): "not ok 2 - Check that the slot's confirmed_flush LSN is the same as the latest_checkpoint location". Stock's shutdown waits for walsenders to send all WAL up to the shutdown checkpoint and the subscriber to confirm it, then CheckPointReplicationSlots(is_shutdown=true) saves slots whose confirmed_flush moved (slot.c last_saved_confirmed_flush). Find which step we skip or order differently.
-- done when: 10/10 runs pass; TAP recovery suite no worse.
-
-### P9-58 TAP subscription/100_bugs: injection point logical-replication-relation-received
-- status: todo
-- deps: none
-- owns: crates/server logical apply worker (logicalrep_relation open), ext injection points
-- do: 100_bugs times out after #20 on main: it attaches injection point 'logical-replication-relation-received' with callback logicalrep_relation_redirect (test_decoding? see upstream src/test/subscription/t/100_bugs.pl and the injection_points module) and waits for 'cannot use relation "pg_catalog.pg_class" as logical replication target'. We don't have that injection point. Add it at the matching place (upstream logical/relation.c) and the check that refuses a catalog relation as target.
-- done when: 100_bugs passes all its tests; tap-passlist updated by the lead.
