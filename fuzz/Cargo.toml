@@ -10,11 +10,18 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 storage = { path = "../crates/storage" }
+alloc = { path = "../crates/alloc" }
 
 [workspace]
 
 [[bin]]
 name = "storage_crc32c"
 path = "fuzz_targets/storage_crc32c.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "alloc_ops"
+path = "fuzz_targets/alloc_ops.rs"
 test = false
 doc = false

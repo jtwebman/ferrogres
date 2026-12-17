@@ -89,11 +89,7 @@ fn threads() {
     let (threads, rounds, ops) = if cfg!(miri) {
         (3, 2, 150)
     } else {
-        (
-            std::env::var("ST").map_or(16, |v| v.parse().unwrap()),
-            6,
-            20_000,
-        )
+        (16, 6, 20_000)
     };
     let mut survivors: Vec<Obj> = Vec::new();
     for round in 0..rounds {

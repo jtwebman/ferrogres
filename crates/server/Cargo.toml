@@ -10,6 +10,7 @@ name = "ferrogres"
 path = "src/main.rs"
 
 [dependencies]
+alloc = { path = "../alloc", optional = true }
 catalog = { path = "../catalog" }
 contrib = { path = "../contrib", optional = true }
 errors = { path = "../errors" }
@@ -30,7 +31,10 @@ aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sy
 
 [features]
 # xml is on by default (stock is built --with-libxml); embedded/WASM builds pass --no-default-features
-default = ["xml", "contrib", "tls"]
+default = ["xml", "contrib", "tls", "alloc"]
+# our own global allocator (crates/alloc) for the server binary; off = the
+# system malloc
+alloc = ["dep:alloc"]
 # TLS connections (SSLRequest, direct SSL); a WASM build leaves it out
 tls = ["dep:rustls", "dep:aws-lc-rs"]
 # the contrib extensions (crates/contrib)
