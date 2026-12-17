@@ -45,6 +45,16 @@ const DEAD: *mut Heap = ptr::without_provenance_mut(1);
 /// The allocator: `#[global_allocator] static A: alloc::Alloc = alloc::Alloc;`
 pub struct Alloc;
 
+/// Segments mapped now (for tests: memory of exited threads comes back).
+pub fn segments() -> usize {
+    SEGMENTS.load(Relaxed)
+}
+
+unsafe fn unmap_segment(seg: *mut Segment) {
+    SEGMENTS.fetch_sub(1, Relaxed);
+    unsafe { os::unmap(seg.cast(), SEGMENT, SEGMENT) };
+}
+
 struct Block {
     next: *mut Block,
 }
@@ -109,7 +119,11 @@ fn class_of(size: usize) -> usize {
 /// Slices per page: room for at least 8 blocks.
 const fn span_of(c: usize) -> usize {
     let bytes = class_size(c) * 8;
-    if bytes <= SLICE { 1 } else { bytes.div_ceil(SLICE) }
+    if bytes <= SLICE {
+        1
+    } else {
+        bytes.div_ceil(SLICE)
+    }
 }
 
 /// The size class for a layout, or None for a large (own mapping) one.
@@ -164,6 +178,7 @@ struct SharedCell(UnsafeCell<Shared>);
 unsafe impl Sync for SharedCell {}
 
 static POOL: Lock = Lock(AtomicBool::new(false)); // abandoned, heaps, key
+static SEGMENTS: AtomicUsize = AtomicUsize::new(0);
 static FALLBACK: Lock = Lock(AtomicBool::new(false));
 static SHARED: SharedCell = SharedCell(UnsafeCell::new(Shared {
     abandoned: null_mut(),
@@ -190,9 +205,12 @@ impl Heap {
     };
 }
 
+/// The segment of a block or page. Uses the provenance the segment's
+/// mapping exposed, not the caller's (Miri: a block pointer may only reach
+/// its block).
 #[inline]
 fn segment_of<T>(p: *mut T) -> *mut Segment {
-    p.map_addr(|a| a & !(SEGMENT - 1)).cast()
+    ptr::with_exposed_provenance_mut(p.addr() & !(SEGMENT - 1))
 }
 
 unsafe fn page_start(seg: *mut Segment, page: *mut Page) -> *mut u8 {
@@ -283,7 +301,11 @@ unsafe fn page_alloc(page: *mut Page) -> *mut u8 {
                 let first = page_start(seg, page).add((*page).carved as usize * bs);
                 for i in 0..n {
                     let b = first.add(i * bs).cast::<Block>();
-                    (*b).next = if i + 1 < n { first.add((i + 1) * bs).cast() } else { null_mut() };
+                    (*b).next = if i + 1 < n {
+                        first.add((i + 1) * bs).cast()
+                    } else {
+                        null_mut()
+                    };
                 }
                 (*page).free = first.cast();
                 (*page).carved += n as u32;
@@ -315,7 +337,7 @@ unsafe fn release_page(h: *mut Heap, seg: *mut Segment, page: *mut Page) -> bool
         if (*h).spare.is_null() {
             (*h).spare = seg;
         } else {
-            os::unmap(seg.cast(), SEGMENT, SEGMENT);
+            unmap_segment(seg);
         }
         true
     }
@@ -406,6 +428,8 @@ unsafe fn new_page(h: *mut Heap, c: usize) -> *mut Page {
                 if seg.is_null() {
                     return null_mut();
                 }
+                seg.expose_provenance();
+                SEGMENTS.fetch_add(1, Relaxed);
                 (*seg).owner.store(h.addr(), Relaxed);
                 (*seg).free = ALL_FREE;
             }
@@ -452,7 +476,11 @@ unsafe fn slow_alloc(h: *mut Heap, c: usize) -> *mut u8 {
             }
         }
         let page = new_page(h, c);
-        if page.is_null() { null_mut() } else { page_alloc(page) }
+        if page.is_null() {
+            null_mut()
+        } else {
+            page_alloc(page)
+        }
     }
 }
 
@@ -466,7 +494,11 @@ unsafe fn new_heap() -> Option<*mut Heap> {
         }
         if (*s).heaps.is_null() {
             let chunk = os::map(SLICE, 4096).cast::<Heap>();
-            for i in 0..(if chunk.is_null() { 0 } else { SLICE / size_of::<Heap>() }) {
+            for i in 0..(if chunk.is_null() {
+                0
+            } else {
+                SLICE / size_of::<Heap>()
+            }) {
                 (*chunk.add(i)).next = (*s).heaps;
                 (*s).heaps = chunk.add(i);
             }
@@ -478,7 +510,10 @@ unsafe fn new_heap() -> Option<*mut Heap> {
         let key = (*s).key;
         POOL.unlock();
         let key = key.filter(|_| !h.is_null())?;
-        h.write(Heap { adopts: true, ..Heap::EMPTY });
+        h.write(Heap {
+            adopts: true,
+            ..Heap::EMPTY
+        });
         HEAP.set(h);
         os::set_specific(key, h.cast());
         Some(h)
@@ -503,7 +538,7 @@ unsafe extern "C" fn thread_exit(arg: *mut c_void) {
             seg = next;
         }
         if !(*h).spare.is_null() {
-            os::unmap((*h).spare.cast(), SEGMENT, SEGMENT);
+            unmap_segment((*h).spare);
         }
         POOL.lock();
         (*h).next = (*s).heaps;
@@ -568,7 +603,10 @@ unsafe fn small_free(p: *mut u8) {
             let mut head = (*page).remote.load(Relaxed);
             loop {
                 (*b).next = head;
-                match (*page).remote.compare_exchange_weak(head, b, Release, Relaxed) {
+                match (*page)
+                    .remote
+                    .compare_exchange_weak(head, b, Release, Relaxed)
+                {
                     Ok(_) => break,
                     Err(now) => head = now,
                 }
@@ -666,12 +704,22 @@ mod tests {
         for c in 1..CLASSES {
             assert!(class_size(c) > class_size(c - 1));
             assert_eq!(class_of(class_size(c)), c);
-            assert_eq!(class_of(class_size(c) - 1), if class_size(c) - 1 <= class_size(c - 1) { c - 1 } else { c });
+            assert_eq!(
+                class_of(class_size(c) - 1),
+                if class_size(c) - 1 <= class_size(c - 1) {
+                    c - 1
+                } else {
+                    c
+                }
+            );
             assert!(span_of(c) <= 32 && span_of(c) * SLICE / class_size(c) >= 8);
         }
         for size in 1..=MAX_SMALL {
             let c = class_of(size);
-            assert!(class_size(c) >= size && (c == 1 || class_size(c - 1) < size), "{size}");
+            assert!(
+                class_size(c) >= size && (c == 1 || class_size(c - 1) < size),
+                "{size}"
+            );
         }
         for align in [16, 32, 64, 128, 4096, SLICE] {
             for size in [1, 17, 100, 3000, 70000] {

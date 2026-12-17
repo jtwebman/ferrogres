@@ -41,7 +41,11 @@ impl Obj {
         let l = Layout::from_size_align(size, align).unwrap();
         let p = unsafe { alloc(l) };
         assert!(!p.is_null() && p.addr().is_multiple_of(align));
-        let mut o = Obj { p, l, seed: rng.next() as u8 };
+        let mut o = Obj {
+            p,
+            l,
+            seed: rng.next() as u8,
+        };
         o.fill(0);
         o
     }
@@ -52,7 +56,12 @@ impl Obj {
     }
     fn check(&self, upto: usize) {
         for i in (0..upto.min(self.l.size())).step_by(7) {
-            assert_eq!(unsafe { *self.p.add(i) }, self.seed.wrapping_add(i as u8), "corrupt at {i} of {:?}", self.l);
+            assert_eq!(
+                unsafe { *self.p.add(i) },
+                self.seed.wrapping_add(i as u8),
+                "corrupt at {i} of {:?}",
+                self.l
+            );
         }
     }
     fn realloc(&mut self, rng: &mut Rng) {
@@ -77,7 +86,15 @@ impl Drop for Obj {
 
 #[test]
 fn threads() {
-    let (threads, rounds, ops) = if cfg!(miri) { (3, 2, 150) } else { (std::env::var("ST").map_or(16, |v| v.parse().unwrap()), 6, 20_000) };
+    let (threads, rounds, ops) = if cfg!(miri) {
+        (3, 2, 150)
+    } else {
+        (
+            std::env::var("ST").map_or(16, |v| v.parse().unwrap()),
+            6,
+            20_000,
+        )
+    };
     let mut survivors: Vec<Obj> = Vec::new();
     for round in 0..rounds {
         let mut senders = Vec::new();
@@ -100,7 +117,9 @@ fn threads() {
                     for _ in 0..ops {
                         match rng.below(10) {
                             0..4 => live.push(Obj::new(&mut rng)),
-                            4..6 if !live.is_empty() => drop(live.swap_remove(rng.below(live.len() as u64))),
+                            4..6 if !live.is_empty() => {
+                                drop(live.swap_remove(rng.below(live.len() as u64)))
+                            }
                             6 if !live.is_empty() => {
                                 let n = rng.below(live.len() as u64);
                                 live[n].realloc(&mut rng);
@@ -136,9 +155,13 @@ fn threads() {
 fn thread_exit_with_live_blocks() {
     let n = if cfg!(miri) { 50 } else { 5000 };
     for _ in 0..if cfg!(miri) { 2 } else { 20 } {
-        let blocks = std::thread::spawn(move || (0..n).map(|i| vec![i as u8; 1 + i % 500]).collect::<Vec<_>>())
-            .join()
-            .unwrap();
+        let blocks = std::thread::spawn(move || {
+            (0..n)
+                .map(|i| vec![i as u8; 1 + i % 500])
+                .collect::<Vec<_>>()
+        })
+        .join()
+        .unwrap();
         for (i, b) in blocks.iter().enumerate() {
             assert!(b.iter().all(|&x| x == i as u8));
         }

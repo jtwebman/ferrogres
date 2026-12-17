@@ -1,6 +1,7 @@
 //! The OS calls: anonymous memory mappings, and the pthread key whose
 //! destructor abandons a thread's heap. Under Miri the mappings come from
 //! `System` (Miri cannot unmap part of a mapping).
+#![cfg_attr(miri, allow(dead_code))] // the real mappings
 // unsafe-ffi-only: mmap/munmap/mremap of anonymous memory, pthread_key_create/setspecific; no input data to fuzz.
 
 use core::ffi::c_void;
@@ -11,7 +12,8 @@ type Key = u32;
 type Key = usize; // macOS and the BSDs: unsigned long
 
 unsafe extern "C" {
-    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
+    -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
     #[cfg(target_os = "linux")]
     fn mremap(old: *mut c_void, old_len: usize, new_len: usize, flags: i32, ...) -> *mut c_void;
@@ -32,7 +34,11 @@ const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 pub unsafe fn map(size: usize, align: usize) -> *mut u8 {
     let raw = |len| unsafe {
         let p = mmap(core::ptr::null_mut(), len, PROT_RW, MAP_FLAGS, -1, 0);
-        if p == MAP_FAILED { core::ptr::null_mut() } else { p.cast::<u8>() }
+        if p == MAP_FAILED {
+            core::ptr::null_mut()
+        } else {
+            p.cast::<u8>()
+        }
     };
     if align <= 4096 {
         return raw(size);
@@ -64,7 +70,9 @@ pub unsafe fn unmap(p: *mut u8, size: usize, _align: usize) {
 pub unsafe fn remap(p: *mut u8, old: usize, new: usize, align: usize) -> Option<*mut u8> {
     #[cfg(all(target_os = "linux", not(miri)))]
     if align <= 4096 {
-        let q = unsafe { mremap(p.cast(), old, new, 1 /* MREMAP_MAYMOVE */) };
+        let q = unsafe {
+            mremap(p.cast(), old, new, 1 /* MREMAP_MAYMOVE */)
+        };
         return (q != MAP_FAILED).then_some(q.cast());
     }
     let _ = (p, old, new, align);
