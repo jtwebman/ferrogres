@@ -99,6 +99,11 @@ pub struct BtScan<'a> {
     pages: std::cell::Cell<(u32, u32)>,
     /// [`BtScan::near`]: a leaf to try starting on before descending.
     hint: Option<u32>,
+    /// The room matched tuples are copied into (`so->currTuples`), kept
+    /// for the next page once no [`Itup`] holds it any more.
+    spare: std::cell::Cell<Option<Arc<[u8]>>>,
+    /// [`Self::first`]'s insertion key columns, reused.
+    ins_keys: Vec<Option<Datum>>,
 }
 
 /// One participant's view of a parallel scan: the shared position, the
@@ -230,6 +235,53 @@ impl<'a> BtScan<'a> {
         keys: Vec<ScanKey>,
         backward: bool,
     ) -> BtScan<'a> {
+        let mut s = BtScan {
+            c,
+            ix,
+            keys: Vec::new(),
+            backward,
+            buf: VecDeque::new(),
+            last: None,
+            killed: Vec::new(),
+            cur: P_NONE,
+            lsn: 0,
+            next: P_NONE,
+            started: false,
+            done: false,
+            ssi: None,
+            par: None,
+            descents: 0,
+            tids_only: false,
+            recycled: 0,
+            vals: Default::default(),
+            pages: Default::default(),
+            hint: None,
+            spare: Default::default(),
+            ins_keys: Vec::new(),
+        };
+        s.set_keys(keys);
+        s
+    }
+
+    /// `btrescan`: start over with new keys (a nested loop's next probe),
+    /// keeping the scan's room; first the killed items of the page it
+    /// was on are marked. Not for parallel scans.
+    // matches src/backend/access/nbtree/nbtree.c btrescan
+    pub fn rescan(&mut self, keys: Vec<ScanKey>, near: Option<u32>) -> Result<()> {
+        debug_assert!(self.par.is_none());
+        let killed = self.killitems();
+        self.buf.clear();
+        self.killed.clear();
+        self.started = false;
+        self.done = false;
+        self.hint = near;
+        self.set_keys(keys);
+        killed
+    }
+
+    /// `_bt_preprocess_keys`, the little of it there is.
+    fn set_keys(&mut self, keys: Vec<ScanKey>) {
+        let ix = &self.ix;
         // Leading columns with an = (or IS NULL) key: all their keys are
         // required; on the next column, the inequality bounding each
         // direction is (`_bt_mark_scankey_required`).
@@ -241,9 +293,8 @@ impl<'a> BtScan<'a> {
         while neq < ix.nkeyatts() && has_eq(neq + 1) {
             neq += 1;
         }
-        let keys = keys
-            .into_iter()
-            .map(|k| {
+        self.keys.clear();
+        self.keys.extend(keys.into_iter().map(|k| {
                 let desc = ix.keys.get(k.attno - 1).is_some_and(|c| c.desc);
                 let eff = if desc && k.strategy != BT_EQUAL {
                     commute(k.strategy)
@@ -263,30 +314,7 @@ impl<'a> BtScan<'a> {
                     req_fwd,
                     req_bkwd,
                 }
-            })
-            .collect();
-        BtScan {
-            c,
-            ix,
-            keys,
-            backward,
-            buf: VecDeque::new(),
-            last: None,
-            killed: Vec::new(),
-            cur: P_NONE,
-            lsn: 0,
-            next: P_NONE,
-            started: false,
-            done: false,
-            ssi: None,
-            par: None,
-            descents: 0,
-            tids_only: false,
-            recycled: 0,
-            vals: Default::default(),
-            pages: Default::default(),
-            hint: None,
-        }
+            }));
     }
 
     /// Try starting on leaf `blk` (where an earlier scan of the index got
@@ -528,38 +556,39 @@ impl<'a> BtScan<'a> {
         self.descents += 1;
         // The start key per column, in order, while each is = (or the
         // last one is a bound in the scan's direction).
-        let mut start: Vec<&Key> = Vec::new();
+        let mut start = std::mem::take(&mut self.ins_keys);
+        start.clear();
         let mut strat_total = BT_EQUAL;
+        // Cross-type keys compare index value against arg; the insertion
+        // key compares the same way, so only same-type cmp procs work in
+        // _bt_compare. ponytail: a key with another cmp than the column's
+        // can't position the scan; start from the end instead.
+        let mut same = true;
         for a in 1..=self.ix.nkeyatts() {
             let eq = self
                 .keys
                 .iter()
                 .find(|k| k.k.attno == a && (k.eff == BT_EQUAL || k.k.arg.is_none()));
-            if let Some(k) = eq {
-                start.push(k);
-                continue;
-            }
-            let bound = self.keys.iter().find(|k| {
-                k.k.attno == a
-                    && k.k.arg.is_some()
-                    && if self.backward {
-                        k.eff <= BT_LESS_EQUAL
-                    } else {
-                        k.eff >= BT_GREATER_EQUAL
-                    }
-            });
-            if let Some(k) = bound {
-                start.push(k);
+            let bound = || {
+                self.keys.iter().find(|k| {
+                    k.k.attno == a
+                        && k.k.arg.is_some()
+                        && if self.backward {
+                            k.eff <= BT_LESS_EQUAL
+                        } else {
+                            k.eff >= BT_GREATER_EQUAL
+                        }
+                })
+            };
+            let Some(k) = eq.or_else(bound) else { break };
+            start.push(k.k.arg.clone());
+            same &= k.k.cmp.same(&self.ix.keys[a - 1].cmp);
+            if eq.is_none() {
                 strat_total = k.eff;
+                break;
             }
-            break;
         }
-        // Cross-type keys compare index value against arg; the insertion
-        // key compares the same way, so only same-type cmp procs work in
-        // _bt_compare. ponytail: a key with another cmp than the column's
-        // can't position the scan; start from the end instead.
-        let positions = !start.is_empty()
-            && (start.iter()).all(|k| k.k.cmp.same(&self.ix.keys[k.k.attno - 1].cmp));
+        let positions = !start.is_empty() && same;
         let (nextkey, goback) = match (self.backward, strat_total) {
             (false, BT_EQUAL | BT_GREATER_EQUAL) => (false, false),
             (false, _) => (true, false),
@@ -567,15 +596,22 @@ impl<'a> BtScan<'a> {
             (true, _) => (true, true),
         };
         let mut key = ScanInsert {
-            keys: start.iter().map(|k| k.k.arg.clone()).collect(),
+            keys: start,
             scantid: None,
             nextkey,
             backward: goback,
             allequalimage: false,
             anynullkeys: false,
         };
+        let r = self.first_from(&mut key, positions);
+        self.ins_keys = key.keys;
+        r
+    }
+
+    /// [`Self::first`] from the insertion key it built.
+    fn first_from(&mut self, key: &mut ScanInsert, positions: bool) -> Result<()> {
         if let Some(blk) = self.hint.take().filter(|_| positions && self.ssi.is_none())
-            && self.start_on(&key, blk)
+            && self.start_on(key, blk)
         {
             return Ok(());
         }
@@ -590,7 +626,7 @@ impl<'a> BtScan<'a> {
             return self.endpoint(meta);
         }
         key.allequalimage = meta.allequalimage;
-        self.search(&key, meta.fastroot)
+        self.search(key, meta.fastroot)
     }
 
     /// [`Self::first`] on leaf `blk` ([`Self::near`]) when `key`'s start is
@@ -655,12 +691,17 @@ impl<'a> BtScan<'a> {
         }
     }
 
-    /// `_bt_checkkeys` for one tuple: `(matches, continue the scan)`.
-    fn checkkeys(&self, t: &[u8]) -> Result<(bool, bool)> {
+    /// `_bt_checkkeys` for one tuple of `natts` columns (fewer in a
+    /// truncated high key, whose missing columns pass):
+    /// `(matches, continue the scan)`.
+    fn checkkeys(&self, t: &[u8], natts: usize) -> Result<(bool, bool)> {
         let n = self.keys.iter().map(|k| k.k.attno).max().unwrap_or(0);
         let vals = &mut *self.vals.borrow_mut();
-        self.ix.deform_into(t, n, vals)?;
+        self.ix.deform_into(t, n.min(natts), vals)?;
         for k in &self.keys {
+            if k.k.attno > natts {
+                continue;
+            }
             let col = &self.ix.keys[k.k.attno - 1];
             let req = if self.backward { k.req_bkwd } else { k.req_fwd };
             let v = &vals[k.k.attno - 1];
@@ -726,29 +767,42 @@ impl<'a> BtScan<'a> {
         };
         let minoff = first_data_key(p);
         let maxoff = page::max_offset(p);
+        let natts = self.ix.natts();
         let mut cont = true;
-        // (the page's copy its matches share)
-        let mut copy: Option<Arc<[u8]>> = None;
-        let offs: Box<dyn Iterator<Item = u16>> = if self.backward {
-            Box::new((minoff..=off.min(maxoff)).rev())
-        } else {
-            Box::new(off.max(minoff)..=maxoff)
+        // Matched tuples go into `room` (`so->currTuples`), shared by this
+        // page's matches once the page is read.
+        let start = buf.len();
+        let mut room = None;
+        let mut used = 0;
+        let (mut o, end) = match self.backward {
+            true => (off.min(maxoff) as i32, minoff as i32),
+            false => (off.max(minoff) as i32, maxoff as i32),
         };
-        for o in offs {
+        let step = if self.backward { -1 } else { 1 };
+        while (o - end) * step <= 0 {
+            let at = o as u16;
+            o += step;
             // ignore_killed_tuples
-            if page::item_id(p, o).flags == page::LP_DEAD {
+            if page::item_id(p, at).flags == page::LP_DEAD {
                 continue;
             }
-            let t = item(p, o);
-            let (ok, c) = self.checkkeys(t)?;
+            let t = item(p, at);
+            let (ok, c) = self.checkkeys(t, natts)?;
             if ok {
                 let shared = match self.tids_only {
                     true => Itup::default(),
-                    false => Itup {
-                        page: Some(copy.get_or_insert_with(|| Arc::from(p)).clone()),
-                        at: (t.as_ptr() as usize - p.as_ptr() as usize) as u16,
-                        len: tuple_size(t) as u16,
-                    },
+                    false => {
+                        let room = room.get_or_insert_with(|| self.room());
+                        let len = tuple_size(t);
+                        // (unique: no Itup has it before the loop ends)
+                        Arc::get_mut(room).unwrap()[used..used + len].copy_from_slice(&t[..len]);
+                        used += len;
+                        Itup {
+                            page: None,
+                            at: (used - len) as u16,
+                            len: len as u16,
+                        }
+                    }
                 };
                 // (heap_tids, without a Vec per tuple)
                 let posting = is_posting(t);
@@ -760,7 +814,7 @@ impl<'a> BtScan<'a> {
                     } else {
                         read_tid(t, 0)
                     };
-                    buf.push_back((tid, shared.clone(), o));
+                    buf.push_back((tid, shared.clone(), at));
                 }
             }
             if !c {
@@ -768,11 +822,33 @@ impl<'a> BtScan<'a> {
                 break;
             }
         }
+        if let Some(room) = room {
+            for m in buf.range_mut(start..) {
+                m.1.page = Some(room.clone());
+            }
+            self.spare.set(Some(room));
+        }
+        // No page to the right when its high key shows no match can be
+        // there (`_bt_readpage`'s `_bt_checkkeys` of P_HIKEY).
+        if cont && !self.backward && !is_rightmost(p) {
+            let hk = item(p, P_HIKEY);
+            cont = self.checkkeys(hk, tuple_natts(hk, &self.ix))?.1;
+        }
         Ok(PageRead {
             lsn: crate::xlog::page_lsn(p),
             next,
             done: !cont || next == P_NONE,
         })
+    }
+
+    /// [`Self::spare`] if no [`Itup`] holds it any more, else new room.
+    fn room(&self) -> Arc<[u8]> {
+        if let Some(mut r) = self.spare.take()
+            && Arc::get_mut(&mut r).is_some()
+        {
+            return r;
+        }
+        vec![0; crate::BLCKSZ].into()
     }
 
     /// The heap tuple last returned is dead to every transaction
