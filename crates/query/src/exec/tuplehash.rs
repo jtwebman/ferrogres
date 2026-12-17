@@ -67,6 +67,20 @@ impl Keys {
         Ok(murmurhash32(h))
     }
 
+    /// A lone `int4` key (`int4eq`) of `row` as a number two rows'
+    /// [`Keys::equal`] compares like (NULL distinct from every value).
+    #[inline]
+    pub fn int4_key(&self, row: &[Option<Datum>]) -> Option<u64> {
+        match (&self.0[..], &self.1[..]) {
+            ([(col, _, _)], [(_, true)]) => Some(
+                row[*col]
+                    .as_ref()
+                    .map_or(0, |v| 1 << 32 | v.as_i32() as u32 as u64),
+            ),
+            _ => None,
+        }
+    }
+
     /// `ExecBuildGroupingEqual`: NULLs are equal to each other.
     pub fn equal(&self, a: &[Option<Datum>], b: &[Option<Datum>]) -> Result<bool> {
         for ((col, _, eq), &(_, int4)) in self.0.iter().zip(&self.1) {
@@ -292,6 +306,15 @@ mod tests {
             );
             let (a, b) = ([Some(d.clone())], [Some(Datum::from_i32(v ^ 1))]);
             assert!(k.equal(&a, &a).unwrap() && !k.equal(&a, &b).unwrap());
+            // the inline key compares like `equal`, NULL included
+            for (x, y) in [
+                (&a[..], &a[..]),
+                (&a, &b),
+                (&a, &[None]),
+                (&[None], &[None]),
+            ] {
+                assert_eq!(k.int4_key(x) == k.int4_key(y), k.equal(x, y).unwrap());
+            }
         }
     }
 

@@ -8858,11 +8858,22 @@ impl Planner<'_, '_> {
     }
 
     /// How many of scan `cols` of `rti`, at the end, only the scan's own
-    /// quals read (`scan_only`; [`Self::scan_cols`] puts them after the
-    /// reltarget's).
+    /// quals read (`scan_only`): not in the reltarget ([`Self::scan_cols`]
+    /// puts those last) nor read by what the scan computes (VIRTUAL
+    /// columns, PlaceHolderVars: `virt`).
     fn qual_only(&self, rti: usize, cols: &[i16]) -> usize {
+        let above = self.upper_needed.get(&rti);
+        let computed: Vec<i16> = (self.virt.get(&rti).into_iter())
+            .flat_map(|(_, es)| es.iter().flat_map(|(_, e)| e.vars()))
+            .filter(|v| v.varlevelsup == 0 && v.varno == rti)
+            .map(|v| v.varattno)
+            .collect();
         (cols.iter().rev())
-            .take_while(|&&a| self.scan_only.contains(&(rti, a)))
+            .take_while(|&&a| {
+                self.scan_only.contains(&(rti, a))
+                    && !above.is_some_and(|s| s.contains(&a))
+                    && !computed.contains(&a)
+            })
             .count()
     }
 
