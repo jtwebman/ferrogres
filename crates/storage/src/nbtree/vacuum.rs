@@ -114,7 +114,7 @@ fn needs_cleanup(x: &Transaction, ix: &BtIndex) -> Result<bool> {
     let c = x.cluster();
     let mut pool = c.buffers.share(&c.io);
     let r = rel(x, &mut pool, ix);
-    let (mp, _) = r.meta()?;
+    let mp = r.read(BTREE_METAPAGE)?;
     let prev = u32_at(&mp[..], META + 24);
     let n = r.pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
     Ok(prev > 0 && prev > n / 20)
@@ -448,7 +448,7 @@ fn pagedel(r: &mut Rel, v: &mut Vac, scanblk: u32) -> Result<()> {
                 if leftsib_splitflag(r, leftsib, leafblk)? {
                     return Ok(());
                 }
-                let (_, m) = r.meta()?;
+                let m = r.meta()?;
                 let mut key = mkscankey(r.ix, &hikey, m.allequalimage)?;
                 key.nextkey = false;
                 key.backward = true;

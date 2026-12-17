@@ -453,12 +453,14 @@ fn put(
     if free < t.len().next_multiple_of(8) {
         return Ok(None);
     }
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+    // in place: the caller's record covers it
+    let p = pool.held_mut(&c.smgr, rel, Fork::Main, blk)?;
     let off = page::add_heap_item(&mut p[..], t).expect("free space was checked");
     let at = page::item_id(&p[..], off).off as usize;
     put_ctid(&mut p[at..], (blk, off));
     page::set_prunable(&mut p[..], xid);
-    let (cleared, vm) = if clear_vm {
+    let all_visible = page::header(&p[..]).flags & PD_ALL_VISIBLE != 0;
+    let (cleared, vm) = if clear_vm && all_visible {
         clear_all_visible(pool, c, rel, blk)?
     } else {
         (false, None)
@@ -1188,16 +1190,18 @@ pub fn insert_multi(
         let mut on_page: Vec<(u16, usize)> = vec![(at.tid.1, i)];
         out.push(at.tid);
         i += 1;
-        // as many more as the page takes
-        while i < tups.len() {
-            let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
-            if page::heap_free_space(&p[..]) < tups[i].len().next_multiple_of(8) + save {
-                break;
-            }
-            let more = put(&mut pool, c, rel, blk, &tups[i], xid, !frozen)?
-                .expect("free space was checked");
-            on_page.push((more.tid.1, i));
-            out.push(more.tid);
+        // as many more as the page takes, in place (its all-visible bit
+        // is clear now if it is to be: `put` cleared it)
+        let p = pool.held_mut(&c.smgr, rel, Fork::Main, blk)?;
+        while i < tups.len()
+            && page::heap_free_space(&p[..]) >= tups[i].len().next_multiple_of(8) + save
+        {
+            let off = page::add_heap_item(&mut p[..], &tups[i]).expect("free space was checked");
+            let at = page::item_id(&p[..], off).off as usize;
+            put_ctid(&mut p[at..], (blk, off));
+            page::set_prunable(&mut p[..], xid);
+            on_page.push((off, i));
+            out.push((blk, off));
             i += 1;
         }
         let last = i == tups.len();

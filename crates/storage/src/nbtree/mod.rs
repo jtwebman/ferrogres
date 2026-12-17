@@ -417,10 +417,16 @@ pub fn max_heap_tid(t: &[u8]) -> Tid {
 }
 /// The heap TIDs of a leaf tuple.
 pub fn heap_tids(t: &[u8]) -> Vec<Tid> {
+    let mut v = Vec::new();
+    push_heap_tids(t, &mut v);
+    v
+}
+/// [`heap_tids`] appended to `out`.
+pub fn push_heap_tids(t: &[u8], out: &mut Vec<Tid>) {
     if is_posting(t) {
-        (0..nposting(t)).map(|n| posting_tid(t, n)).collect()
+        out.extend((0..nposting(t)).map(|n| posting_tid(t, n)));
     } else {
-        vec![read_tid(t, 0)]
+        out.push(read_tid(t, 0));
     }
 }
 /// `BTreeTupleGetDownLink`.
@@ -631,15 +637,27 @@ fn image_eq(a: &Datum, b: &Datum, att: &Attr) -> bool {
 /// values are image-equal.
 pub(crate) fn keep_natts_fast(ix: &BtIndex, a: &[u8], b: &[u8]) -> Result<usize> {
     let n = ix.nkeyatts();
-    let va = deform(a, &ix.atts, n.min(tuple_natts(a, ix)))?;
-    let vb = deform(b, &ix.atts, n.min(tuple_natts(b, ix)))?;
+    let (na, nb) = (n.min(tuple_natts(a, ix)), n.min(tuple_natts(b, ix)));
+    let (mut ca, mut cb) = (AttCursor::new(a)?, AttCursor::new(b)?);
     let mut keep = 1;
-    for i in 0..n {
-        let (x, y) = (va.get(i).cloned().flatten(), vb.get(i).cloned().flatten());
-        match (x, y) {
-            (None, None) => {}
-            (Some(x), Some(y)) if image_eq(&x, &y, &ix.atts[i]) => {}
-            _ => break,
+    for (i, att) in ix.atts[..n].iter().enumerate() {
+        // (a truncated column counts as NULL)
+        let eq = if att.len > 0 {
+            // a fixed-width column's image is its stored bytes
+            let x = if i < na { ca.next_fixed(att)? } else { None };
+            let y = if i < nb { cb.next_fixed(att)? } else { None };
+            x == y
+        } else {
+            let x = if i < na { ca.next(att)? } else { None };
+            let y = if i < nb { cb.next(att)? } else { None };
+            match (x, y) {
+                (None, None) => true,
+                (Some(x), Some(y)) => image_eq(&x, &y, att),
+                _ => false,
+            }
+        };
+        if !eq {
+            break;
         }
         keep += 1;
     }
@@ -1309,6 +1327,22 @@ impl Rel<'_> {
     pub fn unlock(&mut self, blk: u32) -> Result<()> {
         (self.c.buffers).unlock(self.pool, self.ix.loc, Fork::Main, blk)
     }
+    /// [`Rel::lock`] without the copy: the page as locked, in place.
+    pub fn lock_in_place(&mut self, blk: u32) -> Result<&[u8; BLCKSZ]> {
+        let p = (self.pool).lock_page(&self.c.smgr, self.ix.loc, Fork::Main, blk)?;
+        check_page(self.ix, blk, &p[..])?;
+        Ok(p)
+    }
+    /// Page `blk`, held for change already, in place.
+    pub fn held(&mut self, blk: u32) -> Result<&[u8; BLCKSZ]> {
+        (self.pool).lock_page(&self.c.smgr, self.ix.loc, Fork::Main, blk)
+    }
+    /// Page `blk`, held for change already, to change in place
+    /// ([`Pool::held_mut`]): a record covering the change follows
+    /// ([`Rel::log`]) before the lock goes.
+    pub fn held_mut(&mut self, blk: u32) -> Result<&mut [u8; BLCKSZ]> {
+        (self.pool).held_mut(&self.c.smgr, self.ix.loc, Fork::Main, blk)
+    }
     pub fn write(&mut self, blk: u32, p: &[u8]) -> Result<()> {
         let dst = (self.pool).page(
             &self.c.smgr,
@@ -1375,10 +1409,13 @@ impl Rel<'_> {
         out.copy_from_slice(&p[..]);
         Ok((blk, out))
     }
-    pub fn meta(&self) -> Result<(Page, Meta)> {
-        let p = self.read(BTREE_METAPAGE)?;
-        let m = read_meta(&p[..], &self.ix.name)?;
-        Ok((p, m))
+    /// The metapage's fields (`_bt_getmeta`), read in place.
+    pub fn meta(&self) -> Result<Meta> {
+        let (c, ix) = (self.c, self.ix);
+        (self.pool).read_with(&c.smgr, ix.loc, Fork::Main, BTREE_METAPAGE, |p| {
+            check_page(ix, BTREE_METAPAGE, &p[..])?;
+            read_meta(&p[..], &ix.name)
+        })?
     }
 
     /// `_bt_moveright`; `forupdate` finishes the incomplete splits met
@@ -1445,7 +1482,7 @@ impl Rel<'_> {
     /// then moved right from as need be); readers follow the right-links
     /// instead.
     pub fn search(&mut self, key: &ScanInsert, forupdate: bool) -> Result<Option<Descent>> {
-        let (_, m) = self.meta()?;
+        let m = self.meta()?;
         if m.root == P_NONE {
             return Ok(None);
         }

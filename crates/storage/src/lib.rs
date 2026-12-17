@@ -247,7 +247,7 @@ pub struct ClusterState {
     /// How many times each relation's target block was forgotten (the
     /// smgr / relcache invalidation every backend gets): a session's
     /// [`TargetBlocks`] entry from an earlier count is stale.
-    pub(crate) target_gens: std::sync::Mutex<std::collections::HashMap<RelFileLocator, u64>>,
+    pub(crate) target_gens: std::sync::Mutex<FastMap<RelFileLocator, u64>>,
     /// Relation files removed by an ended transaction: a catalog snapshot
     /// that still names one is stale ([`Cluster::locator`], [`dropped`]).
     pub(crate) dropped_files: dropped::Registry,
@@ -942,18 +942,40 @@ mod tests {
 /// A backend's heap insert target blocks (`smgr_targblock` of its
 /// `SMgrRelation`s, `RelationGetTargetBlock` / `RelationSetTargetBlock`):
 /// the session keeps one across its transactions; each entry holds the
-/// relation's forget count when set ([`Cluster::forget_target_block`]).
+/// relation's forget count when set ([`Cluster::forget_target_block`]),
+/// and a flag kept with it (a btree's `allequalimage`).
 #[derive(Default, Debug)]
-pub struct TargetBlocks(std::cell::RefCell<std::collections::HashMap<RelFileLocator, (u32, u64)>>);
+pub struct TargetBlocks(std::cell::RefCell<FastMap<RelFileLocator, (u32, u64, bool)>>);
 
 impl TargetBlocks {
     pub(crate) fn get(&self, c: &Cluster, rel: RelFileLocator) -> Option<u32> {
-        let (blk, n) = *self.0.borrow().get(&rel)?;
-        (n == c.target_gen(rel)).then_some(blk)
+        self.get_with(c, rel).map(|(blk, _)| blk)
+    }
+
+    /// [`Self::get`] and the flag set with it; a stale entry goes.
+    pub(crate) fn get_with(&self, c: &Cluster, rel: RelFileLocator) -> Option<(u32, bool)> {
+        let mut m = self.0.borrow_mut();
+        let (blk, n, flag) = *m.get(&rel)?;
+        if n != c.target_gen(rel) {
+            m.remove(&rel);
+            return None;
+        }
+        Some((blk, flag))
     }
 
     pub(crate) fn set(&self, c: &Cluster, rel: RelFileLocator, blk: u32) {
-        self.0.borrow_mut().insert(rel, (blk, c.target_gen(rel)));
+        self.set_with(c, rel, blk, false)
+    }
+
+    /// [`Self::set`] with a flag. An entry already there for the same
+    /// block stays: the get that found it checked its forget count, or the
+    /// next one drops it.
+    pub(crate) fn set_with(&self, c: &Cluster, rel: RelFileLocator, blk: u32, flag: bool) {
+        let mut m = self.0.borrow_mut();
+        if m.get(&rel).is_some_and(|e| e.0 == blk && e.2 == flag) {
+            return;
+        }
+        m.insert(rel, (blk, c.target_gen(rel), flag));
     }
 
     pub(crate) fn forget(&self, rel: RelFileLocator) {
