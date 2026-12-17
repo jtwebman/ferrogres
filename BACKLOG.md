@@ -8,6 +8,8 @@ that isn't in this file is done.
 
 ## Current state (lead, 2026-12-16)
 
+- **History rewrite 2026-12-17 (owner OK):** main rewritten to drop fuzz/target (old tip c98bd946, kept as local ref `refs/rewrite/old-main`). Branches p5-58 and p5-60 are based on the old main: transplant with `git rebase --onto main refs/rewrite/old-main <branch>` (not `git merge`), then delete the ref and build/scratch/pre-rewrite-main.bundle.
+
 - **Phase:** 5, speed (owner: functionality first, then perf to 1.0x stock judged on Linux, then the soak run P9-11).
 - **Last batch check** (P5-50 merge, 2026-12-16): stock 569/569, check ok, regress 243/243, isolation 139/139,
   contrib 197/197, modules 8/8, ecpg 66/66, qfuzz clean. TAP 25,277/25,485 (`tests/tap-passcount.txt`).
