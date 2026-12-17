@@ -44,6 +44,8 @@ pub(crate) fn rewrite(
 /// them sets the command tag (none: the tag is `q`'s command with no
 /// rows). `rls`: the user and `row_security` setting row-level security
 /// policies are applied for (`None`: none are).
+// (boxed: each query is moved on whole, 960 bytes a copy)
+#[allow(clippy::vec_box)]
 pub(crate) fn query_rewrite(
     cat: &CatalogSnapshot,
     sp: &SearchPath,

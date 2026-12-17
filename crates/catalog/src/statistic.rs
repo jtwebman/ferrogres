@@ -12,7 +12,10 @@ use storage::{Cluster, HeapScan, Oid, Transaction};
 /// to a copy of itself, so that a snapshot whose rows were written
 /// rereads them at a merge (see `fill`).
 #[derive(Clone, Debug, Default)]
-pub struct Statistics(pub Arc<HashMap<(Oid, i16, bool), Arc<Tuple>, crate::FastHash>>);
+pub struct Statistics(pub Arc<StatMap>);
+
+/// (`starelid`, `staattnum`, `stainherit`) to the row.
+pub type StatMap = HashMap<(Oid, i16, bool), Arc<Tuple>, crate::FastHash>;
 
 impl PartialEq for Statistics {
     fn eq(&self, o: &Statistics) -> bool {
