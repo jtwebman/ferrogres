@@ -716,7 +716,7 @@ fn refresh(
                 std::time::Duration::from_secs(60),
             );
             let origin = format!("pg_{subid}_{relid}");
-            crate::exec::originfuncs::drop_by_name(&snap, x, &origin, true)?;
+            crate::exec::originfuncs::drop_by_name(&snap, x, &origin, true, false)?;
             if state != b's' {
                 let sysid = x.cluster().control.system_identifier;
                 slots.push(crate::walrcv::tablesync_slot_name(subid, relid, sysid));
@@ -1771,7 +1771,7 @@ fn drop_subscription(
         false,
     )?;
     (x.cluster().repworkers).stop(sub.oid, std::time::Duration::from_secs(60));
-    crate::exec::originfuncs::drop_by_name(cat, x, &format!("pg_{}", sub.oid), true)?;
+    crate::exec::originfuncs::drop_by_name(cat, x, &format!("pg_{}", sub.oid), true, false)?;
     // ponytail: dropped at once, not at commit (a rolled-back DROP loses them)
     if let Some(h) = &ctx.session.stats_hub {
         h.create_sub(sub.oid, false);
@@ -1782,7 +1782,7 @@ fn drop_subscription(
         .map(|r| (r.srrelid, r.srsubstate))
         .collect();
     for (relid, _) in &rstates {
-        crate::exec::originfuncs::drop_by_name(cat, x, &format!("pg_{}_{relid}", sub.oid), true)?;
+        crate::exec::originfuncs::drop_by_name(cat, x, &format!("pg_{}_{relid}", sub.oid), true, false)?;
     }
     let plan = DropPlan {
         objects: vec![((PG_SUBSCRIPTION, sub.oid, 0), None, b'n')],

@@ -1592,7 +1592,7 @@ impl Apply<'_> {
                 x.set_origin((origin, pos, 0));
                 // the tablesync origin, if its worker left it
                 let oname = format!("pg_{subid}_{relid}");
-                query::exec::originfuncs::drop_by_name(cat, x, &oname, true)?;
+                query::exec::originfuncs::drop_by_name(cat, x, &oname, true, false)?;
                 let n = cat.sub_rel_set(x, subid, relid, b'r', Some(lsn as i64))?;
                 Ok(((), Some(n)))
             })?;
@@ -2285,7 +2285,7 @@ impl Apply<'_> {
         self.shared.cluster().origins.release_all(self.pid);
         let oname = format!("pg_{}_{relid}", self.sub.oid);
         self.with_xact(|cat, x| {
-            query::exec::originfuncs::drop_by_name(cat, x, &oname, true)?;
+            query::exec::originfuncs::drop_by_name(cat, x, &oname, true, false)?;
             Ok(((), None))
         })?;
         self.log_sync_finished(relid);

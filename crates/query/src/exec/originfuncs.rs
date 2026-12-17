@@ -81,12 +81,14 @@ pub fn create(cat: &CatalogSnapshot, x: &Transaction, name: &str) -> Result<u16>
     Ok(id as u16)
 }
 
-/// `replorigin_drop_by_name`.
+/// `replorigin_drop_by_name`: with `nowait` off, waits for a session
+/// that has the origin set up to let go of it.
 pub fn drop_by_name(
     cat: &CatalogSnapshot,
     x: &Transaction,
     name: &str,
     missing_ok: bool,
+    nowait: bool,
 ) -> Result<()> {
     x.lock_relation(
         0,
@@ -96,7 +98,23 @@ pub fn drop_by_name(
     let Some(id) = origin_by_name(cat, x, name, missing_ok)? else {
         return Ok(());
     };
-    x.cluster().origin_drop_logged(id)?;
+    // Lock the origin to prevent concurrent drops; it may be gone then
+    let lock = storage::lmgr::ACCESS_EXCLUSIVE;
+    x.lock_object(0, catalog::PG_REPLICATION_ORIGIN, id as u32, lock, false)?;
+    if origin_by_name(cat, x, name, missing_ok)?.is_none() {
+        return Ok(());
+    }
+    // replorigin_state_clear
+    // ponytail: polls; stock sleeps on the origin's condition variable
+    loop {
+        match x.cluster().origin_drop_logged(id) {
+            Err(e) if !nowait && e.code == sqlstate::OBJECT_IN_USE => {
+                x.check_cancel()?;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            r => break r?,
+        }
+    }
     cat.replication_origin_delete(x, id as u32)
 }
 
@@ -166,7 +184,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }),
         "pg_replication_origin_drop" => Native::Scalar(|cx, a| {
             check(&cx.env()?, false)?;
-            drop_by_name(cx.io.cat, cx.env()?.xact, &text_arg(&a[0]), false)?;
+            drop_by_name(cx.io.cat, cx.env()?.xact, &text_arg(&a[0]), false, true)?;
             Ok(Some(Datum::ByVal(0)))
         }),
         "pg_replication_origin_oid" => Native::Scalar(|cx, a| {
