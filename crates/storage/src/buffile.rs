@@ -597,6 +597,7 @@ impl StoreWriter {
 
     /// Append the record `f` appends to the buffer: a little-endian `u32`
     /// length, then that many bytes.
+    // matches src/backend/utils/sort/sharedtuplestore.c sts_puttuple
     pub fn append_with(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
         self.file.append_with(f)?;
         let len = self.file.len();
@@ -646,6 +647,7 @@ impl StoreReader {
 
     /// `sts_parallel_scan_next`: the next record (without its length) no
     /// participant has read; `None` when all are taken.
+    // matches src/backend/utils/sort/sharedtuplestore.c sts_parallel_scan_next
     pub fn next_record(&mut self) -> Result<Option<&[u8]>> {
         if self.pos >= self.buf.len() {
             let Some((f, path, start, end)) = self.store.take_chunk() else {
