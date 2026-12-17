@@ -737,6 +737,39 @@ parse state's drop, ~3% of analysis; 300 uses across crates, exec included), UPD
 (`whole_row_junk` 1.7%, plus the planner's stripping), `collect_needed` 2.3%, dropping `Planner` and `Rel`
 (~2.5%), `tree_height`'s SipHash map in storage (0.5%), equivalence classes 3.5% (a `BTreeSet` per member).
 
+## P5-36d planner CPU per statement (macOS, in process)
+
+`plan_timing` as in P5-36c (`--profile profiling`, `PLAN_TIMING_N=100000`, 2026-12-17, shared Mac, load 5-15), but the
+query stock test binary now uses the server's allocator (`crates/alloc`), so these are not comparable with the table
+above (main at this slice's start: SELECT prepare 7.43 us / 315k instructions with the system malloc, 6.34 us / 250k
+with ours). Before = main at the start, after = p5-36d, same allocator; us best of 5 rounds (+-0.3), instructions
+per iteration as above (the SELECT row includes `query::run`).
+
+| statement | prepare us before / after | instr/iter before / after |
+|---|---|---|
+| select-only SELECT by aid | 6.34 / 6.04 | 250.4k / 229.5k (-8.3%) |
+| UPDATE pgbench_accounts | 7.42 / 6.92 | 141.2k / 129.1k (-8.6%) |
+| UPDATE pgbench_tellers | 7.42 / 6.87 | 140.6k / 128.7k (-8.5%) |
+| UPDATE pgbench_branches | 7.16 / 6.68 | 136.7k / 125.6k (-8.1%) |
+| INSERT pgbench_history | 4.43 / 3.93 | 109.5k / 98.6k (-10%) |
+
+What landed, biggest first: the statement's `Query` (960 bytes) goes boxed through `prepare_full` and the rewriter
+(it was copied ~10 times, 3% of prepare: memmove was the top self-time entry); `Query::for_each_expr(_mut)` visits a
+query's expressions without building the list (walk_query and 17 other walkers; `exprs()` was ~5% of prepare);
+`eref.colnames` is `Arc<Vec<String>>` (no copy per planning level or for the parse state); constant folding and
+`inline_expr` stop copying every operator's arguments (inline checks for a SQL function first); the planning timer
+runs only when statement hooks get a query id (two clock reads, 1.2%); pg_statistic and `tree_height`'s cache keyed
+with FxHash; `foreign_final` builds its estimator only when there is a foreign plan to push; UPDATE's plain-copy
+target entries skipped by position in `aclchk` / `reads_result`.
+
+Left (sample profiles, SELECT): spread out, no item over ~3%. `best_scan_and_partial` ~19% (index path costing,
+`op_selectivity`, `bt_correlation`), `prepare_scans` ~7% (six hash maps per level), analysis ~11% (UPDATE ~13%:
+`add_relation`, operator lookup, `whole_row_junk`'s full target list, which stays: the executor reads it), the
+rewriter ~5%, `lock_query` + `aclchk::mark` ~6% (the second `lock_query` after rewriting walks the query again; the
+second `inline_query` in `plan_one` repeats the rewriter's), `Query::clone` per planning level 1.7%, equivalence
+classes 3.4% (no single hot spot: `candidate`, `level0`), the planner's `Planner`/`Estimator` drops ~1.5%, memmove of
+`Prepared` (1.6 kB) and `Planner` (2 kB) moves ~1%. No Linux numbers (the container was in use).
+
 ## Linux-specific checks against stock
 
 - `io_method`: stock 20 defaults to `worker` (async reads in IO worker processes, `io_combine_limit` 16 = 128 kB reads);
