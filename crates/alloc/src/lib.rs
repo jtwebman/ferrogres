@@ -3,7 +3,7 @@
 //! - Memory comes from the OS in 4 MiB segments aligned to their size, so a
 //!   block's segment is its address with the low bits masked off. A segment
 //!   is 64 slices of 64 KiB; slice 0 holds the header (page metadata), the
-//!   rest are handed out as pages of 1-32 slices. A page holds blocks of one
+//!   rest are handed out as pages of 1-16 slices. A page holds blocks of one
 //!   size class (8 B to 256 KiB, four classes per power of two).
 //! - Every thread has its own heap: per size class a list of pages with free
 //!   blocks. Allocating and freeing a block of a page the thread owns is a
@@ -17,7 +17,9 @@
 //!   the adopter, so nothing leaks. Allocations after the heap is gone (late
 //!   thread-local destructors) use one shared heap under a lock.
 //! - Larger allocations are their own mappings. Empty pages go back to their
-//!   segment; empty segments to the OS, keeping one spare per heap.
+//!   segment, and their memory to the OS once a heap has more than 2 MiB of
+//!   such free slices; empty segments go to the OS, but for one spare per heap
+//!   (its memory given back too).
 //!
 //! Nothing here allocates: heaps live in mmap'd chunks, lists are intrusive.
 
@@ -35,7 +37,7 @@ const SLICES: usize = 64;
 const SEGMENT: usize = SLICE * SLICES;
 const ALL_FREE: u64 = !1; // slice 0 is the header
 const MAX_SMALL: usize = 256 << 10;
-/// Free slices a heap keeps resident before giving them back to the OS.
+/// Free slices a heap keeps resident before giving them back to the OS (2 MiB).
 const PURGE_AT: usize = 32;
 const CLASSES: usize = 57;
 /// Large mappings are rounded up to this (a multiple of every OS page size).
@@ -754,7 +756,7 @@ mod tests {
                     c
                 }
             );
-            assert!(span_of(c) <= 32 && span_of(c) * SLICE / class_size(c) >= 4);
+            assert!(span_of(c) <= 16 && span_of(c) * SLICE / class_size(c) >= 4);
         }
         for size in 1..=MAX_SMALL {
             let c = class_of(size);
