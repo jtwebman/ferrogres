@@ -223,14 +223,29 @@ struct Slot {
     page: Option<Page>,
 }
 
+/// A frame's descriptor (`BufferDesc`): its state word and content lock,
+/// on a cache line of their own (`BUFFERDESC_PAD_TO_SIZE`), so threads
+/// using neighboring frames don't bounce one line between them.
+#[repr(align(64))]
+#[derive(Default)]
+struct Desc {
+    /// `BufferDesc.state`.
+    state: AtomicU32,
+    slot: RwLock<Slot>,
+}
+
+/// A mapping table partition and its lock, padded to a cache line
+/// (`LWLockPadded`, `PG_CACHE_LINE_SIZE`).
+#[repr(align(128))]
+#[derive(Default)]
+struct Part(RwLock<TagMap<Tag, usize>>);
+
 /// The frames, their descriptors and the mapping table, shared by every
 /// connection.
 struct Shared {
-    /// `BufferDesc.state`.
-    state: Vec<AtomicU32>,
-    slots: Vec<RwLock<Slot>>,
+    desc: Vec<Desc>,
     /// The buffer mapping table (buf_table.c), by partition.
-    parts: Vec<RwLock<TagMap<Tag, usize>>>,
+    parts: Vec<Part>,
     /// The clock hand (`nextVictimBuffer`).
     next_victim: AtomicUsize,
     /// Waiting for a held frame to come back (`WaitIO`).
@@ -646,10 +661,9 @@ impl Shared {
     fn new(n: usize, wal: SharedWal, checksums: bool, smgr: Smgr) -> Shared {
         let n = n.max(16);
         Shared {
-            state: (0..n).map(|_| AtomicU32::new(0)).collect(),
-            slots: (0..n).map(|_| RwLock::default()).collect(),
+            desc: (0..n).map(|_| Desc::default()).collect(),
             parts: (0..NUM_BUFFER_PARTITIONS)
-                .map(|_| RwLock::default())
+                .map(|_| Part::default())
                 .collect(),
             next_victim: AtomicUsize::new(0),
             io: Mutex::new(()),
@@ -684,7 +698,17 @@ impl Shared {
 
     /// `NBuffers`.
     fn nbuffers(&self) -> usize {
-        self.state.len()
+        self.desc.len()
+    }
+
+    /// Frame `i`'s state word (`BufferDesc.state`).
+    fn state(&self, i: usize) -> &AtomicU32 {
+        &self.desc[i].state
+    }
+
+    /// Frame `i`'s content lock and what it guards.
+    fn slot(&self, i: usize) -> &RwLock<Slot> {
+        &self.desc[i].slot
     }
 
     fn acquire_writer(&self) {
@@ -748,7 +772,7 @@ impl Shared {
     /// starts one).
     // matches src/backend/storage/buffer/bufmgr.c PinBuffer
     fn pin(&self, i: usize, ring: bool) {
-        let a = &self.state[i];
+        let a = self.state(i);
         let mut s = a.load(Ordering::Relaxed);
         loop {
             let mut n = s + REFCOUNT_ONE;
@@ -766,15 +790,16 @@ impl Shared {
     /// A pin that leaves the usage count alone (`PinBuffer_Locked`, or
     /// `IncrBufferRefCount`).
     fn pin_raw(&self, i: usize) {
-        self.state[i].fetch_add(REFCOUNT_ONE, Ordering::Acquire);
+        self.state(i).fetch_add(REFCOUNT_ONE, Ordering::Acquire);
     }
 
     /// `UnpinBuffer`, waking a [`Self::wait_pins`] waiter
     /// (`BM_PIN_COUNT_WAITER`).
     fn unpin(&self, i: usize) {
-        let old = self.state[i].fetch_sub(REFCOUNT_ONE, Ordering::Release);
+        let old = self.state(i).fetch_sub(REFCOUNT_ONE, Ordering::Release);
         if old & BM_PIN_COUNT_WAITER != 0 {
-            self.state[i].fetch_and(!BM_PIN_COUNT_WAITER, Ordering::Relaxed);
+            self.state(i)
+                .fetch_and(!BM_PIN_COUNT_WAITER, Ordering::Relaxed);
             self.wake();
         }
     }
@@ -788,7 +813,9 @@ impl Shared {
         // (the flag set under the mutex the unpin's wake takes: no lost
         // wakeup; the timeout covers a frame reused meanwhile)
         while let Some(i) = self.mapped(tag) {
-            let s = self.state[i].fetch_or(BM_PIN_COUNT_WAITER, Ordering::SeqCst);
+            let s = self
+                .state(i)
+                .fetch_or(BM_PIN_COUNT_WAITER, Ordering::SeqCst);
             if refcount(s) <= pins || until.is_some_and(|u| Instant::now() >= u) {
                 break;
             }
@@ -801,12 +828,12 @@ impl Shared {
     }
 
     fn dirty(&self, i: usize) -> bool {
-        self.state[i].load(Ordering::Acquire) & BM_DIRTY != 0
+        self.state(i).load(Ordering::Acquire) & BM_DIRTY != 0
     }
 
     /// `BufTableLookup` + `PinBuffer`: the frame holding `tag`, pinned.
     fn lookup_pin(&self, io: &SessionIo, tag: &Tag, ring: bool) -> Option<usize> {
-        let part = rd(&self.parts[partition(tag)]);
+        let part = rd(&self.parts[partition(tag)].0);
         let &i = part.get(tag)?;
         self.pin(i, ring);
         io.hits.fetch_add(1, Ordering::Relaxed);
@@ -814,7 +841,7 @@ impl Shared {
     }
 
     fn mapped(&self, tag: &Tag) -> Option<usize> {
-        rd(&self.parts[partition(tag)]).get(tag).copied()
+        rd(&self.parts[partition(tag)].0).get(tag).copied()
     }
 
     /// With [`Buffers::set_jitter`] on, one time in four a sleep of up to
@@ -850,7 +877,7 @@ impl Shared {
         let mut g = lk(&self.io);
         loop {
             {
-                let s = rd(&self.slots[i]);
+                let s = rd(self.slot(i));
                 if !s.held || s.tag != Some(*tag) {
                     break;
                 }
@@ -867,10 +894,10 @@ impl Shared {
     /// releasing the exclusive lock), dirty if `dirty`, and unpin.
     fn put_back(&self, io: &SessionIo, i: usize, page: Page, dirty: bool) {
         {
-            let mut s = wr(&self.slots[i]);
+            let mut s = wr(self.slot(i));
             s.page = Some(page);
             s.held = false;
-            if dirty && self.state[i].fetch_or(BM_DIRTY, Ordering::Release) & BM_DIRTY == 0 {
+            if dirty && self.state(i).fetch_or(BM_DIRTY, Ordering::Release) & BM_DIRTY == 0 {
                 io.count_usage(|u| u.dirtied += 1);
             }
         }
@@ -888,17 +915,18 @@ impl Shared {
 
     /// [`Self::put_back_invalid`] without the wake and unpin.
     fn drop_page(&self, i: usize, tag: Tag, page: Page) {
-        let mut part = wr(&self.parts[partition(&tag)]);
+        let mut part = wr(&self.parts[partition(&tag)].0);
         if part.get(&tag) == Some(&i) {
             part.remove(&tag);
         }
-        let mut s = wr(&self.slots[i]);
+        let mut s = wr(self.slot(i));
         if s.tag == Some(tag) {
             s.tag = None;
         }
         s.page = Some(page);
         s.held = false;
-        self.state[i].fetch_and(!(BM_DIRTY | USAGE_MASK), Ordering::Release);
+        self.state(i)
+            .fetch_and(!(BM_DIRTY | USAGE_MASK), Ordering::Release);
     }
 
     /// An I/O worker's half of [`Buffers::start_reads`]: read `run`'s
@@ -918,7 +946,7 @@ impl Shared {
         for (k, (v, page)) in run.into_iter().enumerate() {
             let t = (rel, fork, blk + k as u32);
             if k < got && page::verify(&page[..], t.2, self.checksums).is_ok() {
-                let mut s = wr(&self.slots[v]);
+                let mut s = wr(self.slot(v));
                 s.page = Some(page);
                 s.held = false;
             } else {
@@ -979,7 +1007,7 @@ impl Shared {
     fn flush_frame(&self, smgr: &Smgr, i: usize, tag: Tag, wait: bool) -> Result<bool> {
         loop {
             let lsn = {
-                let s = rd(&self.slots[i]);
+                let s = rd(self.slot(i));
                 if s.tag != Some(tag) {
                     return Ok(false);
                 }
@@ -997,7 +1025,7 @@ impl Shared {
                 xlog::page_lsn(&s.page.as_ref().unwrap()[..])
             };
             self.flush_wal(smgr, lsn)?;
-            let mut s = wr(&self.slots[i]);
+            let mut s = wr(self.slot(i));
             if s.held || s.tag != Some(tag) || !self.dirty(i) {
                 if wait && s.held {
                     continue;
@@ -1009,7 +1037,7 @@ impl Shared {
                 continue;
             }
             self.write_page(smgr, tag, p)?;
-            self.state[i].fetch_and(!BM_DIRTY, Ordering::Release);
+            self.state(i).fetch_and(!BM_DIRTY, Ordering::Release);
             return Ok(true);
         }
     }
@@ -1023,7 +1051,7 @@ impl Shared {
         let mut tries = n;
         loop {
             let i = self.next_victim.fetch_add(1, Ordering::Relaxed) % n;
-            let a = &self.state[i];
+            let a = self.state(i);
             let mut s = a.load(Ordering::Relaxed);
             loop {
                 if refcount(s) != 0 {
@@ -1058,7 +1086,7 @@ impl Shared {
     fn evict(&self, smgr: &Smgr, i: usize) -> Result<Option<Option<bool>>> {
         let mut wrote = false;
         // (the tag read first: a guard in the `if` would live through it)
-        let tag = rd(&self.slots[i]).tag;
+        let tag = rd(self.slot(i)).tag;
         if self.dirty(i)
             && let Some(t) = tag
         {
@@ -1071,15 +1099,15 @@ impl Shared {
             }
         }
         loop {
-            let Some(t) = rd(&self.slots[i]).tag else {
+            let Some(t) = rd(self.slot(i)).tag else {
                 return Ok(Some(wrote.then_some(true)));
             };
-            let mut part = wr(&self.parts[partition(&t)]);
-            let mut s = wr(&self.slots[i]);
+            let mut part = wr(&self.parts[partition(&t)].0);
+            let mut s = wr(self.slot(i));
             if s.tag != Some(t) {
                 continue;
             }
-            let st = self.state[i].load(Ordering::Acquire);
+            let st = self.state(i).load(Ordering::Acquire);
             if refcount(st) != 1 || st & BM_DIRTY != 0 || s.held {
                 drop(s);
                 drop(part);
@@ -1108,7 +1136,7 @@ impl Shared {
         };
         // GetBufferFromRing
         if let Some((ctx, _, Some(b))) = ring {
-            let a = &self.state[b];
+            let a = self.state(b);
             let s = a.load(Ordering::Relaxed);
             // (StrategyRejectBuffer: a bulk read leaves a dirty frame to
             // the sweep rather than write it)
@@ -1184,7 +1212,7 @@ impl Shared {
     ) -> Result<std::result::Result<Option<(usize, Page)>, usize>> {
         let (v, mut part) = loop {
             let v = self.victim(io, smgr, st)?;
-            let part = wr(&self.parts[partition(&tag)]);
+            let part = wr(&self.parts[partition(&tag)].0);
             if let Some(&j) = part.get(&tag) {
                 self.pin(j, st.ctx().is_some());
                 drop(part);
@@ -1213,12 +1241,12 @@ impl Shared {
         };
         part.insert(tag, v);
         let page = {
-            let mut s = wr(&self.slots[v]);
+            let mut s = wr(self.slot(v));
             s.tag = Some(tag);
             s.held = true;
             s.page.take().unwrap_or_else(new_page)
         };
-        let a = &self.state[v];
+        let a = self.state(v);
         let mut s = a.load(Ordering::Relaxed);
         while let Err(x) = a.compare_exchange_weak(
             s,
@@ -1406,7 +1434,7 @@ impl Shared {
             };
             let pin = Pinned(self, i);
             let done = {
-                let s = rd(&self.slots[i]);
+                let s = rd(self.slot(i));
                 if s.tag != Some(tag) {
                     false
                 } else if s.held {
@@ -1471,7 +1499,7 @@ impl Shared {
     fn unmap_where(&self, drop: &impl Fn(&Tag) -> bool) -> Vec<(Tag, usize)> {
         let mut gone = Vec::new();
         for p in &self.parts {
-            wr(p).retain(|t, &mut i| {
+            wr(&p.0).retain(|t, &mut i| {
                 if drop(t) {
                     gone.push((*t, i));
                     return false;
@@ -1487,7 +1515,7 @@ impl Shared {
     fn invalidate(&self, gone: Vec<(Tag, usize)>) {
         for (t, i) in gone {
             loop {
-                let mut s = wr(&self.slots[i]);
+                let mut s = wr(self.slot(i));
                 if s.tag != Some(t) {
                     break;
                 }
@@ -1497,7 +1525,8 @@ impl Shared {
                     continue;
                 }
                 s.tag = None;
-                self.state[i].fetch_and(!(BM_DIRTY | USAGE_MASK), Ordering::Release);
+                self.state(i)
+                    .fetch_and(!(BM_DIRTY | USAGE_MASK), Ordering::Release);
                 break;
             }
         }
@@ -1508,7 +1537,7 @@ impl Shared {
     fn dirty_frames(&self, pick: &impl Fn(&Tag) -> bool) -> Vec<(Tag, usize)> {
         let mut v: Vec<(Tag, usize)> = (0..self.nbuffers())
             .filter_map(|i| {
-                let s = rd(&self.slots[i]);
+                let s = rd(self.slot(i));
                 let t = s.tag?;
                 ((s.held || self.dirty(i)) && pick(&t)).then_some((t, i))
             })
@@ -1520,14 +1549,14 @@ impl Shared {
     /// Forget what the frames hold (after crash recovery, whose blocks
     /// are all written), keeping their memory.
     fn reset(&mut self, wal: SharedWal) {
-        for (a, s) in self.state.iter_mut().zip(&mut self.slots) {
-            *a.get_mut() = 0;
-            let s = s.get_mut().unwrap_or_else(|e| e.into_inner());
+        for d in &mut self.desc {
+            *d.state.get_mut() = 0;
+            let s = d.slot.get_mut().unwrap_or_else(|e| e.into_inner());
             s.tag = None;
             s.held = false;
         }
         for p in &mut self.parts {
-            p.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            p.0.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         }
         *self.next_victim.get_mut() = 0;
         *self.counters.get_mut().unwrap_or_else(|e| e.into_inner()) = IoCounters::default();
@@ -1830,7 +1859,7 @@ impl Pool {
         }
         match self.held.get(&(rel, fork, blk)) {
             Some(Held { idx: Some(i), .. }) => {
-                refcount(self.sh.state[*i].load(Ordering::Acquire)) == 1 + pins
+                refcount(self.sh.state(*i).load(Ordering::Acquire)) == 1 + pins
             }
             _ => false,
         }
@@ -1929,7 +1958,7 @@ impl Pool {
                     }
                 },
             };
-            let mut s = wr(&sh.slots[i]);
+            let mut s = wr(sh.slot(i));
             if s.tag != Some(tag) {
                 drop(s);
                 sh.unpin(i);
@@ -2265,7 +2294,7 @@ impl Pool {
                 sh.write_page(smgr, t, &mut h.page)?;
                 h.dirty = false;
                 if let Some(i) = h.idx {
-                    sh.state[i].fetch_and(!BM_DIRTY, Ordering::Release);
+                    sh.state(i).fetch_and(!BM_DIRTY, Ordering::Release);
                 }
                 n += 1;
             }
@@ -3114,7 +3143,7 @@ impl Buffers {
         let sh = self.shared();
         let tag = (rel, fork, blk);
         loop {
-            let s = rd(&sh.slots[i]);
+            let s = rd(sh.slot(i));
             if s.tag != Some(tag) {
                 return None;
             }
@@ -3209,7 +3238,7 @@ impl Buffers {
     pub(crate) fn pins(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> u32 {
         let sh = self.shared();
         sh.mapped(&(rel, fork, blk))
-            .map_or(0, |i| refcount(sh.state[i].load(Ordering::Acquire)))
+            .map_or(0, |i| refcount(sh.state(i).load(Ordering::Acquire)))
     }
 
     /// `NBuffers`.
@@ -3223,9 +3252,9 @@ impl Buffers {
         let sh = self.shared();
         (0..sh.nbuffers())
             .map(|i| {
-                let s = sh.state[i].load(Ordering::Acquire);
+                let s = sh.state(i).load(Ordering::Acquire);
                 BufInfo {
-                    tag: rd(&sh.slots[i]).tag,
+                    tag: rd(sh.slot(i)).tag,
                     dirty: s & BM_DIRTY != 0,
                     usage: usage(s),
                     pins: refcount(s),
@@ -3239,10 +3268,10 @@ impl Buffers {
     // matches src/backend/storage/buffer/bufmgr.c EvictUnpinnedBufferInternal
     pub fn evict_buffer(&self, smgr: &Smgr, i: usize) -> Result<Option<(bool, bool)>> {
         let sh = self.shared();
-        if rd(&sh.slots[i]).tag.is_none() {
+        if rd(sh.slot(i)).tag.is_none() {
             return Ok(None);
         }
-        if refcount(sh.state[i].load(Ordering::Acquire)) > 0 {
+        if refcount(sh.state(i).load(Ordering::Acquire)) > 0 {
             return Ok(Some((false, false)));
         }
         sh.pin_raw(i);
@@ -3250,7 +3279,7 @@ impl Buffers {
             None => (false, false),
             Some(r) => {
                 if r.is_some() {
-                    sh.state[i].fetch_and(!USAGE_MASK, Ordering::Release);
+                    sh.state(i).fetch_and(!USAGE_MASK, Ordering::Release);
                 }
                 sh.unpin(i);
                 (r.is_some(), r == Some(true))
@@ -3307,7 +3336,7 @@ impl Buffers {
         let Some(i) = sh.mapped(&tag) else {
             return Ok(false);
         };
-        let mut s = wr(&sh.slots[i]);
+        let mut s = wr(sh.slot(i));
         if s.tag != Some(tag) || s.held {
             return Ok(false);
         }
@@ -3317,7 +3346,7 @@ impl Buffers {
             .expect("a frame holding a block has its page");
         if !f(p)
             || self.no_hint_wal(sh, tag)
-            || sh.state[i].fetch_or(BM_DIRTY, Ordering::AcqRel) & BM_DIRTY != 0
+            || sh.state(i).fetch_or(BM_DIRTY, Ordering::AcqRel) & BM_DIRTY != 0
         {
             return Ok(false);
         }
@@ -3420,16 +3449,16 @@ impl Buffers {
     /// (pinned or out for change). No WAL: the page is unchanged.
     pub fn mark_dirty_buffer(&self, i: usize) -> Option<(bool, bool)> {
         let sh = self.shared();
-        let s = rd(&sh.slots[i]);
+        let s = rd(sh.slot(i));
         s.tag?;
-        let st = sh.state[i].load(Ordering::Acquire);
+        let st = sh.state(i).load(Ordering::Acquire);
         if refcount(st) > 0 || s.held {
             return Some((false, false));
         }
         if st & BM_DIRTY != 0 {
             return Some((false, true));
         }
-        sh.state[i].fetch_or(BM_DIRTY, Ordering::Release);
+        sh.state(i).fetch_or(BM_DIRTY, Ordering::Release);
         Some((true, false))
     }
 

@@ -492,6 +492,37 @@ Left (profiles after):
    `read_items`' `checkkeys` (deforms the index tuple per item) are 5-7% of Q21/Q3.
 4. Q21/Q3 are now led by the seq scans and hash joins (deform, `qual_n`, `Tab::chain`), not the index scans.
 
+## P5-44 parallel index scans colliding
+
+Linux container, 2026-12-16, `FERRO_BENCH='tpch 5 18' scripts/linux-check.sh bench` (best of 5) and
+`linux-bench.sh pgbench 15` with `FERRO_BENCH_MODES='select-only:-S:8 select-only:-S:32' FERRO_BENCH_ROUNDS=3`
+(best of 3), before = main (adf93831), after = p5-44. ours/stock (ours seconds or tps). Q18 md5 identical to stock.
+
+| | before | after |
+|---|---|---|
+| Q18 serial | 1.60 (1.59 s) | 1.64 (1.55 s) |
+| Q18 default | 2.27 (2.34 s) | 1.77 (1.63 s) |
+| select-only c=8 | 0.45 (108.1k tps) | 0.47 (114.8k tps) |
+| select-only c=32 | 0.60 (122.3k tps) | 0.63 (135.1k tps) |
+
+(pgbench stock tps moved 5-10% between the two runs, so the select-only gain is at the noise level.)
+
+Where the threads collided: Q18's inner GroupAggregate runs the full lineitem index scan in each of the 3 processes, a
+TIDs-only btree scan. Each match got `Itup::default()`, whose `Arc<[u8]>` is std's one static empty slice
+(`Arc<[T]>::default` doesn't allocate): every clone and drop of it, two or three per TID, was an atomic add on one
+cache line that every thread of the server shares. The default-mode profile had `__aarch64_ldadd8_rel`/`_relax`
+(Arc drop/clone) at 28% of all samples, none in serial. `Itup` now holds `Option<Arc<[u8]>>` (`None` for TIDs-only).
+
+Also landed, as stock lays them out: the buffer descriptors (state word + content lock `RwLock<Slot>`) one per 64-byte
+line (`BUFFERDESC_PAD_TO_SIZE`; were two `Vec`s, 16 state words and about one and a half slots per line), and the
+mapping partitions one per 128-byte line (`LWLockPadded`). No measurable change on Q18 or select-only at this noise
+level; they remove false sharing between neighboring frames (consecutive heap blocks get consecutive frames).
+
+Left (profiles after): Q18 default spends 3-4% in the slot `RwLock` of `read_frame` (the 3 processes fetch the same
+heap pages; stock takes the same shared content lock per tuple). Off-CPU: only `wait_io` on a block another process is
+reading in, under 1% of query time. select-only c=32's remaining shared atomics are outside bufmgr: Arc clones in
+`Catalogs::get_or_load` / `CatalogSnapshot::for_snapshot` per statement (1-2% together).
+
 ## P5-36c planner CPU per statement (macOS, in process)
 
 `plan_timing` (crates/query/tests/stock.rs), `--profile profiling`, `PLAN_TIMING_N=100000`, 2026-12-16, shared

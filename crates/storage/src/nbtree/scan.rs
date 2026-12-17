@@ -42,10 +42,11 @@ struct Key {
 
 /// An index tuple a scan matched ([`BtScan`]): a piece of the copy of
 /// its leaf page that the page's matches share (one copy per page read,
-/// not one per match).
+/// not one per match). `None`: empty (a TIDs-only scan's; not
+/// `Arc::default()`, whose one static count every thread would bump).
 #[derive(Clone, Debug, Default)]
 pub struct Itup {
-    page: Arc<[u8]>,
+    page: Option<Arc<[u8]>>,
     at: u16,
     len: u16,
 }
@@ -53,7 +54,10 @@ pub struct Itup {
 impl std::ops::Deref for Itup {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.page[self.at as usize..][..self.len as usize]
+        match &self.page {
+            Some(p) => &p[self.at as usize..][..self.len as usize],
+            None => &[],
+        }
     }
 }
 
@@ -741,7 +745,7 @@ impl<'a> BtScan<'a> {
                 let shared = match self.tids_only {
                     true => Itup::default(),
                     false => Itup {
-                        page: copy.get_or_insert_with(|| Arc::from(p)).clone(),
+                        page: Some(copy.get_or_insert_with(|| Arc::from(p)).clone()),
                         at: (t.as_ptr() as usize - p.as_ptr() as usize) as u16,
                         len: tuple_size(t) as u16,
                     },
