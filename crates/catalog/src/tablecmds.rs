@@ -2073,7 +2073,7 @@ impl CatalogSnapshot {
         })?;
         let mut rows = self.rows.clone();
         rows.class.retain(|c| !rels.contains(&c.oid));
-        rows.attribute.retain(|a| !rels.contains(&a.attrelid));
+        rows.attribute.remove_rels(rels.iter().copied());
         rows.index.retain(|i| !rels.contains(&i.indexrelid));
         Ok(CatalogSnapshot::new(self.db, rows))
     }

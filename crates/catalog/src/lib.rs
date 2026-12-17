@@ -224,6 +224,14 @@ pub struct Rows {
 
 type Ix<K> = std::sync::Arc<HashMap<K, usize, FastHash>>;
 type Multi<K> = std::sync::Arc<HashMap<K, Vec<usize>, FastHash>>;
+/// A `(name, namespace)` index keyed by [`name_key`], so building it
+/// copies no names; lookups compare the rows.
+type NameIx = Multi<u64>;
+
+fn name_key(name: &str, nsp: Oid) -> u64 {
+    use std::hash::BuildHasher;
+    FastHash::default().hash_one((name, nsp))
+}
 
 /// The syscache indexes' hasher: keys are OIDs and names, hashed on every
 /// catalog lookup; SipHash cost several percent of a one-row query.
@@ -286,14 +294,14 @@ pub struct CatalogSnapshot {
     nsp_oid: Ix<Oid>,
     nsp_name: Ix<String>,
     rel_oid: Ix<Oid>,
-    rel_name_nsp: Ix<(String, Oid)>,
+    rel_name_nsp: NameIx,
     /// `attrelid` → attributes sorted by `attnum` (system columns first).
     /// By `attrelid`: [`cat::Attrs::sys`]'s, [`cat::Attrs::user`]'s.
     att_rel: (Multi<Oid>, Multi<Oid>),
     /// Some column is a VIRTUAL generated one (every query's rewrite asks).
     pub has_virtual: bool,
     type_oid: Ix<Oid>,
-    type_name_nsp: Ix<(String, Oid)>,
+    type_name_nsp: NameIx,
     proc_oid: Ix<Oid>,
     /// `proname` → procs in PROCNAMEARGSNSP order (args, then namespace).
     proc_name: Multi<String>,
@@ -1387,7 +1395,7 @@ impl CatalogSnapshot {
         let (type_oid, type_name_nsp) = r.typ.indexed(|v| {
             (
                 ix(v, |t| t.oid),
-                ix(v, |t| (t.typname.clone(), t.typnamespace)),
+                multi(v, |t| name_key(&t.typname, t.typnamespace)),
             )
         });
         // type I/O depends on pg_proc too
@@ -1401,7 +1409,7 @@ impl CatalogSnapshot {
         let (rel_oid, rel_name_nsp) = r.class.indexed(|v| {
             (
                 ix(v, |c| c.oid),
-                ix(v, |c| (c.relname.clone(), c.relnamespace)),
+                multi(v, |c| name_key(&c.relname, c.relnamespace)),
             )
         });
         let (oper_oid, oper_name, oper_key) = r.operator.indexed(|v| {
@@ -1699,11 +1707,9 @@ impl CatalogSnapshot {
     }
     /// RELNAMENSP (`get_relname_relid`).
     pub fn rel_by_name(&self, name: &str, nsp: Oid) -> Option<&PgClass> {
-        get(
-            &self.rows.class,
-            &self.rel_name_nsp,
-            &(name.to_owned(), nsp),
-        )
+        let rows = self.rel_name_nsp.get(&name_key(name, nsp))?;
+        (rows.iter().map(|&i| &self.rows.class[i]))
+            .rfind(|r| r.relname == name && r.relnamespace == nsp)
     }
     /// All `pg_attribute` rows of a relation by `attnum`, system columns
     /// (negative `attnum`) first.
@@ -1740,7 +1746,9 @@ impl CatalogSnapshot {
     }
     /// TYPENAMENSP
     pub fn typ_by_name(&self, name: &str, nsp: Oid) -> Option<&PgType> {
-        get(&self.rows.typ, &self.type_name_nsp, &(name.to_owned(), nsp))
+        let rows = self.type_name_nsp.get(&name_key(name, nsp))?;
+        (rows.iter().map(|&i| &self.rows.typ[i]))
+            .rfind(|r| r.typname == name && r.typnamespace == nsp)
     }
     /// RANGETYPE
     pub fn range(&self, rngtypid: Oid) -> Option<&PgRange> {

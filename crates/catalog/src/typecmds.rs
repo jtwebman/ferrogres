@@ -1518,7 +1518,7 @@ impl CatalogSnapshot {
         self.delete_where(x, crate::ddl::PG_ATTRIBUTE, 1, |v| o(v, 0) == relid)?;
         let mut rows = self.rows.clone();
         rows.class.retain(|c| c.oid != relid);
-        rows.attribute.retain(|a| a.attrelid != relid);
+        rows.attribute.remove_rels([relid]);
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 }

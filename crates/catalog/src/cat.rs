@@ -142,11 +142,14 @@ impl Attrs {
         self.part(a.attrelid).push(a);
     }
 
-    /// `Vec::retain`, copying a part only if it loses rows.
-    pub fn retain(&mut self, keep: impl Fn(&crate::PgAttribute) -> bool) {
-        for c in [&mut self.sys, &mut self.user] {
-            if !c.iter().all(&keep) {
-                c.retain(&keep);
+    /// Drop the rows of relations `rels`: a part none of them is in is
+    /// neither read nor copied.
+    pub fn remove_rels(&mut self, rels: impl IntoIterator<Item = crate::Oid>) {
+        let rels: std::collections::HashSet<crate::Oid, crate::FastHash> =
+            rels.into_iter().collect();
+        for (sys, c) in [(true, &mut self.sys), (false, &mut self.user)] {
+            if rels.iter().any(|&r| Self::is_sys(r) == sys) {
+                c.retain(|a| !rels.contains(&a.attrelid));
             }
         }
     }

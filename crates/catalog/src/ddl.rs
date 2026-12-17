@@ -1978,7 +1978,7 @@ impl CatalogSnapshot {
         rows.partitioned_table
             .retain(|p| !rels.contains(&p.partrelid));
         rows.class.retain(|c| !rels.contains(&c.oid));
-        rows.attribute.retain(|a| !rels.contains(&a.attrelid));
+        rows.attribute.remove_rels(rels.iter().copied());
         rows.acls
             .retain(|k, _| !(matches!(k.0, PG_CLASS | PG_ATTRIBUTE) && rels.contains(&k.1)));
         rows.typ.retain(|t| !types.contains(&t.oid));
