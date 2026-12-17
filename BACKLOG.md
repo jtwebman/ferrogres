@@ -11,8 +11,7 @@ that isn't in this file is done.
 - **Phase:** 5, speed (owner: functionality first, then perf to 1.0x stock judged on Linux, then the soak run P9-11).
 - **Last batch check** (P5-50 merge, 2026-12-16): stock 569/569, check ok, regress 243/243, isolation 139/139,
   contrib 197/197, modules 8/8, ecpg 66/66, qfuzz clean. TAP 25,277/25,485 (`tests/tap-passcount.txt`).
-- **Perf next, by impact:** P5-51 own Rust allocator (owner Q12; mimalloc measured -16-20% select-only CPU),
-  P5-35 Q22 (worst TPC-H ratio), P5-49 Parallel Hash spill (Q9 default), P5-36 rest (planner CPU per statement),
+- **Perf next, by impact:** P5-54 btree rescans (doing), P5-49 Parallel Hash spill (Q9 default), P5-36 rest (planner CPU per statement),
   P5-53 Q9 LIKE estimate, P5-50 rest (join output columns), P5-52 bgwriter (measure first), P5-32 re-baseline
   every benchmark (baseline/parity.md's top tables predate the 2026-12-16 work).
 - **Machine rules:** at most 2 agents; only one while a batch check or whole-stock run is going (memory);
@@ -357,7 +356,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q9 default ratio before/after closer to its serial ratio; md5 identical; stock binary + isolation green.
 
 ### P5-51 our own global allocator in Rust (owner 2026-12-16, instead of mimalloc)
-- status: doing (p5-51 agent)
+- status: done (p5-51: crates/alloc ~740 lines + os.rs (unsafe-ffi-only): 4 MiB size-aligned segments of 64 KiB slices, pages per size class (8 B-256 KiB, 4 per doubling, align <= 64 KiB), thread-local heaps (no atomics on own-page alloc/free), per-page atomic remote-free lists + per-segment counter, pthread-key destructor abandons segments for adoption, post-exit allocations on a locked shared heap, > 256 KiB own mappings (mremap on Linux), free slices purged past 2 MiB per heap, one spare segment. Server #[global_allocator] behind default-on feature `alloc`; alloc-bench builds ferrogres-sysalloc for glibc/mimalloc. Miri clean (permissive provenance, System-backed OS layer), stress (16 threads, cross-thread + post-exit frees, reclaim 8 vs 242 segments), fuzz alloc_ops ~580k runs (no cargo-fuzz installed), stock 570 + check.sh --regress --isolation green on the merge. Linux: allocator 1.7% vs glibc 3.1% of select-only CPU; plan_timing prepare 4-7% faster than glibc, 1-4% than mimalloc; macOS plan_timing 14-17% faster than system malloc; peak RSS below mimalloc everywhere (tpcb c=8 296-316 vs 360-406 MB; glibc ~240). pgbench/TPC-H end to end not separable under load (rerun on a quiet host: P0-6). Left: purge by count not time (idle session keeps <= 2 MiB free); macOS TLS-teardown order vs the destructor untested (could leak one heap))
 - deps: P5-47
 - owns: crates/alloc (new), fuzz/fuzz_targets/alloc_*.rs, crates/server/src/main.rs (#[global_allocator] line), scripts (bench hook)
 - do: P5-47 measured mimalloc (LD_PRELOAD) at -16-20% select-only CPU/xact, tpcb/TPC-H flat, +25% RSS; glibc malloc ~10% of Linux tpcb CPU, 25-35% of macOS planning. Build a `GlobalAlloc` in Rust: per-thread heaps with size classes (small objects from thread-local free lists, no atomics on the fast path), pages/segments from the OS (mmap/VirtualAlloc-free: plain OS calls), cross-thread frees through an atomic remote-free list per page (parallel workers and shared caches free other threads' memory), large allocations straight to the OS, memory returned when pages empty (RSS). Server binary only, behind a default-on Cargo feature (`alloc`), so the embedded library/WASM keep their allocator. Fuzz target (random alloc/free/realloc sequences across threads vs a shadow model) + a multi-thread stress test.
@@ -515,6 +514,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P5-51: own Rust global allocator on by default (macOS planning 14-17% faster, Linux allocator CPU halved, RSS below mimalloc); check.sh --regress --isolation green with it (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-35: Gather evaluates InitPlans once in the leader (Q22 default 1.48x -> 1.17x macOS); check.sh --regress --isolation green on the merge (stock 570, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66).
 - 2026-12-16 P5-15: wal_fpi counted, EXPLAIN (ANALYZE, WAL) lines like stock; tpcb c=1 reads no longer slow; stock 570/570 on the merge.
 - 2026-12-16 P5-50: Hash keeps only needed columns (Memory/Batches match stock on Q2/Q21), attr_needed outer-join fix, no speed change; check.sh --regress --isolation green on the merge (stock 569, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66).
