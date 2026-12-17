@@ -3181,7 +3181,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: numbers in baseline/parity.md and a recommendation for the owner (Questions) whether to add the dependency.
 
 ### P5-48 in-memory hash join table: bucket array over dense chunks
-- status: todo
+- status: doing (p5-48 agent, macOS only)
 - deps: none
 - owns: crates/query/src/exec/ (hash join table)
 - do: from P5-45: our in-memory table (HashMap<u32, Vec<usize>> chains + a Vec per row) makes a 1M x 2M single-batch join 3x stock (2.19 s vs 0.73) and slower than 16 batches; cache misses. Stock nodeHash.c: power-of-2 bucket array of tuple pointers, tuples in dense 32kB chunks (HashMemoryChunk), hash value stored in the tuple header. Also Hash rows should carry only the Hash node's output columns (planner tlist; Q2 15 vs 8 columns).
