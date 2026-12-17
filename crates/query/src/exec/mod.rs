@@ -1771,7 +1771,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let hash = match hashed {
                 Some(h) => Some(agg::HashPlan {
                     sets: vec![agg::Hashed {
-                        keys: tuplehash::Keys(
+                        keys: tuplehash::Keys::new(
                             (group.iter().zip(&h.procs))
                                 .map(|(k, &(hf, eq))| {
                                     Ok((k.col, f(hf, k.collation)?, f(eq, k.collation)?))
@@ -2083,7 +2083,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 Some(h) => {
                     let f = |p, c: Option<Oid>| expr::collated_support(cat, p, c.unwrap_or(0));
                     Some((
-                        tuplehash::Keys(
+                        tuplehash::Keys::new(
                             (keys.iter().zip(&h.procs))
                                 .map(|(k, &(hf, eq))| {
                                     Ok((k.col, f(hf, k.collation)?, f(eq, k.collation)?))

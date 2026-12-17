@@ -33,6 +33,7 @@
 use super::expr::{ExprState, Layout, Row, compile, layout_of, qual_n};
 use super::phj;
 use super::spill::{self, Spill};
+use super::tuplehash::{hash_datum, int4_hash};
 use super::{ExecCx, Node, init};
 use crate::nodes::{Expr, Plan};
 use crate::plan::cost::Params;
@@ -342,8 +343,8 @@ pub struct HashJoin {
     /// Where the Hash node's statistics go.
     hash_key: usize,
     /// Per hash clause: the outer key, the inner key, their hash functions.
-    outer_keys: Vec<(ExprState, Support)>,
-    inner_keys: Vec<(ExprState, Support)>,
+    outer_keys: Vec<(ExprState, Support, bool)>,
+    inner_keys: Vec<(ExprState, Support, bool)>,
     hashclauses: Vec<ExprState>,
     joinqual: Vec<ExprState>,
     qual: Vec<ExprState>,
@@ -509,12 +510,12 @@ fn mark(t: &mut Table, par: &Option<phj::Part>, j: usize) -> bool {
 /// `ExecHashGetHashValue`: the combined hash of `keys` over `row`, `None`
 /// if one is NULL.
 fn hash_value(
-    keys: &[(ExprState, Support)],
+    keys: &[(ExprState, Support, bool)],
     row: &[Option<types::Datum>],
     cx: &ExecCx,
 ) -> Result<Option<u32>> {
     let mut h: u32 = 0;
-    for (e, f) in keys {
+    for (e, f, int4) in keys {
         // (a column key, the usual one: hashed where it is, no clone)
         let owned;
         let v = match e {
@@ -527,7 +528,7 @@ fn hash_value(
         let Some(v) = v else {
             return Ok(None);
         };
-        h = h.rotate_left(1) ^ f.call(std::slice::from_ref(v))?.as_i32() as u32;
+        h = h.rotate_left(1) ^ hash_datum(f, *int4, v)?;
     }
     Ok(Some(h))
 }
@@ -636,8 +637,10 @@ impl<'a> HashJoin {
                 )
             })?;
             let f = |p: Oid| super::expr::collated_support(cat, p, op.inputcollid);
-            outer_keys.push((compile(cat, &op.args[0], &ol)?, f(lf)?));
-            inner_keys.push((compile(cat, &op.args[1], &il)?, f(rf)?));
+            let (lf, rf) = (f(lf)?, f(rf)?);
+            let (li, ri) = (int4_hash(&lf), int4_hash(&rf));
+            outer_keys.push((compile(cat, &op.args[0], &ol)?, lf, li));
+            inner_keys.push((compile(cat, &op.args[1], &il)?, rf, ri));
         }
         // ExecHashTableCreate
         let mut spill = Spill::new(cx)?;

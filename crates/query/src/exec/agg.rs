@@ -1443,7 +1443,7 @@ impl SetsRun {
                     run.hashed.planned = h.partitions;
                     run.hashed.entry = h.entry;
                     run.hashed.sets.push(Hashed {
-                        keys: Keys(
+                        keys: Keys::new(
                             (r.keys.iter().zip(&h.procs))
                                 .map(|(k, &(hf, eq))| {
                                     Ok((k.col, f(hf, k.collation)?, f(eq, k.collation)?))
