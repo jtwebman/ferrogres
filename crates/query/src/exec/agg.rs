@@ -1818,8 +1818,9 @@ impl<'a> AggNode {
                 Some(b) => vec![b.set],
             };
             tables.iter_mut().for_each(SimpleHash::reset);
-            // each set's groups (first row, states) by number
-            let mut groups: Vec<Vec<(Row, Vec<Group>)>> =
+            // each set's groups (first row, states, a lone int4 key's
+            // value: compared without reading the row) by number
+            let mut groups: Vec<Vec<(Row, Vec<Group>, u64)>> =
                 hp.sets.iter().map(|_| Vec::new()).collect();
             let mut entry_mem = 0.0;
             let mut ngroups = 0;
@@ -1848,14 +1849,18 @@ impl<'a> AggNode {
                         None => keys.hash(&r)?,
                     };
                     let gs = &mut groups[set];
+                    let int4 = keys.int4_key(&r);
+                    let eq = |gs: &[(Row, Vec<Group>, u64)], g: usize| match int4 {
+                        Some(k) => Ok(gs[g].2 == k),
+                        None => keys.equal(&gs[g].0, &r),
+                    };
                     let g = if spill_mode {
-                        tables[set].lookup(h, |g| keys.equal(&gs[g].0, &r))?
+                        tables[set].lookup(h, |g| eq(gs, g))?
                     } else {
-                        let (g, found) =
-                            tables[set].insert(h, gs.len(), |g| keys.equal(&gs[g].0, &r))?;
+                        let (g, found) = tables[set].insert(h, gs.len(), |g| eq(gs, g))?;
                         if !found {
                             entry_mem += self.entry_bytes(keys, &r);
-                            gs.push((r.clone(), self.new_groups()));
+                            gs.push((r.clone(), self.new_groups(), int4.unwrap_or(0)));
                             ngroups += 1;
                             // hash_agg_check_limits
                             let meta: usize = tables.iter().map(SimpleHash::buckets).sum();
@@ -1937,7 +1942,7 @@ impl<'a> AggNode {
             // agg_retrieve_hash_table_in_memory
             for &set in &active {
                 for g in tables[set].order() {
-                    let (first, states) = std::mem::take(&mut groups[set][g]);
+                    let (first, states, _) = std::mem::take(&mut groups[set][g]);
                     emit(set, first, states)?;
                 }
             }

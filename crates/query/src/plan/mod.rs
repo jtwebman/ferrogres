@@ -5224,6 +5224,7 @@ fn direct_scan(
         scanrelid: rti,
         relid,
         cols,
+        qual_only: 0,
         qual: Vec::new(),
         sample: None,
         fdw: Some(Box::new(ForeignScan {
@@ -8856,6 +8857,26 @@ impl Planner<'_, '_> {
         cols
     }
 
+    /// How many of scan `cols` of `rti`, at the end, only the scan's own
+    /// quals read (`scan_only`): not in the reltarget ([`Self::scan_cols`]
+    /// puts those last) nor read by what the scan computes (VIRTUAL
+    /// columns, PlaceHolderVars: `virt`).
+    fn qual_only(&self, rti: usize, cols: &[i16]) -> usize {
+        let above = self.upper_needed.get(&rti);
+        let computed: Vec<i16> = (self.virt.get(&rti).into_iter())
+            .flat_map(|(_, es)| es.iter().flat_map(|(_, e)| e.vars()))
+            .filter(|v| v.varlevelsup == 0 && v.varno == rti)
+            .map(|v| v.varattno)
+            .collect();
+        (cols.iter().rev())
+            .take_while(|&&a| {
+                self.scan_only.contains(&(rti, a))
+                    && !above.is_some_and(|s| s.contains(&a))
+                    && !computed.contains(&a)
+            })
+            .count()
+    }
+
     fn collect_needed(&mut self) {
         let mut needed: Vec<(usize, i16)> = Vec::new();
         self.q.for_each_expr(|e| {
@@ -9626,6 +9647,7 @@ impl Planner<'_, '_> {
                     scanrelid: rti,
                     relid,
                     cols: self.scan_cols(rti),
+                    qual_only: 0,
                     qual: Vec::new(),
                     sample: None,
                     fdw: None,
@@ -9784,6 +9806,7 @@ impl Planner<'_, '_> {
                         scanrelid: rti,
                         relid: *relid,
                         cols,
+                        qual_only: 0,
                         qual: Vec::new(),
                         sample: None,
                         fdw: None,
@@ -9825,6 +9848,7 @@ impl Planner<'_, '_> {
                             let sr = indxpath::ScanRel {
                                 rti,
                                 relid: *relid,
+                                qual_only: self.qual_only(rti, &cols),
                                 cols,
                                 quals: qual,
                                 reltarget: self.upper_needed.get(&rti).unwrap_or(&empty),
@@ -9936,11 +9960,16 @@ impl Planner<'_, '_> {
                                 lock,
                                 self.q.rte(rti).perm.as_ref().map_or(0, |p| p.check_as),
                             )?;
+                            let qual_only = match fdw {
+                                None => self.qual_only(rti, &cols),
+                                Some(_) => 0,
+                            };
                             let mut plan = Plan::SeqScan {
                                 parallel: 0,
                                 scanrelid: rti,
                                 relid: *relid,
                                 cols,
+                                qual_only,
                                 qual,
                                 sample,
                                 fdw,

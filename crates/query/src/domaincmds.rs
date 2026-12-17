@@ -602,6 +602,7 @@ pub(crate) fn validate_domain(
                 scanrelid: 1,
                 relid,
                 cols,
+                qual_only: 0,
                 qual: Vec::new(),
                 sample: None,
                 fdw: None,

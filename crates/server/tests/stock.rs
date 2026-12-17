@@ -30715,6 +30715,14 @@ fn hash_tlist() {
     difftest_file("hash_tlist.sql", include_str!("sql/hash_tlist.sql"), 10);
 }
 
+/// `sql/hash_lazy.sql` (P5-62: a scan's filter-only columns returned NULL,
+/// a hash join's outer scan deforming the rest of a row only for
+/// candidates, unmatched rows and batch files); both protocols.
+#[test]
+fn hash_lazy() {
+    difftest_file("hash_lazy.sql", include_str!("sql/hash_lazy.sql"), 10);
+}
+
 /// `sql/work_mem_spill_store.sql` (P2-57: tuplestores and hash aggregates
 /// past work_mem spill: Material, CTEs, windows, recursive CTEs, scroll
 /// cursors, hashed grouping; EXPLAIN ANALYZE storage and batch lines);

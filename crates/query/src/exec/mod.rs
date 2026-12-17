@@ -697,11 +697,17 @@ pub enum Node {
         relid: Oid,
         desc: Vec<Attr>,
         cols: Vec<i16>,
+        /// How many of `cols` the row returns; the others only the quals
+        /// read (`Plan::SeqScan::qual_only`): NULL in the row.
+        ret: usize,
         missing: Vec<Option<Datum>>,
         qual: Vec<ExprState>,
         /// What to deform before each qual (and, last, before returning
         /// the row): see [`scan_stages`].
         stages: Vec<(Vec<bool>, Vec<usize>)>,
+        /// The last stage's columns a hash join probe deforms only for the
+        /// rows that find a candidate ([`Node::defer`], [`Node::fill`]).
+        later: Option<(Vec<bool>, Vec<usize>)>,
         convert: bool,
         /// Every column is a distinct user column (no conversion): the
         /// quals read `vals` (compiled for attno - 1, like stock's quals
@@ -1486,6 +1492,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         Plan::SeqScan {
             relid,
             cols,
+            qual_only,
             qual,
             sample,
             ..
@@ -1514,9 +1521,11 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 relid: *relid,
                 desc,
                 cols: cols.clone(),
+                ret: cols.len() - qual_only,
                 missing,
                 qual,
                 stages,
+                later: None,
                 convert,
                 direct,
                 vals: Vec::new(),
@@ -2382,6 +2391,77 @@ impl<'a> Node {
         }
     }
 
+    /// Leave the columns at row positions other than `keep` out of the
+    /// rows this returns until [`Node::fill`] asks for them (a hash join's
+    /// probe: stock's slot deforms the key columns, `slot_getattr` the
+    /// rest for the rows that match): whether it does. Only a plain seq
+    /// scan does.
+    pub fn defer(&mut self, keep: &[usize]) -> bool {
+        match self {
+            Node::Instr(i) => i.inner.defer(keep),
+            Node::SeqScan {
+                desc,
+                cols,
+                stages,
+                later,
+                direct: true,
+                sample: None,
+                ..
+            } => {
+                let (_, last) = stages.last().unwrap();
+                let (now, rest): (Vec<usize>, Vec<usize>) =
+                    last.iter().partition(|j| keep.contains(j));
+                if rest.is_empty() {
+                    return false;
+                }
+                let need = |fill: &[usize]| {
+                    let mut need = vec![false; desc.len()];
+                    for &j in fill {
+                        need[cols[j] as usize - 1] = true;
+                    }
+                    need.truncate(need.iter().rposition(|&b| b).map_or(0, |i| i + 1));
+                    need
+                };
+                *later = Some((need(&rest), rest));
+                *stages.last_mut().unwrap() = (need(&now), now);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Put the columns [`Node::defer`] left out into `row`, the row this
+    /// returned last (its tuple is still the scan's current one).
+    pub fn fill(&mut self, cx: &ExecCx<'a>, row: &mut Row) -> Result<()> {
+        match self {
+            Node::Instr(i) => i.inner.fill(cx, row),
+            Node::SeqScan {
+                scan,
+                desc,
+                cols,
+                missing,
+                later: Some((need, fill)),
+                vals,
+                pos,
+                ..
+            } => {
+                let t = scan.current();
+                let n = Some(&need[..]);
+                t.deform_some(cx.cluster, cx.io.cat, desc, n, false, vals, Some(pos))?;
+                let natts = t.natts();
+                for &j in fill.iter() {
+                    let i = cols[j] as usize - 1;
+                    row[j] = match i >= natts {
+                        true => missing[i].clone(),
+                        false => std::mem::take(&mut vals[i]),
+                    };
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn recycle(&mut self, r: Row) {
         match self {
             Node::SeqScan { spare, .. } | Node::Result { spare, .. } => *spare = r,
@@ -2409,12 +2489,14 @@ impl<'a> Node {
             relid,
             desc,
             cols,
+            ret,
             missing,
             qual: q,
             stages,
             convert,
             direct,
             vals,
+            later: _,
             row,
             pos,
             returned,
@@ -2534,11 +2616,15 @@ impl<'a> Node {
                     let mut out = std::mem::take(spare);
                     out.clear();
                     out.reserve(cols.len());
-                    for &a in cols.iter() {
+                    for &a in &cols[..*ret] {
                         out.push(std::mem::take(&mut vals[a as usize - 1]));
                     }
+                    // (the quals' own columns stay in `vals`: the next
+                    // tuple's deform drops them)
+                    out.resize(cols.len(), None);
                     return Ok(Some(out));
                 }
+                row[*ret..].fill(None);
                 return Ok(Some(std::mem::take(row)));
             }
         }
