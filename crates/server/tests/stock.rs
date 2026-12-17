@@ -9841,6 +9841,18 @@ fn explainanalyze() {
     assert!(sum.statements > 50, "{sum:?}");
 }
 
+/// P5-45: `sql/explain_subplan_loops.sql` (EXPLAIN ANALYZE loops of a
+/// nested loop's unparameterized inner side under a correlated SubPlan,
+/// which ours used to square) through `difftest`: zero differences.
+#[test]
+fn explain_subplan_loops() {
+    difftest_file(
+        "explain_subplan_loops.sql",
+        include_str!("sql/explain_subplan_loops.sql"),
+        15,
+    );
+}
+
 /// P1-178: `sql/explain_ctas_partopclass.sql` (EXPLAIN [ANALYZE] of SELECT
 /// INTO, CTAS and CREATE MATERIALIZED VIEW; hash partition keys with
 /// user-defined operator classes) through `difftest`: zero differences.

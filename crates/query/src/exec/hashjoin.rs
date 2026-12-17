@@ -91,7 +91,11 @@ struct Table {
     total_tuples: usize,
     /// The rows in the order they were pushed onto their bucket chains,
     /// with their hash values, `HJTUPLE_OVERHEAD + t_len`, match flags.
-    rows: Vec<Row>,
+    rows: Vec<Slot>,
+    /// The batch's rows read back from its file, as written (stock's
+    /// minimal tuples in dense chunks): decoded when first matched,
+    /// freed all at once when the batch ends.
+    arena: Vec<u8>,
     hashes: Vec<u32>,
     sizes: Vec<usize>,
     matched: Vec<bool>,
@@ -101,6 +105,13 @@ struct Table {
     /// The chunks, the newest (`hashtable->chunks`) last.
     chunks: Vec<Chunk>,
     skew: Skew,
+}
+
+/// A row of the table: decoded, or a record in [`Table::arena`] (start,
+/// length) not decoded yet.
+enum Slot {
+    Row(Row),
+    Enc(usize, usize),
 }
 
 /// Marks a row id as one of [`Skew::rows`].
@@ -181,7 +192,7 @@ impl Table {
 
     /// Put a row into the table (the in-memory half of
     /// `ExecHashTableInsert`, the copy loop of `ExecHashIncreaseNumBatches`).
-    fn push(&mut self, row: Row, h: u32, size: usize) {
+    fn push(&mut self, row: Slot, h: u32, size: usize) {
         let id = self.rows.len();
         self.dense_alloc(id, size);
         self.chains.entry(h).or_default().push(id);
@@ -192,24 +203,38 @@ impl Table {
     }
 
     /// The rows in chunk order (newest chunk first, each in allocation
-    /// order), taking them out of the table.
-    fn walk(&mut self) -> Vec<(Row, u32, usize)> {
+    /// order), taking them out of the table (the arena stays: rows put
+    /// back still point into it).
+    fn walk(&mut self) -> Vec<(Slot, u32, usize)> {
         let order: Vec<usize> = (self.chunks.iter().rev())
             .flat_map(|c| c.ids.iter().copied())
             .collect();
-        let mut rows: Vec<Option<Row>> = std::mem::take(&mut self.rows)
+        let mut rows: Vec<Option<Slot>> = std::mem::take(&mut self.rows)
             .into_iter()
             .map(Some)
             .collect();
         let out = (order.into_iter())
             .map(|i| (rows[i].take().unwrap(), self.hashes[i], self.sizes[i]))
             .collect();
-        self.reset();
+        self.clear();
         out
+    }
+
+    /// Decode row `j` if it is still a record in the arena.
+    fn materialize(&mut self, j: usize) {
+        if let Slot::Enc(at, n) = self.rows[j] {
+            self.rows[j] =
+                Slot::Row(spill::decode_row::<INNER_PREFIX>(&self.arena[at + 4..at + n]).1);
+        }
     }
 
     /// `ExecHashTableReset`: empty for the next batch.
     fn reset(&mut self) {
+        self.clear();
+        self.arena.clear();
+    }
+
+    fn clear(&mut self) {
         self.rows.clear();
         self.hashes.clear();
         self.sizes.clear();
@@ -233,7 +258,7 @@ impl Table {
         for (n, &i) in order.iter().enumerate() {
             new_id[i] = n;
         }
-        let mut rows: Vec<Option<Row>> = std::mem::take(&mut self.rows)
+        let mut rows: Vec<Option<Slot>> = std::mem::take(&mut self.rows)
             .into_iter()
             .map(Some)
             .collect();
@@ -348,6 +373,8 @@ pub struct HashJoin {
     /// Parallel Hash with several batches: this participant's outer rows
     /// with a NULL key, kept for LEFT/FULL joins (`hj_NullOuterTupleStore`).
     outer_nulls: Vec<Row>,
+    /// The outer batch file's record being read.
+    rec: Vec<u8>,
 }
 
 /// A row [`HashJoin`] returns unmatched: in the table, or NULL-keyed.
@@ -389,7 +416,10 @@ impl<'t> Tab<'t> {
     fn row(&self, j: usize) -> &'t Row {
         match self {
             Tab::Own(t) if j & SKEW_ID != 0 => &t.skew.rows[j ^ SKEW_ID],
-            Tab::Own(t) => &t.rows[j],
+            Tab::Own(t) => match &t.rows[j] {
+                Slot::Row(r) => r,
+                Slot::Enc(..) => unreachable!("hash join row read before it was decoded"),
+            },
             Tab::Shared(t) => &t.rows[j],
         }
     }
@@ -440,8 +470,14 @@ fn hash_value(
     Ok(Some(h))
 }
 
-/// `ExecHashJoinSaveTuple`: append `row` with hash value `h` to a batch
-/// file, made on first use.
+/// What a batch file's record has before the row: the hash value, and in
+/// an inner file the row's `HJTUPLE_OVERHEAD + t_len` (so a batch reads
+/// back into the table without decoding its rows).
+const INNER_PREFIX: usize = 8;
+const OUTER_PREFIX: usize = 4;
+
+/// `ExecHashJoinSaveTuple`: append outer `row` with hash value `h` to a
+/// batch file, made on first use.
 fn save(
     file: &mut Option<BufFile>,
     spill: &Spill,
@@ -454,9 +490,26 @@ fn save(
     spill::write_row(file.as_mut().unwrap(), &h.to_le_bytes(), row)
 }
 
-/// `ExecHashJoinGetSavedTuple`.
-fn read_saved(file: &mut BufFile) -> Result<Option<(u32, Row)>> {
-    Ok(spill::read_row::<4>(file)?.map(|(h, r)| (u32::from_le_bytes(h), r)))
+/// [`save`] of an inner row, a record of `arena` as it is.
+fn save_inner(
+    file: &mut Option<BufFile>,
+    spill: &Spill,
+    arena: &[u8],
+    (row, h, size): (&Slot, u32, usize),
+) -> Result<()> {
+    if file.is_none() {
+        *file = Some(spill.file()?);
+    }
+    let f = file.as_mut().unwrap();
+    match row {
+        Slot::Row(r) => {
+            let mut p = [0; INNER_PREFIX];
+            p[..4].copy_from_slice(&h.to_le_bytes());
+            p[4..].copy_from_slice(&(size as u32).to_le_bytes());
+            spill::write_row(f, &p, r)
+        }
+        Slot::Enc(at, n) => f.write(&arena[*at..at + n]),
+    }
 }
 
 impl<'a> HashJoin {
@@ -540,6 +593,7 @@ impl<'a> HashJoin {
             grow_enabled: true,
             total_tuples: 0,
             rows: Vec::new(),
+            arena: Vec::new(),
             hashes: Vec::new(),
             sizes: Vec::new(),
             matched: Vec::new(),
@@ -582,6 +636,7 @@ impl<'a> HashJoin {
             tail: None,
             par,
             outer_nulls: Vec::new(),
+            rec: Vec::new(),
         })
     }
 
@@ -603,17 +658,20 @@ impl<'a> HashJoin {
     /// batch (more batches if that overfills it), else into its batch's
     /// file.
     // matches src/backend/executor/nodeHash.c ExecHashTableInsert
-    fn insert(&mut self, row: Row, h: u32) -> Result<()> {
+    fn insert(&mut self, row: Slot, h: u32, size: usize) -> Result<()> {
         let b = self.t.batch_of(h);
         if b != self.curbatch {
-            return save(
-                &mut self.inner_files[b],
-                self.spill.as_ref().unwrap(),
-                h,
-                &row,
-            );
+            let t = &mut self.t;
+            let spill = self.spill.as_ref().unwrap();
+            save_inner(&mut self.inner_files[b], spill, &t.arena, (&row, h, size))?;
+            // (a record just read back that goes to a later batch's file)
+            if let Slot::Enc(at, n) = row
+                && at + n == t.arena.len()
+            {
+                t.arena.truncate(at);
+            }
+            return Ok(());
         }
-        let size = hash_tuple_size(&row);
         self.t.push(row, h, size);
         let t = &mut self.t;
         if t.nbatch == 1 && t.total_tuples - t.skew.tuples > t.nbuckets_optimal {
@@ -667,14 +725,11 @@ impl<'a> HashJoin {
             s.used -= size;
             s.tuples -= 1;
             if b == self.curbatch {
-                self.t.push(row, h, size);
+                self.t.push(Slot::Row(row), h, size);
             } else {
-                save(
-                    &mut self.inner_files[b],
-                    self.spill.as_ref().unwrap(),
-                    h,
-                    &row,
-                )?;
+                let spill = self.spill.as_ref().unwrap();
+                let row = Slot::Row(row);
+                save_inner(&mut self.inner_files[b], spill, &[], (&row, h, size))?;
                 self.t.space_used -= size;
             }
         }
@@ -717,11 +772,12 @@ impl<'a> HashJoin {
             if b == self.curbatch {
                 self.t.push(row, h, size);
             } else {
-                save(
+                let spill = self.spill.as_ref().unwrap();
+                save_inner(
                     &mut self.inner_files[b],
-                    self.spill.as_ref().unwrap(),
-                    h,
-                    &row,
+                    spill,
+                    &self.t.arena,
+                    (&row, h, size),
                 )?;
                 self.t.space_used -= size;
                 nfreed += 1;
@@ -762,7 +818,10 @@ impl<'a> HashJoin {
                 Some(h) => {
                     match self.t.skew.bucket(h) {
                         Some(b) => self.skew_insert(r, b)?,
-                        None => self.insert(r, h)?,
+                        None => {
+                            let size = hash_tuple_size(&r);
+                            self.insert(Slot::Row(r), h, size)?
+                        }
                     }
                     self.t.total_tuples += 1;
                 }
@@ -853,9 +912,17 @@ impl<'a> HashJoin {
         self.t.reset();
         if let Some(mut f) = self.inner_files[b].take() {
             f.rewind()?;
-            while let Some((h, row)) = read_saved(&mut f)? {
+            loop {
+                let at = self.t.arena.len();
+                if !spill::read_record(&mut f, &mut self.t.arena)? {
+                    break;
+                }
                 cx.check_cancel()?;
-                self.insert(row, h)?;
+                let r = &self.t.arena[at + 4..];
+                let h = u32::from_le_bytes(r[..4].try_into().unwrap());
+                let size = u32::from_le_bytes(r[4..8].try_into().unwrap()) as usize;
+                let n = self.t.arena.len() - at;
+                self.insert(Slot::Enc(at, n), h, size)?;
             }
         }
         if let Some(f) = &mut self.outer_files[b] {
@@ -892,10 +959,16 @@ impl<'a> HashJoin {
             p.outer_eof = r.is_none();
             return Ok(r.map(|(r, h)| (r, Some(h))));
         }
-        match &mut self.outer_files[self.curbatch] {
-            Some(f) => Ok(read_saved(f)?.map(|(h, r)| (r, Some(h)))),
-            None => Ok(None),
+        // ExecHashJoinGetSavedTuple
+        let Some(f) = &mut self.outer_files[self.curbatch] else {
+            return Ok(None);
+        };
+        self.rec.clear();
+        if !spill::read_record(f, &mut self.rec)? {
+            return Ok(None);
         }
+        let (h, r) = spill::decode_row::<OUTER_PREFIX>(&self.rec[4..]);
+        Ok(Some((r, Some(u32::from_le_bytes(h)))))
     }
 
     /// The batch's inner rows in the order stock looks for unmatched ones:
@@ -968,6 +1041,12 @@ impl<'a> HashJoin {
                 while *i < order.len() {
                     let u = order[*i];
                     *i += 1;
+                    if let UnmatchedRef::Table(j) = u
+                        && self.par.is_none()
+                        && j & SKEW_ID == 0
+                    {
+                        self.t.materialize(j);
+                    }
                     let tab = Tab::of(&self.t, &self.par);
                     let inner = match u {
                         UnmatchedRef::Table(j) if !tab.matched(j) => tab.row(j),
@@ -1027,8 +1106,11 @@ impl<'a> HashJoin {
             let (outer, h, left, matched) = self.cur.as_mut().unwrap();
             while *left > 0 {
                 *left -= 1;
+                let j = Tab::of(&self.t, &self.par).chain(*h)[*left];
+                if self.par.is_none() && j & SKEW_ID == 0 {
+                    self.t.materialize(j);
+                }
                 let tab = Tab::of(&self.t, &self.par);
-                let j = tab.chain(*h)[*left];
                 let inner = tab.row(j);
                 // (one allocation of the joined width, not a clone that regrows)
                 let mut row = Vec::with_capacity(outer.len() + inner.len());

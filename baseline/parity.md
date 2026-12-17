@@ -322,6 +322,38 @@ What is left is mostly in storage (not P5-40's paths), from the profiles after:
 4. `smgr::db_path` formats the relation path on every block read (`format_inner` ~1% of Q18/Q3).
 5. Hash join batches (Q2, 8 batches): spill encode/decode and freeing rows per batch (`Table::reset`) ~25% of Q2.
 
+## P5-45 hash join batches (macOS)
+
+macOS, shared Mac, 2026-12-16, SF1 loaded by `scripts/bench-tpch.sh`, stock and ours side by side, best of 5,
+seconds, output md5 identical to stock in every run. Before = main at P5-36c's merge, after = p5-45. Synthetic =
+`hb_inner` (1M rows: id, md5 text, int) hash-joined to `hb_outer` (2M rows, each matching one inner row),
+`work_mem = 4MB`, 16 batches, serial.
+
+| query | stock | before | after | ratio before / after |
+|---|---|---|---|---|
+| Q2 serial | 0.191 | 0.346 | 0.233-0.244 | 1.81 / 1.22-1.28 |
+| Q2 default | 0.182 | 0.333 | 0.217-0.230 | 1.83 / 1.19-1.26 |
+| synthetic, 16 batches | 0.61 | 1.73 | 1.33-1.40 | 2.8 / 2.2 |
+| synthetic, 1 batch (256MB) | 0.73 | 2.19 | 2.14-2.19 | 3.0 / 3.0 |
+
+Q2's profile before: 27% of the session in `write(2)` of batch files (macOS writes 8kB blocks ~6x slower than
+64kB ones), `encode_row` 6%, reading back 6%, `Table::reset` 2%. Q2 wrote 42 MB of temp files per run, stock 27 MB.
+What landed: a compact spill row format (by-value words without high zero bytes, short values without a length
+word: 32 MB now; all spill users share it); rows are encoded straight into the BufFile's buffer; an inner batch is
+read back into one arena as written (hash value and tuple size in the record) and a row is decoded only when first
+matched, so Q2's batches (747 probes against 159k rows) decode almost nothing and free the arena at once; BufFile
+writes and reads up to 64kB at a time while the session has few temp files (1 MB between them; a block each
+under `temp_file_limit`, which stock checks per block), with pread.
+
+Left: our Hash rows carry every column the scans read (15 in Q2), stock's only the Hash's target list (8): the rest
+of the 32 vs 27 MB and part of the memory accounting (Q2 Memory Usage 5547kB vs 4543kB). The in-memory table
+(`HashMap<u32, Vec<usize>>` chains, a `Vec` row per tuple) makes a 1-batch join of 1M rows slower than the same join
+in 16 batches (cache misses); stock's bucket array over dense chunks is the model.
+
+EXPLAIN ANALYZE: loops of a nested loop's unparameterized inner side (read once per run of the join and replayed)
+now scale by outer rows per run of that inner side, not by all outer rows: under Q2's SubPlan they were squared
+(1456849 = 1207^2); stock test `explain_subplan_loops`.
+
 ## P5-42 tuple deform (seq scan stages)
 
 Linux container, 2026-12-16, `FERRO_BENCH='tpch 5 12 21 3' scripts/linux-check.sh bench`, best of 5, before = main and
