@@ -234,12 +234,18 @@ struct Desc {
     slot: RwLock<Slot>,
 }
 
+/// A mapping table partition and its lock, padded to a cache line
+/// (`LWLockPadded`, `PG_CACHE_LINE_SIZE`).
+#[repr(align(128))]
+#[derive(Default)]
+struct Part(RwLock<TagMap<Tag, usize>>);
+
 /// The frames, their descriptors and the mapping table, shared by every
 /// connection.
 struct Shared {
     desc: Vec<Desc>,
     /// The buffer mapping table (buf_table.c), by partition.
-    parts: Vec<RwLock<TagMap<Tag, usize>>>,
+    parts: Vec<Part>,
     /// The clock hand (`nextVictimBuffer`).
     next_victim: AtomicUsize,
     /// Waiting for a held frame to come back (`WaitIO`).
@@ -657,7 +663,7 @@ impl Shared {
         Shared {
             desc: (0..n).map(|_| Desc::default()).collect(),
             parts: (0..NUM_BUFFER_PARTITIONS)
-                .map(|_| RwLock::default())
+                .map(|_| Part::default())
                 .collect(),
             next_victim: AtomicUsize::new(0),
             io: Mutex::new(()),
@@ -814,7 +820,7 @@ impl Shared {
 
     /// `BufTableLookup` + `PinBuffer`: the frame holding `tag`, pinned.
     fn lookup_pin(&self, io: &SessionIo, tag: &Tag, ring: bool) -> Option<usize> {
-        let part = rd(&self.parts[partition(tag)]);
+        let part = rd(&self.parts[partition(tag)].0);
         let &i = part.get(tag)?;
         self.pin(i, ring);
         io.hits.fetch_add(1, Ordering::Relaxed);
@@ -822,7 +828,7 @@ impl Shared {
     }
 
     fn mapped(&self, tag: &Tag) -> Option<usize> {
-        rd(&self.parts[partition(tag)]).get(tag).copied()
+        rd(&self.parts[partition(tag)].0).get(tag).copied()
     }
 
     /// With [`Buffers::set_jitter`] on, one time in four a sleep of up to
@@ -896,7 +902,7 @@ impl Shared {
 
     /// [`Self::put_back_invalid`] without the wake and unpin.
     fn drop_page(&self, i: usize, tag: Tag, page: Page) {
-        let mut part = wr(&self.parts[partition(&tag)]);
+        let mut part = wr(&self.parts[partition(&tag)].0);
         if part.get(&tag) == Some(&i) {
             part.remove(&tag);
         }
@@ -1082,7 +1088,7 @@ impl Shared {
             let Some(t) = rd(&self.desc[i].slot).tag else {
                 return Ok(Some(wrote.then_some(true)));
             };
-            let mut part = wr(&self.parts[partition(&t)]);
+            let mut part = wr(&self.parts[partition(&t)].0);
             let mut s = wr(&self.desc[i].slot);
             if s.tag != Some(t) {
                 continue;
@@ -1192,7 +1198,7 @@ impl Shared {
     ) -> Result<std::result::Result<Option<(usize, Page)>, usize>> {
         let (v, mut part) = loop {
             let v = self.victim(io, smgr, st)?;
-            let part = wr(&self.parts[partition(&tag)]);
+            let part = wr(&self.parts[partition(&tag)].0);
             if let Some(&j) = part.get(&tag) {
                 self.pin(j, st.ctx().is_some());
                 drop(part);
@@ -1479,7 +1485,7 @@ impl Shared {
     fn unmap_where(&self, drop: &impl Fn(&Tag) -> bool) -> Vec<(Tag, usize)> {
         let mut gone = Vec::new();
         for p in &self.parts {
-            wr(p).retain(|t, &mut i| {
+            wr(&p.0).retain(|t, &mut i| {
                 if drop(t) {
                     gone.push((*t, i));
                     return false;
@@ -1535,7 +1541,7 @@ impl Shared {
             s.held = false;
         }
         for p in &mut self.parts {
-            p.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            p.0.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         }
         *self.next_victim.get_mut() = 0;
         *self.counters.get_mut().unwrap_or_else(|e| e.into_inner()) = IoCounters::default();
