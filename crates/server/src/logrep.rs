@@ -624,7 +624,8 @@ fn pa_savepoint(subid: Oid, xid: u32) -> String {
 
 /// What makes an apply worker stop.
 enum Stop {
-    /// It is to be started again at once (parameter change).
+    /// It is to be started again at once (parameter change), or once
+    /// enabled again (disabled by an error): its start time is forgotten.
     Restart,
     Exit,
     /// A parallel apply worker finished its transaction.
@@ -822,7 +823,7 @@ fn apply_worker(
         nonremovable,
         rdt: Rdt::default(),
     };
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match (&feed, kind) {
+    let mut r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match (&feed, kind) {
         (Some(f), _) => a.run_parallel(f),
         (None, Kind::Seq) => a.run_seq(),
         _ => a.run(),
@@ -841,12 +842,15 @@ fn apply_worker(
             shared.stats.count_sub(subid, i);
         }
         // DisableSubscriptionAndExit
-        if !a.parallel
-            && a.sub.subdisableonerr
-            && e.severity < errors::Severity::Fatal
-            && let Err(e) = a.disable()
-        {
-            a.sess.error(&mut a.out, e);
+        if !a.parallel && a.sub.subdisableonerr && e.severity < errors::Severity::Fatal {
+            match a.disable() {
+                Err(e) => a.sess.error(&mut a.out, e),
+                // ApplyLauncherForgetWorkerStartTime: ALTER SUBSCRIPTION
+                // ENABLE starts it again at once, not wal_retrieve_retry_interval
+                // after this start
+                Ok(()) if kind == Kind::Apply => r = Ok(Stop::Restart),
+                Ok(()) => {}
+            }
         }
     }
     // logicalrep_worker_detach: the parallel workers go with the leader
