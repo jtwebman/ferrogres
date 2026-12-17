@@ -2909,7 +2909,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: no production caller of the context-free plan::plan left (or each justified); a stock test where REFRESH MATERIALIZED VIEW / CTAS over a join of a few hundred thousand rows finishes fast.
 
 ### P5-15 data-page reads slow at tpcb c=1 (26% of session time); pg_stat_wal.wal_fpi always 0
-- status: todo
+- status: doing (p5-15 agent, macOS only)
 - deps: none
 - owns: crates/storage (smgr reads, bufmgr eviction), crates/query (pg_stat_wal)
 - do: from P5-2's profile: at tpcb c=1 we read fewer data pages than stock (2.8k vs 5.1k per 3000 xacts) but each read takes much longer (OS-cache reads look cold: check open-per-read, read size, posix_fadvise/readahead, F_NOCACHE-like flags, pread vs read+seek); dirty-page writes on eviction 7% (no bgwriter ahead of backends?). Also pg_stat_wal.wal_fpi reports 0 while stock counts FPIs for the same WAL bytes.
