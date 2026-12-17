@@ -1173,3 +1173,41 @@ pub(crate) mod io {
         timetz_out(&TimeTz::from_bytes(d.as_bytes()), cfg)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ISO fast path agrees with the general parser (a trailing space
+    /// takes the latter), and leaves bad dates to it.
+    #[test]
+    fn iso_fast_path() {
+        let cfg = DateTimeConfig::default();
+        for s in [
+            "1996-03-13",
+            "2000-02-29",
+            "0001-01-01",
+            "9999-12-31",
+            "1970-01-01",
+        ] {
+            assert_eq!(
+                date_in(s, &cfg).unwrap(),
+                date_in(&format!("{s} "), &cfg).unwrap(),
+                "{s}"
+            );
+        }
+        for s in [
+            "2001-02-29",
+            "1996-13-01",
+            "1996-00-10",
+            "1996-01-32",
+            "0000-01-01",
+        ] {
+            assert_eq!(
+                date_in(s, &cfg).ok(),
+                date_in(&format!("{s} "), &cfg).ok(),
+                "{s}"
+            );
+        }
+    }
+}
