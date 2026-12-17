@@ -2,7 +2,9 @@
 
 Read `plan.md` (goals, decisions) and `BACKLOG.md` (tasks) first. `BACKLOG.md` is the
 source of truth for what is done, in progress, and next. If you get shut down, the next
-agent picks up from it, so keep it current.
+agent picks up from it, so keep it current. Finished tasks are moved to
+`docs/backlog-done.md` (grep it by task ID for an old task's notes); the lead archives them
+in batches.
 
 ## Working on a task
 

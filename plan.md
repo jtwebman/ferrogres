@@ -144,7 +144,22 @@ Things engineers and DBAs have long wanted from Postgres. None of it competes wi
 
 ## Estimate
 
-About 2,000 to 4,000 AI hours. A blank page means we read and understand the C code instead of translating it line by line. Dropping libpq and old versions saves a little. Phase 1 will give us a real rate, and we'll update this then.
+About 2,000 to 4,000 AI hours. A blank page means we read and understand the C code instead of translating it line by line. Dropping libpq and old versions saves a little.
+
+## Progress (2026-12-16)
+
+- **Phases 0-4 done** (smaller leftovers stay in BACKLOG.md): upstream regression 243/243, isolation 139/139, contrib 197/197,
+  ecpg 66/66, modules 8/8, TAP 25,277/25,485. Stock opens our data folders and we open its.
+- **Phase 8 mostly done:** the public Rust extension API, with all of contrib on it.
+  Third-party extensions in their own repos (pgvector first) not started.
+- **Phase 9 mostly done:** auth, post-quantum TLS, streaming replication, hot standby,
+  base backups/PITR, logical replication (leftovers open), our own initdb. Left: soak run
+  (P9-11), release builds, some tool rewrites (Q9).
+- **Phase 5 (speed) in progress:** TPC-H plans match stock; executor, planner CPU and
+  allocation work is closing the gap (see README and baseline/parity.md).
+- **Phases 6-7 not started** (threads already are the connection model; M:N scheduling,
+  embedded library, WASM, Rust client/psql/pg_dump to come).
+- About 765k lines of Rust across 19 crates.
 
 ## Name
 
