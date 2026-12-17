@@ -1106,6 +1106,8 @@ pub(crate) fn fn_cx<'a>(cx: &'a FnCx) -> Result<ExecCx<'a>> {
         direct_row: Default::default(),
         held: Default::default(),
         param_gen: Default::default(),
+        subplans_cached: Default::default(),
+        subplan_nodes: Default::default(),
         procs: Default::default(),
         fn_cache: Default::default(),
         initplans: Default::default(),

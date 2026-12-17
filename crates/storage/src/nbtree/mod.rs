@@ -528,6 +528,23 @@ impl<'a> AttCursor<'a> {
         })
     }
 
+    /// Column `self.i`'s stored bytes, for a fixed-width column `a`
+    /// (`a.len > 0`; `index_getattr` with no Datum made), then on to the next.
+    #[inline]
+    pub(crate) fn next_fixed(&mut self, a: &Attr) -> Result<Option<&'a [u8]>> {
+        let i = self.i;
+        self.i += 1;
+        if self.hasnull && self.t[ITUP_HDR + i / 8] & (1 << (i % 8)) == 0 {
+            return Ok(None);
+        }
+        let mask = crate::heap::alignby(a.align) - 1;
+        let off = (self.off + mask) & !mask;
+        let len = a.len as usize;
+        let b = (self.tp.get(off..off + len)).ok_or_else(|| corrupted(self.t))?;
+        self.off = off + len;
+        Ok(Some(b))
+    }
+
     /// Column `self.i` (described by `a`), then on to the next.
     pub(crate) fn next(&mut self, a: &Attr) -> Result<Option<Datum>> {
         use types::varlena::Varlena;
@@ -539,14 +556,24 @@ impl<'a> AttCursor<'a> {
         }
         let off = &mut self.off;
         let v = if a.len > 0 {
-            *off = off.next_multiple_of(crate::heap::alignby(a.align));
+            let mask = crate::heap::alignby(a.align) - 1;
+            *off = (*off + mask) & !mask;
             let len = a.len as usize;
             let b = tp.get(*off..*off + len).ok_or_else(bad)?;
             *off += len;
             if a.byval {
-                let mut w = [0u8; 8];
-                w[..len.min(8)].copy_from_slice(&b[..len.min(8)]);
-                Datum::ByVal(u64::from_le_bytes(w))
+                // (fixed-size loads, no copy of a variable length)
+                Datum::ByVal(match b.len() {
+                    1 => b[0] as u64,
+                    2 => u16::from_le_bytes([b[0], b[1]]) as u64,
+                    4 => u32::from_le_bytes(b[..4].try_into().unwrap()) as u64,
+                    8 => u64::from_le_bytes(b[..8].try_into().unwrap()),
+                    _ => {
+                        let mut w = [0u8; 8];
+                        w[..len.min(8)].copy_from_slice(&b[..len.min(8)]);
+                        u64::from_le_bytes(w)
+                    }
+                })
             } else {
                 Datum::from_bytes(b)
             }
@@ -573,6 +600,11 @@ impl<'a> AttCursor<'a> {
         };
         Ok(Some(v))
     }
+}
+
+/// `IndexTupleHasNulls`.
+pub(crate) fn has_nulls(t: &[u8]) -> bool {
+    t_info(t) & INDEX_NULL_MASK != 0
 }
 
 fn corrupted(t: &[u8]) -> PgError {
@@ -640,30 +672,93 @@ pub(crate) fn call_cmp(k: &KeyCol, a: &Datum, b: &Datum) -> Result<i32> {
 /// (no argument clones, no call through the pointer), as the executor's
 /// sort comparisons do.
 pub(crate) fn support_cmp(cmp: &types::Support, a: &Datum, b: &Datum) -> Result<i32> {
-    // (comparator, compares 8-byte values)
-    static INLINE: std::sync::LazyLock<Vec<(types::Support, bool)>> =
-        std::sync::LazyLock::new(|| {
-            [
-                ("btint4cmp", false),
-                ("date_cmp", false),
-                ("btint8cmp", true),
-                ("timestamp_cmp", true),
-                ("timestamptz_cmp", true),
-            ]
-            .into_iter()
-            .filter_map(|(f, wide)| Some((types::builtin(f)?.into(), wide)))
-            .collect()
-        });
-    if let (Datum::ByVal(_), Datum::ByVal(_)) = (a, b)
-        && let Some((_, wide)) = INLINE.iter().find(|(f, _)| f.same(cmp))
-    {
-        let o = match wide {
-            true => a.as_i64().cmp(&b.as_i64()),
-            false => a.as_i32().cmp(&b.as_i32()),
-        };
-        return Ok(o as i32);
+    Fast::of(cmp).cmp(cmp, a, b)
+}
+
+/// A comparison proc resolved once (a `ScanKey`'s `sk_func`): the common
+/// built-in integer comparators (btint2cmp, btint4cmp, date_cmp, btoidcmp,
+/// btint8cmp, timestamp(tz)_cmp) compare the values in place, from the
+/// index tuple's bytes; `Call` calls the [`types::Support`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fast {
+    I16,
+    I32,
+    U32,
+    I64,
+    #[default]
+    Call,
+}
+
+impl Fast {
+    /// What `cmp` is (a few pointer comparisons: resolve it once per key).
+    pub fn of(cmp: &types::Support) -> Fast {
+        static INLINE: std::sync::LazyLock<Vec<(types::Support, Fast)>> =
+            std::sync::LazyLock::new(|| {
+                [
+                    ("btint4cmp", Fast::I32),
+                    ("date_cmp", Fast::I32),
+                    ("btint8cmp", Fast::I64),
+                    ("timestamp_cmp", Fast::I64),
+                    ("timestamptz_cmp", Fast::I64),
+                    ("btint2cmp", Fast::I16),
+                    ("btoidcmp", Fast::U32),
+                ]
+                .into_iter()
+                .filter_map(|(f, k)| Some((types::builtin(f)?.into(), k)))
+                .collect()
+            });
+        (INLINE.iter())
+            .find(|(f, _)| f.same(cmp))
+            .map_or(Fast::Call, |&(_, k)| k)
     }
-    cmp.compare(a, b)
+
+    /// The value's byte width, for an inline kind.
+    fn width(self) -> usize {
+        match self {
+            Fast::I16 => 2,
+            Fast::I32 | Fast::U32 => 4,
+            Fast::I64 => 8,
+            Fast::Call => 0,
+        }
+    }
+
+    /// Whether index column `a`'s stored values compare in place.
+    pub(crate) fn inline_for(self, a: &Attr) -> bool {
+        self != Fast::Call && a.byval && a.len as usize == self.width()
+    }
+
+    /// `cmp(a, b)` (`cmp` is what `self` was resolved from).
+    #[inline]
+    pub(crate) fn cmp(self, cmp: &types::Support, a: &Datum, b: &Datum) -> Result<i32> {
+        match (self, a, b) {
+            (Fast::Call, _, _) => cmp.compare(a, b),
+            (_, Datum::ByVal(x), Datum::ByVal(y)) => Ok(self.words(*x, *y)),
+            _ => cmp.compare(a, b),
+        }
+    }
+
+    /// Two by-value words compared as this kind.
+    #[inline]
+    fn words(self, x: u64, y: u64) -> i32 {
+        (match self {
+            Fast::I16 => (x as i16).cmp(&(y as i16)),
+            Fast::I32 => (x as i32).cmp(&(y as i32)),
+            Fast::U32 => (x as u32).cmp(&(y as u32)),
+            _ => (x as i64).cmp(&(y as i64)),
+        }) as i32
+    }
+
+    /// A stored value (its `width()` little-endian bytes) against word `y`.
+    #[inline]
+    pub(crate) fn raw(self, v: &[u8], y: u64) -> i32 {
+        // (fixed-size loads, no copy of a variable length)
+        let x = match self {
+            Fast::I16 => u16::from_le_bytes([v[0], v[1]]) as u64,
+            Fast::I32 | Fast::U32 => u32::from_le_bytes(v[..4].try_into().unwrap()) as u64,
+            _ => u64::from_le_bytes(v[..8].try_into().unwrap()),
+        };
+        self.words(x, y)
+    }
 }
 
 /// `ApplySortComparator` for one key column.
@@ -894,6 +989,65 @@ pub struct ScanInsert {
     pub backward: bool,
     pub allequalimage: bool,
     pub anynullkeys: bool,
+    /// Per key column, its comparison resolved ([`Fast::of`] of the
+    /// column's `cmp`; `_bt_mkscankey`'s `sk_func`).
+    pub fast: Vec<Fast>,
+    /// The leading key columns [`compare`] reads in place from a tuple
+    /// without NULLs ([`ScanInsert::prepare`]).
+    pub inline: Vec<InlineKey>,
+}
+
+/// A key column compared in place: its offset in a tuple without NULLs
+/// (`attcacheoff`), the comparison, the key's value, DESC.
+#[derive(Clone, Copy, Debug)]
+pub struct InlineKey {
+    off: usize,
+    fast: Fast,
+    word: u64,
+    desc: bool,
+}
+
+impl ScanInsert {
+    /// Fill [`Self::inline`] for its keys: the leading columns that are
+    /// fixed-width ([`cache_offsets`] `offs`), compare inline and have a
+    /// non-NULL by-value key.
+    pub fn prepare(&mut self, ix: &BtIndex, offs: &[usize]) {
+        self.inline.clear();
+        for (i, k) in self.keys.iter().enumerate() {
+            let (Some(&off), Some(Datum::ByVal(w))) = (offs.get(i), k) else {
+                break;
+            };
+            let fast = self.fast.get(i).copied().unwrap_or_default();
+            if !fast.inline_for(&ix.atts[i]) {
+                break;
+            }
+            self.inline.push(InlineKey {
+                off,
+                fast,
+                word: *w,
+                desc: ix.keys[i].desc,
+            });
+        }
+    }
+}
+
+/// [`Fast::of`] each key column's comparison.
+pub fn key_fast(ix: &BtIndex) -> Vec<Fast> {
+    ix.keys.iter().map(|k| Fast::of(&k.cmp)).collect()
+}
+
+/// `attcacheoff`: the offsets of the leading fixed-width columns in a
+/// tuple's data without NULLs.
+pub fn cache_offsets(atts: &[Attr]) -> Vec<usize> {
+    let mut off = 0;
+    let mut v = Vec::new();
+    for a in atts.iter().take_while(|a| a.len > 0) {
+        let mask = crate::heap::alignby(a.align) - 1;
+        off = (off + mask) & !mask;
+        v.push(off);
+        off += a.len as usize;
+    }
+    v
 }
 
 /// `_bt_mkscankey` for an index tuple.
@@ -901,14 +1055,18 @@ pub fn mkscankey(ix: &BtIndex, t: &[u8], allequalimage: bool) -> Result<ScanInse
     let n = ix.nkeyatts().min(tuple_natts(t, ix));
     let keys = ix.deform(t, n)?;
     let anynullkeys = keys.iter().any(Option::is_none) && !ix.nulls_not_distinct;
-    Ok(ScanInsert {
+    let mut key = ScanInsert {
         keys,
         scantid: heap_tid(t),
         nextkey: false,
         backward: false,
         allequalimage,
         anynullkeys,
-    })
+        fast: key_fast(ix),
+        inline: Vec::new(),
+    };
+    key.prepare(ix, &cache_offsets(&ix.atts));
+    Ok(key)
 }
 
 /// `_bt_compare`: the key against the item at `off` (< 0, 0, > 0).
@@ -919,12 +1077,52 @@ pub fn compare(ix: &BtIndex, key: &ScanInsert, p: &[u8], off: u16) -> Result<i32
     let t = item(p, off);
     let ntupatts = tuple_natts(t, ix);
     let ncmp = ntupatts.min(key.keys.len());
-    // column by column, like index_getattr: no vector per compare
-    let mut cur = AttCursor::new(t)?;
-    for (i, k) in ix.keys.iter().enumerate().take(ncmp) {
-        let mut v = cur.next(&ix.atts[i])?;
+    // the leading integer columns in place (attcacheoff): no Datum, no call
+    let mut done = 0;
+    if !has_nulls(t) {
+        let tp = &t[ITUP_HDR.min(t.len())..];
+        for c in key.inline.iter().take(ncmp) {
+            let v = (tp.get(c.off..c.off + c.fast.width())).ok_or_else(|| corrupted(t))?;
+            let r = c.fast.raw(v, c.word);
+            if r != 0 {
+                return Ok(if c.desc { r } else { -r });
+            }
+            done += 1;
+        }
+    }
+    // then column by column, like index_getattr: no vector per compare
+    let mut cur = None;
+    for (i, k) in ix.keys.iter().enumerate().take(ncmp).skip(done) {
+        let a = &ix.atts[i];
+        let cur = match &mut cur {
+            Some(c) => c,
+            None => {
+                let c = cur.insert(AttCursor::new(t)?);
+                for a in &ix.atts[..done] {
+                    c.next_fixed(a)?;
+                }
+                c
+            }
+        };
+        let fast = key.fast.get(i).copied().unwrap_or_default();
+        // (a NULL column, or a tuple with NULLs)
+        if let (true, Some(Datum::ByVal(arg))) = (fast.inline_for(a), &key.keys[i]) {
+            let r = match cur.next_fixed(a)? {
+                Some(b) => {
+                    let r = fast.raw(b, *arg);
+                    if k.desc { r } else { -r }
+                }
+                None if k.nulls_first => 1,
+                None => -1,
+            };
+            if r != 0 {
+                return Ok(r);
+            }
+            continue;
+        }
+        let mut v = cur.next(a)?;
         // (a by-value column is never in another encoding)
-        if !ix.atts[i].byval {
+        if !a.byval {
             ix.decode_col(i, &mut v)?;
         }
         let r = match (&key.keys[i], &v) {
@@ -944,7 +1142,7 @@ pub fn compare(ix: &BtIndex, key: &ScanInsert, p: &[u8], off: u16) -> Result<i32
                 }
             }
             (Some(arg), Some(d)) => {
-                let r = call_cmp(k, d, arg)?;
+                let r = fast.cmp(&k.cmp, d, arg)?;
                 if k.desc { r.signum() } else { -r.signum() }
             }
         };

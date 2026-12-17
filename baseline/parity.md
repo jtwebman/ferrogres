@@ -979,3 +979,66 @@ Left:
    under the `min(ps_supplycost)` SubPlan read the heap page again per SubPlan run (6035 hits against stock's 4829).
 3. `IndexKeys::key_sets` evaluates the keys into new `Vec`s per probe and clones the `Support` (an `Arc` shared by
    all workers) per key: ~8% of the probe.
+
+## P5-55 btree key comparison, correlated SubPlan rescan (macOS)
+
+macOS, SF1, 2026-12-17, both servers on one stock-loaded data dir (copied), default `postgresql.conf`; each cell best
+of 5, best of four rounds alternating stock / before (main 7e3fcbc9) / after, ms (ours/stock). Load average 8-33
+(other agents). Output md5 identical to stock for all five queries in both modes, every run.
+
+| query | stock serial | before | after | stock default | before | after |
+|---|---|---|---|---|---|---|
+| Q22 | 58.4 | 60.2 (1.03) | 57.8 (0.99) | 29.0 | 25.3 (0.87) | 23.9 (0.82) |
+| Q21 | 575.1 | 710.7 (1.24) | 673.9 (1.17) | 246.7 | 266.2 (1.08) | 254.1 (1.03) |
+| Q2 | 163.8 | 160.3 (0.98) | 157.5 (0.96) | 144.6 | 153.2 (1.06) | 138.3 (0.96) |
+| Q17 | 401.5 | 579.5 (1.44) | 593.0 (1.48) | 405.3 | 597.6 (1.47) | 587.1 (1.45) |
+| Q20 | 125.2 | 165.2 (1.32) | 133.7 (1.07) | 135.1 | 167.0 (1.24) | 133.6 (0.99) |
+
+A probe-only query (nested loop of 79k index-only probes of `lineitem (l_partkey, l_suppkey)` from `partsupp`,
+serial): stock 61 ms, before 112, after 92.
+
+What changed:
+
+- Btree comparisons (`_bt_compare`, `_bt_checkkeys`): each key's comparison proc is resolved once (`Fast`, the
+  `ScanKey`'s `sk_func`): btint2/4/8cmp, date_cmp, btoidcmp, timestamp(tz)_cmp compare the stored bytes in place,
+  others call the `Support` as before. The insertion key keeps the leading integer columns with their offset in a
+  tuple without NULLs (`attcacheoff`) and their value as a word (`ScanInsert::inline`), so `compare` reads them
+  straight from the item: no `AttCursor`, no `Datum`, no lookup per call. `checkkeys` does the same when the
+  columns up to the last key are fixed-width (no `deform_into`). Fixed-width loads instead of a copy of a variable
+  length (was a `memmove` call per value, in `AttCursor::next` too). From `sample`: about 10 ns per compare, was ~22.
+- Rescans set only the key arguments (`IndexKeys::eval_args`, `BtScan::rescan_args`): when the key set's layout
+  can't change between probes (no array keys, no row-typed arguments: learned from the first `key_sets`), a probe
+  evaluates the arguments into a reused `Vec` and writes them into the scan's keys; no `Vec<Vec<ScanKey>>`, no
+  `Support` (`Arc`) clone per key, no `set_keys`.
+- Correlated SubPlans rescan their plan (nodeSubplan.c `ExecScanSubPlan`) instead of building it again per run:
+  one plan state per SubPlan in the `ExecCx` (`es_subplanstates`: the hash join evaluates Q2's SubPlan from its
+  hash key and from its hash clause, and stock runs one plan for both). `ExecReScan` for SeqScan (`heap_rescan`),
+  BitmapHeapScan, Result, SubqueryScan, plain/sorted Agg and NestLoop (an unparameterized inner side read again
+  into a new tuplestore; not under Memoize), besides the index scans P5-54 did; any other node in the tree (hash
+  join, sort, CTE scan, ...) and the plan is built again as before. A run that filled an uncorrelated SubPlan's
+  cache (an InitPlan inside the SubPlan) builds it again next time too: that answer may depend on the parameters
+  and stock would recompute it (`extParam`).
+
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) of Q2, serial, the `min(ps_supplycost)` SubPlan (shared hit+read):
+
+| | stock | before | after |
+|---|---|---|---|
+| Aggregate (1207 loops) | 25361 | 26656 | 25361 |
+| Index Scan partsupp_pkey (1207 loops) | 4841 | 4930 | 4841 |
+| Index Scan supplier_pkey (4828 loops) | 14484 | 14484 | 14484 |
+| Index Scan nation_pkey (4828 loops) | 4829 | 6035 | 4829 |
+
+Loops identical. The rest of Q2's plan matches stock's counts too, except the Hash's temp buffers (stock's 8
+batches spill; ours don't), the Sort's memory and 9 hits stock's Sort adds over its input. Q20's SubPlan (Aggregate over an index scan, 8508 loops) matches
+stock, before and after.
+
+Left:
+
+1. Q17 (1.45x) is its lineitem seq scan and hash join, not the SubPlan (17% of the profile). Its SubPlan's Bitmap
+   Heap Scan builds the bitmap with a new `BtScan` per run (`BitmapTree::Index`), and the Bitmap Index Scan has no
+   Buffers line (stock: `shared hit=18194 read=231`; the Bitmap Heap Scan total is 6249 short).
+2. Probes are still ~1.5x stock in the probe-only query: index-only scans check the visibility map through
+   `read_frame` per tuple (`VmBuffer::all_visible`, ~8%; stock keeps the VM buffer pinned), `IndexCols::row` deforms
+   with `dbenc::from_disk`'s per-column check, and the per-probe executor bookkeeping (`IndexScanNode::next`, stats).
+3. Nodes without a rescan (Hash Join, Sort, Limit, Material over a parameter-free side, CTE scans) still make a
+   correlated SubPlan build its whole plan per run.

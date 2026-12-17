@@ -256,6 +256,13 @@ impl Tuplestore {
         self.avail = self.allowed - chunk_space(self.memtupsize.min(1 << 40) * 8);
     }
 
+    /// A new store in place of this one (`tuplestore_end` and
+    /// `tuplestore_begin_heap`): no rows, its statistics start over.
+    pub(crate) fn restart(&mut self) {
+        let (allowed, spill) = (self.allowed, self.spill.take());
+        *self = Tuplestore::with_mem(allowed, spill);
+    }
+
     /// `tuplestore_updatemax`.
     fn update_max(&mut self) {
         match &self.disk {
