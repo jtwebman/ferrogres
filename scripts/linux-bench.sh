@@ -18,7 +18,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
 bin="$build/pg-install/bin"
 what=pgbench
-case "${1:-}" in pgbench|tpch) what=$1; shift ;; esac
+case "${1:-}" in pgbench|tpch|ddl) what=$1; shift ;; esac
 cargo build -q --release -p server
 "$root/scripts/stock-server.sh" start 54391 > /dev/null
 # shellcheck disable=SC2086
@@ -32,19 +32,51 @@ if [ $what = pgbench ]; then
     psql -p $p -d postgres -c "drop database if exists bench" -c "create database bench"
     "$bin/pgbench" -q -i -s "$scale" -h "$build/sock" -p $p -U postgres bench > /dev/null 2>&1
   done
-  tps() { "$bin/pgbench" $1 -c "$2" -j "$2" -T "$secs" -h "$build/sock" -p "$3" -U postgres bench 2>/dev/null | sed -n 's/^tps = \([0-9.]*\).*/\1/p'; }
-  echo "| mode | clients | stock tps | ours tps | ours/stock |"
-  echo "|---|---|---|---|---|"
+  # server CPU (us): stock = the postmaster's exited children (backends), ours = all threads
+  cpu() { if [ "$1" = 54391 ]; then awk '{print ($16+$17)*1000000/'"$(getconf CLK_TCK)"'}' "/proc/$(head -1 "$build/stock-54391/postmaster.pid")/stat"
+    else awk '{print ($14+$15)*1000000/'"$(getconf CLK_TCK)"'}' "/proc/$(cat "$build/ferro-bench-54392.pid")/stat"; fi; }
+  # prints "tps cpu_us_per_xact"
+  tps() { c0=$(cpu "$3"); out=$("$bin/pgbench" $1 -c "$2" -j "$2" -T "$secs" -h "$build/sock" -p "$3" -U postgres bench 2>/dev/null); sleep 1; c1=$(cpu "$3")
+    n=$(echo "$out" | sed -n 's/^number of transactions actually processed: //p')
+    echo "$(echo "$out" | sed -n 's/^tps = \([0-9.]*\).*/\1/p') $(echo "$c0 $c1 $n" | awk '{printf "%.0f", ($2-$1)/$3}')"; }
+  echo "| mode | clients | stock tps | ours tps | ours/stock | stock cpu us/xact | ours cpu us/xact |"
+  echo "|---|---|---|---|---|---|---|"
   # name:flags:clients (flags without spaces ok: -S, "-S -M prepared" written with commas)
   for m in ${FERRO_BENCH_MODES:-tpcb::1 tpcb::8 tpcb::32 select-only:-S:1 select-only-prepared:-S,-M,prepared:1 select-only:-S:8 select-only:-S:32}; do
     mode=${m%%:*}; rest=${m#*:}; flag=$(echo "${rest%%:*}" | tr , ' '); c=${rest#*:}
-    sb=0; ob=0
+    sb=0; ob=0; sc=999999; oc=999999
     for round in $(seq "${FERRO_BENCH_ROUNDS:-2}"); do
-      s=$(tps "$flag" "$c" 54391); o=$(tps "$flag" "$c" 54392)
-      [ -z "${FERRO_BENCH_ROUNDS:-}" ] || echo "  round $round $mode c=$c: stock $s ours $o" >&2
-      sb=$(echo "$s $sb" | awk '{print ($1>$2)?$1:$2}'); ob=$(echo "$o $ob" | awk '{print ($1>$2)?$1:$2}')
+      if [ $((round % 2)) = 1 ]; then s=$(tps "$flag" "$c" 54391); o=$(tps "$flag" "$c" 54392)
+      else o=$(tps "$flag" "$c" 54392); s=$(tps "$flag" "$c" 54391); fi
+      [ -z "${FERRO_BENCH_ROUNDS:-}" ] || echo "  round $round $mode c=$c: stock $s ours $o load $(cut -d' ' -f1 /proc/loadavg)" >&2
+      sb=$(echo "${s% *} $sb" | awk '{print ($1>$2)?$1:$2}'); ob=$(echo "${o% *} $ob" | awk '{print ($1>$2)?$1:$2}')
+      sc=$(echo "${s#* } $sc" | awk '{print ($1<$2)?$1:$2}'); oc=$(echo "${o#* } $oc" | awk '{print ($1<$2)?$1:$2}')
     done
-    echo "| $mode | $c | $sb | $ob | $(echo "$ob $sb" | awk '{printf "%.2f", $1/$2}') |"
+    echo "| $mode | $c | $sb | $ob | $(echo "$ob $sb" | awk '{printf "%.2f", $1/$2}') | $sc | $oc |"
+  done
+elif [ $what = ddl ]; then
+  # 100x create/drop table loop and a COPY of SF1 lineitem (needs build/tpch/sf1/lineitem.tbl), best of $1 rounds
+  reps=${1:-3}
+  { for i in $(seq 100); do echo "create table ddl_t$i (a int primary key, b text); drop table ddl_t$i;"; done; } > "$build/ddl.sql"
+  tms() { date +%s.%N; }
+  for p in 54391 54392; do
+    psql -p $p -d postgres -c "drop database if exists ddlb" -c "create database ddlb"
+    psql -p $p -d ddlb -c "create table li (l_orderkey int, l_partkey int, l_suppkey int, l_linenumber int, l_quantity numeric, l_extendedprice numeric, l_discount numeric, l_tax numeric, l_returnflag text, l_linestatus text, l_shipdate date, l_commitdate date, l_receiptdate date, l_shipinstruct text, l_shipmode text, l_comment text)"
+  done
+  [ -f "$build/tpch/sf1/lineitem.csv" ] || sed 's/|$//' "$build/tpch/sf1/lineitem.tbl" > "$build/tpch/sf1/lineitem.csv"
+  echo "| test | stock s | ours s | ours/stock |"; echo "|---|---|---|---|"
+  for t in ddl copy; do
+    sb=9999; ob=9999
+    for r in $(seq "$reps"); do
+      for p in 54391 54392; do
+        t0=$(tms)
+        if [ $t = ddl ]; then psql -p $p -d ddlb -f "$build/ddl.sql" >/dev/null
+        else psql -p $p -d ddlb -c "truncate li" -c "\\copy li from '$build/tpch/sf1/lineitem.csv' with (format csv, delimiter '|')" >/dev/null; fi
+        d=$(echo "$t0 $(tms)" | awk '{printf "%.3f", $2-$1}')
+        if [ $p = 54391 ]; then sb=$(echo "$d $sb" | awk '{print ($1<$2)?$1:$2}'); else ob=$(echo "$d $ob" | awk '{print ($1<$2)?$1:$2}'); fi
+      done
+    done
+    echo "| $t | $sb | $ob | $(echo "$ob $sb" | awk '{printf "%.2f", $1/$2}') |"
   done
 else
   reps=${1:-3}; [ $# -eq 0 ] || shift
