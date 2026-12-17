@@ -412,7 +412,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: those queries' Linux ratios before/after closer to 1.0x; md5 identical; stock binary green.
 
 ### P5-59 btree insert works on the held buffer in place (COPY with index 2.3x)
-- status: todo
+- status: doing (p5-59 agent)
 - deps: none
 - owns: crates/storage (nbtree insert, bufmgr page access, WAL record build)
 - do: from P5-57: COPY into a table with a btree is 2.26x stock; the btree insert is ~60% of the run: each insert copies the leaf page out of the buffer pool (13%), builds its WAL record (11%), lock/unlock through the pool (7.5% each). Stock modifies the page in the shared buffer under the exclusive content lock (_bt_insertonpg, PageAddItem in place, XLogRegisterBufData of just the tuple). Design note first (how page access in place interacts with our bufmgr frames and checksums/FPI), then implement. Also heap insert's buffer-map lookup per tuple (5.7%): keep the target buffer pinned across the batch like stock's BulkInsertState.
