@@ -226,3 +226,11 @@ reset min_parallel_index_scan_size;
 select pg_stat_force_next_flush();
 select parallel_workers_to_launch > 0 as to_launch, parallel_workers_launched > 0 as launched
   from pg_stat_database where datname = current_database();
+-- P5-35: InitPlans read below a Gather run once, in the leader, which hands
+-- the workers their values (execParallel.c ExecInitParallelPlan initParam)
+set min_parallel_table_scan_size = 0;
+select * from pexplain('select count(*), sum(a) from pbig where a > (select avg(a) from pbig where b = 3)');
+select count(*), sum(a) from pbig where a > (select avg(a) from pbig where b = 3);
+select count(*), sum(a) from pbig where a > (select max(a) - 50 from pbig) and b < (select 5);
+select count(*) from pbig where c > (select max(c) from psmall p join pbig q on p.a = q.a);
+reset min_parallel_table_scan_size;
