@@ -800,7 +800,7 @@ the slow one, P5-36c). Peak RSS sits between glibc and mimalloc. Safety: Miri (s
 layer swaps mmap for `System` under `cfg(miri)`) runs all the crate's tests clean, the stress tests (16 threads,
 cross-thread frees, threads exiting with live blocks, adoption: a test checks abandoned segments come back)
 and the fuzz target `alloc_ops` (shadow model, alignments to 1 MiB, frees from another thread and after a
-thread's exit; ~400k runs with coverage and overflow checks) found nothing; the whole stock binary passes with it.
+thread's exit; ~580k runs with coverage and overflow checks) found nothing; the whole stock binary passes with it.
 Not done: a quiet-host rerun of the pgbench table; purge is count-based (2 MiB per heap), not time-based like
 mimalloc's, so an idle session keeps up to 2 MiB of free pages plus its spare segment's header.
 
