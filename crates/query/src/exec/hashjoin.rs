@@ -1016,7 +1016,7 @@ impl<'a> HashJoin {
     // matches src/backend/executor/nodeHashjoin.c ExecHashJoinOuterGetTuple,
     // ExecParallelHashJoinOuterGetTuple
     fn next_outer(&mut self, cx: &ExecCx<'a>) -> Result<Option<(Row, Option<u32>)>> {
-        if self.from_plan() {
+        if self.outer_from_plan() {
             while let Some(r) = self.outer.next(cx)? {
                 match hash_value(&self.outer_keys, &r, cx)? {
                     Some(h) => return Ok(Some((r, Some(h)))),
@@ -1047,7 +1047,7 @@ impl<'a> HashJoin {
     }
 
     /// The outer rows come from the plan (not a batch file).
-    fn from_plan(&self) -> bool {
+    fn outer_from_plan(&self) -> bool {
         match &self.par {
             Some(p) => p.nbatch == 1,
             None => self.curbatch == 0,
@@ -1158,7 +1158,7 @@ impl<'a> HashJoin {
             }
             if self.cur.is_none() {
                 cx.check_cancel()?;
-                let lazy = self.lazy && self.from_plan();
+                let lazy = self.lazy && self.outer_from_plan();
                 let Some((mut r, h)) = self.next_outer(cx)? else {
                     // end of the batch
                     self.tail = Some((self.unmatched_order(), 0));
