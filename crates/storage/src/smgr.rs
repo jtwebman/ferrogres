@@ -193,7 +193,7 @@ pub struct Smgr {
     /// [`Smgr::seg_path`]s of the segments blocks were read from or
     /// written to ([`Smgr::block_path`]): a path is formatted once per
     /// segment, not per block (smgr's `SMgrRelation` keeps its open files).
-    paths: Arc<std::sync::RwLock<HashMap<(RelFileLocator, Fork, u32), Arc<str>>>>,
+    paths: Arc<std::sync::RwLock<crate::FastMap<(RelFileLocator, Fork, u32), Arc<str>>>>,
 }
 
 impl Smgr {
