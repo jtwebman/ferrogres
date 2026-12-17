@@ -942,9 +942,14 @@ impl Shared {
         };
         self.jitter();
         // (all back, then one wake for the lot: `TerminateBufferIO` each)
-        let frames: Vec<usize> = run.iter().map(|r| r.0).collect();
+        // The read's own pin goes before its page is published: a scan that
+        // sees the page must not find that pin (buffer_readv_complete
+        // unpins inside the completion, before the waiter wakes), else its
+        // ConditionalLockBufferForCleanup fails and the opportunistic prune
+        // is skipped. The scan holds a pin of its own on the frame meanwhile.
         for (k, (v, page)) in run.into_iter().enumerate() {
             let t = (rel, fork, blk + k as u32);
+            self.unpin(v);
             if k < got && page::verify(&page[..], t.2, self.checksums).is_ok() {
                 let mut s = wr(self.slot(v));
                 s.page = Some(page);
@@ -954,7 +959,6 @@ impl Shared {
             }
         }
         self.wake();
-        frames.into_iter().for_each(|v| self.unpin(v));
     }
 
     /// A block held without a frame is let go.

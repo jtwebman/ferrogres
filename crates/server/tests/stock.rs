@@ -2117,7 +2117,25 @@ fn buffer_eviction() {
         "{want}"
     );
     let got = check(&ours);
-    assert!(want == got, "{}", first_diff(&want, &got));
+    if want != got {
+        // placement differs: show where the early updates went and what
+        // the target page holds, on both sides, so the failure explains itself
+        let probe = |s: &Server| {
+            s.psql(&[
+                "-c",
+                "create extension if not exists pageinspect",
+                "-c",
+                "select id, ctid from ev where id <= 63 and (id % 3 = 0 or id % 7 = 0) order by id",
+                "-c",
+                "select lp, lp_flags, t_xmin, t_xmax, t_ctid from heap_page_items(get_raw_page('ev', 808))",
+            ])
+        };
+        let (ps, po) = (probe(&stock), probe(&ours));
+        panic!(
+            "{}\n--- stock probe\n{ps}\n--- ours probe\n{po}",
+            first_diff(&want, &got)
+        );
+    }
     // crash both, recover
     let mut child = ours.child.take().unwrap();
     child.kill().unwrap();

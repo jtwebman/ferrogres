@@ -23,12 +23,12 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 Decisions that need a human. Agents: add here, then work on something else.
 
 Open:
-- Q12. Global allocator (P5-47, Linux measurements in baseline/parity.md): add the `mimalloc` crate as `#[global_allocator]` in the server binary only, behind a default-on Cargo feature? Gains 16-20% select-only CPU (about a third of the remaining select-only gap), tpcb/TPC-H flat; costs +25% peak RSS and a vendored C build (needs a C compiler; library/WASM builds unaffected). jemalloc measured worse on tpcb. Lead recommends yes.
 - Q11. Post-quantum details (plan.md 'Post-quantum only', owner 2026-12-10). Lead's defaults, change any: (a) server certificates: accept classical (RSA/ECDSA) and ML-DSA certificates; key exchange is what must be post-quantum (it protects recorded traffic), a certificate signature only matters against a live attacker during the handshake, and ML-DSA client support is still rare. Strict alternative: ML-DSA certificates only. (b) cleartext `password` auth method (also used by LDAP/RADIUS): allowed only on `hostssl` lines (so only inside ML-KEM TLS), refused on `host`/`local`. (c) non-TLS connections stay allowed (local sockets, `host` lines) like stock, since nothing crosses them encrypted; strict alternative: TCP only via TLS.
 - Q9. Client tools: which do we rewrite and which keep using stock binaries? P7 covers psql/pg_dump, P9-7 initdb/pg_ctl/pg_controldata/pg_resetwal/pg_upgrade/pg_checksums. Undecided: pg_restore, pg_dumpall, pgbench, vacuumdb & other scripts, pg_isready, pg_basebackup, pg_receivewal, pg_recvlogical, pg_rewind, pg_waldump, pg_amcheck, pg_verifybackup, pg_combinebackup, ecpg. Lead's suggestion: rewrite only what reads our on-disk format or must ship in the embedded/WASM build (pg_waldump, pg_amcheck, pg_basebackup/pg_verifybackup/pg_combinebackup, pg_rewind); keep stock's pure protocol clients (pgbench, vacuumdb, pg_isready, pg_receivewal, pg_recvlogical, pg_restore, pg_dumpall, ecpg) as supported clients.
 - Q10. JIT: no task or deviation today (pg_jit_available() errors, jit* GUCs do nothing). Lead's suggestion: deviation 'same as stock built without LLVM' (pg_jit_available() = false, jit settings accepted and ignored, as stock without --with-llvm); revisit in Phase 5 if ever.
 
 Answered:
+- Q12. Global allocator: owner 2026-12-16: no mimalloc (C); write our own allocator in Rust (unsafe allowed, with its fuzz target) -> P5-51. Measured target: mimalloc via LD_PRELOAD (P5-47).
 - Q8. XML support: (a) in Rust (owner 2026-12-09): new `xml` crate (parser on an existing crate from Cargo.lock such as roxmltree/quick-xml, or hand-written if libxml's error texts need it), hand-written XPath 1.0 and an XSLT 1.0 subset; libxml's error texts matched where feasible, the rest in DEVIATIONS.md; behind a Cargo feature `xml`, default off until `xml.out` matches (until then `xml` keeps passing on xml_1.out). Tasks P1-355a..e.
 - Q7. TLS library (P9-3): `rustls` (owner 2026-12-09). Crypto provider: aws-lc-rs or ring natively; ring (or rustls-rustcrypto) for WASM, to verify when P9-3 starts. TLS behind a default-on Cargo feature so a WASM build can leave it out (host supplies the transport). Map ssl_* GUCs where rustls has an equivalent; DEVIATIONS.md entries where not (e.g. OpenSSL cipher strings in ssl_ciphers).
 - Q6. PL/Perl and PL/Python: (a) not shipped (owner 2026-12-09). Their upstream tests check Postgres's glue to the interpreters, which only exists if we embed them. DEVIATIONS.md lists src/pl/plperl, src/pl/plpython and the 6 transform contrib modules (contrib-regress.sh: "not shipped", total 165 -> 155). The language API gets our own Rust tests (P8-7). P8-8/P8-9 deferred.
@@ -2909,7 +2909,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: no production caller of the context-free plan::plan left (or each justified); a stock test where REFRESH MATERIALIZED VIEW / CTAS over a join of a few hundred thousand rows finishes fast.
 
 ### P5-15 data-page reads slow at tpcb c=1 (26% of session time); pg_stat_wal.wal_fpi always 0
-- status: todo
+- status: doing (p5-15 agent, macOS only)
 - deps: none
 - owns: crates/storage (smgr reads, bufmgr eviction), crates/query (pg_stat_wal)
 - do: from P5-2's profile: at tpcb c=1 we read fewer data pages than stock (2.8k vs 5.1k per 3000 xacts) but each read takes much longer (OS-cache reads look cold: check open-per-read, read size, posix_fadvise/readahead, F_NOCACHE-like flags, pread vs read+seek); dirty-page writes on eviction 7% (no bgwriter ahead of backends?). Also pg_stat_wal.wal_fpi reports 0 while stock counts FPIs for the same WAL bytes.
@@ -3196,11 +3196,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Q9 default ratio before/after closer to its serial ratio; md5 identical; stock binary + isolation green.
 
 ### P5-50 planner: per-join output columns (joins pass through every input column)
-- status: todo
+- status: doing (p5-50 agent)
 - deps: none
 - owns: crates/query/src/plan/ (create_plan targetlists), crates/query/src/exec/ (use them)
 - do: from P5-45/P5-48: our joins carry every input column; stock's create_plan gives each join/Hash node only the columns its parent needs (build_path_tlist, use_physical_tlist). So Hash rows are wider (Q2 15 vs 8 columns), Memory Usage and batch counts differ (Q21 Hash 47kB vs 34kB, Q9 lineitem Hash 8 batches vs 4), and copies cost more. Put the needed-column list in the plan and have the executor build join rows / Hash rows with only those.
 - done when: EXPLAIN ANALYZE Memory Usage/Batches match stock on Q2/Q9/Q21 (COSTS OFF, TIMING OFF diff); stock binary + regress green.
+
+### P5-51 our own global allocator in Rust (owner 2026-12-16, instead of mimalloc)
+- status: todo
+- deps: P5-47
+- owns: crates/alloc (new), fuzz/fuzz_targets/alloc_*.rs, crates/server/src/main.rs (#[global_allocator] line), scripts (bench hook)
+- do: P5-47 measured mimalloc (LD_PRELOAD) at -16-20% select-only CPU/xact, tpcb/TPC-H flat, +25% RSS; glibc malloc ~10% of Linux tpcb CPU, 25-35% of macOS planning. Build a `GlobalAlloc` in Rust: per-thread heaps with size classes (small objects from thread-local free lists, no atomics on the fast path), pages/segments from the OS (mmap/VirtualAlloc-free: plain OS calls), cross-thread frees through an atomic remote-free list per page (parallel workers and shared caches free other threads' memory), large allocations straight to the OS, memory returned when pages empty (RSS). Server binary only, behind a default-on Cargo feature (`alloc`), so the embedded library/WASM keep their allocator. Fuzz target (random alloc/free/realloc sequences across threads vs a shadow model) + a multi-thread stress test.
+- done when: Linux select-only c=1/c=8, tpcb c=1/c=8 CPU/xact and TPC-H serial total measured against glibc and mimalloc (scripts/alloc-bench.sh) with ours at least close to mimalloc; RSS not worse than mimalloc; check.sh --regress --isolation green with it on.
 
 ### P5-39 TPC-H plans still different from stock: Q9, Q10, Q13, Q16
 - status: done (p5-39: all 22 plans match stock with COSTS OFF at SF1; Q9 2844->1953 ms (stock 475), Q10 367->339 (186), Q13 713->665 (253), Q16 174->153 (89): rest is executor (P5-40). Gaps with costs on: Q9 Partial GroupAggregate cost ~150 off (agg expression), Q10 partial agg width 62 vs 202 (stock keeps GROUP BY-dropped cols in partial target); `group by c + 1` over a subquery: stock keeps a visible Subquery Scan, ours folds it (older); stock adds tlist costs to partial paths before Gather (apply_scanjoin_target_to_paths); single-table ORDER BY Gather Merge rows use our min() approximation)
@@ -4451,7 +4458,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: cause known; 10 runs under a parallel full stock run pass.
 
 ### P9-56 flaky stock tests: buffer_eviction ctid, timeouts_extended_functions_locks CONTEXT
-- status: doing (p9-56 agent)
+- status: done (p9-56: (1) bufmgr complete_reads published the page before dropping the read's own pin, so a seq scan's prune_opt saw 2 pins, failed the cleanup-lock check and skipped the opportunistic prune -> later versions placed differently (stock unpins in buffer_readv_complete before waking waiters); now unpins first; buffer_eviction dumps heap_page_items on mismatch. (2) statement timeout raised only when the timer thread ran (late), so a timeout due at a pg_sleep's end hit the gap between statements; Flags carry the statement deadline, pg_sleep calls XactEnd::poll_timeout, fire_timeout once per arming; pg_sleep rounds to whole ms like WaitLatch. Both 20/20 alone and 10-30/30 under CPU hogs; full stock 568/568 + isolation 139/139 on the merge. Left: other waits (pg_wait_until_termination etc.) don't poll_timeout yet)
 - deps: none
 - owns: crates/server/tests/stock.rs (those tests), crates/query/src/exec/funcs.rs (pg_sleep), whatever the cause needs
 - do: (1) timeouts_extended_functions_locks fails ~1/3 even alone (2026-12-16): `do $$ ... loop perform pg_sleep(0.05) ...` with statement_timeout 200ms gives CONTEXT "PL/pgSQL function inline_code_block line 1 at PERFORM" where stock gives "SQL statement \"SELECT pg_sleep(0.05)\"" first: our pg_sleep polls env.cancel every 10 ms but the statement timeout seems to be raised elsewhere (after pg_sleep returns), so it races the statement end. Stock: the timeout sets the latch, pg_sleep's WaitLatch wakes and CHECK_FOR_INTERRUPTS raises inside the statement. Make pg_sleep (and other waits) see a pending statement/lock timeout. (2) buffer_eviction (shared_buffers 1MB): ctid of id 25999 (808,8) vs stock (808,4), once in a slow full run and once in an agent's first run after autovacuum was turned off on its table; passes 11+ times alone. Find the nondeterminism (bgwriter/checkpointer timing vs FSM updates? opportunistic prune horizon? hint bits on evicted pages?) and whether it is a real placement difference from stock.
@@ -4975,6 +4982,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-16 P9-56: two stock flakes fixed at the cause (AIO completion pin order skipped prunes; statement timeout raised late between statements); stock 568/568, isolation 139/139.
 - 2026-12-16 P5-46: inline qual comparisons + compact deform walk, macOS serial Q6 0.82x, Q12 0.93x, Q21 1.27x, Q1 1.01x stock; stock 567 + buffer_eviction flake (P9-56).
 - 2026-12-16 P5-44: Q18 parallel slowdown was a shared static Arc refcount in btree TID scans (not bufmgr), Linux Q18 default 2.34 -> 1.63 s; batch check on the merge: regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66, qfuzz clean, stock 567 + timeouts_extended_functions_locks flake (P9-56).
 - 2026-12-16 P5-48: hash join bucket array over packed records, macOS Q13 serial 2.39x -> 1.70x, others small; stock 568 (buffer_eviction flaked under load: autovacuum now off on its table).
