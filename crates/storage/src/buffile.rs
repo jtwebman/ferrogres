@@ -391,9 +391,9 @@ pub type SharedOnClose = Arc<dyn Fn(&str, u64) + Send + Sync>;
 /// shared read position). Deleted when the last participant lets go of
 /// it (`SharedFileSetOnDetach`).
 ///
-/// ponytail: one file and one lock for all its writers (stock: a file per
-/// participant); no `temp_file_limit` check; the OS file is opened per
-/// block (a hash join has a file per batch).
+/// ponytail: one file and one lock for all its writers (a [`SharedStore`]
+/// has a file per writer); no `temp_file_limit` check; the OS file is
+/// opened per block.
 pub struct SharedFile {
     root: PathBuf,
     path: String,
@@ -616,7 +616,10 @@ impl StoreWriter {
         }
         self.file.kept = true;
         let path = self.file.path.clone();
-        self.store.lock().files.push((path, std::mem::take(&mut self.ends)));
+        self.store
+            .lock()
+            .files
+            .push((path, std::mem::take(&mut self.ends)));
         Ok(())
     }
 }
@@ -924,13 +927,18 @@ mod tests {
         assert_eq!(seen.len(), 2000);
         seen.dedup();
         assert_eq!(seen.len(), 2000);
-        assert_eq!(fs::read_dir(root.join("base/pgsql_tmp")).unwrap().count(), 4);
+        assert_eq!(
+            fs::read_dir(root.join("base/pgsql_tmp")).unwrap().count(),
+            4
+        );
         drop(store);
-        assert_eq!(fs::read_dir(root.join("base/pgsql_tmp")).unwrap().count(), 0);
+        assert_eq!(
+            fs::read_dir(root.join("base/pgsql_tmp")).unwrap().count(),
+            0
+        );
         let closed = closed.lock().unwrap();
         assert_eq!(closed.len(), 4);
         assert!(closed.iter().all(|(_, n)| *n > 500 * 9000));
         let _ = fs::remove_dir_all(&root);
     }
-
 }
