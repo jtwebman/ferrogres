@@ -371,8 +371,13 @@ pub struct HashJoin {
     /// `nbatch_outstart`.
     nbatch_outstart: usize,
     /// The current outer row, its hash value, the next row of its chain
-    /// to look at, and whether it matched.
-    cur: Option<(Row, u32, usize, bool)>,
+    /// to look at, whether it matched, and whether it lacks the columns
+    /// the outer scan defers.
+    cur: Option<(Row, u32, usize, bool, bool)>,
+    /// The outer scan returns only the key columns until asked
+    /// ([`Node::defer`]): rows from the plan are filled in where a row is
+    /// needed whole (a candidate, an unmatched row, a batch file).
+    lazy: bool,
     /// Returning the batch's unmatched inner rows (RIGHT/FULL): the rows
     /// in stock's scan order, and the next one.
     tail: Option<(Vec<UnmatchedRef>, usize)>,
@@ -685,9 +690,13 @@ impl<'a> HashJoin {
         {
             t.build_skew(cat, relid, attno, inh, skew_mcvs, &outer_keys[0].1)?;
         }
+        let mut outer_node = init(cx, outer)?;
+        let mut keys = Vec::new();
+        let lazy = outer_keys.iter().all(|k| k.0.slots(&mut keys)) && outer_node.defer(&keys);
         Ok(HashJoin {
             jointype: *jointype,
-            outer: init(cx, outer)?,
+            outer: outer_node,
+            lazy,
             inner: Some(init(cx, hash_plan)?),
             hash_key: cx.instr.as_ref().map_or(0, |i| i.resolve(hash_plan)),
             outer_keys,
@@ -1007,11 +1016,7 @@ impl<'a> HashJoin {
     // matches src/backend/executor/nodeHashjoin.c ExecHashJoinOuterGetTuple,
     // ExecParallelHashJoinOuterGetTuple
     fn next_outer(&mut self, cx: &ExecCx<'a>) -> Result<Option<(Row, Option<u32>)>> {
-        let from_plan = match &self.par {
-            Some(p) => p.nbatch == 1,
-            None => self.curbatch == 0,
-        };
-        if from_plan {
+        if self.from_plan() {
             while let Some(r) = self.outer.next(cx)? {
                 match hash_value(&self.outer_keys, &r, cx)? {
                     Some(h) => return Ok(Some((r, Some(h)))),
@@ -1039,6 +1044,14 @@ impl<'a> HashJoin {
         }
         let (h, r) = spill::decode_row::<OUTER_PREFIX>(&self.rec[4..]);
         Ok(Some((r, Some(u32::from_le_bytes(h)))))
+    }
+
+    /// The outer rows come from the plan (not a batch file).
+    fn from_plan(&self) -> bool {
+        match &self.par {
+            Some(p) => p.nbatch == 1,
+            None => self.curbatch == 0,
+        }
     }
 
     /// The batch's inner rows in the order stock looks for unmatched ones:
@@ -1088,10 +1101,15 @@ impl<'a> HashJoin {
             if let Some(p) = &mut self.par {
                 let (keys, outer, nulls) =
                     (&self.outer_keys, &mut self.outer, &mut self.outer_nulls);
+                let lazy = self.lazy;
                 p.partition_outer(cx, || {
-                    while let Some(r) = outer.next(cx)? {
+                    while let Some(mut r) = outer.next(cx)? {
                         cx.check_cancel()?;
-                        match hash_value(keys, &r, cx)? {
+                        let h = hash_value(keys, &r, cx)?;
+                        if lazy && (h.is_some() || fill_outer) {
+                            outer.fill(cx, &mut r)?;
+                        }
+                        match h {
                             Some(h) => return Ok(Some((r, h))),
                             None if fill_outer => nulls.push(r),
                             None => {}
@@ -1140,13 +1158,17 @@ impl<'a> HashJoin {
             }
             if self.cur.is_none() {
                 cx.check_cancel()?;
-                let Some((r, h)) = self.next_outer(cx)? else {
+                let lazy = self.lazy && self.from_plan();
+                let Some((mut r, h)) = self.next_outer(cx)? else {
                     // end of the batch
                     self.tail = Some((self.unmatched_order(), 0));
                     continue;
                 };
                 let Some(h) = h else {
                     // a NULL key matches nothing
+                    if lazy {
+                        self.outer.fill(cx, &mut r)?;
+                    }
                     let mut row = r;
                     row.extend(std::iter::repeat_n(None, self.inner_width));
                     if qual_n(&self.qual, &row, cx, 2)? {
@@ -1157,6 +1179,9 @@ impl<'a> HashJoin {
                 // (the current batch includes the skew buckets)
                 let b = self.t.batch_of(h);
                 if self.par.is_none() && b != self.curbatch && self.t.skew.bucket(h).is_none() {
+                    if lazy {
+                        self.outer.fill(cx, &mut r)?;
+                    }
                     save(
                         &mut self.outer_files[b],
                         self.spill.as_ref().unwrap(),
@@ -1167,14 +1192,18 @@ impl<'a> HashJoin {
                     continue;
                 }
                 let head = Tab::of(&self.t, &self.par).head(h);
-                self.cur = Some((r, h, head, false));
+                self.cur = Some((r, h, head, false, lazy));
             }
-            let (outer, h, pos, matched) = self.cur.as_mut().unwrap();
+            let (outer, h, pos, matched, lacks) = self.cur.as_mut().unwrap();
             loop {
                 let tab = Tab::of(&self.t, &self.par);
                 let j = tab.find(*h, *pos);
                 if j == NONE {
                     break;
+                }
+                if *lacks {
+                    *lacks = false;
+                    self.outer.fill(cx, outer)?;
                 }
                 // The outer row's last candidate takes the outer row (no
                 // clone of its values); the others get a copy in a
@@ -1228,9 +1257,12 @@ impl<'a> HashJoin {
                 }
                 put_back(row);
             }
-            let (outer, _, _, matched) = self.cur.take().unwrap();
+            let (outer, _, _, matched, lacks) = self.cur.take().unwrap();
             if fill_outer && !matched {
                 let mut row = outer;
+                if lacks {
+                    self.outer.fill(cx, &mut row)?;
+                }
                 row.extend(std::iter::repeat_n(None, self.inner_width));
                 if qual_n(&self.qual, &row, cx, 2)? {
                     return Ok(Some(row));
