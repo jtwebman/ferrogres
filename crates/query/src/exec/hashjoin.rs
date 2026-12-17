@@ -33,6 +33,7 @@
 use super::expr::{ExprState, Layout, Row, compile, layout_of, qual_n};
 use super::phj;
 use super::spill::{self, Spill};
+use super::tuplehash::{hash_datum, int4_hash};
 use super::{ExecCx, Node, init};
 use crate::nodes::{Expr, Plan};
 use crate::plan::cost::Params;
@@ -342,8 +343,8 @@ pub struct HashJoin {
     /// Where the Hash node's statistics go.
     hash_key: usize,
     /// Per hash clause: the outer key, the inner key, their hash functions.
-    outer_keys: Vec<(ExprState, Support)>,
-    inner_keys: Vec<(ExprState, Support)>,
+    outer_keys: Vec<(ExprState, Support, bool)>,
+    inner_keys: Vec<(ExprState, Support, bool)>,
     hashclauses: Vec<ExprState>,
     joinqual: Vec<ExprState>,
     qual: Vec<ExprState>,
@@ -382,6 +383,9 @@ pub struct HashJoin {
     outer_nulls: Vec<Row>,
     /// The outer batch file's record being read.
     rec: Vec<u8>,
+    /// A row buffer the parent handed back ([`HashJoin::recycle`]), for
+    /// the next joined row.
+    spare: Row,
 }
 
 /// A row [`HashJoin`] returns unmatched: in the table, or NULL-keyed.
@@ -506,16 +510,25 @@ fn mark(t: &mut Table, par: &Option<phj::Part>, j: usize) -> bool {
 /// `ExecHashGetHashValue`: the combined hash of `keys` over `row`, `None`
 /// if one is NULL.
 fn hash_value(
-    keys: &[(ExprState, Support)],
+    keys: &[(ExprState, Support, bool)],
     row: &[Option<types::Datum>],
     cx: &ExecCx,
 ) -> Result<Option<u32>> {
     let mut h: u32 = 0;
-    for (e, f) in keys {
-        let Some(v) = e.eval(row, cx, None)? else {
+    for (e, f, int4) in keys {
+        // (a column key, the usual one: hashed where it is, no clone)
+        let owned;
+        let v = match e {
+            ExprState::Slot(i) => row[*i].as_ref(),
+            _ => {
+                owned = e.eval(row, cx, None)?;
+                owned.as_ref()
+            }
+        };
+        let Some(v) = v else {
             return Ok(None);
         };
-        h = h.rotate_left(1) ^ f.call(std::slice::from_ref(&v))?.as_i32() as u32;
+        h = h.rotate_left(1) ^ hash_datum(f, *int4, v)?;
     }
     Ok(Some(h))
 }
@@ -624,8 +637,10 @@ impl<'a> HashJoin {
                 )
             })?;
             let f = |p: Oid| super::expr::collated_support(cat, p, op.inputcollid);
-            outer_keys.push((compile(cat, &op.args[0], &ol)?, f(lf)?));
-            inner_keys.push((compile(cat, &op.args[1], &il)?, f(rf)?));
+            let (lf, rf) = (f(lf)?, f(rf)?);
+            let (li, ri) = (int4_hash(&lf), int4_hash(&rf));
+            outer_keys.push((compile(cat, &op.args[0], &ol)?, lf, li));
+            inner_keys.push((compile(cat, &op.args[1], &il)?, rf, ri));
         }
         // ExecHashTableCreate
         let mut spill = Spill::new(cx)?;
@@ -697,6 +712,7 @@ impl<'a> HashJoin {
             par,
             outer_nulls: Vec::new(),
             rec: Vec::new(),
+            spare: Vec::new(),
         })
     }
 
@@ -1147,6 +1163,7 @@ impl<'a> HashJoin {
                         h,
                         &r,
                     )?;
+                    self.outer.recycle(r);
                     continue;
                 }
                 let head = Tab::of(&self.t, &self.par).head(h);
@@ -1159,22 +1176,49 @@ impl<'a> HashJoin {
                 if j == NONE {
                     break;
                 }
-                *pos = tab.next(j);
-                // (one allocation of the joined width, not a clone that regrows)
-                let mut row = Vec::with_capacity(outer.len() + self.inner_width);
-                row.extend_from_slice(outer);
+                // The outer row's last candidate takes the outer row (no
+                // clone of its values); the others get a copy in a
+                // recycled buffer. Put back below when not returned.
+                *pos = tab.find(*h, tab.next(j));
+                let last = *pos == NONE;
+                let olen = outer.len();
+                let mut row = match last {
+                    true => std::mem::take(outer),
+                    false => {
+                        let mut r = std::mem::take(&mut self.spare);
+                        r.clear();
+                        r.extend_from_slice(outer);
+                        r
+                    }
+                };
+                row.reserve(self.inner_width);
                 tab.append(j, &mut row, self.inner_cols.as_deref(), self.inner_width);
+                let mut put_back = |row: Row| match last {
+                    true => {
+                        let mut row = row;
+                        row.truncate(olen);
+                        *outer = row;
+                    }
+                    false => self.spare = row,
+                };
                 if qual_n(&self.hashclauses, &row, cx, 0)? && qual_n(&self.joinqual, &row, cx, 1)? {
                     *matched = true;
                     // matches nodeHashjoin.c ExecHashJoinImpl HJ_SCAN_BUCKET
                     let seen = mark(&mut self.t, &self.par, j);
                     match self.jointype {
-                        JoinType::RightSemi if seen => continue,
-                        JoinType::Anti => {
-                            *pos = NONE;
+                        JoinType::RightSemi if seen => {
+                            put_back(row);
                             continue;
                         }
-                        JoinType::RightAnti => continue,
+                        JoinType::Anti => {
+                            *pos = NONE;
+                            put_back(row);
+                            continue;
+                        }
+                        JoinType::RightAnti => {
+                            put_back(row);
+                            continue;
+                        }
                         JoinType::Semi => *pos = NONE,
                         _ => {}
                     }
@@ -1182,6 +1226,7 @@ impl<'a> HashJoin {
                         return Ok(Some(row));
                     }
                 }
+                put_back(row);
             }
             let (outer, _, _, matched) = self.cur.take().unwrap();
             if fill_outer && !matched {
@@ -1190,7 +1235,18 @@ impl<'a> HashJoin {
                 if qual_n(&self.qual, &row, cx, 2)? {
                     return Ok(Some(row));
                 }
+            } else if outer.capacity() > 0 {
+                self.outer.recycle(outer);
             }
+        }
+    }
+
+    /// Take back a row this join returned, done with: the buffer for the
+    /// next joined row, or the outer side's.
+    pub fn recycle(&mut self, r: Row) {
+        match self.spare.capacity() {
+            0 => self.spare = r,
+            _ => self.outer.recycle(r),
         }
     }
 }

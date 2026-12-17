@@ -655,6 +655,8 @@ fn scan_stages(
                     need[cols[j] as usize - 1] = true;
                 }
             }
+            // (up to the last column wanted: where the deform stops)
+            need.truncate(need.iter().rposition(|&b| b).map_or(0, |i| i + 1));
             (need, fill)
         })
         .collect()
@@ -1771,7 +1773,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let hash = match hashed {
                 Some(h) => Some(agg::HashPlan {
                     sets: vec![agg::Hashed {
-                        keys: tuplehash::Keys(
+                        keys: tuplehash::Keys::new(
                             (group.iter().zip(&h.procs))
                                 .map(|(k, &(hf, eq))| {
                                     Ok((k.col, f(hf, k.collation)?, f(eq, k.collation)?))
@@ -2083,7 +2085,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 Some(h) => {
                     let f = |p, c: Option<Oid>| expr::collated_support(cat, p, c.unwrap_or(0));
                     Some((
-                        tuplehash::Keys(
+                        tuplehash::Keys::new(
                             (keys.iter().zip(&h.procs))
                                 .map(|(k, &(hf, eq))| {
                                     Ok((k.col, f(hf, k.collation)?, f(eq, k.collation)?))
@@ -2384,6 +2386,7 @@ impl<'a> Node {
         match self {
             Node::SeqScan { spare, .. } | Node::Result { spare, .. } => *spare = r,
             Node::IndexScan(n) => n.recycle(r),
+            Node::HashJoin(n) => n.recycle(r),
             Node::Instr(i) => i.inner.recycle(r),
             _ => {}
         }
@@ -2495,7 +2498,7 @@ impl<'a> Node {
                     t.deform_some(cx.cluster, cx.io.cat, desc, n, *convert, vals, Some(pos))?;
                     if *direct {
                         // columns added after the tuple was written
-                        for i in natts..desc.len() {
+                        for i in natts..need.len() {
                             if need[i] {
                                 vals[i] = missing[i].clone();
                             }

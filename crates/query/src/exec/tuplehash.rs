@@ -9,8 +9,32 @@
 use errors::{Result, error, sqlstate};
 use types::{Datum, Support};
 
-/// The key columns of a table: column, hash function, equality function.
-pub struct Keys(pub Vec<(usize, Support, Support)>);
+/// The key columns of a table: column, hash function, equality function;
+/// per key, whether those are `hashint4` and `int4eq` ([`Keys::new`]).
+pub struct Keys(pub Vec<(usize, Support, Support)>, Vec<(bool, bool)>);
+
+/// `f` is the built-in `name`.
+fn is_builtin(f: &Support, name: &str) -> bool {
+    types::builtin(name).is_some_and(|b| f.same(&b.into()))
+}
+
+/// `hashint4` (`hash_uint32`), what a hash support function `f` returns for
+/// `v` when `int4` says `f` is it ([`int4_hash`]): the usual key type, hashed
+/// without the call.
+#[inline]
+pub fn hash_datum(f: &Support, int4: bool, v: &Datum) -> Result<u32> {
+    if int4 {
+        return Ok(types::hashfn::hash_bytes(
+            &(v.as_i32() as u32).to_le_bytes(),
+        ));
+    }
+    Ok(f.call(std::slice::from_ref(v))?.as_i32() as u32)
+}
+
+/// Whether hash support function `f` is `hashint4`, for [`hash_datum`].
+pub fn int4_hash(f: &Support) -> bool {
+    is_builtin(f, "hashint4")
+}
 
 /// `murmurhash32` (common/hashfn.h).
 fn murmurhash32(mut h: u32) -> u32 {
@@ -22,15 +46,22 @@ fn murmurhash32(mut h: u32) -> u32 {
 }
 
 impl Keys {
+    pub fn new(keys: Vec<(usize, Support, Support)>) -> Keys {
+        let fast = (keys.iter())
+            .map(|(_, h, eq)| (int4_hash(h), is_builtin(eq, "int4eq")))
+            .collect();
+        Keys(keys, fast)
+    }
+
     /// `TupleHashTableHash_internal` over `ExecBuildHash32FromAttrs`:
     /// the key hashes combined by rotating (a NULL adds nothing), then
     /// murmurhash32.
     pub fn hash(&self, row: &[Option<Datum>]) -> Result<u32> {
         let mut h: u32 = 0;
-        for (col, f, _) in &self.0 {
+        for ((col, f, _), &(int4, _)) in self.0.iter().zip(&self.1) {
             h = h.rotate_left(1);
             if let Some(v) = &row[*col] {
-                h ^= f.call(std::slice::from_ref(v))?.as_i32() as u32;
+                h ^= hash_datum(f, int4, v)?;
             }
         }
         Ok(murmurhash32(h))
@@ -38,9 +69,14 @@ impl Keys {
 
     /// `ExecBuildGroupingEqual`: NULLs are equal to each other.
     pub fn equal(&self, a: &[Option<Datum>], b: &[Option<Datum>]) -> Result<bool> {
-        for (col, _, eq) in &self.0 {
+        for ((col, _, eq), &(_, int4)) in self.0.iter().zip(&self.1) {
             match (&a[*col], &b[*col]) {
                 (None, None) => {}
+                (Some(x), Some(y)) if int4 => {
+                    if x.as_i32() != y.as_i32() {
+                        return Ok(false);
+                    }
+                }
                 (Some(x), Some(y)) => {
                     if !eq.call(&[x.clone(), y.clone()])?.as_bool() {
                         return Ok(false);
@@ -162,7 +198,6 @@ impl SimpleHash {
                 } else {
                     size + cur - optimal
                 } as u32;
-                let sparse = (self.members as f64 / size as f64) < GROW_MIN_FILLFACTOR;
                 if insertdist > curdist {
                     let mut empty = cur;
                     let mut emptydist: u32 = 0;
@@ -172,7 +207,7 @@ impl SimpleHash {
                             break;
                         }
                         emptydist += 1;
-                        if emptydist > GROW_MAX_MOVE && !sparse {
+                        if emptydist > GROW_MAX_MOVE && !self.sparse() {
                             self.grow_threshold = 0;
                             continue 'restart;
                         }
@@ -189,12 +224,17 @@ impl SimpleHash {
                 }
                 cur = (cur + 1) & mask;
                 insertdist += 1;
-                if insertdist > GROW_MAX_DIB && !sparse {
+                if insertdist > GROW_MAX_DIB && !self.sparse() {
                     self.grow_threshold = 0;
                     continue 'restart;
                 }
             }
         }
+    }
+
+    /// Too few members to grow for long probes (only asked then: a division).
+    fn sparse(&self) -> bool {
+        (self.members as f64 / self.data.len() as f64) < GROW_MIN_FILLFACTOR
     }
 
     /// `SH_LOOKUP_HASH`: the group of the entry `eq` matches.
@@ -233,6 +273,27 @@ impl SimpleHash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The inline `hashint4` and `int4eq` give the built-ins' answers.
+    #[test]
+    fn int4_keys_inline() {
+        let (h, eq): (Support, Support) = (
+            types::builtin("hashint4").unwrap().into(),
+            types::builtin("int4eq").unwrap().into(),
+        );
+        assert!(int4_hash(&h) && !int4_hash(&eq));
+        let k = Keys::new(vec![(0, h.clone(), eq)]);
+        assert_eq!(k.1, [(true, true)]);
+        for v in [0, 1, -1, 42, i32::MIN, i32::MAX] {
+            let d = Datum::from_i32(v);
+            assert_eq!(
+                hash_datum(&h, true, &d).unwrap(),
+                hash_datum(&h, false, &d).unwrap()
+            );
+            let (a, b) = ([Some(d.clone())], [Some(Datum::from_i32(v ^ 1))]);
+            assert!(k.equal(&a, &a).unwrap() && !k.equal(&a, &b).unwrap());
+        }
+    }
 
     /// P1-185: a size-8 table took an 8th member (threshold 7.2 as a
     /// float, stock's uint32 truncates to 7), so the grow found no empty

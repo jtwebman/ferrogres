@@ -1256,3 +1256,57 @@ After the loop plus CHECKPOINT: catalog row counts (pg_class, pg_attribute, pg_t
 pg_index) equal stock's; files in the database directory 300 vs stock 301, the same 52 empty files, no file outside
 pg_class on either. Left: the open() of each new file (~26% of samples, as in stock), commit's WAL write, and catalog
 btree inserts (nbtree insert, P5-59's area).
+
+## P5-58 TPC-H per-query gaps: hash join rows, int4 keys (Linux, 2026-12-17)
+
+Linux container, `FERRO_BENCH='tpch 5 6 17 13 21 10 8' scripts/linux-check.sh bench`, best of 5, before = main at
+73b5c47c and after = p5-58 run back to back; ours/stock (ours seconds). Output md5 identical to stock in every run. Mac
+load average 15-21 the whole time: stock's own times moved by up to 25% between the two runs (Q13 serial 0.62 -> 0.65,
+default 0.27 -> 0.34), so read the ours seconds too.
+
+| query | serial before | serial after | default before | default after |
+|---|---|---|---|---|
+| Q6 | 1.42 (0.340) | 1.41 (0.355) | 1.14 (0.147) | 1.11 (0.147) |
+| Q17 | 1.82 (0.611) | 1.67 (0.545) | 1.87 (0.636) | 1.61 (0.580) |
+| Q13 | 1.87 (1.161) | 1.65 (1.073) | 2.16 (0.580) | 1.88 (0.648) |
+| Q21 | 1.51 (0.677) | 1.31 (0.660) | 1.35 (0.294) | 1.29 (0.286) |
+| Q10 | 1.77 (0.733) | 1.53 (0.730) | 1.29 (0.251) | 1.33 (0.291) |
+| Q8 | 0.97 (0.258) | 1.01 (0.292) | 1.28 (0.171) | 1.28 (0.187) |
+
+Re-measured start (main, same day): the 1.88 for serial Q6 in the table above was a noisy run; it is 1.29-1.43 now, and
+with shared_buffers 1GB (no reads, CPU only) the Q6 scan over lineitem's first 1.5M rows is 1.25-1.28 (macOS: 1.03).
+
+Profiles (`FERRO_PROFILE=tpch:Q[:serial] scripts/linux-check.sh profile`, plans identical to stock's):
+- Q6 serial: deform 23%, `qual_n` 18%, `seq_next` 11%, `HeapScan::advance` 10% (session), io worker pread + checksum 12%
+  on its own thread; the session is on CPU 99% of the window, so reads don't wait. Against stock's profile (system-wide
+  perf, scaled per run) our deform and scan bookkeeping are 2-3x its `tts_buffer_heap_getsomeattrs` and
+  `heapgettup_pagemode` + `ExecStoreBufferHeapTuple`; no single hot spot (annotations spread over the loop).
+- Q17 serial: lineitem seq scan (deform 15%, `seq_next` 11%, advance 7%) and the hash join probe of all 6M rows
+  (`HashJoin::next` 11%, hashing 9%, a row alloc/free per outer row ~5%).
+- Q13 serial: probe misses in the 7 MB customer table (`HashJoin::next` + `Tab::find` ~25%; stock has the same misses
+  in `ExecScanHashBucket`), dropping rows (~15%: `o_comment`, read only by the NOT LIKE, is an `Arc` per row carried
+  through the join), hash aggregation ~10%, LIKE 6% (stock's `UTF8_MatchText` is 21% of a faster run).
+- Q10 serial: the lineitem scan with `l_returnflag = 'R'` (walks 9 columns per row: deform 24%, `seq_next` 8%).
+
+What landed (crates/query/src/exec):
+- Hash join row lifecycle: an outer row it is done with goes back to the outer node (`Node::recycle`: a seq scan
+  reuses the buffer, no alloc/free per row); joined rows the parent hands back are reused; the last candidate of an
+  outer row takes the outer row itself (no clone of its values, no new Vec), put back when the join quals fail so a
+  LEFT/ANTI row can still be NULL-extended.
+- `hashint4` and `int4eq` inline (`tuplehash::hash_datum`, `Keys::new`): hash join keys and hashed grouping keys of
+  int4 hash and compare without the call through the `Support` (TPC-H's keys are all int4); a column key is hashed
+  where it is (no clone). Test `int4_keys_inline` checks the answers against the built-ins.
+- Small: a seq scan stage's need flags stop at its last wanted column (the deform searched all of them per call), and
+  simplehash insert computes its "sparse" ratio (a float division) only where it is used.
+
+Left:
+1. Seq scan per-row cost on Linux (Q6, Q10, Q17's scan; 1.25x CPU-only on Linux against 1.03x on macOS): the page copy
+   (`copy_pinned`, memcpy ~3%) where stock reads tuples in place under the pin (needs the buffer manager to promise a
+   pinned page isn't rewritten under a reader: bufmgr design, not this slice); `advance` + `current()` rebuilding the
+   header per row and `seq_next`'s per-row checks (sample, stats, conflict-out) could fuse into one per-page loop.
+2. Q17 deforms `l_quantity` and `l_extendedprice` for all 6M lineitem rows; stock's slot deforms only `l_partkey` for
+   the hash key and the rest for the 6k matches. Needs a lazily deformed scan row (slot-like) for join probes.
+3. Q13: qual-only columns (`o_comment`) ride along in the scan's output row and get allocated per row (> 15 bytes);
+   the plan doesn't mark which scan columns only its own quals read (`scan_cols` appends them), so the executor can't
+   drop them early. Hash aggregation keeps the whole first row per group plus a `Vec<Group>` (three pointer hops per
+   row against stock's two).
