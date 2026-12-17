@@ -112,17 +112,44 @@ fn dotrim<'a>(s: &'a [u8], set: &[u8], left: bool, right: bool, bytes: bool) -> 
     if s.is_empty() || set.is_empty() {
         return s;
     }
-    let set = chars(set, bytes);
-    let b: Vec<usize> = char_bounds(s, bytes).collect();
-    let in_set = |k: usize| set.contains(&&s[b[k]..b[k + 1]]);
-    let (mut i, mut j) = (0, b.len() - 1);
-    while left && i < j && in_set(i) {
-        i += 1;
+    // no allocation: walk characters by their continuation bytes
+    let clen = |s: &[u8], i: usize| {
+        if bytes {
+            1
+        } else {
+            char_len(s, i)
+        }
+    };
+    let in_set = |c: &[u8]| {
+        let mut i = 0;
+        while i < set.len() {
+            let l = clen(set, i);
+            if &set[i..i + l] == c {
+                return true;
+            }
+            i += l;
+        }
+        false
+    };
+    let (mut i, mut j) = (0, s.len());
+    while left && i < j {
+        let l = clen(s, i);
+        if !in_set(&s[i..i + l]) {
+            break;
+        }
+        i += l;
     }
-    while right && j > i && in_set(j - 1) {
-        j -= 1;
+    while right && j > i {
+        let mut k = j - 1;
+        while !bytes && k > i && s[k] & 0xC0 == 0x80 {
+            k -= 1;
+        }
+        if !in_set(&s[k..j]) {
+            break;
+        }
+        j = k;
     }
-    &s[b[i]..b[j]]
+    &s[i..j]
 }
 
 pub fn btrim<'a>(s: &'a [u8], set: &[u8], bytes: bool) -> &'a [u8] {
@@ -269,37 +296,23 @@ pub(crate) fn substring(s: &[u8], start: i32, len: Option<i32>, utf8: bool) -> R
         let to = end.map_or(s.len(), |e| clip(e - 1)).max(from);
         return Ok(&s[from..to]);
     }
-    // matches varlena.c text_substring (multibyte): count the slice's characters
-    // up to the end position (a NUL ends them, a truncated character errors), then
-    // walk by lead byte.
-    let slice_strlen = match end {
-        None => crate::text::mbstrlen_with_len(s, false)? as i64,
-        Some(e) => {
-            let (mut p, mut n) = (0, 0);
-            while p < s.len() && s[p] != 0 && n < e - 1 {
-                let l = crate::mb::utf8_lead_len(s[p]);
-                if p + l > s.len() {
-                    return Err(crate::mb::invalid_encoding("UTF8", &s[p..]));
-                }
-                p += l;
-                n += 1;
-            }
-            n
+    // matches varlena.c text_substring (multibyte), in one pass: walk by lead byte to the
+    // end position (a NUL ends the string, a truncated character errors), noting where the
+    // start character begins.
+    let (mut p, mut n, mut from) = (0, 0i64, None);
+    while p < s.len() && s[p] != 0 && end.is_none_or(|e| n < e - 1) {
+        if n == s1 - 1 {
+            from = Some(p);
         }
-    };
-    if s1 > slice_strlen {
-        return Ok(&[]);
+        let c = s[p];
+        let l = if c < 0x80 { 1 } else { crate::mb::utf8_lead_len(c) };
+        if p + l > s.len() {
+            return Err(crate::mb::invalid_encoding("UTF8", &s[p..]));
+        }
+        p += l;
+        n += 1;
     }
-    let e1 = end.map_or(1 + slice_strlen, |e| e.min(1 + slice_strlen));
-    let skip = |mut p: usize, n: i64| {
-        for _ in 0..n {
-            p = (p + s.get(p).map_or(1, |&c| crate::mb::utf8_lead_len(c))).min(s.len());
-        }
-        p
-    };
-    let from = skip(0, s1 - 1);
-    let to = skip(from, e1 - s1);
-    Ok(&s[from..to])
+    Ok(from.map_or(&[][..], |f| &s[f..p]))
 }
 
 pub fn text_substr(s: &[u8], start: i32, len: i32, bytes: bool) -> Result<&[u8]> {
@@ -340,10 +353,17 @@ pub(crate) fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if needle.is_empty() || hay.len() < from + needle.len() {
         return None;
     }
-    hay[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|i| i + from)
+    // skip to each occurrence of the first byte, then compare the rest
+    let (first, last_start) = (needle[0], hay.len() - needle.len());
+    let mut i = from;
+    while i <= last_start {
+        i += hay[i..=last_start].iter().position(|&b| b == first)?;
+        if hay[i..i + needle.len()] == *needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The byte length of the UTF8 character at `s[i]`.

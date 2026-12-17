@@ -1328,18 +1328,34 @@ fn str_arg(d: &Option<Datum>) -> String {
 
 /// `concat(VARIADIC "any")`: NULLs are skipped.
 fn concat(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-    let Some((a, types)) = cx.variadic_args(a, 0)? else {
-        return Ok(None);
+    // matches src/backend/utils/adt/varlena.c concat_internal; plain arguments are used
+    // in place (no clone of the argument row)
+    let owned;
+    let (a, types) = if cx.variadic {
+        let Some(v) = cx.variadic_args(a, 0)? else {
+            return Ok(None);
+        };
+        owned = v;
+        (&owned.0[..], &owned.1[..])
+    } else {
+        (a, cx.argtypes)
     };
-    let mut out = String::new();
-    for (v, t) in a.iter().zip(&types) {
-        if let Some(v) = v {
+    let mut out = Vec::new();
+    for (v, t) in a.iter().zip(types) {
+        let Some(v) = v else { continue };
+        if *t == types::typoid::TEXT || *t == types::typoid::VARCHAR {
+            // textout: up to the first NUL
+            let b = v.as_bytes();
+            let b = &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())];
+            types::array::enlarge_string_info(out.len(), b.len())?;
+            out.extend_from_slice(b);
+        } else {
             let s = typeio::output(cx.io, *t, v)?;
             types::array::enlarge_string_info(out.len(), s.len())?;
-            out.push_str(&s);
+            out.extend_from_slice(s.as_bytes());
         }
     }
-    Ok(Some(text(out.into_bytes())))
+    Ok(Some(text(out)))
 }
 
 /// `concat_ws(sep, VARIADIC "any")`: NULL if `sep` is.
