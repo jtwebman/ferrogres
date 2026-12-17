@@ -2340,6 +2340,7 @@ impl<'a> Node {
     fn rescan(&mut self) -> bool {
         match self {
             Node::IndexScan(n) => n.rescan(),
+            Node::Instr(i) => i.rescan(),
             _ => false,
         }
     }
@@ -3207,7 +3208,6 @@ impl<'a> NestLoop {
     /// in place for the next one where that is allowed (see `rescan`).
     fn end_stream(&mut self, cx: &ExecCx<'a>) {
         if let Some(n) = self.stream.take()
-            && cx.instr.is_none()
             && cx.epq.scans.borrow().is_none()
         {
             self.rescan = Some(n);
@@ -3329,9 +3329,8 @@ impl<'a> NestLoop {
                                     i.alias_root(p, self.inner_key);
                                 }
                                 // ExecReScan of the inner plan where it can (not
-                                // under EXPLAIN ANALYZE or EvalPlanQual, which
-                                // count or swap scans per init)
-                                let plain = cx.instr.is_none() && cx.epq.scans.borrow().is_none();
+                                // under EvalPlanQual, which swaps scans per init)
+                                let plain = cx.epq.scans.borrow().is_none();
                                 let reuse = self.rescan.take().filter(|_| plain);
                                 let mut n = match reuse {
                                     Some(mut n) => match n.rescan() {
