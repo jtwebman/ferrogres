@@ -10145,6 +10145,7 @@ impl Builder<'_> {
                 | Plan::IndexScan { .. }
                 | Plan::BitmapHeapScan { .. }
                 | Plan::TidScan { .. }
+                | Plan::Append { apprelid: 1.., .. }
         );
         if !join && !scan {
             return None;

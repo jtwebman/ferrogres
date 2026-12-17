@@ -32,6 +32,16 @@ explain (analyze, costs off, timing off, summary off, buffers off)
 select count(*), md5(string_agg(ht_a.id || ':' || ht_c.name || ':' || ht_b.v, ','
     order by ht_a.id, ht_c.name, ht_b.v))
   from ht_a join (ht_b join ht_c on ht_b.j = ht_c.j) on ht_a.k = ht_b.k;
+-- a partitioned inner side: the Append's columns needed above
+create table ht_p (k int, x int, wide text) partition by range (k);
+create table ht_p1 partition of ht_p for values from (0) to (500);
+create table ht_p2 partition of ht_p for values from (500) to (1000);
+insert into ht_p select g % 1000, g % 5, repeat('p', 50) from generate_series(1, 4000) g;
+analyze ht_p;
+explain (analyze, costs off, timing off, summary off, buffers off)
+  select ht_a.id, ht_p.k from ht_a join ht_p on ht_a.id = ht_p.k where ht_p.x = 1;
+select count(*), sum(ht_a.id), sum(ht_p.k)
+  from ht_a join ht_p on ht_a.id = ht_p.k where ht_p.x = 1;
 -- in batches, with skew buckets
 set work_mem = '64kB';
 explain (analyze, costs off, timing off, summary off, buffers off)
