@@ -620,17 +620,13 @@ fn put_anywhere(
     }
     // BAS_BULKWRITE: a bistate's extends count in that I/O context
     pool.bulk = bi.is_some();
-    let r = pool
-        .extend(&c.smgr, rel, Fork::Main, |p| page::init(p, 0))
-        .map(|(blk, _)| blk);
+    let r = pool.extend_by(&c.smgr, rel, Fork::Main, extend_by, |p| page::init(p, 0));
     // the other new pages stay zeroed until used (and unlocked)
-    let r = r.and_then(|blk| {
-        for _ in 1..extend_by {
-            let (b, _) = pool.extend(&c.smgr, rel, Fork::Main, |_| {})?;
+    if let Ok(blk) = r {
+        for b in blk + 1..blk + extend_by {
             pool.unlock_unlogged(rel, Fork::Main, b);
         }
-        Ok(blk)
-    });
+    }
     pool.bulk = false;
     let blk = r?;
     // with a bistate only the pages beyond the ones the caller needs go

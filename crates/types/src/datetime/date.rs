@@ -146,6 +146,24 @@ fn epoch_tm() -> Tm {
 
 /// `date_in`.
 pub fn date_in(s: &str, cfg: &DateTimeConfig) -> Result<DateAdt> {
+    // A valid ISO "YYYY-MM-DD" (what COPY loads by the million) is y-m-d
+    // under every DateStyle: skip the general parser; anything else,
+    // including every error, takes it.
+    if let &[y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1] = s.as_bytes()
+        && [y0, y1, y2, y3, m0, m1, d0, d1]
+            .iter()
+            .all(u8::is_ascii_digit)
+    {
+        let n = |a: &[u8]| a.iter().fold(0, |v, &c| v * 10 + (c - b'0') as i32);
+        let (y, m, d) = (n(&[y0, y1, y2, y3]), n(&[m0, m1]), n(&[d0, d1]));
+        if y >= 1
+            && (1..=12).contains(&m)
+            && d >= 1
+            && d <= DAY_TAB[isleap(y) as usize][(m - 1) as usize]
+        {
+            return Ok(date2j(y, m, d) - POSTGRES_EPOCH_JDATE);
+        }
+    }
     let d = parse_date_time(s, MAXDATELEN + 1)
         .and_then(|f| decode_date_time(&f, cfg))
         .map_err(|e| parse_err(&e, s, "date"))?;
@@ -1153,5 +1171,43 @@ pub(crate) mod io {
     }
     pub fn timetz_output(d: &Datum, cfg: &DateTimeConfig) -> String {
         timetz_out(&TimeTz::from_bytes(d.as_bytes()), cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ISO fast path agrees with the general parser (a trailing space
+    /// takes the latter), and leaves bad dates to it.
+    #[test]
+    fn iso_fast_path() {
+        let cfg = DateTimeConfig::default();
+        for s in [
+            "1996-03-13",
+            "2000-02-29",
+            "0001-01-01",
+            "9999-12-31",
+            "1970-01-01",
+        ] {
+            assert_eq!(
+                date_in(s, &cfg).unwrap(),
+                date_in(&format!("{s} "), &cfg).unwrap(),
+                "{s}"
+            );
+        }
+        for s in [
+            "2001-02-29",
+            "1996-13-01",
+            "1996-00-10",
+            "1996-01-32",
+            "0000-01-01",
+        ] {
+            assert_eq!(
+                date_in(s, &cfg).ok(),
+                date_in(&format!("{s} "), &cfg).ok(),
+                "{s}"
+            );
+        }
     }
 }

@@ -1065,13 +1065,37 @@ impl Smgr {
     /// buffer for it is handed out (`smgrzeroextend`), so a full disk is
     /// an ERROR here rather than a failed write at checkpoint.
     pub fn zero_extend(&self, rel: &RelFileLocator, fork: Fork, blkno: u32) -> Result<()> {
-        let path = Self::seg_path(rel, fork, blkno / RELSEG_SIZE);
-        let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
-        let f = self.file(&path, true).map_err(|e| open_error(&path, &e))?;
-        (self.injected(&path, false))
-            .and_then(|()| self.space_for(Some(&f), offset + BLCKSZ as u64))
-            .and_then(|()| f.write_all_at(&[0; BLCKSZ], offset))
-            .map_err(|e| extend_error(&path, &e))
+        self.zero_extend_by(rel, fork, blkno, 1)
+    }
+
+    /// `mdzeroextend`: `n` zero blocks from `blkno` on, allocated with
+    /// `posix_fallocate` when more than 8 (as stock), else written.
+    pub fn zero_extend_by(
+        &self,
+        rel: &RelFileLocator,
+        fork: Fork,
+        mut blkno: u32,
+        mut n: u32,
+    ) -> Result<()> {
+        while n > 0 {
+            // within one segment
+            let k = n.min(RELSEG_SIZE - blkno % RELSEG_SIZE);
+            let path = Self::seg_path(rel, fork, blkno / RELSEG_SIZE);
+            let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
+            let len = k as u64 * BLCKSZ as u64;
+            let f = self.file(&path, true).map_err(|e| open_error(&path, &e))?;
+            (self.injected(&path, false))
+                .and_then(|()| self.space_for(Some(&f), offset + len))
+                .and_then(
+                    |()| match k > 8 && crate::fsync::fallocate_file(&f, offset, len)? {
+                        true => Ok(()),
+                        false => f.write_all_at(&vec![0; len as usize], offset),
+                    },
+                )
+                .map_err(|e| extend_error(&path, &e))?;
+            (blkno, n) = (blkno + k, n - k);
+        }
+        Ok(())
     }
 
     /// `fsync` every segment of a fork.

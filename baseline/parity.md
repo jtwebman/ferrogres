@@ -345,6 +345,53 @@ What is left is mostly in storage (not P5-40's paths), from the profiles after:
 4. `smgr::db_path` formats the relation path on every block read (`format_inner` ~1% of Q18/Q3).
 5. Hash join batches (Q2, 8 batches): spill encode/decode and freeing rows per batch (`Table::reset`) ~25% of Q2.
 
+## P5-57 COPY FROM (Linux container)
+
+`\copy li from lineitem.csv (format csv, delimiter '|')`, SF1 lineitem (6,001,215 rows, 754 MB) into the
+16-column `li` table of `linux-bench.sh ddl` (int, numeric, text, date; no bpchar), best of 3, 6 CPUs; WAL = LSN
+difference around the COPY. Plain = `truncate li` first (separate transaction), index = one btree on `l_orderkey`
+created before, freeze = `begin; truncate li; copy ... freeze; commit`.
+
+| | stock s (before / after run) | before s | after s | before/stock | after/stock | WAL MB stock / ours |
+|---|---|---|---|---|---|---|
+| plain | 5.45 / 5.29 | 13.89 | 6.77 | 2.55 | 1.28 | 639 / 639 |
+| btree index | 8.00 / 7.69 | 33.53 | 17.41 | 4.19 | 2.26 | 1023 / 1023 |
+| FREEZE | 5.85 / 6.40 | 14.96 | 6.80 | 2.56 | 1.06 | 639 / 639 |
+
+(stock column: the before run / the after run. The Mac's load was 16-24 during all runs, so stock's own times
+moved 5.3-8.2 s within a run; ratios use each run's best. Two earlier after-runs gave plain 1.23 and FREEZE
+1.19-1.20, which is the more likely FREEZE figure.)
+
+The heap side already matched stock (CopyMultiInsertBuffer of 1000 rows / 64 kB, a BulkInsertState,
+XLOG_HEAP2_MULTI_INSERT per page, same WAL bytes). The profile before was 70% `CopyReader::next`: per row a
+lossy `String` of the line for the error context, per field a `Vec` for the value, a `String` clone of the column
+name and of the value for the context, a SipHash `type_io` lookup (and a second per-row lookup for the
+"writing values of type" check), `date_in` through the general parser (a `Vec<Field>` of `String`s per date), and
+`read_line` / `attrs_csv` pushing byte by byte. What changed:
+
+- fields parsed into one reused buffer with ranges (`attribute_buf` / `raw_fields`), plain runs copied with
+  one scan; `read_line` skips bytes that mean nothing in bulk; UTF-8 checked once per row (a field alone only
+  if the row's buffer isn't valid or the field doesn't start/end on a character boundary);
+- the error context's line, column and value are filled in only when converting fails;
+- input functions looked up once per column (`typeio::plain_input`: plain built-in types; domains, reg* and
+  bytea/char keep `typeio::input`); the type-writability check hoisted out of the row loop;
+- `date_in` takes valid ISO `YYYY-MM-DD` without the general parser; text and short numeric input build an
+  inline `Datum` (no Arc copy); `set_var_from_str` sizes its digit buffer once;
+- heap extension grows the file once per batch (`Pool::extend_by`, `Smgr::zero_extend_by`: `posix_fallocate`
+  past 8 blocks on Linux, as `mdzeroextend`) instead of a pwrite of zeros per block;
+- btree inserts use the cached rightmost leaf (`_bt_search_insert`'s fast path, set by `_bt_insertonpg` once
+  the tree is `BTREE_FASTPATH_MIN_LEVEL` high), which ascending keys (`l_orderkey`) hit every time.
+
+Left:
+
+1. With an index, 2.3x: the btree insert itself, ~60% of the run. Each insert copies the leaf out of the pool
+   (`read_page`, 13%), assembles and inserts its WAL record through `Buffers::log` (11%), and locks/unlocks
+   through the pool (7.5% each); dedup passes on the duplicate keys 4%. Working on the held buffer in place
+   instead of a copy is buffer-manager design work for its own task.
+2. Plain, 1.2x: the profile is flat. The socket copy (`__arch_copy_from_user`, 7.6%) is stock's too; then field
+   splitting 7.5%, `read_line` 6%, tuple forming (`fill_data` 4%), the pool's `held` map looked up per tuple in
+   `insert_multi`/`put` (~5.7%), numeric parsing's `Vec`s.
+
 ## P5-49 Parallel Hash batch files (shared tuplestore)
 
 Linux container (6 CPUs), 2026-12-17, `FERRO_BENCH='tpch 5 9 21 18 13' scripts/linux-check.sh bench`, best of 5,

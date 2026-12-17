@@ -590,7 +590,7 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
             |d| float8send(d.as_f64())
         ),
         TEXT => io!(
-            |s, _| Ok(Datum::from_bytes(textin(s))),
+            |s, _| Ok(Datum::from_slice(s.as_bytes())),
             text_out,
             |b, _| textrecv(b).map(Datum::from_bytes),
             text_send
@@ -634,7 +634,7 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
             |d| byteasend(d.as_bytes())
         ),
         NUMERIC => io!(
-            |s, m| numeric_in(s, m).map(Datum::from_bytes),
+            |s, m| numeric_in(s, m).map(|v| Datum::from_slice(&v)),
             |d, _| numeric_out(d.as_bytes()),
             |b, m| numeric_recv(b, m).map(Datum::from_bytes),
             |d| numeric_send(d.as_bytes())

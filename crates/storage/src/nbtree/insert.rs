@@ -205,16 +205,41 @@ fn insert_once(
             key.scantid = None;
         }
     }
-    let (blk, page, stack) = loop {
-        if let Some(v) = r.search(&key, true)? {
-            break v;
+    let itemsz = maxalign(tuple_size(&itup));
+    // _bt_search_insert: the rightmost leaf an earlier insert cached, if
+    // the key goes on it, without descending; else forget it
+    let targets = x.target_blocks();
+    let mut fast = None;
+    if let Some(tb) = targets.get(c, ix.loc)
+        && tb < r.pool.nblocks(&c.smgr, ix.loc, Fork::Main)?
+    {
+        let p = r.lock(tb)?;
+        if is_rightmost(&p[..])
+            && is_leaf(&p[..])
+            && !ignore(&p[..])
+            && free_space(&p[..]) > itemsz
+            && page::max_offset(&p[..]) >= P_HIKEY
+            && compare(ix, &key, &p[..], P_HIKEY)? > 0
+        {
+            fast = Some((tb, p, Vec::new()));
+        } else {
+            r.unlock(tb)?;
+            targets.forget(ix.loc);
         }
-        if let Some(v) = r.new_root()? {
-            break v;
-        }
+    }
+    let (blk, page, stack) = match fast {
+        Some(v) => v,
+        None => loop {
+            if let Some(v) = r.search(&key, true)? {
+                break v;
+            }
+            if let Some(v) = r.new_root()? {
+                break v;
+            }
+        },
     };
     let mut st = InsertState {
-        itemsz: maxalign(tuple_size(&itup)),
+        itemsz,
         itup,
         key,
         blk,
@@ -248,9 +273,20 @@ fn insert_once(
         postingoff,
         ..
     } = st;
+    // _bt_insertonpg caches the rightmost leaf (not the root) it inserts
+    // on without a split, once the tree is BTREE_FASTPATH_MIN_LEVEL high
+    let p = &page[..];
+    let cache = is_rightmost(p)
+        && is_leaf(p)
+        && opaque_flags(p) & BTP_ROOT == 0
+        && free_space(p) >= itemsz
+        && meta.fastlevel >= 2;
     r.insertonpg(
         blk, page, None, &stack, itup, itemsz, newitemoff, postingoff, false,
     )?;
+    if cache {
+        targets.set(c, ix.loc, blk);
+    }
     Ok(Ok(unique))
 }
 
