@@ -225,8 +225,9 @@ pub struct Rows {
 type Ix<K> = std::sync::Arc<HashMap<K, usize, FastHash>>;
 type Multi<K> = std::sync::Arc<HashMap<K, Vec<usize>, FastHash>>;
 /// A `(name, namespace)` index keyed by [`name_key`], so building it
-/// copies no names; lookups compare the rows.
-type NameIx = Multi<u64>;
+/// copies no names; lookups compare the row (a hash collision falls back
+/// to a scan).
+type NameIx = Ix<u64>;
 
 fn name_key(name: &str, nsp: Oid) -> u64 {
     use std::hash::BuildHasher;
@@ -1395,7 +1396,7 @@ impl CatalogSnapshot {
         let (type_oid, type_name_nsp) = r.typ.indexed(|v| {
             (
                 ix(v, |t| t.oid),
-                multi(v, |t| name_key(&t.typname, t.typnamespace)),
+                ix(v, |t| name_key(&t.typname, t.typnamespace)),
             )
         });
         // type I/O depends on pg_proc too
@@ -1409,7 +1410,7 @@ impl CatalogSnapshot {
         let (rel_oid, rel_name_nsp) = r.class.indexed(|v| {
             (
                 ix(v, |c| c.oid),
-                multi(v, |c| name_key(&c.relname, c.relnamespace)),
+                ix(v, |c| name_key(&c.relname, c.relnamespace)),
             )
         });
         let (oper_oid, oper_name, oper_key) = r.operator.indexed(|v| {
@@ -1707,9 +1708,9 @@ impl CatalogSnapshot {
     }
     /// RELNAMENSP (`get_relname_relid`).
     pub fn rel_by_name(&self, name: &str, nsp: Oid) -> Option<&PgClass> {
-        let rows = self.rel_name_nsp.get(&name_key(name, nsp))?;
-        (rows.iter().map(|&i| &self.rows.class[i]))
-            .rfind(|r| r.relname == name && r.relnamespace == nsp)
+        let is = |r: &&PgClass| r.relname == name && r.relnamespace == nsp;
+        let r = &self.rows.class[*self.rel_name_nsp.get(&name_key(name, nsp))?];
+        Some(r).filter(is).or_else(|| self.rows.class.iter().rfind(is))
     }
     /// All `pg_attribute` rows of a relation by `attnum`, system columns
     /// (negative `attnum`) first.
@@ -1746,9 +1747,9 @@ impl CatalogSnapshot {
     }
     /// TYPENAMENSP
     pub fn typ_by_name(&self, name: &str, nsp: Oid) -> Option<&PgType> {
-        let rows = self.type_name_nsp.get(&name_key(name, nsp))?;
-        (rows.iter().map(|&i| &self.rows.typ[i]))
-            .rfind(|r| r.typname == name && r.typnamespace == nsp)
+        let is = |r: &&PgType| r.typname == name && r.typnamespace == nsp;
+        let r = &self.rows.typ[*self.type_name_nsp.get(&name_key(name, nsp))?];
+        Some(r).filter(is).or_else(|| self.rows.typ.iter().rfind(is))
     }
     /// RANGETYPE
     pub fn range(&self, rngtypid: Oid) -> Option<&PgRange> {
