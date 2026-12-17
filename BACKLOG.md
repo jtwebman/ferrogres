@@ -3171,6 +3171,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P5-42 (Q21 lineitem scan profile): qual_n 13% (FuncLeaves clones both args and calls the builtin through a fn pointer; compare two by-value leaves inline like exec::compare does for sort keys), seq_next 15% (HeapScan::current rebuilds the tuple header view per row), advance 7.5%, deform walk ~20% at ~1.4x stock per column (try a compact per-column descriptor instead of the 40-byte Attr; bounds-check removal measured nothing).
 - done when: Linux TPC-H Q12/Q21/Q6/Q1 serial ratios before/after closer to 1.0x; md5 identical; stock binary green.
 
+### P5-47 measure a global allocator (jemalloc/mimalloc) before asking the owner
+- status: doing (p5-47 agent)
+- deps: none
+- owns: baseline/parity.md (allocator section), scripts/linux-check.sh (an LD_PRELOAD/allocator option if needed)
+- do: malloc/free is ~10% of Linux tpcb CPU and 25-35% of macOS prepare (P5-36b/c, P5-41). In the Linux container, run pgbench select-only c=1/c=8 and tpcb c=1/c=8 plus TPC-H serial totals with glibc malloc vs LD_PRELOAD jemalloc vs mimalloc (distro packages in the container; no code or Cargo change). Report CPU/xact, tps ratios and RSS.
+- done when: numbers in baseline/parity.md and a recommendation for the owner (Questions) whether to add the dependency.
+
 ### P5-39 TPC-H plans still different from stock: Q9, Q10, Q13, Q16
 - status: done (p5-39: all 22 plans match stock with COSTS OFF at SF1; Q9 2844->1953 ms (stock 475), Q10 367->339 (186), Q13 713->665 (253), Q16 174->153 (89): rest is executor (P5-40). Gaps with costs on: Q9 Partial GroupAggregate cost ~150 off (agg expression), Q10 partial agg width 62 vs 202 (stock keeps GROUP BY-dropped cols in partial target); `group by c + 1` over a subquery: stock keeps a visible Subquery Scan, ours folds it (older); stock adds tlist costs to partial paths before Gather (apply_scanjoin_target_to_paths); single-table ORDER BY Gather Merge rows use our min() approximation)
 - deps: P5-12
