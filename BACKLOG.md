@@ -329,7 +329,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: baseline/parity.md exists and every gap > 1.05x has an open task.
 
 ### P5-35 TPC-H Q22 executor/planner gaps (13.2x on Linux)
-- status: todo
+- status: doing (p5-35 agent, macOS only)
 - deps: P5-33
 - owns: crates/query (plan: anti join placement under Gather; exec: InitPlan, ScalarArrayOp)
 - do: from P5-32a's Q22 profile after the index-only fix: anti join runs in the leader above Gather Merge (stock: inside each worker under the partial agg); InitPlan value re-evaluated through SubPlanState::eval (28% inclusive; stock evaluates once per rescan); `= ANY` constant array decoded per row (stock: ScalarArrayOpExpr caches the deconstructed array / hashed SAOP for > 8 elements, EEOP_HASHED_SCALARARRAYOP); a builtin (#253, probably substring) 10% self; format! on a hot path 0.9%.
