@@ -1263,6 +1263,8 @@ impl Wal {
         let st = match self.io.try_lock() {
             Ok(st) => st,
             Err(released) => {
+                // (`Lsn::MAX`, everything: what was inserted by now)
+                let lsn = lsn.min(self.insert_pos());
                 let io = self.io.clone();
                 return Ok(Take::Busy { io, released, lsn });
             }
