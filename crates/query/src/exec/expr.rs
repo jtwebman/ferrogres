@@ -47,6 +47,10 @@ enum CmpKind {
     DateTs,
     TsDate,
     Numeric,
+    /// text (bytewise: the builtin, not a collation's)
+    Text,
+    /// bpchar equality (trailing blanks ignored): eq/ne only
+    BpcharEq,
 }
 
 impl Cmp {
@@ -62,14 +66,19 @@ impl Cmp {
             CmpKind::DateTs => date_cmp_timestamp(x.as_i32(), y.as_i64()),
             CmpKind::TsDate => date_cmp_timestamp(y.as_i32(), x.as_i64()).reverse(),
             CmpKind::Numeric => types::numeric_cmp(x.as_bytes(), y.as_bytes()),
+            CmpKind::Text => types::text_cmp(x.as_bytes(), y.as_bytes()),
+            CmpKind::BpcharEq => match types::bpchar_eq(x.as_bytes(), y.as_bytes()) {
+                true => std::cmp::Ordering::Equal,
+                false => std::cmp::Ordering::Less,
+            },
         };
         self.1 >> (o as i8 + 1) & 1 != 0
     }
 
     /// `f` if it is one of the comparisons [`Self::test`] knows (the
     /// same functions `types::builtin` registers under these names).
-    fn of(f: Builtin) -> Option<Cmp> {
-        static T: std::sync::LazyLock<Vec<(Builtin, Cmp)>> = std::sync::LazyLock::new(|| {
+    fn of(f: &types::Support) -> Option<Cmp> {
+        static T: std::sync::LazyLock<Vec<(types::Support, Cmp)>> = std::sync::LazyLock::new(|| {
             let ops = [
                 ("eq", 0b010),
                 ("ne", 0b101),
@@ -89,19 +98,26 @@ impl Cmp {
                 ("timestamp_", "_date", CmpKind::TsDate),
                 ("numeric_", "", CmpKind::Numeric),
             ];
-            let mut t = Vec::new();
+            let mut names: Vec<(String, Cmp)> = Vec::new();
             for (pre, post, k) in kinds {
                 for (op, mask) in ops {
-                    if let Some(f) = types::builtin(&format!("{pre}{op}{post}")) {
-                        t.push((f, Cmp(k, mask)));
-                    }
+                    names.push((format!("{pre}{op}{post}"), Cmp(k, mask)));
                 }
             }
-            t
+            for (op, mask) in ops {
+                let name = match op {
+                    "eq" | "ne" => format!("text{op}"),
+                    _ => format!("text_{op}"),
+                };
+                names.push((name, Cmp(CmpKind::Text, mask)));
+            }
+            names.push(("bpchareq".into(), Cmp(CmpKind::BpcharEq, 0b010)));
+            names.push(("bpcharne".into(), Cmp(CmpKind::BpcharEq, 0b101)));
+            (names.into_iter())
+                .filter_map(|(n, c)| Some((types::builtin(&n)?.into(), c)))
+                .collect()
         });
-        T.iter()
-            .find(|(g, _)| std::ptr::fn_addr_eq(f, *g))
-            .map(|(_, c)| *c)
+        T.iter().find(|(g, _)| g.same(f)).map(|(_, c)| *c)
     }
 }
 
@@ -115,7 +131,7 @@ fn func(f: Builtin, strict: bool, args: Vec<ExprState>) -> ExprState {
     if let (true, [a, b]) = (strict, &args[..])
         && let (Some(a), Some(b)) = (leaf(a), leaf(b))
     {
-        return ExprState::FuncLeaves(f, [a, b], Cmp::of(f));
+        return ExprState::FuncLeaves(f, [a, b], Cmp::of(&f.into()));
     }
     match <[ExprState; 2]>::try_from(args) {
         Ok(ab) if strict => ExprState::Func2(f, Box::new(ab)),
@@ -209,6 +225,8 @@ pub enum ExprState {
         /// The elements of a constant array, decoded once.
         items: Option<Box<[Option<Datum>]>>,
         elem: Elem,
+        /// `f` compared inline (a plain built-in comparison).
+        cmp: Option<Cmp>,
     },
     /// `ARRAY[...]` (`ExecEvalArrayExpr`).
     Array {
@@ -1694,7 +1712,11 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     .map(|a| a.items.into_boxed_slice()),
                 _ => None,
             };
+            let cmp = (fcx.is_none() && sql.is_none())
+                .then(|| Cmp::of(&func))
+                .flatten();
             ExprState::ScalarArrayOp {
+                cmp,
                 f: func,
                 fcx,
                 sql,
@@ -2392,6 +2414,7 @@ impl ExprState {
                 array,
                 items,
                 elem,
+                cmp,
             } => {
                 // ExecEvalScalarArrayOp
                 let s = ev(scalar)?;
@@ -2414,8 +2437,8 @@ impl ExprState {
                 }
                 let mut have_null = false;
                 for x in items {
-                    let x = x.clone();
                     if let Some(call) = sql {
+                        let x = x.clone();
                         // Non-strict operator functions see NULLs too.
                         if *strict && (s.is_none() || x.is_none()) {
                             have_null = true;
@@ -2434,9 +2457,10 @@ impl ExprState {
                         have_null = true;
                         continue;
                     };
-                    let r = match fcx {
-                        Some(g) => g(&[sv.clone(), x], io.dt)?.as_bool(),
-                        None => f.call(&[sv.clone(), x])?.as_bool(),
+                    let r = match (cmp, fcx) {
+                        (Some(c), _) => c.test(sv, x),
+                        (_, Some(g)) => g(&[sv.clone(), x.clone()], io.dt)?.as_bool(),
+                        _ => f.call(&[sv.clone(), x.clone()])?.as_bool(),
                     };
                     if r == *use_or {
                         return Ok(Some(Datum::from_bool(r)));
