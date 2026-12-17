@@ -1125,11 +1125,28 @@ impl<'a> HashJoin {
                     break;
                 }
                 *pos = tab.next(j);
-                // (one allocation of the joined width, not a clone that regrows)
-                let mut row = Vec::with_capacity(outer.len() + self.inner_width);
-                row.extend_from_slice(outer);
+                // the outer row itself for its last candidate (put back if
+                // they don't match), else a copy of the joined width
+                let n = outer.len();
+                let last = tab.find(*h, *pos) == NONE;
+                let mut row = if last {
+                    let mut r = std::mem::take(outer);
+                    r.reserve_exact(self.inner_width);
+                    r
+                } else {
+                    let mut r = Vec::with_capacity(n + self.inner_width);
+                    r.extend_from_slice(outer);
+                    r
+                };
                 tab.append(j, &mut row);
-                if qual_n(&self.hashclauses, &row, cx, 0)? && qual_n(&self.joinqual, &row, cx, 1)? {
+                let hit =
+                    qual_n(&self.hashclauses, &row, cx, 0)? && qual_n(&self.joinqual, &row, cx, 1)?;
+                if !hit && last {
+                    row.truncate(n);
+                    *outer = row;
+                    break;
+                }
+                if hit {
                     *matched = true;
                     // matches nodeHashjoin.c ExecHashJoinImpl HJ_SCAN_BUCKET
                     let seen = mark(&mut self.t, &self.par, j);
