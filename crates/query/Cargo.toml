@@ -23,6 +23,7 @@ xml = { path = "../xml", optional = true }
 xml = ["dep:xml", "types/xml", "ext/xml"]
 
 [dev-dependencies]
+alloc = { path = "../alloc" }
 wire = { path = "../wire" }
 
 [lints]
