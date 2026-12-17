@@ -322,6 +322,58 @@ What is left is mostly in storage (not P5-40's paths), from the profiles after:
 4. `smgr::db_path` formats the relation path on every block read (`format_inner` ~1% of Q18/Q3).
 5. Hash join batches (Q2, 8 batches): spill encode/decode and freeing rows per batch (`Table::reset`) ~25% of Q2.
 
+## P5-48 in-memory hash join table (macOS)
+
+macOS, shared Mac (load 13-37 during the runs: read the ratios, not the seconds), 2026-12-16, SF1 as loaded by
+`scripts/bench-tpch.sh`. Stock, before (main at P5-45/47) and after run interleaved query by query, best of 5,
+wall seconds, ours/stock in brackets; output md5 identical to stock in every run. Synthetic: `hb_inner` (1M rows: id,
+`md5(id)`, `id % 100`) hash-joined to `hb_outer` (2M rows, each matching one inner row), serial;
+`syn` = `select sum(length(i.t)), sum(o.x), sum(i.v) ...`, `syn2` = the same with `count(i.t)` (no `length`).
+
+| query | stock | before | after |
+|---|---|---|---|
+| syn, 1 batch (256MB) | 0.68 | 1.26 (1.87) | 1.23 (1.81) |
+| syn, 16 batches (4MB) | 0.62 | 1.17 (1.87) | 1.10 (1.76) |
+| syn2, 1 batch | 0.62 | 0.90 (1.45) | 0.86 (1.39) |
+| syn2, 16 batches | 0.58 | 0.74 (1.26) | 0.67 (1.15) |
+| Q9 serial | 1.36 | 1.59 (1.17) | 1.65 (1.21) |
+| Q9 default | 0.69 | 2.07-3.3 (3-4.4) | 2.3-3.0 (3.3-4) |
+| Q13 serial | 0.63 | 1.51 (2.39) | 1.07 (1.70) |
+| Q13 default | 0.31 | 0.63 (2.06) | 0.58 (1.91) |
+| Q21 serial | 0.64 | 1.13 (1.76) | 1.07 (1.66) |
+| Q21 default | 0.29 | 0.50 (1.70) | 0.48 (1.64) |
+
+Server CPU seconds per run (serial, min of 4-6) agree: Q13 1.59 -> 1.06-1.14 (stock 0.67), syn2 16 batches
+0.75 -> 0.61-0.65, the rest within noise.
+
+What landed (hashjoin.rs, phj.rs): stock's table shape. A power-of-two bucket array of chain heads; each row a
+record packed into one arena (dense, in 32kB-chunk accounting as before): chain link, then the batch file's record
+(hash value, `HJTUPLE_OVERHEAD + t_len` with the match flag in its top bit, the row in the spill format). A probe
+reads the bucket and the record's hash value (stock's two misses) and decodes the row only on a match; rows from the
+inner plan are encoded on insert, rows read back from a batch file go in as read. No `HashMap`, no `Vec` per chain or
+per row; growing the batches copies the surviving records into a fresh arena (`ExecHashIncreaseNumBatches`), more
+buckets relinks in place. The Parallel Hash table's chains are arrays (`next` per row, bucket heads) too. Memory
+accounting is unchanged: Buckets/Batches/Memory Usage as before (synthetic and Q13 identical to stock).
+
+Why the 1-batch synthetic barely moves: the cache misses moved, they didn't go away. Before, they were spread over
+the `HashMap`, the chain `Vec`, the row `Vec` and the clone in the join qual; now they're the bucket and the record,
+as in stock, but decoding a matched row allocates its by-reference values again (md5 text: an `Arc` per match),
+where a kept `Row` was cloned by refcount. Keeping plan rows decoded (index in the record) measured no faster on the
+synthetic and slower on Q13 (its 150k-row table no longer fits in cache); moving the outer row into the joined row
+for its last candidate measured slower (realloc of an exactly sized scan row). Both dropped. Of what is left in
+`syn2` (1 batch, profile): probe misses ~25%, decode + alloc/free ~25%, the two seq scans ~28%; `syn` adds
+`length(text)` (~0.3 s vs stock's ~0.1, builtin, not the join).
+
+Left:
+1. Hash rows still carry every column of the Hash's input layout (joins don't project; Q2 15 vs 8 columns, Q21's
+   supplier/nation Hash 47kB vs 34kB, Q9's lineitem Hash 8 batches vs stock's 4). Fixing it needs the planner's
+   per-node output columns (`build_joinrel_tlist`/`attr_needed`, which EXPLAIN reads from the planner levels) in
+   the plan; the executor doesn't know what a join's parent reads. Not done here.
+2. Q9 default (3-4x) is the Parallel Hash spilling: `SharedFile::append` takes one lock per record for all
+   participants and reopens the OS file per 8kB flush (crates/storage/buffile.rs), and the batch growth
+   repartitions alone while the others wait (phj.rs ponytail). Profile: ~45% of the join waiting on the file lock or
+   in `open(2)`. Storage work, outside this task.
+
 ## P5-45 hash join batches (macOS)
 
 macOS, shared Mac, 2026-12-16, SF1 loaded by `scripts/bench-tpch.sh`, stock and ours side by side, best of 5,
