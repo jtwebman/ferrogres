@@ -384,7 +384,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q22 serial and Q21/Q18 ratios before/after closer to 1.0x; EXPLAIN (ANALYZE, BUFFERS) shared hit counts match stock on Q22; stock binary + isolation green.
 
 ### P5-55 btree probe compare + correlated SubPlan rescan
-- status: todo
+- status: doing (p5-55 agent, macOS only)
 - deps: none
 - owns: crates/storage (nbtree compare, IndexKeys), crates/query/src/exec/ (SubPlan rescan)
 - do: from P5-54: (1) btree key comparison builds a Datum per column and looks up the comparison function per call: ~22 ns vs stock ~10, about half of each probe (probes ~1.4x stock); precompute per-key comparator + compare in place from the index tuple bytes (like _bt_compare with cached ScanKey sk_func, and the inlined comparators P5-43/P5-46 added). IndexKeys::key_sets builds Vecs per probe and clones an Arc comparator per key shared by all workers (~8%). (2) a correlated SubPlan rebuilds its plan nodes on every run instead of ExecReScan (Q2 nation_pkey probes re-read the heap page: 6035 vs stock 4829 hits).
