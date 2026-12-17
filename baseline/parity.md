@@ -575,7 +575,7 @@ Landed:
   put-back takes no global mutex and wakes only its shard's waiters.
 
 After, c=32: `take_chunk`/`realloc` gone from the profile, `flush_upto` 7.7% -> 4.3% (now the leaders' write and
-fdatasync), softirq 6.9% -> 1.7%, `do_futex` 2.2% -> 1.7%; off-CPU: WAL lock waits 5.5% -> 0.1%, page-wait mutex
+fdatasync), softirq 6.9% -> 1.7%, `do_futex` 2.2% -> 1.7%; off-CPU: WAL lock waits 5.5% -> 0.2%, page-wait mutex
 1.5% -> 0. Off-CPU at c=32 is now 45% commit flush wait, 28% client, 7% row lock (stock in P5-38: 51/26/11).
 
 CPU us per transaction (stock = its backends, ours = the whole server), min of 3-4 rounds:
@@ -590,7 +590,7 @@ CPU us per transaction (stock = its backends, ours = the whole server), min of 3
 
 So within the noise; the ratio no longer rises from c=8 to c=32 in most runs, but that needs a quiet Linux box to
 confirm. Left: the c=1 gap itself (front end, P5-36/P5-41), WAL inserts still under one mutex (stock: 8 insertion
-locks; its waits are now 0.1% of off-CPU, so not urgent), on-access prune recomputes the horizon from every slot on
+locks; its waits are now 0.2% of off-CPU, so not urgent), on-access prune recomputes the horizon from every slot on
 each check (`horizon` 0.5% self at c=32; stock's GlobalVisState keeps bounds per snapshot).
 
 ## P5-49 Parallel Hash batch files (shared tuplestore)
