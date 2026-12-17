@@ -671,7 +671,7 @@ impl<'a> BtScan<'a> {
                 }
                 (Some(arg), Some(v)) => {
                     // (call_cmp with the key's comparison)
-                    let c = k.k.cmp.compare(v, arg)?;
+                    let c = support_cmp(&k.k.cmp, v, arg)?;
                     match k.k.strategy {
                         BT_LESS => c < 0,
                         BT_LESS_EQUAL => c <= 0,
