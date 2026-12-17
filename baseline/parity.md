@@ -366,6 +366,48 @@ Left, from the scan profiles after (q21 scan: deform 20%, `seq_next` 15%, `qual_
 3. Index scans deform their heap rows in one go before the filter (`HeapCols::row`), no stages; small in these
    queries (Q3: 620k rows) next to the fetch itself.
 
+## P5-43 index scan heap fetch and btree rescans
+
+Linux container, 2026-12-16, `FERRO_BENCH='tpch 5 18 21 3' scripts/linux-check.sh bench`, best of 5, before = main
+(932229a3) and after = p5-43 run back to back; Q18 again alone (`tpch 7 18`, best of 7: as the first query of a run
+its times jumped by 50%). ours/stock (ours seconds). Output md5 identical to stock in every run.
+
+| query | serial before | serial after | default before | default after |
+|---|---|---|---|---|
+| Q18 | 2.12 (1.84) | 1.76 (1.51) | 2.46 (2.59) | 1.75 (1.89) |
+| Q21 | 2.51 (1.17) | 2.18 (1.01) | 2.17 (0.47) | 1.92 (0.42) |
+| Q3 | 2.00 (0.77) | 1.74 (0.67) | 1.86 (0.35) | 1.53 (0.30) |
+
+What changed:
+
+- Heap fetch in place (`heapam_index_fetch_tuple`/`heap_hot_search_buffer`): the index scan's row is deformed from the
+  pinned frame under its share lock (`IndexFetch::hot_search_in_place`, `Transaction::fetch_hot_with`), no copy of the
+  tuple. The copying path stays for what can't be decided there: a HOT chain to walk or a redirect, a visibility check
+  that would set hint bits (`satisfies_mvcc_no_hints`; set_hint_bits takes the frame lock again), TOAST pointers or
+  text conversion (they read other buffers), SSI. Q18's `hot_search_chain` (10% self: moving `Result<HeapTuple>`
+  chains around) and `hot_chain` (4%) are gone.
+- Btree rescans start on the last leaf (`BtScan::near`): a nested loop's rescans in key order mostly land on the leaf
+  the previous scan ended on, so the leaf is tried first, read in place, and kept when the key surely starts there (a
+  live leaf, the key past its first item and not past its high key); otherwise the usual meta + root descent. Not in
+  stock, whose `_bt_first` always descends (it only saves the metapage read, rd_amcache). Q21: `BtScan::first` 17.9%
+  -> 12.6% (descents 17% -> 4%, the hinted leaf's binary search 7%).
+- Btree comparisons inline btint4cmp/btint8cmp/date/timestamp(tz) (as `exec::compare` does since P5-40).
+- smgr: block reads look up the segment's path (formatted once per segment) and its open file under one fd-cache lock;
+  was `format!` of the path on every read (~1% of Q18/Q3). A separate path map behind its own lock measured no better
+  (the extra lock is shared with the io workers).
+- Index scans deform with `DeformPos` (the fixed-width prefix's offsets kept, attcacheoff), not walking every column.
+
+Left (profiles after):
+
+1. Q3: `IndexFetch::move_to` is 20% of serial, nearly all block reads of lineitem from the OS cache (`pread`); stock reads
+   the same pages through 128 MB of shared buffers too, but whether its buffer replacement (clock sweep, bulk-read rings
+   for the seq scans) keeps more of them was not checked.
+2. Q18 default: still 1.9 s against 1.5 s serial (stock 1.1 against 0.9): the GroupAggregate inner runs in every
+   process; buffer pin contention (P5-44).
+3. Btree search per rescan: the leaf's binary search (`compare` builds a Datum per column through `AttCursor`) and
+   `read_items`' `checkkeys` (deforms the index tuple per item) are 5-7% of Q21/Q3.
+4. Q21/Q3 are now led by the seq scans and hash joins (deform, `qual_n`, `Tab::chain`), not the index scans.
+
 ## P5-36c planner CPU per statement (macOS, in process)
 
 `plan_timing` (crates/query/tests/stock.rs), `--profile profiling`, `PLAN_TIMING_N=100000`, 2026-12-16, shared
