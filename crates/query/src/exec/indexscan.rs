@@ -40,6 +40,9 @@ pub struct HeapCols {
     need: Vec<bool>,
     /// The deform buffer, reused across rows.
     vals: std::cell::RefCell<Row>,
+    /// Deform state: the leading fixed-width columns' offsets are kept
+    /// (attcacheoff), so a wanted column after them is reached directly.
+    pos: std::cell::RefCell<storage::heap::DeformPos>,
     /// A returned row given back ([`Node::recycle`]): the next row's buffer.
     spare: std::cell::RefCell<Row>,
     cols: Vec<i16>,
@@ -71,6 +74,7 @@ impl HeapCols {
             desc: attrs[..maxatt].iter().map(|a| a.attr()).collect(),
             need: (1..=maxatt as i16).map(|a| cols.contains(&a)).collect(),
             vals: Default::default(),
+            pos: Default::default(),
             spare: Default::default(),
             cols: cols.to_vec(),
             missing: attrs[..maxatt].iter().map(|a| a.missing_value()).collect(),
@@ -161,6 +165,11 @@ impl HeapCols {
                     }
                 });
             }
+            // (in place unless converting text, which may read the catalog)
+            if !self.convert {
+                let row = |t: &storage::heap::HeapTuple<&[u8]>| self.row(cx, t);
+                return cx.xact.fetch_hot_with(&fetch, tid, cx.snapshot, row);
+            }
             cx.xact.fetch_hot(&fetch, tid, cx.snapshot)?
         } else {
             cx.xact.fetch(self.loc, tid, cx.snapshot)?
@@ -177,8 +186,10 @@ impl HeapCols {
     }
 
     /// The scan's columns of tuple `t`.
-    pub fn row(&self, cx: &ExecCx, t: &storage::HeapTuple) -> Result<Row> {
+    pub fn row<D: AsRef<[u8]>>(&self, cx: &ExecCx, t: &storage::HeapTuple<D>) -> Result<Row> {
         let vals = &mut *self.vals.borrow_mut();
+        let pos = &mut *self.pos.borrow_mut();
+        pos.reset();
         t.deform_some(
             cx.cluster,
             cx.io.cat,
@@ -186,7 +197,7 @@ impl HeapCols {
             Some(&self.need),
             self.convert,
             vals,
-            None,
+            Some(pos),
         )?;
         let natts = t.natts();
         let mut out = std::mem::take(&mut *self.spare.borrow_mut());
@@ -804,6 +815,9 @@ pub struct IndexScanNode {
     par_set: usize,
     /// The heap row returned last.
     last: Option<storage::Tid>,
+    /// The leaf the last btree scan got to, where the next one tries
+    /// starting ([`BtScan::near`]).
+    leaf: Option<u32>,
 }
 
 impl<'a> IndexScanNode {
@@ -874,6 +888,7 @@ impl<'a> IndexScanNode {
             par_sets: Vec::new(),
             par_set: 0,
             last: None,
+            leaf: None,
         })
     }
 
@@ -887,7 +902,7 @@ impl<'a> IndexScanNode {
         self.started = false;
         self.sets = Vec::new().into_iter();
         self.recheck.clear();
-        self.cur = None;
+        self.end_scan();
         self.last = None;
         // (index_rescan: table_index_fetch_reset)
         self.heap.done();
@@ -896,6 +911,13 @@ impl<'a> IndexScanNode {
 
     pub fn recycle(&self, r: Row) {
         self.heap.recycle(r);
+    }
+
+    /// Drop the btree scan running, keeping the leaf it got to.
+    fn end_scan(&mut self) {
+        if let Some(s) = self.cur.take() {
+            self.leaf = s.leaf().or(self.leaf);
+        }
     }
 
     pub fn current_tid(&self) -> Option<(Oid, storage::Tid)> {
@@ -999,7 +1021,7 @@ impl<'a> IndexScanNode {
                 let scan = scan.predicate(cx.xact);
                 self.cur = Some(match &self.par {
                     Some(p) => scan.parallel(p.clone(), self.par_set, self.par_sets.len()),
-                    None => scan,
+                    None => scan.near(self.leaf),
                 });
             }
             let r = self.cur.as_mut().unwrap().next();
@@ -1018,7 +1040,7 @@ impl<'a> IndexScanNode {
                 }
             }
             let Some(r) = r else {
-                self.cur = None;
+                self.end_scan();
                 continue;
             };
             let (tid, itup) = r?;

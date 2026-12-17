@@ -223,6 +223,51 @@ impl IndexFetch {
         }
     }
 
+    /// [`Self::hot_search`] read in place (`heap_hot_search_buffer` on the
+    /// pinned buffer, the slot pointing into it): the tuple `tid` points
+    /// at, if `visible` accepts it, handed to `f` under the frame's share
+    /// lock. `None` when this can't decide and the caller must take the
+    /// copying path: `tid` not on the pinned block, a redirect, a HOT chain
+    /// to walk, `visible` would set hints (`None`), the tuple has TOAST
+    /// pointers (`f` may read other buffers) or doesn't parse. `visible`
+    /// and `f` must not touch the buffer pool.
+    pub(crate) fn hot_search_in_place<R>(
+        &self,
+        tid: Tid,
+        visible: impl FnOnce(&HeapTuple<&[u8]>) -> Result<Option<bool>>,
+        f: impl FnOnce(&HeapTuple<&[u8]>) -> Result<R>,
+    ) -> Option<Result<Option<R>>> {
+        let p = self.pin.as_ref().filter(|p| p.blk == tid.0)?;
+        let (blk, off) = tid;
+        let read = |p: &[u8]| {
+            if page::is_new(p) || off == 0 || off > page::max_offset(p) {
+                return None;
+            }
+            let lp = page::item_id(p, off);
+            let (s, l) = (lp.off as usize, lp.len as usize);
+            if lp.flags != LP_NORMAL || s + l > BLCKSZ || l < heap::HEADER_LEN {
+                return None;
+            }
+            let mut t = HeapTuple::parse_ref(&p[s..s + l], tid, lp.off).ok()?;
+            if t.infomask2 & heap::HEAP_ONLY_TUPLE != 0 {
+                return None;
+            }
+            t.rel = Some(self.rel);
+            match visible(&t) {
+                Err(e) => Some(Err(e)),
+                Ok(None) => None,
+                Ok(Some(true)) if t.infomask & heap::HEAP_HASEXTERNAL != 0 => None,
+                Ok(Some(true)) => Some(f(&t).map(Some)),
+                // the end of the chain: nothing visible
+                Ok(Some(false)) if t.infomask2 & HEAP_HOT_UPDATED == 0 || t.ctid.0 != blk => {
+                    Some(Ok(None))
+                }
+                Ok(Some(false)) => None,
+            }
+        };
+        (self.c.buffers).read_frame(p.frame?, self.rel, Fork::Main, blk, read)?
+    }
+
     pub fn rel(&self) -> RelFileLocator {
         self.rel
     }

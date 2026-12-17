@@ -633,7 +633,37 @@ fn keep_natts(ix: &BtIndex, a: &[u8], b: &[u8]) -> Result<usize> {
 }
 
 pub(crate) fn call_cmp(k: &KeyCol, a: &Datum, b: &Datum) -> Result<i32> {
-    k.cmp.compare(a, b)
+    support_cmp(&k.cmp, a, b)
+}
+
+/// `cmp.compare(a, b)`, the common built-in integer comparators inlined
+/// (no argument clones, no call through the pointer), as the executor's
+/// sort comparisons do.
+pub(crate) fn support_cmp(cmp: &types::Support, a: &Datum, b: &Datum) -> Result<i32> {
+    // (comparator, compares 8-byte values)
+    static INLINE: std::sync::LazyLock<Vec<(types::Support, bool)>> =
+        std::sync::LazyLock::new(|| {
+            [
+                ("btint4cmp", false),
+                ("date_cmp", false),
+                ("btint8cmp", true),
+                ("timestamp_cmp", true),
+                ("timestamptz_cmp", true),
+            ]
+            .into_iter()
+            .filter_map(|(f, wide)| Some((types::builtin(f)?.into(), wide)))
+            .collect()
+        });
+    if let (Datum::ByVal(_), Datum::ByVal(_)) = (a, b)
+        && let Some((_, wide)) = INLINE.iter().find(|(f, _)| f.same(cmp))
+    {
+        let o = match wide {
+            true => a.as_i64().cmp(&b.as_i64()),
+            false => a.as_i32().cmp(&b.as_i32()),
+        };
+        return Ok(o as i32);
+    }
+    cmp.compare(a, b)
 }
 
 /// `ApplySortComparator` for one key column.

@@ -929,6 +929,20 @@ pub fn satisfies_mvcc(t: &HeapTuple<impl Sized>, snap: &Snapshot, x: &Transactio
     Ok(r)
 }
 
+/// [`satisfies_mvcc`] when it would set no hint bits, `None` when it
+/// would: for a reader holding the page's frame lock (`set_hint_bits`
+/// takes it again), which then goes the long way.
+pub(crate) fn satisfies_mvcc_no_hints(
+    t: &HeapTuple<impl Sized>,
+    snap: &Snapshot,
+    x: &Transaction,
+) -> Result<Option<bool>> {
+    let mut hint = 0;
+    let r = mvcc(t, snap, x, &mut hint)?;
+    let quiet = t.rel.is_none() || durable_hints(x.cluster(), t, hint) & !t.infomask == 0;
+    Ok(quiet.then_some(r))
+}
+
 // matches src/backend/access/heap/heapam_visibility.c HeapTupleSatisfiesMVCC
 fn mvcc(
     t: &HeapTuple<impl Sized>,
