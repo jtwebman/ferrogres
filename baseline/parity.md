@@ -392,6 +392,50 @@ Left:
    splitting 7.5%, `read_line` 6%, tuple forming (`fill_data` 4%), the pool's `held` map looked up per tuple in
    `insert_multi`/`put` (~5.7%), numeric parsing's `Vec`s.
 
+## P5-59 btree and heap inserts change the held page in place (Linux container)
+
+COPY as in P5-57 (SF1 lineitem into the 16-column table, best of 3, a checkpoint before each COPY; WAL = insert LSN
+difference), plain and with one btree on `l_orderkey`; pgbench tpcb scale 100, 15 s, best of 4 (CPU us per
+transaction: stock = its backends, ours = the whole server), before = main run in the same hour as after. ours/stock:
+
+| | before | after |
+|---|---|---|
+| COPY plain | 1.19 (6.89 s / 5.81) | 1.13 (6.54 s / 5.79) |
+| COPY btree index | 2.16 (17.60 s / 8.14) | 1.46 (11.29 s / 7.74) |
+| tpcb c=1, CPU us/xact | 1.53 (230 / 150) | 1.56 (228 / 146) |
+| tpcb c=8, CPU us/xact | 1.48 (340 / 229) | 1.36 (304 / 223) |
+
+WAL: COPY 1073 MB both (stock 1073-1283 MB: its checkpoints fell inside the COPY in some rounds, adding images). A
+mixed workload (COPY of 20k rows into a table with two btrees, one unique; inserts, a checkpoint, more inserts,
+updates, deletes, INSERT ... SELECT) dumped with `pg_waldump` and normalized (LSNs, xids, relfilenodes): main and this
+branch give the identical record list; against stock every Heap, Heap2 and Btree record matches in count, size and
+image size, and stock has 4 more `FPI_FOR_HINT` (as main does: catalog hint bits).
+
+What changed:
+
+- A page held for change is the frame's own page (its `Box` is moved out of the slot, which is the exclusive content
+  lock), so changing it there is stock's in-place change. `Pool::held_mut` hands it out for a change its own record
+  covers: no copy as of hand-out (which `Pool::page` keeps to find unlogged changes); if no record covers it by the
+  time it is let go (an error came first), it is logged whole as an image. Design note in the bufmgr module doc
+  (pins, content lock, `BM_DIRTY` before the unlock, FPI of the changed page, WAL flushed before a frame is written,
+  checksums set at write).
+- `Buffers::log` no longer copies the logged page into the guard's baseline: it drops the baseline (a later
+  `Pool::page` copies the page again). The guard's unlock then has no 8 kB compare.
+- Btree insert (`_bt_doinsert` to `_bt_insertonpg`): the leaf is locked and read in place, the new item goes in with
+  `PageAddItem` on the held page, the record registers just the tuple. Splits, dedup and LP_DEAD/bottom-up passes keep
+  working on a copy (once per page fill). The metapage is read in place; on the fast path not at all: the cached
+  rightmost leaf keeps the metapage's `allequalimage` with it (stock's `rd_amcache`).
+- Heap: `put` (RelationPutHeapTuple) adds in place; `heap_multi_insert` fills its page in one hold with no per-row
+  pool lookups (BulkInsertState's pinned buffer).
+- `Pool::hold` looks the block up once; WAL records are assembled with one copy of their data (was two, plus one of
+  each image); `keep_natts_fast` and dedup's pending lists without allocations; the session's target-block map uses
+  FxHash and isn't written again for the same block.
+
+Left (COPY with index, profile after): the btree insert is ~42% of the run: WAL insertion (`insert_crc`, the WAL
+writes: inherent) 7%, dedup passes 5%, the leaf binary search (`compare`) 4-5%, index tuple forming and
+`mkscankey` 5% (allocations), dirty-page evictions by the backend 4%. tpcb's CPU is front-end bound (P5-41); its
+write path was not the gap.
+
 ## P5-49 Parallel Hash batch files (shared tuplestore)
 
 Linux container (6 CPUs), 2026-12-17, `FERRO_BENCH='tpch 5 9 21 18 13' scripts/linux-check.sh bench`, best of 5,
