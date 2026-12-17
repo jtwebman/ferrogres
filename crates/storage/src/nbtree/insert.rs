@@ -236,21 +236,21 @@ fn insert_once(
             && page::max_offset(&p[..]) >= P_HIKEY
             && compare(ix, &key, &p[..], P_HIKEY)? > 0
         {
-            fast = Some((tb, Vec::new()));
+            fast = Some((tb, None, Vec::new()));
         } else {
             r.unlock(tb)?;
             targets.forget(ix.loc);
         }
     }
-    // (the descent's copy of the leaf isn't needed: it is held)
-    let (blk, stack) = match fast {
+    // (a descent's copy of the leaf, kept for a unique check)
+    let (blk, copy, stack) = match fast {
         Some(v) => v,
         None => loop {
-            if let Some((b, _, s)) = r.search(&key, true)? {
-                break (b, s);
+            if let Some((b, p, s)) = r.search(&key, true)? {
+                break (b, Some(p), s);
             }
-            if let Some((b, _, s)) = r.new_root()? {
-                break (b, s);
+            if let Some((b, p, s)) = r.new_root()? {
+                break (b, Some(p), s);
             }
         },
     };
@@ -273,7 +273,10 @@ fn insert_once(
     };
     if checkingunique {
         // (on a copy: the heap fetches go through the pool)
-        st.page = Some(r.read(st.blk)?);
+        st.page = Some(match copy {
+            Some(p) => p,
+            None => r.read(st.blk)?,
+        });
         if let Some((xwait, token)) = r.check_unique(&mut st, x, heap, dup)? {
             return Ok(Err((xwait, token, st.conflict.unwrap_or(htid))));
         }
