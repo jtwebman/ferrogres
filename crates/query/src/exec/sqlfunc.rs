@@ -545,7 +545,8 @@ impl Body {
         crate::analyze::collate::assign_query_collations(cat, &mut query);
         let rls = crate::rowsecurity::RlsEnv::of_env(&io.env);
         // QueryRewrite: rules may make several queries (or none)
-        let (queries, tag) = crate::rewrite::query_rewrite(cat, io.sp, io.dt, rls, query)?;
+        let (queries, tag) =
+            crate::rewrite::query_rewrite(cat, io.sp, io.dt, rls, Box::new(query))?;
         let mut steps = Vec::new();
         let mut has_rls = false;
         let start = std::time::Instant::now();
@@ -564,7 +565,7 @@ impl Body {
                 planned: crate::ri_triggers::plan_in_session(cat, io.env, &q)?,
                 perms: crate::aclchk::perms_of(&q),
                 command: q.command_type,
-                query: q,
+                query: *q,
                 query_id,
                 span,
             });
