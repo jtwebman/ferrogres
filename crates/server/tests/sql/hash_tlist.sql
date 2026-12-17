@@ -56,6 +56,17 @@ select count(*), md5(string_agg(coalesce(ht_c.name, '-') || ':' || coalesce(ht_b
     order by ht_c.name, ht_b.v))
   from ht_c full join ht_b on ht_c.j = ht_b.j + 200 and ht_b.flag = 0;
 reset work_mem;
+-- a WHERE clause above a full join reads the inner columns at the join
+explain (costs off)
+  select count(*) from ht_b full join ht_c on ht_b.j = ht_c.j - 100
+  where coalesce(ht_b.v, '0') < '5';
+select count(*) from ht_b full join ht_c on ht_b.j = ht_c.j - 100
+  where coalesce(ht_b.v, '0') < '5';
+explain (costs off)
+  select count(*) from ht_a full join (ht_b join ht_c on ht_b.j = ht_c.j) on ht_a.k = ht_b.k + 500
+  where coalesce(ht_c.name, 'c0') < 'c2';
+select count(*) from ht_a full join (ht_b join ht_c on ht_b.j = ht_c.j) on ht_a.k = ht_b.k + 500
+  where coalesce(ht_c.name, 'c0') < 'c2';
 -- a Parallel Hash keeps the same columns
 set parallel_setup_cost = 0;
 set parallel_tuple_cost = 0;

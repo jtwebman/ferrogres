@@ -7989,8 +7989,12 @@ impl Planner<'_, '_> {
             };
             add(&p.expr, &at);
         }
+        // (a clause over Vars an outer join nulls is evaluated above that
+        // join: its `required_relids` have the `ojrelid`)
+        let nulled = null_scopes(q);
         for (i, c) in clauses.iter().enumerate() {
             let mut at = phv_varnos(c, phvs);
+            at.extend(nulled_rels(c, &nulled));
             at.extend(req.get(&i).into_iter().flatten());
             at.extend(scopes.get(&i).into_iter().flatten());
             add(c, &at);
@@ -8012,7 +8016,7 @@ impl Planner<'_, '_> {
             let mut cs = Vec::new();
             conjuncts(w.clone(), &mut cs);
             for c in &cs {
-                add(c, &phv_varnos(c, phvs));
+                add(c, &(&phv_varnos(c, phvs) | &nulled_rels(c, &nulled)));
             }
         }
         for ec in ecs.iter().filter(|ec| !ec.has_const()) {
@@ -10128,7 +10132,14 @@ impl Builder<'_> {
     /// needed above it, in its target list's order (a join's relation
     /// order); `None` if that's all of them, or `inner` isn't a scan or join
     /// (createplan.c create_hashjoin_plan's CP_SMALL_TLIST inner plan).
-    fn hash_cols(&self, inner: &Plan, rels: &BTreeSet<usize>) -> Option<Vec<(usize, i16)>> {
+    /// The columns the hash join's own clauses `read` stay whatever
+    /// `attr_needed` says.
+    fn hash_cols(
+        &self,
+        inner: &Plan,
+        rels: &BTreeSet<usize>,
+        read: super::HashSet<(usize, i16)>,
+    ) -> Option<Vec<(usize, i16)>> {
         let is_join = |p: &Plan| {
             matches!(
                 p,
@@ -10157,7 +10168,7 @@ impl Builder<'_> {
         };
         let cols: Vec<(usize, i16)> = (order.into_iter())
             .map(|i| keys[i])
-            .filter(|c| self.needed_above(c, rels))
+            .filter(|c| read.contains(c) || self.needed_above(c, rels))
             .collect();
         (cols != keys).then_some(cols)
     }
@@ -10945,7 +10956,13 @@ impl Builder<'_> {
                         jointype: *jointype,
                         outer: Box::new(outer),
                         inner: Box::new(Plan::Hash {
-                            cols: self.hash_cols(&inner, &shape_rels(si)),
+                            cols: self.hash_cols(&inner, &shape_rels(si), {
+                                (conds.iter().chain(&joinqual).chain(&qual))
+                                    .flat_map(|e| e.vars())
+                                    .filter(|v| v.varlevelsup == 0)
+                                    .map(|v| (v.varno, v.varattno))
+                                    .collect()
+                            }),
                             child: Box::new(inner),
                             parallel: *parallel,
                             rows: size.0,
