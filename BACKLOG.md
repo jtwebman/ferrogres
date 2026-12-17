@@ -8,7 +8,7 @@ that isn't in this file is done.
 
 ## Current state (lead, 2026-12-16)
 
-- **History rewrite 2026-12-17 (owner OK):** main rewritten to drop fuzz/target (old tip c98bd946, kept as local ref `refs/rewrite/old-main`). Branches p5-58 and p5-60 are based on the old main: transplant with `git rebase --onto main refs/rewrite/old-main <branch>` (not `git merge`), then delete the ref and build/scratch/pre-rewrite-main.bundle.
+- **History rewrite 2026-12-17 (owner OK):** main rewritten to drop fuzz/target (old tip c98bd946); p5-58 and p5-60 transplanted onto it; nothing old left.
 
 - **Phase:** 5, speed (owner: functionality first, then perf to 1.0x stock judged on Linux, then the soak run P9-11).
 - **Last batch check** (P5-50 merge, 2026-12-16): stock 569/569, check ok, regress 243/243, isolation 139/139,
@@ -421,7 +421,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: COPY lineitem with an index and pgbench tpcb CPU/xact before/after on Linux, closer to 1.0x; WAL identical to stock; stock binary + isolation + crash tests green.
 
 ### P5-60 heap update/delete/lock change the held page in place (tpcb CPU 1.5x)
-- status: doing (p5-60 agent, macOS)
+- status: done (p5-60: update (HOT + old/new pair, block-order locking unchanged via put_anywhere), delete, lock (log_lock), speculative insert/confirm/abort, inplace update and prune page changes via held_mut; read-only checks under the lock (all-visible/VM tests, only_tuple (an 8 kB copy per insert since P5-59), log_update/log_prune LSN checks, prune plan) via lock_page; prune offset lists sized once. WAL: mixed workload main vs branch identical (2792 records); heap/prune records = stock in type/count/size (two pre-existing diffs: PREFIX_FROM_OLD flag on an FPI'd HOT_UPDATE, one btree bottom-up deletion choosing a different item set). tpcb macOS scale 100: c=1 CPU/xact median 363 -> 348 us (stock 243), min 329 -> 224 (single run); c=8 within noise (30-50% swings at load 7-25); profile: session 69% in pread on a cold clone, heap update 3% CPU, prune 4%, btree insert 2%, rest front end. check.sh --regress --isolation green, crashtest 20/20. Left: Linux CPU/xact measurement; prune re-check still takes one 8 kB copy (Pool::get, ~0.1%))
 - deps: P5-59
 - owns: crates/storage (heapam update/delete/lock, HOT, prune on the write path)
 - do: from P5-59: inserts now change the held page in place (Pool::held_mut), but heap update, delete, lock tuple and the opportunistic prune still use Pool::page (copy out, compare/log, copy back). tpcb is three UPDATEs + an INSERT + a SELECT per transaction; ours uses 1.5x stock's CPU per transaction. Move update/delete/lock (incl. HOT updates and the old/new page pair of a non-HOT update) and prune to held_mut with records like stock's (XLOG_HEAP_UPDATE / HOT_UPDATE / DELETE / LOCK, PRUNE_ON_ACCESS), then profile tpcb again.
@@ -572,6 +572,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P5-60: heap update/delete/lock/prune change held pages in place, WAL = main; check.sh --regress --isolation green (stock 571, regress 243/243, isolation 139/139, contrib 197/197), crashtest 20/20.
 - 2026-12-17 P5-58: hash join row recycling, inline int4 keys; Linux serial Q17 1.82x -> 1.67x, Q13 1.87x -> 1.65x stock; check.sh --regress --isolation green (stock 571, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-20d: deferred unlink (tombstones), catalog OID-index updates, pg_attribute system/user split; macOS create/drop ~2.3x -> 1.4-1.8x stock; check.sh --regress --isolation green (stock 571, regress 243/243, isolation 139/139, contrib 197/197), crashtest 20/20.
 - 2026-12-17 P5-59: btree/heap inserts change held pages in place (Linux COPY with index 2.16x -> 1.46x); check.sh --regress --isolation green (stock 570, regress 243/243, isolation 139/139, contrib 197/197), crashtest 30/30.
