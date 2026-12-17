@@ -945,13 +945,18 @@ fn doomed_error(st: &State, id: u64, during: &'static str) -> Result<()> {
 /// our snapshot or not). If a concurrent transaction inserted it (and we
 /// can't see it) or deleted it (and we still see it), that is an rw-edge
 /// from us to that transaction.
+/// Inline for its usual answer (not serializable: nothing to do), as a
+/// seq scan asks it per row.
+#[inline]
 pub fn check_conflict_out(x: &Transaction, visible: bool, t: &HeapTuple<impl Sized>) -> Result<()> {
-    let (Some(_), Some(rel)) = (x.sxact.get(), t.rel) else {
-        return Ok(());
-    };
-    if !needed(&rel) {
-        return Ok(());
+    match (x.sxact.get(), t.rel) {
+        (Some(_), Some(rel)) if needed(&rel) => conflict_out_checked(x, visible, t),
+        _ => Ok(()),
     }
+}
+
+#[inline(never)]
+fn conflict_out_checked(x: &Transaction, visible: bool, t: &HeapTuple<impl Sized>) -> Result<()> {
     let c = x.cluster();
     let (id, txmin) = {
         let Some((id, st)) = read_state(x) else {

@@ -3168,7 +3168,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Q2 Linux ratio before/after closer to 1.0x; EXPLAIN ANALYZE loops match stock on a SubPlan test (stock test added).
 
 ### P5-46 per-row scan overhead: qual leaf calls, heap scan tuple view, deform walk
-- status: doing (p5-46 agent, macOS only)
+- status: done (p5-46: Cmp inline comparisons for FuncLeaves of plain leaves (int2/4/8, oid, date, timestamp, date-vs-timestamp, numeric, text/bpchar =/<>) incl. ScalarArrayOp IN lists, qual_n tests them directly; deform walk on a 4-byte Col descriptor (CompactAttribute-like) in DeformPos, monomorphized on has-nulls/some-wanted; check_conflict_out no-op inline. macOS serial ours/stock: Q1 1.09->1.01, Q6 1.01->0.82, Q12 1.13->0.93, Q21 1.44->1.27; CPU-only counts (1GB buffers) Q1 1.32->1.11, Q12 1.10->0.85; md5 identical; no Linux numbers. Left: scans deform every column of the full tlist (count(*)/Q1 deform all 16 lineitem columns) -> needs per-node output columns (P5-50); seq scan copies each page out (copy_pinned ~4%, read in place like stock); seq_next/advance ~20% vs stock ~15%)
 - deps: none
 - owns: crates/query/src/exec/ (expr eval qual paths), crates/storage (heap scan current tuple, deform walk)
 - do: from P5-42 (Q21 lineitem scan profile): qual_n 13% (FuncLeaves clones both args and calls the builtin through a fn pointer; compare two by-value leaves inline like exec::compare does for sort keys), seq_next 15% (HeapScan::current rebuilds the tuple header view per row), advance 7.5%, deform walk ~20% at ~1.4x stock per column (try a compact per-column descriptor instead of the 40-byte Attr; bounds-check removal measured nothing).
@@ -3196,7 +3196,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Q9 default ratio before/after closer to its serial ratio; md5 identical; stock binary + isolation green.
 
 ### P5-50 planner: per-join output columns (joins pass through every input column)
-- status: todo
+- status: doing (p5-50 agent)
 - deps: none
 - owns: crates/query/src/plan/ (create_plan targetlists), crates/query/src/exec/ (use them)
 - do: from P5-45/P5-48: our joins carry every input column; stock's create_plan gives each join/Hash node only the columns its parent needs (build_path_tlist, use_physical_tlist). So Hash rows are wider (Q2 15 vs 8 columns), Memory Usage and batch counts differ (Q21 Hash 47kB vs 34kB, Q9 lineitem Hash 8 batches vs 4), and copies cost more. Put the needed-column list in the plan and have the executor build join rows / Hash rows with only those.
@@ -4451,7 +4451,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: cause known; 10 runs under a parallel full stock run pass.
 
 ### P9-56 flaky stock tests: buffer_eviction ctid, timeouts_extended_functions_locks CONTEXT
-- status: todo
+- status: doing (p9-56 agent)
 - deps: none
 - owns: crates/server/tests/stock.rs (those tests), crates/query/src/exec/funcs.rs (pg_sleep), whatever the cause needs
 - do: (1) timeouts_extended_functions_locks fails ~1/3 even alone (2026-12-16): `do $$ ... loop perform pg_sleep(0.05) ...` with statement_timeout 200ms gives CONTEXT "PL/pgSQL function inline_code_block line 1 at PERFORM" where stock gives "SQL statement \"SELECT pg_sleep(0.05)\"" first: our pg_sleep polls env.cancel every 10 ms but the statement timeout seems to be raised elsewhere (after pg_sleep returns), so it races the statement end. Stock: the timeout sets the latch, pg_sleep's WaitLatch wakes and CHECK_FOR_INTERRUPTS raises inside the statement. Make pg_sleep (and other waits) see a pending statement/lock timeout. (2) buffer_eviction (shared_buffers 1MB): ctid of id 25999 (808,8) vs stock (808,4), once in a slow full run and once in an agent's first run after autovacuum was turned off on its table; passes 11+ times alone. Find the nondeterminism (bgwriter/checkpointer timing vs FSM updates? opportunistic prune horizon? hint bits on evicted pages?) and whether it is a real placement difference from stock.
@@ -4975,6 +4975,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-16 P5-46: inline qual comparisons + compact deform walk, macOS serial Q6 0.82x, Q12 0.93x, Q21 1.27x, Q1 1.01x stock; stock 567 + buffer_eviction flake (P9-56).
 - 2026-12-16 P5-44: Q18 parallel slowdown was a shared static Arc refcount in btree TID scans (not bufmgr), Linux Q18 default 2.34 -> 1.63 s; batch check on the merge: regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66, qfuzz clean, stock 567 + timeouts_extended_functions_locks flake (P9-56).
 - 2026-12-16 P5-48: hash join bucket array over packed records, macOS Q13 serial 2.39x -> 1.70x, others small; stock 568 (buffer_eviction flaked under load: autovacuum now off on its table).
 - 2026-12-16 P5-43: index fetch in place + btree leaf-hint rescans + path cache, Linux serial Q18 2.12->1.76, Q21 2.51->2.18, Q3 2.00->1.74; stock 568, isolation 139/139.
