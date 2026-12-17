@@ -450,6 +450,57 @@ Left, from the scan profiles after (q21 scan: deform 20%, `seq_next` 15%, `qual_
 3. Index scans deform their heap rows in one go before the filter (`HeapCols::row`), no stages; small in these
    queries (Q3: 620k rows) next to the fetch itself.
 
+## P5-46 per-row scan overhead: qual leaves, deform walk (macOS)
+
+macOS, shared Mac (load 25-45), 2026-12-16, SF1 from `scripts/bench-tpch.sh`, serial
+(`max_parallel_workers_per_gather=0`), wall seconds, best of 5, ours/stock in brackets (stock of the same run); before =
+main (f36b0bb6) and after run back to back. `count Qn` = `count(*)` from lineitem with Qn's lineitem quals. Output md5
+identical to stock in every run. Not measured on Linux (the container was busy with P5-44).
+
+| query | stock | before | after |
+|---|---|---|---|
+| Q1 | 2.18 | 2.36 (1.09) | 2.20 (1.01) |
+| Q6 | 0.42 | 0.44 (1.01) | 0.35 (0.82) |
+| Q12 | 0.73 | 0.81 (1.13) | 0.68 (0.93) |
+| Q21 | 0.66 | 0.98 (1.44) | 0.85 (1.27) |
+| count Q1 | 0.43 | 0.50 (1.05) | 0.42 (0.99) |
+| count Q6 | 0.44 | 0.46 (1.04) | 0.37 (0.84) |
+| count Q12 | 0.61 | 0.61 (0.97) | 0.47 (0.77) |
+| count Q21 | 0.47 | 0.50 (1.06) | 0.41 (0.89) |
+
+With default shared_buffers both servers read lineitem from the OS cache (pread on macOS is slow, which squeezes the
+ratios). The same counts over `li` (lineitem's first 1.5M rows, 220 MB) with shared_buffers 1GB on both (all hits,
+CPU only), best of 11: count Q1 1.32 -> 1.11, Q6 1.19 -> 1.03, Q12 1.10 -> 0.85, Q21 1.24 -> 1.08.
+
+What landed:
+
+- Quals compare inline (expr.rs `Cmp`): a strict comparison of two leaves (column or constant) whose built-in is one
+  of int2/int4/int8/oid/date/timestamp, date vs timestamp, numeric, text (bytewise) or bpchar equality compares the
+  two values in place: no argument clones, no call through the fn pointer, no Datum result (`qual_n` tests it
+  itself). Matched by function pointer against `types::builtin`'s, so the result is the builtin's by construction.
+  The same for a ScalarArrayOp over a plain built-in (`l_shipmode in ('MAIL', 'SHIP')`: no clones per item).
+- Deform walk (heap.rs): a 4-byte column descriptor (`Col`: attlen, align mask, byval; stock's `CompactAttribute`)
+  kept in `DeformPos`, in place of the 40-byte `Attr` and a match per column for the alignment; the walk is
+  monomorphized on "tuple has NULLs" and "only some columns wanted" (`walk::<NULLS, SOME>`), the null bitmap slice
+  hoisted, columns past the tuple's natts after the loop.
+- `check_conflict_out` inline for its usual no-op answer (it was a call with a big frame per row).
+
+Tried and dropped: `HeapScan::advance`/`step` inline into `seq_next` measured slower (count Q1 0.116 -> 0.129 s).
+
+Left (profile of count Q21 over `li` after; stock's in brackets: `tts_buffer_heap_getsomeattrs` 31%,
+`ExecInterpExpr` 37%):
+
+1. The scan builds every column of its physical tlist: under `count(*)` or Q1's Agg all 16 lineitem columns are
+   deformed into the row, `l_shipinstruct`/`l_comment` (over 15 bytes) as an allocation each, and dropped by the
+   parent. Stock's slot deforms only up to the last attribute the parent's expressions fetch. Same root cause as
+   P5-48's item 1 (the executor doesn't know what a node's parent reads); needs the planner's per-node output
+   columns. It is most of what is left of the deform gap and the `Option<Datum>` drop glue (~6%).
+2. The seq scan copies each page out of the buffer (`copy_pinned`, ~4%); stock reads tuples in place under the pin.
+   Buffer manager territory.
+3. `seq_next`'s per-row bookkeeping and `HeapScan::advance` (~20% together vs ~15% for stock's
+   heapgettup_pagemode/ExecStoreBufferHeapTuple/heap_getnextslot): a view returned by `advance` instead of
+   `current()` copying the header again was not tried.
+
 ## P5-43 index scan heap fetch and btree rescans
 
 Linux container, 2026-12-16, `FERRO_BENCH='tpch 5 18 21 3' scripts/linux-check.sh bench`, best of 5, before = main
