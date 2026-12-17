@@ -1164,15 +1164,20 @@ impl CatalogSnapshot {
             let relname = s.rel(R::RELID).map_or("", |r| r.relname.as_str());
             let (idx, n) = row_columns::<R>(&desc, relname)?;
             let loc = s.locator(c, R::RELID)?;
-            let scan = match x {
-                Some(x) => {
-                    let mut snap = x.snapshot();
-                    snap.curcid = snap.curcid.saturating_add(1);
-                    x.scan(loc, &snap)?
+            // `key` is the oid: look the rows up by the oid index
+            if let Some(x) = x {
+                let mut snap = x.snapshot();
+                snap.curcid = snap.curcid.saturating_add(1);
+                for &o in oids {
+                    for (_, r, _) in s.scan_rows_oid::<R>(x, &snap, loc, o)? {
+                        if have.iter().any(|h| key(h) == key(&r) && *h != r) {
+                            out.push(r);
+                        }
+                    }
                 }
-                None => c.scan(loc)?,
-            };
-            for t in scan {
+                return Ok(out);
+            }
+            for t in c.scan(loc)? {
                 let r: R = to_row(c, s, &t?, &desc[..n], &idx, relname)?;
                 if oids.contains(&key(&r)) && have.iter().any(|h| key(h) == key(&r) && *h != r) {
                     out.push(r);

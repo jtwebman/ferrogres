@@ -1123,8 +1123,10 @@ impl Cluster {
         });
     }
 
-    /// `DropRelationFiles` for one relation.
-    pub(crate) fn drop_rel_files(&self, rel: RelFileLocator) -> Result<()> {
+    /// `DropRelationFiles` for one relation: the main fork stays as an
+    /// empty tombstone until after the next checkpoint if `later`
+    /// ([`crate::smgr::Smgr::unlink_later`]).
+    pub(crate) fn drop_rel_files(&self, rel: RelFileLocator, later: bool) -> Result<()> {
         // before the unlink: stale catalog snapshots look here
         self.note_dropped(rel);
         self.buffers.write(&self.io).forget(rel);
@@ -1141,7 +1143,10 @@ impl Cluster {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&rel);
-        self.smgr.unlink(&rel)
+        match later {
+            true => self.smgr.unlink_later(&rel),
+            false => self.smgr.unlink(&rel),
+        }
     }
 
     /// Clean shutdown, as stock's shutdown checkpoint: write all modified
@@ -1174,6 +1179,8 @@ impl Cluster {
                 "cannot shut down with %d transactions in progress", live as i32
             ));
         }
+        // no transaction runs: every tombstone's drop is before this record
+        self.smgr.pre_checkpoint();
         // Holding the xact lock while taking the page pool reverses the
         // heapam lock order; safe only because page writers hold an xid,
         // so with none running nobody holds the pool waiting for us.
@@ -1204,6 +1211,7 @@ impl Cluster {
             Ok(())
         })?;
         drop((st, oids));
+        self.smgr.post_checkpoint();
         self.truncate_subtrans();
         Ok(())
     }
@@ -1270,6 +1278,7 @@ impl Cluster {
         if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
             return Ok(Default::default());
         }
+        self.smgr.pre_checkpoint();
         let (redo, segs, target) = (self.buffers).with_wal(true, |w, smgr| {
             let redo = w.checkpoint_redo(smgr)?;
             let segs = (w.checkpoint_segments() * w.seg_size()) as f64;
@@ -1352,6 +1361,7 @@ impl Cluster {
             Ok(())
         })?;
         drop(st);
+        self.smgr.post_checkpoint();
         self.truncate_subtrans();
         Ok(stats)
     }
@@ -2694,7 +2704,7 @@ impl Transaction {
     /// binary upgrade mode, where the new relfilenumber may be the old one;
     /// a failed pg_upgrade remakes the cluster anyway).
     pub fn drop_storage_now(&self, rel: RelFileLocator) -> Result<()> {
-        self.cluster.drop_rel_files(rel)
+        self.cluster.drop_rel_files(rel, false)
     }
 
     /// `RelationPreserveStorage`: keep a file a drop of this transaction
@@ -2825,7 +2835,8 @@ impl Transaction {
     fn do_pending(&self, p: Pending) -> Result<()> {
         let c = &self.cluster;
         match p {
-            Pending::Rel(rel) => c.drop_rel_files(rel)?,
+            // md.c mdunlinkfork: no tombstone in binary upgrade mode
+            Pending::Rel(rel) => c.drop_rel_files(rel, self.binary_upgrade().is_none())?,
             Pending::Db(db) => {
                 // XLOG_DBASE_DROP (remove_dbtablespaces), flushed first.
                 let mut r = Record::new(
@@ -2838,7 +2849,9 @@ impl Transaction {
                 c.buffers.write(&c.io).forget_db(db);
                 c.forget_dropped_db(db.oid);
                 let path = crate::smgr::db_path(db.tablespace, db.oid);
-                if c.smgr.remove_dir(&path).is_err() {
+                let removed = c.smgr.remove_dir(&path);
+                c.smgr.forget_tombstones(db.oid, db.tablespace);
+                if removed.is_err() {
                     // remove_dbtablespaces: a WARNING, the commit stands.
                     // ponytail: goes to the server log, not to the client.
                     let w = errors::report!(

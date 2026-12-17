@@ -685,7 +685,7 @@ impl CatalogSnapshot {
                 rel: o,
                 backend,
             };
-            if !c.smgr.exists(&loc, storage::Fork::Main) {
+            if !c.smgr.file_number_taken(&loc) {
                 return Ok(o);
             }
         }
@@ -1492,8 +1492,22 @@ impl CatalogSnapshot {
         probes: &[(&[i16], Vec<Vec<Oid>>)],
         pred: impl Fn(&[Option<Datum>]) -> bool,
     ) -> Result<Vec<(storage::Tid, Vec<Option<Datum>>)>> {
+        self.select_via_snap(x, &x.snapshot(), loc, relid, ncols, probes, pred)
+    }
+
+    /// [`Self::select_via`] as of snapshot `snap`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_via_snap(
+        &self,
+        x: &Transaction,
+        snap: &storage::xact::Snapshot,
+        loc: RelFileLocator,
+        relid: Oid,
+        ncols: usize,
+        probes: &[(&[i16], Vec<Vec<Oid>>)],
+        pred: impl Fn(&[Option<Datum>]) -> bool,
+    ) -> Result<Vec<(storage::Tid, Vec<Option<Datum>>)>> {
         let desc = self.tuple_desc(relid);
-        let snap = x.snapshot();
         let mut hits = Vec::new();
         let ixs: Option<Vec<Oid>> = probes
             .iter()
@@ -1510,7 +1524,7 @@ impl CatalogSnapshot {
             .collect();
         match ixs.filter(|v| !v.is_empty()) {
             None => {
-                for t in x.scan(loc, &snap)? {
+                for t in x.scan(loc, snap)? {
                     let t = t?;
                     let vals = t.deform(x.cluster(), self, &desc[..ncols])?;
                     if pred(&vals) {
@@ -1538,7 +1552,7 @@ impl CatalogSnapshot {
                             .collect();
                         for e in BtScan::new(x.cluster(), &bt, sk, false).tids_only() {
                             let (itid, _) = e?;
-                            let Some(t) = x.fetch_hot(&fetch, itid, &snap)? else {
+                            let Some(t) = x.fetch_hot(&fetch, itid, snap)? else {
                                 continue;
                             };
                             if !seen.insert(t.tid) {

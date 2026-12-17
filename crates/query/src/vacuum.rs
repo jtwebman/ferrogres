@@ -698,16 +698,16 @@ fn exec_vacuum_inner(
         };
         // vacuum_open_relation: a table another session dropped (or
         // rewrote) since the statement's catalog snapshot is skipped. The
-        // lock waited out its DROP, so its file is gone by now.
+        // lock waited out its DROP, so its file is gone (or a tombstone) by now.
         // ponytail: the file stands in for the syscache recheck; a
         // rewritten table is skipped rather than vacuumed under its new
         // relfilenode.
         if stmt.rels.is_empty()
             && r.relkind != b'p'
             && r.relpersistence == b'p'
-            && !ctx.xact.cluster().smgr.exists(
+            && dropped(
+                &ctx.xact.cluster().smgr,
                 &cat.locator(ctx.xact.cluster(), relid)?,
-                storage::Fork::Main,
             )
         {
             continue;
@@ -2066,4 +2066,10 @@ fn vacuum_report(
         );
     }
     t
+}
+
+/// A dropped relation's file: gone, or the tombstone left until the next
+/// checkpoint.
+fn dropped(smgr: &storage::smgr::Smgr, loc: &storage::RelFileLocator) -> bool {
+    !smgr.exists(loc, storage::Fork::Main) || smgr.is_tombstone(loc)
 }

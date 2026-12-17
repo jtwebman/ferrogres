@@ -41,7 +41,7 @@ impl Ed<'_> {
 }
 
 /// The typed row of full catalog values.
-fn typed<R: Row>(desc: &[Attr], vals: &[Option<Datum>]) -> R {
+pub(crate) fn typed<R: Row>(desc: &[Attr], vals: &[Option<Datum>]) -> R {
     let picked: Vec<Option<Datum>> = (R::COLUMNS.iter())
         .map(|c| vals[desc.iter().position(|a| a.name == *c).unwrap()].clone())
         .collect();
@@ -115,14 +115,16 @@ impl CatalogSnapshot {
         pred: impl Fn(&R) -> bool,
         edit: impl FnMut(&R, &mut Ed),
     ) -> Result<Vec<R>> {
-        self.update_with(x, pred, edit, false)
+        self.update_with(x, None, pred, edit, false)
     }
 
     /// [`Self::update`], or with `inplace` `systable_inplace_update_finish`
-    /// (no new row version; a regular update if the length changes).
+    /// (no new row version; a regular update if the length changes). With
+    /// `key`, only rows with that `oid` are read, by index.
     fn update_with<R: Row>(
         &self,
         x: &Transaction,
+        key: Option<Oid>,
         pred: impl Fn(&R) -> bool,
         mut edit: impl FnMut(&R, &mut Ed),
         inplace: bool,
@@ -131,11 +133,15 @@ impl CatalogSnapshot {
         let loc = self.write_locator(x, R::RELID)?;
         let relname = self.rel(R::RELID).map_or("", |r| r.relname.as_str());
         let mut out = Vec::new();
+        let scan = || match key {
+            Some(k) => self.scan_rows_oid::<R>(x, &x.snapshot(), loc, k),
+            None => self.scan_rows::<R>(x),
+        };
         // systable_inplace_update_begin: after a wait, the rows again
         if inplace {
             storage::injection_point!(x, "inplace-before-pin")?;
         }
-        let mut rows = self.scan_rows::<R>(x)?.into_iter();
+        let mut rows = scan()?.into_iter();
         while let Some((tid, row, mut vals)) = rows.next() {
             if !pred(&row) {
                 continue;
@@ -166,7 +172,7 @@ impl CatalogSnapshot {
                 heapam::Inplace::Retry => {
                     out.clear();
                     storage::injection_point!(x, "inplace-before-pin")?;
-                    rows = self.scan_rows::<R>(x)?.into_iter();
+                    rows = scan()?.into_iter();
                     continue;
                 }
             }
@@ -182,7 +188,7 @@ impl CatalogSnapshot {
         relid: Oid,
         edit: impl FnMut(&PgClass, &mut Ed),
     ) -> Result<()> {
-        let new = self.update::<PgClass>(x, |r| r.oid == relid, edit)?;
+        let new = self.update_with::<PgClass>(x, Some(relid), |r| r.oid == relid, edit, false)?;
         swap_in(&mut rows.class, new, |r| r.oid);
         Ok(())
     }
@@ -205,7 +211,7 @@ impl CatalogSnapshot {
         relid: Oid,
         edit: impl FnMut(&PgClass, &mut Ed),
     ) -> Result<()> {
-        let new = self.update_with::<PgClass>(x, |r| r.oid == relid, edit, true)?;
+        let new = self.update_with::<PgClass>(x, Some(relid), |r| r.oid == relid, edit, true)?;
         swap_in(&mut rows.class, new, |r| r.oid);
         Ok(())
     }
@@ -255,6 +261,7 @@ impl CatalogSnapshot {
         let (mut dirty, mut fx, mut mm) = (false, new_xid, new_mxid);
         self.update_with::<crate::PgDatabase>(
             x,
+            Some(db),
             |d| d.oid == db,
             |d, e| {
                 (dirty, fx, mm) = (false, new_xid, new_mxid);
