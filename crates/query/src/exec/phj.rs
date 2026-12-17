@@ -5,23 +5,26 @@
 //!
 //! The participants hash their shares of the inner rows into shared
 //! batches: batch 0's rows in memory, the later batches' to shared
-//! temporary files ([`SharedFile`]). Memory is accounted as stock's
-//! (`ExecParallelHashTupleAlloc`: each participant fills its own 32kB
-//! chunks, and preallocates a chunk at a time of a later batch's estimated
-//! size). Past the budget (hash_mem × participants for one batch, then
-//! hash_mem per batch) the batch count grows, the rows so far going to
-//! their new batches (`ExecParallelHashIncreaseNumBatches`), until a batch
-//! gets all of its parent's rows (extreme skew). With several batches the
-//! participants then write their outer rows to the batches' outer files,
-//! and each takes batches to load and probe, alone or with others
-//! (`ExecParallelHashJoinNewBatch`). Match flags are shared: the last
-//! participant to finish probing a batch returns its unmatched inner rows
-//! (RIGHT, FULL, RIGHT ANTI; `ExecParallelPrepHashTableForUnmatched`).
+//! tuplestores ([`SharedStore`]: each participant writes its own file per
+//! batch, all read them back together by chunks). Memory is accounted as
+//! stock's (`ExecParallelHashTupleAlloc`: each participant fills its own
+//! 32kB chunks, and preallocates a chunk at a time of a later batch's
+//! estimated size); the shared state's lock is taken per chunk, not per
+//! row. Past the budget (hash_mem × participants for one batch, then
+//! hash_mem per batch) the batch count grows: all participants still
+//! hashing repartition the rows so far into the new batches together
+//! (`ExecParallelHashIncreaseNumBatches`, PHJ_GROW_BATCHES_*), until a
+//! batch gets all of its parent's rows (extreme skew). With several
+//! batches the participants then write their outer rows to the batches'
+//! outer stores, and each takes batches to load and probe, alone or with
+//! others (`ExecParallelHashJoinNewBatch`). Match flags are shared: the
+//! last participant to finish probing a batch returns its unmatched inner
+//! rows (RIGHT, FULL, RIGHT ANTI; `ExecParallelPrepHashTableForUnmatched`).
 //!
-//! ponytail: one lock over the whole state, and the participant that finds
-//! the batches must grow repartitions all of the rows alone while the
-//! others wait on the lock (stock: they all help, PHJ_GROW_BATCHES_*); no
-//! ELECT/ALLOCATE barrier phases (nothing to allocate).
+//! ponytail: the table of a batch is built by the participant that ends
+//! its load, from the rows the others loaded (stock: each inserts into the
+//! shared buckets as it loads); no ELECT/ALLOCATE barrier phases (nothing
+//! to allocate).
 
 use super::ExecCx;
 use super::expr::Row;
@@ -33,7 +36,15 @@ use crate::plan::cost::Params;
 use errors::Result;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use storage::buffile::SharedFile;
+use storage::buffile::{SharedStore, StoreReader, StoreWriter};
+
+/// What a participant does while it waits on a barrier (the leader reads
+/// its workers' queues; a cancel ends the wait).
+type Tick<'a> = &'a dyn Fn() -> Result<()>;
+
+/// A row in memory with its hash value and size (`HJTUPLE_OVERHEAD +
+/// t_len`, MAXALIGNed).
+type HRow = (Row, u32, usize);
 
 /// The build barrier's phases (`PHJ_BUILD_*`, ELECT and ALLOCATE left out).
 const BUILD_HASH_INNER: u32 = 2;
@@ -45,8 +56,10 @@ const BATCH_LOAD: u32 = 2;
 const BATCH_PROBE: u32 = 3;
 const BATCH_SCAN: u32 = 4;
 
-/// Rows a participant hashes or loads per turn of the lock.
-const GROUP: usize = 64;
+/// The grow barrier's phases, mod 2 (`PHJ_GROW_BATCHES_*`): ELECT, then
+/// REPARTITION. REALLOCATE and DECIDE are what the participant that
+/// moves the phase does ([`State::advance`]); FINISH is the move back.
+const GROW_ELECT: u32 = 0;
 
 /// A Parallel Hash's shared state (`ParallelHashJoinState`).
 #[derive(Default)]
@@ -61,6 +74,8 @@ pub(crate) struct SharedHash {
 struct State {
     init: bool,
     build: Barrier,
+    /// The participants still hashing inner rows (`grow_batches_barrier`).
+    grow: Barrier,
     nparticipants: usize,
     nbuckets: usize,
     nbuckets_orig: usize,
@@ -70,10 +85,14 @@ struct State {
     hash_mem: usize,
     growth: Growth,
     /// Bumped when the batches are repartitioned: each participant's
-    /// chunk and preallocations are gone then.
+    /// chunk, preallocations and counters are gone then.
     generation: u64,
     total_tuples: usize,
     batches: Vec<Batch>,
+    /// While repartitioning: the batches before, and the chunks of old
+    /// batch 0's rows no participant has taken yet (`chunk_work_queue`).
+    old_batches: Vec<Batch>,
+    chunk_queue: Vec<Vec<HRow>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -96,6 +115,7 @@ struct Barrier {
 #[derive(Clone, Copy)]
 enum Which {
     Build,
+    Grow,
     Batch(usize),
 }
 
@@ -108,11 +128,13 @@ struct Batch {
     ntuples: usize,
     old_ntuples: usize,
     exhausted: bool,
-    /// The rows in memory with their hash values and sizes: batch 0's
-    /// while building, a batch's while it loads.
-    rows: Vec<(Row, u32, usize)>,
-    inner: Option<Arc<SharedFile>>,
-    outer: Option<Arc<SharedFile>>,
+    /// The rows in memory, in the participants' chunks: batch 0's while
+    /// building, a batch's while it loads.
+    chunks: Vec<Vec<HRow>>,
+    /// Records: hash value, size, row ([`spill::encode_into`]); the outer
+    /// ones without the size.
+    inner: Option<Arc<SharedStore>>,
+    outer: Option<Arc<SharedStore>>,
     barrier: Barrier,
     table: Option<Arc<Table>>,
     skip_unmatched: bool,
@@ -130,15 +152,15 @@ pub(crate) struct Table {
 }
 
 impl Table {
-    fn new(rows: Vec<(Row, u32, usize)>, nbuckets: usize) -> Table {
+    fn new(chunks: Vec<Vec<HRow>>, nbuckets: usize) -> Table {
         let mut buckets = vec![usize::MAX; nbuckets];
-        let n = rows.len();
+        let n = chunks.iter().map(Vec::len).sum();
         let (mut out, mut hashes, mut next) = (
             Vec::with_capacity(n),
             Vec::with_capacity(n),
             Vec::with_capacity(n),
         );
-        for (i, (r, h, _)) in rows.into_iter().enumerate() {
+        for (i, (r, h, _)) in chunks.into_iter().flatten().enumerate() {
             next.push(std::mem::replace(
                 &mut buckets[h as usize & (nbuckets - 1)],
                 i,
@@ -165,6 +187,7 @@ impl State {
     fn barrier(&mut self, w: Which) -> &mut Barrier {
         match w {
             Which::Build => &mut self.build,
+            Which::Grow => &mut self.grow,
             Which::Batch(b) => &mut self.batches[b].barrier,
         }
     }
@@ -179,6 +202,8 @@ impl State {
                 self.total_tuples = self.batches.iter().map(|b| b.ntuples).sum();
                 self.end_load(0);
             }
+            (Which::Grow, p) if p % 2 == GROW_ELECT => self.reallocate(),
+            (Which::Grow, _) => self.decide(),
             (Which::Batch(b), BATCH_LOAD) => self.end_load(b),
             _ => {}
         }
@@ -188,8 +213,55 @@ impl State {
     }
 
     fn end_load(&mut self, b: usize) {
-        let rows = std::mem::take(&mut self.batches[b].rows);
-        self.batches[b].table = Some(Arc::new(Table::new(rows, self.nbuckets)));
+        let chunks = std::mem::take(&mut self.batches[b].chunks);
+        self.batches[b].table = Some(Arc::new(Table::new(chunks, self.nbuckets)));
+    }
+
+    /// PHJ_GROW_BATCHES_ELECT's elected work: more batches, the old ones
+    /// kept to repartition from.
+    // matches src/backend/executor/nodeHash.c ExecParallelHashIncreaseNumBatches
+    fn reallocate(&mut self) {
+        let old_n = self.nbatch;
+        let new_n = if old_n == 1 {
+            // from the participants' combined budget to hash_mem each,
+            // two batches per participant
+            self.space_allowed = self.hash_mem;
+            let n = (self.nparticipants * 2).next_power_of_two();
+            let tuples = (self.batches[0].ntuples as f64 * 2.0) / n as f64;
+            self.nbuckets = (tuples.ceil() as usize).max(1024).next_power_of_two();
+            n
+        } else {
+            old_n * 2
+        };
+        let mut old = self.set_up_batches(new_n);
+        self.chunk_queue = std::mem::take(&mut old[0].chunks);
+        self.old_batches = old;
+        self.generation += 1;
+        self.growth = Growth::Disabled;
+    }
+
+    /// PHJ_GROW_BATCHES_DECIDE: grow again, or stop (extreme skew); the
+    /// old batches (and their files) go.
+    fn decide(&mut self) {
+        let old = std::mem::take(&mut self.old_batches);
+        let (mut exhausted, mut skew) = (false, false);
+        for i in 0..self.nbatch {
+            let over = self.batches[i].estimated_size > self.space_allowed;
+            exhausted |= self.batches[i].exhausted || over;
+            let parent = i % old.len();
+            if (old[parent].exhausted || over)
+                && self.batches[i].ntuples == self.batches[parent].old_ntuples
+            {
+                skew = true;
+            }
+        }
+        self.growth = if skew {
+            Growth::Disabled
+        } else if exhausted {
+            Growth::NeedBatches
+        } else {
+            Growth::Ok
+        };
     }
 
     /// `BarrierArriveAndWait`'s arrival: true if it moved the phase.
@@ -268,11 +340,10 @@ impl SharedHash {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `BarrierArriveAndWait` on barrier `w`; the leader keeps reading
-    /// its workers' queues meanwhile.
+    /// `BarrierArriveAndWait` on barrier `w`, calling `tick` meanwhile.
     fn arrive_and_wait<'s>(
         &'s self,
-        cx: &ExecCx,
+        tick: Tick,
         mut st: MutexGuard<'s, State>,
         w: Which,
     ) -> Result<MutexGuard<'s, State>> {
@@ -289,9 +360,9 @@ impl SharedHash {
                 return Ok(st);
             }
             drop(st);
-            let tick = cx.wait_tick();
+            let t = tick();
             st = self.lock();
-            if let Err(e) = tick {
+            if let Err(e) = t {
                 if st.barrier(w).phase == start {
                     st.barrier(w).arrived -= 1;
                 }
@@ -304,6 +375,15 @@ impl SharedHash {
     }
 }
 
+/// A participant's counters of one batch, added to the shared ones from
+/// time to time (`ParallelHashJoinBatchAccessor`'s).
+#[derive(Default, Clone, Copy)]
+struct Counts {
+    ntuples: usize,
+    old_ntuples: usize,
+    estimated_size: usize,
+}
+
 /// One participant's side of a Parallel Hash (`HashJoinTable` with its
 /// `parallel_state`, the batch accessors).
 pub(crate) struct Part {
@@ -311,19 +391,25 @@ pub(crate) struct Part {
     spill: Option<Spill>,
     /// The generation of the batches the fields below are of, the room
     /// left in this participant's chunk, and per batch whether it took a
-    /// chunk and the bytes it has preallocated.
+    /// chunk, the bytes it has preallocated, its counters and its file.
     generation: u64,
     free: usize,
     one_chunk: Vec<bool>,
     prealloc: Vec<usize>,
-    /// Attached to the build barrier.
+    counts: Vec<Counts>,
+    writers: Vec<Option<StoreWriter>>,
+    /// The rows of the batch in memory in this participant's current
+    /// chunk, not yet handed to the shared state.
+    rows: Vec<HRow>,
+    /// Attached to the build barrier, and to the grow barrier.
     attached: bool,
+    growing: bool,
     pub nbatch: usize,
     nbuckets: usize,
     pub total_tuples: usize,
     pub curbatch: Option<usize>,
     pub table: Option<Arc<Table>>,
-    outer_file: Option<Arc<SharedFile>>,
+    outer: Option<StoreReader>,
     pub outer_eof: bool,
     done: Vec<bool>,
     peak: usize,
@@ -338,13 +424,17 @@ impl Part {
             free: 0,
             one_chunk: Vec::new(),
             prealloc: Vec::new(),
+            counts: Vec::new(),
+            writers: Vec::new(),
+            rows: Vec::new(),
             attached: false,
+            growing: false,
             nbatch: 0,
             nbuckets: 0,
             total_tuples: 0,
             curbatch: None,
             table: None,
-            outer_file: None,
+            outer: None,
             outer_eof: false,
             done: Vec::new(),
             peak: 0,
@@ -361,8 +451,9 @@ impl Part {
         cx: &ExecCx,
         dims: (f64, i32, u32),
         useskew: bool,
-        mut next: impl FnMut() -> Result<Option<(Row, u32)>>,
+        next: impl FnMut() -> Result<Option<(Row, u32)>>,
     ) -> Result<()> {
+        let tick = || cx.wait_tick();
         let sh = self.sh.clone();
         let mut st = sh.lock();
         if !st.init {
@@ -375,23 +466,14 @@ impl Part {
         self.attached = true;
         if phase == BUILD_HASH_INNER {
             drop(st);
-            let mut group = Vec::with_capacity(GROUP);
-            loop {
-                let row = next()?;
-                let end = row.is_none();
-                group.extend(row);
-                if group.len() == GROUP || end {
-                    let mut st = sh.lock();
-                    for (r, h) in group.drain(..) {
-                        let size = hash_tuple_size(&r);
-                        self.insert(&mut st, r, h, size)?;
-                    }
-                }
-                if end {
-                    break;
-                }
-            }
-            st = sh.arrive_and_wait(cx, sh.lock(), Which::Build)?;
+            let mut next = next;
+            self.hash_inner(&tick, || {
+                Ok(next()?.map(|(r, h)| {
+                    let size = hash_tuple_size(&r);
+                    (r, h, size)
+                }))
+            })?;
+            st = sh.arrive_and_wait(&tick, sh.lock(), Which::Build)?;
         }
         self.nbatch = st.nbatch;
         self.nbuckets = st.nbuckets;
@@ -400,183 +482,293 @@ impl Part {
         Ok(())
     }
 
-    /// Bring this participant's chunk and preallocations up to the
-    /// current batches (`ExecParallelHashEnsureBatchAccessors`).
+    /// PHJ_BUILD_HASH_INNER: hash this participant's inner rows (with
+    /// hash values and sizes), helping to grow the table as needed; then
+    /// hand its rows, files and counters to the shared state.
+    fn hash_inner(
+        &mut self,
+        tick: Tick,
+        mut next: impl FnMut() -> Result<Option<HRow>>,
+    ) -> Result<()> {
+        let sh = self.sh.clone();
+        let mut st = sh.lock();
+        let phase = st.grow.attach();
+        self.growing = true;
+        self.sync(&st);
+        if phase % 2 != GROW_ELECT {
+            // repartitioning is under way: help
+            self.increase_batches(tick, &sh, st)?;
+        } else {
+            drop(st);
+        }
+        while let Some((r, h, size)) = next()? {
+            self.insert(tick, r, h, size)?;
+        }
+        // make the files and rows visible, add the counters
+        // (sts_end_write, ExecParallelHashMergeCounters)
+        self.end_writes()?;
+        let mut st = sh.lock();
+        self.hand_over(&mut st, 0);
+        self.growing = false;
+        st.detach(Which::Grow, false);
+        sh.cv.notify_all();
+        Ok(())
+    }
+
+    /// Bring this participant's chunk, preallocations and counters up to
+    /// the current batches (`ExecParallelHashEnsureBatchAccessors`).
     fn sync(&mut self, st: &State) {
+        self.nbuckets = st.nbuckets;
         if self.generation != st.generation {
+            debug_assert!(self.rows.is_empty() && self.writers.iter().all(Option::is_none));
             self.generation = st.generation;
+            self.nbatch = st.nbatch;
             self.free = 0;
             self.one_chunk = vec![false; st.nbatch];
             self.prealloc = vec![0; st.nbatch];
+            self.counts = vec![Counts::default(); st.nbatch];
+            self.writers = (0..st.nbatch).map(|_| None).collect();
         }
     }
 
-    /// Room for a row of `size` in batch `b`, in this participant's chunk
-    /// or a new one (`ExecParallelHashTupleAlloc` cleared to allocate).
-    fn alloc(&mut self, st: &mut State, b: usize, size: usize) {
+    /// This participant's rows of batch `b` (in memory) and its counters
+    /// to the shared state.
+    fn hand_over(&mut self, st: &mut State, b: usize) {
+        if !self.rows.is_empty() {
+            st.batches[b].chunks.push(std::mem::take(&mut self.rows));
+        }
+        if self.generation == st.generation {
+            for (bt, c) in st.batches.iter_mut().zip(&mut self.counts) {
+                let c = std::mem::take(c);
+                bt.ntuples += c.ntuples;
+                bt.old_ntuples += c.old_ntuples;
+                bt.estimated_size += c.estimated_size;
+            }
+        }
+    }
+
+    /// `sts_end_write` of this participant's inner files.
+    fn end_writes(&mut self) -> Result<()> {
+        for w in self.writers.iter_mut().filter_map(Option::take) {
+            w.finish()?;
+        }
+        Ok(())
+    }
+
+    /// Room for a row of `size` in batch `b`'s memory: in this
+    /// participant's chunk, else a new one; false (try again) if the
+    /// table had to grow first (`ExecParallelHashTupleAlloc`).
+    // matches src/backend/executor/nodeHash.c ExecParallelHashTupleAlloc
+    fn alloc(&mut self, tick: Tick, b: usize, size: usize) -> Result<bool> {
         if size <= HASH_CHUNK_THRESHOLD && self.free >= size {
             self.free -= size;
-            return;
+            return Ok(true);
         }
-        if size > HASH_CHUNK_THRESHOLD {
-            st.batches[b].size += size + HASH_CHUNK_HEADER_SIZE;
+        let sh = self.sh.clone();
+        let Some(mut st) = self.help_grow(tick, &sh, sh.lock())? else {
+            return Ok(false);
+        };
+        let chunk = if size > HASH_CHUNK_THRESHOLD {
+            size + HASH_CHUNK_HEADER_SIZE
         } else {
-            st.batches[b].size += HASH_CHUNK_SIZE;
+            HASH_CHUNK_SIZE
+        };
+        if st.growth != Growth::Disabled {
+            if self.one_chunk[0] && st.batches[0].size + chunk > st.space_allowed {
+                st.growth = Growth::NeedBatches;
+                st.batches[0].exhausted = true;
+                return Ok(false);
+            }
+            if st.nbatch == 1 {
+                st.batches[0].ntuples += std::mem::take(&mut self.counts[0].ntuples);
+                if st.batches[0].ntuples + 1 > st.nbuckets {
+                    st.growth = Growth::NeedBuckets;
+                    return Ok(false);
+                }
+            }
+        }
+        st.batches[b].size += chunk;
+        if size <= HASH_CHUNK_THRESHOLD {
             self.free = HASH_CHUNK_SIZE - HASH_CHUNK_HEADER_SIZE - size;
         }
+        if !self.rows.is_empty() {
+            st.batches[b].chunks.push(std::mem::take(&mut self.rows));
+        }
         self.one_chunk[b] = true;
+        Ok(true)
     }
 
-    /// Help grow the table if a participant asked for it: true if it grew.
-    fn help_grow(&mut self, st: &mut State) -> Result<bool> {
+    /// Room for a row of `size` in later batch `b`'s estimate; false (try
+    /// again) if the table had to grow first.
+    // matches src/backend/executor/nodeHash.c ExecParallelHashTuplePrealloc
+    fn prealloc(&mut self, tick: Tick, b: usize, size: usize) -> Result<bool> {
+        let sh = self.sh.clone();
+        let Some(mut st) = self.help_grow(tick, &sh, sh.lock())? else {
+            return Ok(false);
+        };
+        let want = size.max(HASH_CHUNK_SIZE - HASH_CHUNK_HEADER_SIZE);
+        let st = &mut *st;
+        let bt = &mut st.batches[b];
+        if st.growth != Growth::Disabled
+            && self.one_chunk[b]
+            && bt.estimated_size + want + HASH_CHUNK_HEADER_SIZE > st.space_allowed
+        {
+            bt.exhausted = true;
+            st.growth = Growth::NeedBatches;
+            return Ok(false);
+        }
+        self.one_chunk[b] = true;
+        bt.estimated_size += want + HASH_CHUNK_HEADER_SIZE;
+        self.prealloc[b] = want;
+        Ok(true)
+    }
+
+    /// Help grow the table if a participant asked for it; the lock back
+    /// if not.
+    fn help_grow<'s>(
+        &mut self,
+        tick: Tick,
+        sh: &'s SharedHash,
+        mut st: MutexGuard<'s, State>,
+    ) -> Result<Option<MutexGuard<'s, State>>> {
         match st.growth {
-            Growth::NeedBatches => self.increase_batches(st)?,
+            Growth::NeedBatches => self.increase_batches(tick, sh, st)?,
             // ExecParallelHashIncreaseNumBuckets (the table is built once loaded)
             Growth::NeedBuckets => {
                 st.nbuckets *= 2;
                 st.growth = Growth::Ok;
                 self.free = 0;
+                self.nbuckets = st.nbuckets;
             }
-            _ => return Ok(false),
+            _ => return Ok(Some(st)),
         }
-        Ok(true)
+        Ok(None)
     }
 
     /// `ExecParallelHashTableInsert` of a row of hash value `h` and size
     /// `size` (`HJTUPLE_OVERHEAD + t_len`).
-    // matches src/backend/executor/nodeHash.c ExecParallelHashTableInsert,
-    // ExecParallelHashTupleAlloc, ExecParallelHashTuplePrealloc
-    fn insert(&mut self, st: &mut State, row: Row, h: u32, size: usize) -> Result<()> {
+    // matches src/backend/executor/nodeHash.c ExecParallelHashTableInsert
+    fn insert(&mut self, tick: Tick, row: Row, h: u32, size: usize) -> Result<()> {
         let size = size.div_ceil(8) * 8;
         loop {
-            self.sync(st);
-            let b = batch_of(h, st.nbuckets, st.nbatch);
+            let b = batch_of(h, self.nbuckets, self.nbatch);
             if b == 0 {
-                if size > HASH_CHUNK_THRESHOLD || self.free < size {
-                    if self.help_grow(st)? {
-                        continue;
-                    }
-                    let chunk = if size > HASH_CHUNK_THRESHOLD {
-                        size + HASH_CHUNK_HEADER_SIZE
-                    } else {
-                        HASH_CHUNK_SIZE
-                    };
-                    if st.growth != Growth::Disabled {
-                        if self.one_chunk[0] && st.batches[0].size + chunk > st.space_allowed {
-                            st.growth = Growth::NeedBatches;
-                            st.batches[0].exhausted = true;
-                            continue;
-                        }
-                        if st.nbatch == 1 && st.batches[0].ntuples + 1 > st.nbuckets {
-                            st.growth = Growth::NeedBuckets;
-                            continue;
-                        }
-                    }
-                }
-                self.alloc(st, 0, size);
-                st.batches[0].rows.push((row, h, size));
-                st.batches[0].ntuples += 1;
-                return Ok(());
-            }
-            if self.prealloc[b] < size {
-                if self.help_grow(st)? {
+                if !self.alloc(tick, 0, size)? {
                     continue;
                 }
-                let want = size.max(HASH_CHUNK_SIZE - HASH_CHUNK_HEADER_SIZE);
-                let bt = &mut st.batches[b];
-                if st.growth != Growth::Disabled
-                    && self.one_chunk[b]
-                    && bt.estimated_size + want + HASH_CHUNK_HEADER_SIZE > st.space_allowed
-                {
-                    bt.exhausted = true;
-                    st.growth = Growth::NeedBatches;
+                self.rows.push((row, h, size));
+            } else {
+                if self.prealloc[b] < size && !self.prealloc(tick, b, size)? {
                     continue;
                 }
-                self.one_chunk[b] = true;
-                bt.estimated_size += want + HASH_CHUNK_HEADER_SIZE;
-                self.prealloc[b] = want;
+                self.prealloc[b] -= size;
+                self.writer(b)?
+                    .append_with(|buf| spill::encode_into(buf, &inner_prefix(h, size), &row))?;
             }
-            self.prealloc[b] -= size;
-            put(&mut st.batches[b].inner, self.spill.as_ref(), h, &row)?;
-            st.batches[b].ntuples += 1;
+            self.counts[b].ntuples += 1;
             return Ok(());
         }
     }
 
-    /// `ExecParallelHashIncreaseNumBatches`, done alone: more batches,
-    /// batch 0's rows and the old batches' files repartitioned into them,
-    /// then whether to grow again or stop (extreme skew).
-    // matches src/backend/executor/nodeHash.c ExecParallelHashIncreaseNumBatches,
-    // ExecParallelHashRepartitionFirst, ExecParallelHashRepartitionRest
-    fn increase_batches(&mut self, st: &mut State) -> Result<()> {
-        let old_n = st.nbatch;
-        let new_n = if old_n == 1 {
-            // from the participants' combined budget to hash_mem each,
-            // two batches per participant
-            st.space_allowed = st.hash_mem;
-            let n = (st.nparticipants * 2).next_power_of_two();
-            let tuples = (st.batches[0].ntuples as f64 * 2.0) / n as f64;
-            st.nbuckets = (tuples.ceil() as usize).max(1024).next_power_of_two();
-            n
-        } else {
-            old_n * 2
-        };
-        let mut old = st.set_up_batches(new_n);
-        st.generation += 1;
-        st.growth = Growth::Disabled;
-        self.sync(st);
-        for (row, h, size) in std::mem::take(&mut old[0].rows) {
-            let b = batch_of(h, st.nbuckets, new_n);
-            if b == 0 {
-                self.alloc(st, 0, size);
-                st.batches[0].rows.push((row, h, size));
-            } else {
-                st.batches[b].estimated_size += size;
-                put(&mut st.batches[b].inner, self.spill.as_ref(), h, &row)?;
-            }
-            st.batches[0].old_ntuples += 1;
-            st.batches[b].ntuples += 1;
+    /// This participant's file of inner batch `b`, made on first use.
+    fn writer(&mut self, b: usize) -> Result<&mut StoreWriter> {
+        if self.writers[b].is_none() {
+            let w = new_writer(&self.sh, self.spill.as_ref(), b, false)?;
+            self.writers[b] = Some(w);
         }
-        for (i, ob) in old.iter_mut().enumerate().skip(1) {
-            let Some(f) = ob.inner.take() else { continue };
-            while let Some((h, row)) = get(&f)? {
-                let size = hash_tuple_size(&row).div_ceil(8) * 8;
-                let b = batch_of(h, st.nbuckets, new_n);
-                st.batches[b].estimated_size += size;
-                st.batches[b].ntuples += 1;
-                st.batches[i].old_ntuples += 1;
-                put(&mut st.batches[b].inner, self.spill.as_ref(), h, &row)?;
+        Ok(self.writers[b].as_mut().unwrap())
+    }
+
+    /// `ExecParallelHashIncreaseNumBatches` with the others still
+    /// hashing, from the phase the grow barrier is in (`st` held): more
+    /// batches, batch 0's rows and the old batches' files repartitioned
+    /// into them, then whether to grow again or stop.
+    // matches src/backend/executor/nodeHash.c ExecParallelHashIncreaseNumBatches
+    fn increase_batches<'s>(
+        &mut self,
+        tick: Tick,
+        sh: &'s SharedHash,
+        mut st: MutexGuard<'s, State>,
+    ) -> Result<()> {
+        if st.grow.phase % 2 == GROW_ELECT {
+            // ExecParallelHashCloseBatchAccessors: this participant's
+            // files and rows to the shared state, then elect one to
+            // reallocate (State::reallocate)
+            drop(st);
+            self.end_writes()?;
+            st = sh.lock();
+            if !self.rows.is_empty() {
+                st.batches[0].chunks.push(std::mem::take(&mut self.rows));
+            }
+            st = sh.arrive_and_wait(tick, st, Which::Grow)?;
+        }
+        // PHJ_GROW_BATCHES_REPARTITION
+        self.sync(&st);
+        let old: Vec<_> = st.old_batches.iter().map(|b| b.inner.clone()).collect();
+        drop(st);
+        self.repartition_first(tick, sh)?;
+        self.repartition_rest(old)?;
+        let mut st = sh.lock();
+        self.hand_over(&mut st, 0);
+        // PHJ_GROW_BATCHES_DECIDE (State::decide)
+        drop(sh.arrive_and_wait(tick, st, Which::Grow)?);
+        Ok(())
+    }
+
+    /// Repartition chunks of old batch 0's rows until none is left: kept
+    /// in memory or written to a later batch.
+    // matches src/backend/executor/nodeHash.c ExecParallelHashRepartitionFirst
+    fn repartition_first(&mut self, tick: Tick, sh: &SharedHash) -> Result<()> {
+        loop {
+            let Some(chunk) = sh.lock().chunk_queue.pop() else {
+                return Ok(());
+            };
+            for (row, h, size) in chunk {
+                let b = batch_of(h, self.nbuckets, self.nbatch);
+                if b == 0 {
+                    // (growth is disabled: never false)
+                    self.alloc(tick, 0, size)?;
+                    self.rows.push((row, h, size));
+                } else {
+                    self.counts[b].estimated_size += size;
+                    self.writer(b)?
+                        .append_with(|buf| spill::encode_into(buf, &inner_prefix(h, size), &row))?;
+                }
+                self.counts[0].old_ntuples += 1;
+                self.counts[b].ntuples += 1;
             }
         }
-        // PHJ_GROW_BATCHES_DECIDE
-        let (mut exhausted, mut skew) = (false, false);
-        for i in 0..new_n {
-            let over = st.batches[i].estimated_size > st.space_allowed;
-            exhausted |= st.batches[i].exhausted || over;
-            let parent = i % old_n;
-            if (old[parent].exhausted || over)
-                && st.batches[i].ntuples == st.batches[parent].old_ntuples
-            {
-                skew = true;
+    }
+
+    /// Help repartition old inner batches 1..n, records copied as read.
+    // matches src/backend/executor/nodeHash.c ExecParallelHashRepartitionRest
+    fn repartition_rest(&mut self, old: Vec<Option<Arc<SharedStore>>>) -> Result<()> {
+        for (i, store) in old.into_iter().enumerate().skip(1) {
+            let Some(store) = store else { continue };
+            let mut r = StoreReader::new(store);
+            while let Some(rec) = r.next_record()? {
+                let (h, size) = inner_header(rec);
+                let b = batch_of(h, self.nbuckets, self.nbatch);
+                self.counts[b].estimated_size += size;
+                self.counts[b].ntuples += 1;
+                self.counts[i].old_ntuples += 1;
+                self.writer(b)?.append_with(|buf| {
+                    buf.extend_from_slice(&(rec.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(rec);
+                })?;
             }
         }
-        st.growth = if skew {
-            Growth::Disabled
-        } else if exhausted {
-            Growth::NeedBatches
-        } else {
-            Growth::Ok
-        };
         Ok(())
     }
 
     /// An empty inner side ends the join: on to PHJ_BUILD_RUN with the
     /// others.
     pub fn skip_to_run(&mut self, cx: &ExecCx) -> Result<()> {
+        let tick = || cx.wait_tick();
         let sh = self.sh.clone();
         let mut st = sh.lock();
         while st.build.phase < BUILD_RUN {
-            st = sh.arrive_and_wait(cx, st, Which::Build)?;
+            st = sh.arrive_and_wait(&tick, st, Which::Build)?;
         }
         Ok(())
     }
@@ -595,32 +787,34 @@ impl Part {
             return Ok(());
         }
         if self.nbatch > 1 {
-            let mut files: Vec<Option<Arc<SharedFile>>> = vec![None; self.nbatch];
+            let mut files: Vec<Option<StoreWriter>> = (0..self.nbatch).map(|_| None).collect();
             while let Some((r, h)) = next()? {
                 let b = batch_of(h, self.nbuckets, self.nbatch);
                 if files[b].is_none() {
-                    let mut st = sh.lock();
-                    let f = &mut st.batches[b].outer;
-                    if f.is_none() {
-                        *f = Some(Arc::new(shared_file(self.spill.as_ref())?));
-                    }
-                    files[b] = f.clone();
+                    files[b] = Some(new_writer(&sh, self.spill.as_ref(), b, true)?);
                 }
-                let rec = spill::encode_row(&h.to_le_bytes(), &r);
-                files[b].as_ref().unwrap().append(&rec[4..])?;
+                (files[b].as_mut().unwrap())
+                    .append_with(|buf| spill::encode_into(buf, &h.to_le_bytes(), &r))?;
+            }
+            for f in files.into_iter().flatten() {
+                f.finish()?;
             }
         }
-        drop(sh.arrive_and_wait(cx, sh.lock(), Which::Build)?);
+        let tick = || cx.wait_tick();
+        drop(sh.arrive_and_wait(&tick, sh.lock(), Which::Build)?);
         Ok(())
     }
 
     /// The next outer row of the current batch from its file
     /// (`ExecParallelHashJoinOuterGetTuple` past batch 0 of one).
     pub fn next_outer(&mut self) -> Result<Option<(Row, u32)>> {
-        match &self.outer_file {
-            Some(f) => Ok(get(f)?.map(|(h, r)| (r, h))),
-            None => Ok(None),
-        }
+        let Some(r) = &mut self.outer else {
+            return Ok(None);
+        };
+        Ok(r.next_record()?.map(|rec| {
+            let (h, row) = spill::decode_row::<4>(rec);
+            (row, u32::from_le_bytes(h))
+        }))
     }
 
     /// `ExecParallelHashJoinNewBatch`: on to a batch this participant
@@ -628,6 +822,7 @@ impl Part {
     /// left.
     // matches src/backend/executor/nodeHashjoin.c ExecParallelHashJoinNewBatch
     pub fn new_batch(&mut self, cx: &ExecCx) -> Result<bool> {
+        let tick = || cx.wait_tick();
         if let Some(b) = self.curbatch {
             self.done[b] = true;
             self.detach_batch();
@@ -644,36 +839,31 @@ impl Part {
                 let mut st = sh.lock();
                 let phase = st.batches[b].barrier.attach();
                 if phase == BATCH_LOAD {
-                    let file = st.batches[b].inner.clone();
+                    let store = st.batches[b].inner.clone();
+                    self.sync(&st);
                     drop(st);
                     self.free = 0;
-                    if let Some(f) = file {
-                        let mut group = Vec::with_capacity(GROUP);
-                        loop {
-                            let row = get(&f)?;
-                            let end = row.is_none();
-                            group.extend(row);
-                            if group.len() == GROUP || end {
-                                let mut st = sh.lock();
-                                self.sync(&st);
-                                for (h, r) in group.drain(..) {
-                                    let size = hash_tuple_size(&r).div_ceil(8) * 8;
-                                    self.alloc(&mut st, b, size);
-                                    st.batches[b].rows.push((r, h, size));
-                                }
-                            }
-                            if end {
-                                break;
-                            }
+                    if let Some(store) = store {
+                        let mut r = StoreReader::new(store);
+                        while let Some(rec) = r.next_record()? {
+                            let (p, row) = spill::decode_row::<8>(rec);
+                            let (h, size) = inner_header(&p);
+                            // (growth is disabled: never false)
+                            self.alloc(&tick, b, size)?;
+                            self.rows.push((row, h, size));
                         }
                     }
-                    st = sh.arrive_and_wait(cx, sh.lock(), Which::Batch(b))?;
+                    st = sh.lock();
+                    if !self.rows.is_empty() {
+                        st.batches[b].chunks.push(std::mem::take(&mut self.rows));
+                    }
+                    st = sh.arrive_and_wait(&tick, st, Which::Batch(b))?;
                 }
                 if phase <= BATCH_PROBE {
                     // (stays attached while probing, never waits again)
                     self.curbatch = Some(b);
                     self.table = st.batches[b].table.clone();
-                    self.outer_file = st.batches[b].outer.clone();
+                    self.outer = st.batches[b].outer.clone().map(StoreReader::new);
                     self.outer_eof = false;
                     return Ok(true);
                 }
@@ -700,7 +890,7 @@ impl Part {
             return;
         };
         self.table = None;
-        self.outer_file = None;
+        self.outer = None;
         let mut st = self.sh.lock();
         let w = Which::Batch(b);
         let probing = st.batches[b].barrier.phase == BATCH_PROBE;
@@ -729,7 +919,7 @@ impl Part {
         if !st.detach_except_last(Which::Batch(b)) {
             self.done[b] = true;
             self.peak = self.peak.max(st.batches[b].size + st.nbuckets * PTR);
-            (self.curbatch, self.table, self.outer_file) = (None, None, None);
+            (self.curbatch, self.table, self.outer) = (None, None, None);
             return false;
         }
         debug_assert_eq!(st.batches[b].barrier.phase, BATCH_SCAN);
@@ -746,6 +936,11 @@ impl Part {
     /// batches.
     pub fn detach(&mut self) {
         self.detach_batch();
+        if std::mem::take(&mut self.growing) {
+            // (an error while hashing)
+            self.sh.lock().detach(Which::Grow, false);
+            self.sh.cv.notify_all();
+        }
         if !std::mem::take(&mut self.attached) {
             return;
         }
@@ -776,30 +971,39 @@ impl Drop for Part {
     }
 }
 
-/// A new shared batch file.
-fn shared_file(spill: Option<&Spill>) -> Result<SharedFile> {
-    spill
-        .expect("a spilling Parallel Hash has a session")
-        .shared_file()
+/// A participant's file of batch `b`'s inner or outer store
+/// (`sts_puttuple`'s first call), the store made by the first to write.
+fn new_writer(
+    sh: &SharedHash,
+    spill: Option<&Spill>,
+    b: usize,
+    outer: bool,
+) -> Result<StoreWriter> {
+    let spill = spill.expect("a spilling Parallel Hash has a session");
+    let store = {
+        let mut st = sh.lock();
+        let bt = &mut st.batches[b];
+        let s = if outer { &mut bt.outer } else { &mut bt.inner };
+        s.get_or_insert_with(|| Arc::new(spill.store())).clone()
+    };
+    Ok(StoreWriter::new(store, spill.file()?))
 }
 
-/// `sts_puttuple`: append `row` with hash value `h` to a batch file, made
-/// on first use.
-fn put(f: &mut Option<Arc<SharedFile>>, spill: Option<&Spill>, h: u32, row: &Row) -> Result<()> {
-    if f.is_none() {
-        *f = Some(Arc::new(shared_file(spill)?));
-    }
-    let rec = spill::encode_row(&h.to_le_bytes(), row);
-    f.as_ref().unwrap().append(&rec[4..])
+/// An inner record's prefix: hash value and size.
+fn inner_prefix(h: u32, size: usize) -> [u8; 8] {
+    let mut p = [0; 8];
+    p[..4].copy_from_slice(&h.to_le_bytes());
+    p[4..].copy_from_slice(&(size as u32).to_le_bytes());
+    p
 }
 
-/// `sts_parallel_scan_next`: a row of a batch file no participant has
-/// read yet, with its hash value.
-fn get(f: &SharedFile) -> Result<Option<(u32, Row)>> {
-    Ok(f.next_record()?.map(|rec| {
-        let (h, r) = spill::decode_row::<4>(&rec);
-        (u32::from_le_bytes(h), r)
-    }))
+/// The hash value and size at the start of an inner record.
+fn inner_header(rec: &[u8]) -> (u32, usize) {
+    let h = u32::from_le_bytes(rec[..4].try_into().unwrap());
+    (
+        h,
+        u32::from_le_bytes(rec[4..8].try_into().unwrap()) as usize,
+    )
 }
 
 impl Barrier {
@@ -815,30 +1019,49 @@ mod tests {
     use super::*;
     use storage::buffile::TempFiles;
 
+    fn spill(root: &std::path::Path, pid: i32) -> Spill {
+        Spill::for_test(TempFiles::new(
+            &storage::Smgr::new(root),
+            pid,
+            Box::new(|_, _, _| {}),
+        ))
+    }
+
+    fn params(work_mem_kb: f64) -> Params {
+        Params {
+            work_mem: work_mem_kb,
+            hash_mem_multiplier: 1.0,
+            ..Params::default()
+        }
+    }
+
+    /// Participant `p` hashes `tuples` (hash value, size) and waits for
+    /// the others.
+    fn hash(sh: &Arc<SharedHash>, p: &mut Part, tuples: &[(u32, usize)]) {
+        sh.lock().build.attach();
+        let mut it = tuples.iter();
+        let next = || {
+            Ok(it
+                .next()
+                .map(|&(h, size)| (vec![Some(types::Datum::ByVal(h as u64))], h, size)))
+        };
+        p.hash_inner(&|| Ok(()), next).unwrap();
+        drop(
+            sh.arrive_and_wait(&|| Ok(()), sh.lock(), Which::Build)
+                .unwrap(),
+        );
+    }
+
     /// The batches planned and in the end for `tuples` (hash value,
     /// size) hashed by one participant at `work_mem_kb`, and their count.
     fn batches(work_mem_kb: f64, dims: (f64, i32, u32), tuples: &[(u32, usize)]) -> (usize, usize) {
         let root = std::env::temp_dir().join(format!("phj-test-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let spill = Spill::for_test(TempFiles::new(
-            &storage::Smgr::new(&root),
-            1,
-            Box::new(|_, _, _| {}),
-        ));
-        let cp = Params {
-            work_mem: work_mem_kb,
-            hash_mem_multiplier: 1.0,
-            ..Params::default()
-        };
         let sh = Arc::new(SharedHash::default());
-        let mut p = Part::new(sh.clone(), Some(spill));
-        let mut st = sh.lock();
-        st.set_up(&cp, dims, true, true);
-        for &(h, size) in tuples {
-            let row = vec![Some(types::Datum::ByVal(h as u64))];
-            p.insert(&mut st, row, h, size).unwrap();
-        }
-        st.advance(Which::Build);
+        let mut p = Part::new(sh.clone(), Some(spill(&root, 1)));
+        sh.lock().set_up(&params(work_mem_kb), dims, true, true);
+        hash(&sh, &mut p, tuples);
+        let st = sh.lock();
         let n: usize = st.batches.iter().map(|b| b.ntuples).sum();
         assert_eq!(n, tuples.len());
         let r = (st.nbatch_orig, st.nbatch);
@@ -864,5 +1087,58 @@ mod tests {
         assert!(orig == 1 && end > 1, "{orig} {end}");
         // skewed: grows once, then gives up
         assert_eq!(batches(128.0, (2.0, 38, 1), &same), (1, 4));
+    }
+
+    /// Three participants hash together and grow the batches together
+    /// (repartitioning batch 0's chunks and the batch files); every row
+    /// ends up once in its batch.
+    #[test]
+    fn participants_grow_together() {
+        let root = std::env::temp_dir().join(format!("phj-par-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sh = Arc::new(SharedHash::default());
+        sh.lock().set_up(&params(256.0), (1000.0, 4, 2), true, true);
+        let all: Vec<(u32, usize)> = (0..60000u32)
+            .map(|i| (i.wrapping_mul(0x9e37_79b9), 40))
+            .collect();
+        std::thread::scope(|s| {
+            for (i, part) in all.chunks(20000).enumerate() {
+                let (sh, root) = (&sh, &root);
+                s.spawn(move || {
+                    let mut p = Part::new(sh.clone(), Some(spill(root, 10 + i as i32)));
+                    hash(sh, &mut p, part);
+                });
+            }
+        });
+        let st = sh.lock();
+        assert!(st.nbatch > 4, "{}", st.nbatch);
+        assert_eq!(
+            st.batches.iter().map(|b| b.ntuples).sum::<usize>(),
+            all.len()
+        );
+        let mut seen = Vec::new();
+        for (b, bt) in st.batches.iter().enumerate() {
+            let mut n = 0;
+            if b == 0 {
+                let t = bt.table.as_ref().unwrap();
+                n = t.hashes.len();
+                seen.extend(&t.hashes);
+            } else if let Some(store) = &bt.inner {
+                let mut r = StoreReader::new(store.clone());
+                while let Some(rec) = r.next_record().unwrap() {
+                    let (h, size) = inner_header(rec);
+                    assert_eq!((batch_of(h, st.nbuckets, st.nbatch), size), (b, 40));
+                    seen.push(h);
+                    n += 1;
+                }
+            }
+            assert_eq!(n, bt.ntuples);
+        }
+        seen.sort();
+        let mut want: Vec<u32> = all.iter().map(|t| t.0).collect();
+        want.sort();
+        assert_eq!(seen, want);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -109,7 +109,18 @@ impl TempFiles {
             pos: 0,
             rbuf: Vec::new(),
             rstart: 0,
+            kept: false,
         })
+    }
+
+    /// A [`SharedStore`] whose files go to this session's temporary file
+    /// folders (`sts_initialize`).
+    pub fn create_store(&self, on_close: SharedOnClose) -> SharedStore {
+        SharedStore {
+            root: self.root.clone(),
+            st: Default::default(),
+            on_close,
+        }
     }
 
     /// A [`SharedFile`] in tablespace `spc`, named like this session's
@@ -176,6 +187,8 @@ pub struct BufFile {
     /// A block read from disk, from offset `rstart`.
     rbuf: Vec<u8>,
     rstart: u64,
+    /// Handed to a [`SharedStore`]: not deleted when dropped.
+    kept: bool,
 }
 
 impl BufFile {
@@ -357,9 +370,12 @@ impl Drop for BufFile {
         if self.space.stopped.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        let _ = fs::remove_file(self.space.root.join(&self.path));
         let used = &self.space.used;
         used.set(used.get().saturating_sub(self.size));
+        if self.kept {
+            return;
+        }
+        let _ = fs::remove_file(self.space.root.join(&self.path));
         // (BufFileClose flushes first)
         (self.space.on_close)(&self.path, self.len(), self.space.log_kb.get());
     }
@@ -375,9 +391,9 @@ pub type SharedOnClose = Arc<dyn Fn(&str, u64) + Send + Sync>;
 /// shared read position). Deleted when the last participant lets go of
 /// it (`SharedFileSetOnDetach`).
 ///
-/// ponytail: one file and one lock for all its writers (stock: a file per
-/// participant); no `temp_file_limit` check; the OS file is opened per
-/// block (a hash join has a file per batch).
+/// ponytail: one file and one lock for all its writers (a [`SharedStore`]
+/// has a file per writer); no `temp_file_limit` check; the OS file is
+/// opened per block.
 pub struct SharedFile {
     root: PathBuf,
     path: String,
@@ -496,6 +512,174 @@ impl Drop for SharedFile {
         let _ = fs::remove_file(self.root.join(&self.path));
         let st = self.lock();
         (self.on_close)(&self.path, st.size + st.wbuf.len() as u64);
+    }
+}
+
+/// How much of a [`SharedStore`] file a reader takes at a time
+/// (`STS_CHUNK_PAGES` blocks; a chunk ends at the first record end past it).
+const STS_CHUNK: u64 = 4 * crate::BLCKSZ as u64;
+
+/// A shared tuplestore (sharedtuplestore.c): records the participants of a
+/// parallel query write, each to its own file ([`StoreWriter`], no
+/// locking), then read back by all of them together, each record by one
+/// of them, a chunk of a file at a time ([`StoreReader`],
+/// `sts_parallel_scan_next`). Its files are deleted when the last
+/// participant lets go of it (`SharedFileSetOnDetach`).
+pub struct SharedStore {
+    root: PathBuf,
+    st: Mutex<StoreState>,
+    on_close: SharedOnClose,
+}
+
+#[derive(Default)]
+struct StoreState {
+    /// The writers' files, as they finished: path, and where each chunk ends.
+    files: Vec<(String, Vec<u64>)>,
+    /// The next chunk to hand out: file, chunk.
+    next: (usize, usize),
+}
+
+impl SharedStore {
+    fn lock(&self) -> std::sync::MutexGuard<'_, StoreState> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The next chunk no reader has taken: file, its path, the byte range.
+    fn take_chunk(&self) -> Option<(usize, PathBuf, u64, u64)> {
+        let mut st = self.lock();
+        loop {
+            let (f, c) = st.next;
+            let (path, ends) = st.files.get(f)?;
+            if c < ends.len() {
+                let start = if c == 0 { 0 } else { ends[c - 1] };
+                let r = (f, self.root.join(path), start, ends[c]);
+                st.next.1 += 1;
+                return Some(r);
+            }
+            st.next = (f + 1, 0);
+        }
+    }
+}
+
+impl Drop for SharedStore {
+    /// The last participant's `FileClose`s: delete the files and report
+    /// their sizes.
+    fn drop(&mut self) {
+        let st = self.st.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (path, ends) in &st.files {
+            let _ = fs::remove_file(self.root.join(path));
+            (self.on_close)(path, ends.last().copied().unwrap_or(0));
+        }
+    }
+}
+
+/// One participant's file of a [`SharedStore`] (`sts_puttuple`); its
+/// records are visible to readers once it's [`finish`](Self::finish)ed
+/// (`sts_end_write`). Dropped unfinished, its file is deleted.
+pub struct StoreWriter {
+    store: Arc<SharedStore>,
+    file: BufFile,
+    /// Where each full chunk ends, and where the current one starts.
+    ends: Vec<u64>,
+    start: u64,
+}
+
+impl StoreWriter {
+    /// A writer for `store` writing to `file`, a new temporary file.
+    pub fn new(store: Arc<SharedStore>, file: BufFile) -> StoreWriter {
+        StoreWriter {
+            store,
+            file,
+            ends: Vec::new(),
+            start: 0,
+        }
+    }
+
+    /// Append the record `f` appends to the buffer: a little-endian `u32`
+    /// length, then that many bytes.
+    // matches src/backend/utils/sort/sharedtuplestore.c sts_puttuple
+    pub fn append_with(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+        self.file.append_with(f)?;
+        let len = self.file.len();
+        if len - self.start >= STS_CHUNK {
+            self.ends.push(len);
+            self.start = len;
+        }
+        Ok(())
+    }
+
+    /// `sts_end_write`: flush, and hand the file to the store.
+    pub fn finish(mut self) -> Result<()> {
+        self.file.flush()?;
+        let len = self.file.len();
+        if len > self.start {
+            self.ends.push(len);
+        }
+        self.file.kept = true;
+        let path = self.file.path.clone();
+        self.store
+            .lock()
+            .files
+            .push((path, std::mem::take(&mut self.ends)));
+        Ok(())
+    }
+}
+
+/// One participant's read side of a [`SharedStore`]
+/// (`sts_begin_parallel_scan`): the records of the chunks it takes.
+pub struct StoreReader {
+    store: Arc<SharedStore>,
+    /// Handles of the store's files, opened as their chunks come up.
+    files: Vec<Option<File>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl StoreReader {
+    pub fn new(store: Arc<SharedStore>) -> StoreReader {
+        StoreReader {
+            store,
+            files: Vec::new(),
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    /// `sts_parallel_scan_next`: the next record (without its length) no
+    /// participant has read; `None` when all are taken.
+    // matches src/backend/utils/sort/sharedtuplestore.c sts_parallel_scan_next
+    pub fn next_record(&mut self) -> Result<Option<&[u8]>> {
+        if self.pos >= self.buf.len() {
+            let Some((f, path, start, end)) = self.store.take_chunk() else {
+                return Ok(None);
+            };
+            let io = |e: &io::Error, msg| {
+                let (code, m) = file_error(e);
+                let p = path.strip_prefix(&self.store.root).unwrap_or(&path);
+                PgError::new(
+                    errors::Severity::Error,
+                    code,
+                    msg,
+                    errors::args![p.to_string_lossy().as_ref(), m],
+                )
+            };
+            if self.files.len() <= f {
+                self.files.resize_with(f + 1, || None);
+            }
+            if self.files[f].is_none() {
+                let h = File::open(&path).map_err(|e| io(&e, "could not open file \"%s\": %m"))?;
+                self.files[f] = Some(h);
+            }
+            self.buf.resize((end - start) as usize, 0);
+            let h = self.files[f].as_ref().unwrap();
+            std::os::unix::fs::FileExt::read_exact_at(h, &mut self.buf, start)
+                .map_err(|e| io(&e, "could not read file \"%s\": %m"))?;
+            self.pos = 0;
+        }
+        let at = self.pos;
+        let len = u32::from_le_bytes(self.buf[at..at + 4].try_into().unwrap()) as usize;
+        self.pos = at + 4 + len;
+        Ok(Some(&self.buf[at + 4..at + 4 + len]))
     }
 }
 
@@ -684,6 +868,79 @@ mod tests {
         drop(f);
         assert!(!path.exists());
         assert!(*closed.lock().unwrap() > 4 * 500 * 4000);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_store_writers_and_readers() {
+        let root = std::env::temp_dir().join(format!("buffile-store-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let smgr = Smgr::new(&root);
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        let c = closed.clone();
+        let t = TempFiles::new(&smgr, 7, Box::new(|_, _, _| {}));
+        let store = Arc::new(t.create_store(Arc::new(move |p, n| {
+            c.lock().unwrap().push((p.to_string(), n))
+        })));
+        // four participants, each its own file; records of all sizes
+        // (some over a chunk); one writer gives up (its file goes)
+        std::thread::scope(|s| {
+            for w in 0..5u32 {
+                let (store, smgr) = (&store, &smgr);
+                s.spawn(move || {
+                    let t = TempFiles::new(smgr, 100 + w as i32, Box::new(|_, _, _| {}));
+                    let mut wr = StoreWriter::new(store.clone(), t.create(0).unwrap());
+                    for i in 0..500u32 {
+                        let n = (i * 37 % 40000) as usize;
+                        wr.append_with(|b| {
+                            b.extend_from_slice(&(n as u32 + 5).to_le_bytes());
+                            b.resize(b.len() + n, w as u8);
+                            b.push(w as u8);
+                            b.extend_from_slice(&i.to_le_bytes());
+                        })
+                        .unwrap();
+                    }
+                    match w {
+                        4 => drop(wr),
+                        _ => wr.finish().unwrap(),
+                    }
+                    assert_eq!(t.used(), 0);
+                });
+            }
+        });
+        // three readers: each record read once
+        let seen = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                let (store, seen) = (&store, &seen);
+                s.spawn(move || {
+                    let mut r = StoreReader::new(store.clone());
+                    while let Some(r) = r.next_record().unwrap() {
+                        let i = u32::from_le_bytes(r[r.len() - 4..].try_into().unwrap());
+                        assert_eq!(r.len() - 5, (i * 37 % 40000) as usize);
+                        seen.lock().unwrap().push((r[r.len() - 5], i));
+                    }
+                });
+            }
+        });
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen.len(), 2000);
+        seen.dedup();
+        assert_eq!(seen.len(), 2000);
+        assert_eq!(
+            fs::read_dir(root.join("base/pgsql_tmp")).unwrap().count(),
+            4
+        );
+        drop(store);
+        assert_eq!(
+            fs::read_dir(root.join("base/pgsql_tmp")).unwrap().count(),
+            0
+        );
+        let closed = closed.lock().unwrap();
+        assert_eq!(closed.len(), 4);
+        assert!(closed.iter().all(|(_, n)| *n > 500 * 9000));
         let _ = fs::remove_dir_all(&root);
     }
 }
