@@ -349,7 +349,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: TPC-H serial/default Linux totals improve and pgbench tpcb unchanged or better; design note in storage.
 
 ### P5-49 Parallel Hash spill: SharedFile lock per record, file reopened per flush
-- status: todo
+- status: doing (p5-49 agent)
 - deps: none
 - owns: crates/storage (buffile SharedFile), crates/query/src/exec/phj.rs (batch growth)
 - do: from P5-48: TPC-H Q9 default 3-4x stock: `SharedFile::append` takes one lock per record across all participants and reopens the OS file on every 8kB flush; batch growth repartitioned by one participant while others wait. ~45% of the join in that lock or open(2). Stock: per-participant SharedTuplestore write files (sharedtuplestore.c sts_puttuple, one file per participant per batch), parallel repartitioning (ExecParallelHashRepartitionFirst/Rest by all participants).
