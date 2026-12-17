@@ -3168,7 +3168,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Q2 Linux ratio before/after closer to 1.0x; EXPLAIN ANALYZE loops match stock on a SubPlan test (stock test added).
 
 ### P5-46 per-row scan overhead: qual leaf calls, heap scan tuple view, deform walk
-- status: doing (p5-46 agent, macOS only)
+- status: done (p5-46: Cmp inline comparisons for FuncLeaves of plain leaves (int2/4/8, oid, date, timestamp, date-vs-timestamp, numeric, text/bpchar =/<>) incl. ScalarArrayOp IN lists, qual_n tests them directly; deform walk on a 4-byte Col descriptor (CompactAttribute-like) in DeformPos, monomorphized on has-nulls/some-wanted; check_conflict_out no-op inline. macOS serial ours/stock: Q1 1.09->1.01, Q6 1.01->0.82, Q12 1.13->0.93, Q21 1.44->1.27; CPU-only counts (1GB buffers) Q1 1.32->1.11, Q12 1.10->0.85; md5 identical; no Linux numbers. Left: scans deform every column of the full tlist (count(*)/Q1 deform all 16 lineitem columns) -> needs per-node output columns (P5-50); seq scan copies each page out (copy_pinned ~4%, read in place like stock); seq_next/advance ~20% vs stock ~15%)
 - deps: none
 - owns: crates/query/src/exec/ (expr eval qual paths), crates/storage (heap scan current tuple, deform walk)
 - do: from P5-42 (Q21 lineitem scan profile): qual_n 13% (FuncLeaves clones both args and calls the builtin through a fn pointer; compare two by-value leaves inline like exec::compare does for sort keys), seq_next 15% (HeapScan::current rebuilds the tuple header view per row), advance 7.5%, deform walk ~20% at ~1.4x stock per column (try a compact per-column descriptor instead of the 40-byte Attr; bounds-check removal measured nothing).
@@ -4975,6 +4975,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-16 P5-46: inline qual comparisons + compact deform walk, macOS serial Q6 0.82x, Q12 0.93x, Q21 1.27x, Q1 1.01x stock; stock 567 + buffer_eviction flake (P9-56).
 - 2026-12-16 P5-44: Q18 parallel slowdown was a shared static Arc refcount in btree TID scans (not bufmgr), Linux Q18 default 2.34 -> 1.63 s; batch check on the merge: regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66, qfuzz clean, stock 567 + timeouts_extended_functions_locks flake (P9-56).
 - 2026-12-16 P5-48: hash join bucket array over packed records, macOS Q13 serial 2.39x -> 1.70x, others small; stock 568 (buffer_eviction flaked under load: autovacuum now off on its table).
 - 2026-12-16 P5-43: index fetch in place + btree leaf-hint rescans + path cache, Linux serial Q18 2.12->1.76, Q21 2.51->2.18, Q3 2.00->1.74; stock 568, isolation 139/139.
