@@ -1710,7 +1710,9 @@ impl CatalogSnapshot {
     pub fn rel_by_name(&self, name: &str, nsp: Oid) -> Option<&PgClass> {
         let is = |r: &&PgClass| r.relname == name && r.relnamespace == nsp;
         let r = &self.rows.class[*self.rel_name_nsp.get(&name_key(name, nsp))?];
-        Some(r).filter(is).or_else(|| self.rows.class.iter().rfind(is))
+        Some(r)
+            .filter(is)
+            .or_else(|| self.rows.class.iter().rfind(is))
     }
     /// All `pg_attribute` rows of a relation by `attnum`, system columns
     /// (negative `attnum`) first.
@@ -1749,7 +1751,9 @@ impl CatalogSnapshot {
     pub fn typ_by_name(&self, name: &str, nsp: Oid) -> Option<&PgType> {
         let is = |r: &&PgType| r.typname == name && r.typnamespace == nsp;
         let r = &self.rows.typ[*self.type_name_nsp.get(&name_key(name, nsp))?];
-        Some(r).filter(is).or_else(|| self.rows.typ.iter().rfind(is))
+        Some(r)
+            .filter(is)
+            .or_else(|| self.rows.typ.iter().rfind(is))
     }
     /// RANGETYPE
     pub fn range(&self, rngtypid: Oid) -> Option<&PgRange> {
