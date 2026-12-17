@@ -3097,7 +3097,15 @@ pub fn qual(q: &[ExprState], row: &[Option<Datum>], cx: &ExecCx) -> Result<bool>
 /// `nfiltered2` (`which`; 0 = not counted, as for hash clauses).
 pub fn qual_n(q: &[ExprState], row: &[Option<Datum>], cx: &ExecCx, which: u8) -> Result<bool> {
     for e in q {
-        if !e.eval(row, cx, None)?.is_some_and(|v| v.as_bool()) {
+        let pass = match e {
+            // the usual qual: no Datum made, no call
+            ExprState::FuncLeaves(_, [a, b], Some(c)) => match (a.get(row), b.get(row)) {
+                (Some(x), Some(y)) => c.test(x, y),
+                _ => false,
+            },
+            _ => e.eval(row, cx, None)?.is_some_and(|v| v.as_bool()),
+        };
+        if !pass {
             if which > 0 {
                 cx.filtered(which);
             }
