@@ -1358,3 +1358,57 @@ Left:
    the plan doesn't mark which scan columns only its own quals read (`scan_cols` appends them), so the executor can't
    drop them early. Hash aggregation keeps the whole first row per group plus a `Vec<Group>` (three pointer hops per
    row against stock's two).
+
+## P5-62 TPC-H Q13/Q17: filter-only scan columns, lazy probe deform (Linux, 2026-12-17)
+
+Linux container, `FERRO_BENCH='tpch 5 13 17 5 9 18' scripts/linux-check.sh bench`, best of 5, before = main (378d2b0f,
+code as 23d785f0) and after = p5-62 run back to back; ours/stock (ours seconds). Output md5 identical to stock in every
+run. Very noisy host: stock's own times moved by up to 22% between the two runs (Q13 serial 0.533 -> 0.648, Q17 serial
+0.359 -> 0.410), so the table is followed by two more alternating rounds (main, p5-62, main, p5-62; best of 9, Q13/Q17).
+
+| query | serial before | serial after | default before | default after |
+|---|---|---|---|---|
+| Q13 | 1.85 (0.986) | 1.79 (1.158) | 1.96 (0.584) | 2.02 (0.638) |
+| Q17 | 2.09 (0.751) | 1.65 (0.675) | 2.05 (0.754) | 1.59 (0.684) |
+| Q5 | 0.94 (0.753) | 0.95 (0.696) | 1.15 (0.350) | 1.03 (0.345) |
+| Q9 | 1.09 (1.437) | 1.13 (1.455) | 0.77 (0.640) | 0.76 (0.635) |
+| Q18 | 1.56 (1.469) | 1.45 (1.366) | 1.36 (1.333) | 1.31 (1.316) |
+
+Alternating rounds, ours seconds (ours/stock): Q17 serial main 0.632 (1.53), 0.705 (1.93); p5-62 0.653 (2.07), 0.636
+(1.78); Q13 serial main 0.966 (1.81), 1.085 (1.94); p5-62 1.072 (1.83), 0.900 (1.75); Q13 default main 0.647, 0.541;
+p5-62 0.611, 0.559. Across all runs the best of ours: Q17 serial 0.632 main vs 0.604 p5-62, Q13 serial 0.966 vs 0.900,
+Q13 default 0.541 vs 0.559. So: Q17 a few percent, Q13 serial a few percent, Q13 default nothing measurable; the noise
+(10-20% run to run) is bigger than the change. Profiles (cpu-clock, Q17 serial): deform 14.8% -> 12.7% of samples
+(the key column only: `begin` + one fetch from the fixed prefix, per row, is most of what is left); Q13 serial: row
+drops 10.8% -> 9.0%, allocations 3.1% -> 1.7%.
+
+What landed:
+- `Plan::SeqScan::qual_only`: how many of `cols`, at the end, only the scan's own quals read. The planner sets it
+  (`Planner::qual_only`) for a column in `scan_only`, not in the reltarget, and not read by what the scan computes
+  (`virt`: VIRTUAL columns, PlaceHolderVars at the scan, e.g. a lateral `ROW(i4.f1, i8.q1, i8.q2)` that
+  join_wholerow_scoping checks; `scan_only` alone missed those, the reltarget alone missed a scan-level PHV's inputs,
+  dml_pullup). The executor deforms them for the quals and returns them NULL: Q13's `o_comment` (an `Arc` per row)
+  is dropped in the scan's buffer at the next tuple instead of riding through the join into the aggregate. Plans and
+  EXPLAIN are unchanged (the field is executor-only; EXPLAIN reads the reltargets).
+- `Node::defer` / `Node::fill`: a hash join whose outer keys are plain columns asks its outer seq scan (direct mode,
+  no TABLESAMPLE; through `Instr`) to deform only the key columns in the last stage; the rest of the current tuple is
+  deformed into the row (`DeformPos` keeps the walk) at the first candidate of the probe, for an unmatched or
+  NULL-keyed row returned (LEFT/FULL), and before a row goes to a batch file or a Parallel Hash partition. Rows read
+  back from batch files are whole already. Q17's 6M probes deform `l_partkey`; `l_quantity` and
+  `l_extendedprice` only for the rows that find a candidate.
+- Hashed grouping with one `int4` key (`int4eq`) keeps the key in the group entry (`Keys::int4_key`) and compares it
+  there: the bucket's group no longer reads the group's first row (one hop fewer per input row).
+- Stock test `hash_lazy`: filter-only columns, Q13/Q17 shapes, LEFT/FULL/SEMI/ANTI, NULL keys, a column added with a
+  default (missing values), batches, EXPLAIN ANALYZE, Parallel Hash, a scan-level PlaceHolderVar, and UPDATE/DELETE/
+  MERGE/FOR UPDATE/partitioned UPDATE with filter-only columns.
+
+Left:
+1. Q13: between the inner HashAggregate and the join our executor runs a `Result` projection (the join's output list,
+   P5-50's "Left 1": fusing the projection into the join) and the rows cycle through three `recycle` hops; the
+   profile shows row drops at ~9% (Vec drops in `Node::recycle` and at the end of the probe loop). The hash table's
+   group still holds a `Vec<Group>` (a second allocation per group, one more hop than stock's pergroup states next to
+   the first tuple), and spilled batches write the whole input row (stock writes only the needed columns).
+2. Q17: what's left of the probe deform is per-call overhead (`deform_some`'s setup, `Vec::resize` of the deform
+   buffer) for one column; stock's `slot_getattr` of a column at a cached offset is a few instructions. A per-scan
+   fast path for "one fixed-offset column" would live in the storage crate.
+3. Only seq scans defer; index and bitmap heap scans (and a Project over a scan) return whole rows.
