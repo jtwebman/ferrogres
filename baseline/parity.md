@@ -438,6 +438,54 @@ writes: inherent) 7%, dedup passes 5%, the leaf binary search (`compare`) 4-5%, 
 `mkscankey` 5% (allocations), dirty-page evictions by the backend 4%. tpcb's CPU is front-end bound (P5-41); its
 write path was not the gap.
 
+## P5-60 heap update/delete/lock change the held page in place (macOS)
+
+macOS, 2026-12-17, host load 7-25 (other agents, the Linux container). pgbench tpcb scale 100 (one template loaded
+by stock, cloned with `cp -c` before every run, so each starts from the same files), autovacuum off on both, 30 s
+runs, stock / main (c98bd946) / this branch alternating, 6 rounds. CPU per transaction = whole-server CPU (`ps` time
+of stock's postmaster and all its children; ours: the process) from t=3 s to t=27 s, over tps x 24 s. us per
+transaction, min / median of 6, and best tps:
+
+| | stock | main | ratio | after | ratio |
+|---|---|---|---|---|---|
+| c=1 CPU us/xact, min / median | 192 / 243 | 329 / 363 | 1.71 / 1.49 | 224 / 348 | 1.17 / 1.43 |
+| c=8 CPU us/xact, min / median | 247 / 282 | 330 / 384 | 1.34 / 1.36 | 333 / 399 | 1.35 / 1.41 |
+| best tps c=1 / c=8 | 2148 / 11017 | 869 / 6703 | | 1864 / 7981 | |
+
+Within the noise (runs swing 30-50% on this host; the c=1 minimum of 224 is one run). The change can't show at this
+noise level: a `sample` profile of the branch at c=1 (18 s of the server) has the session 69% blocked in `pread` (the
+cloned data files are not in the OS cache; stock reads the same blocks) and 10% in the commit's WAL write; of the
+~2700 on-CPU session samples heap update is 77 (3%: `log_lock` 24, `log_update` 13, mostly `Buffers::log`'s record
+assembly with the image CRC, inherent), on-access prune 101 (4%: hints, `satisfies_vacuum`, `repair_fragmentation`,
+`log_prune`), btree insert 52, the rest the front end and session (P5-41). The write path was not the gap.
+
+What changed:
+
+- `heap_update` (HOT and the old/new page pair), `heap_delete`, `heap_lock_tuple`'s and heap_update's
+  `XLOG_HEAP_LOCK`, speculative insert / confirm / abort, `heap_inplace_update` and the prune's page changes go
+  through `Pool::held_mut` (P5-59's design note in bufmgr.rs): no 8 kB copy as of hand-out per changed page. The
+  two-page update still locks both pages in block order (`put_anywhere`'s `other`), unchanged.
+- Read-only looks under the lock use `Pool::lock_page`, which never copied: `clear_all_visible`'s and `vm_clear`'s
+  flag/bit tests (held_mut only when a bit really clears, so the record registers exactly the pages changed),
+  `only_tuple` (XLOG_HEAP_INIT_PAGE test, also on every insert since P5-59: it was taking a copy after the in-place
+  insert), `log_update`'s LSN test, the prune's plan and `log_prune`'s LSN.
+- The prune plan's root and heap-only offset lists are sized once (8 of 80 prune samples were `Vec` growth).
+
+WAL: a mixed workload (3000-row table with a primary key and an index on another column; HOT updates, updates of the
+key, updates too big for the page, updates of an indexed column, deletes, FOR UPDATE / SHARE / KEY SHARE / NO KEY
+UPDATE locks then updates, repeated updates for on-access pruning, ON CONFLICT DO UPDATE / DO NOTHING, a checkpoint,
+then more updates/deletes/locks for images) dumped with `pg_waldump` from the insert LSN before to after, normalized
+(LSNs, xids, relfilenodes): main and this branch give the identical record list (2792 records); against stock every
+record matches in type, count and size except one btree DELETE (Heap: 576 UPDATE, 10 UPDATE+INIT, 65 HOT_UPDATE, 120
+DELETE, 746 LOCK, 1 CONFIRM; Heap2: 60 PRUNE_ON_ACCESS; 3 FPI_FOR_HINT). Differences, both as on main: the first HOT_UPDATE after the checkpoint
+has `XLH_UPDATE_PREFIX_FROM_OLD` set in stock's flags but not ours (it carries an image, so the flag is unused on
+replay), and one btree bottom-up deletion removes a different set of items (98+21 vs 81), which shifts the
+following INSERT_LEAF offsets.
+
+Left: the on-access prune still copies the page once (`Pool::get`) to re-test it before the cleanup-lock check,
+because a hold counts as a pin there (0.1% of samples, not worth the reorder). Measuring a few % needs a quiet host or
+the Linux container.
+
 ## P5-49 Parallel Hash batch files (shared tuplestore)
 
 Linux container (6 CPUs), 2026-12-17, `FERRO_BENCH='tpch 5 9 21 18 13' scripts/linux-check.sh bench`, best of 5,
