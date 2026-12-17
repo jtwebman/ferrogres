@@ -8,6 +8,9 @@ use crate::xlog::{Put, REGBUF_STANDARD, REGBUF_WILL_INIT};
 use crate::{Transaction, TransactionId};
 use errors::PgError;
 
+/// nbtinsert.c: the tree height from which inserts cache the rightmost leaf.
+const BTREE_FASTPATH_MIN_LEVEL: u32 = 2;
+
 // nbtxlog.h
 const XLOG_BTREE_INSERT_LEAF: u8 = 0x00;
 const XLOG_BTREE_INSERT_UPPER: u8 = 0x10;
@@ -197,8 +200,19 @@ fn insert_once(
         xid,
         top_xid: x.top_xid_if_any().unwrap_or(0),
     };
-    let meta = r.meta()?;
-    let mut key = mkscankey(ix, &itup, meta.allequalimage)?;
+    // _bt_search_insert's target block, kept with the metapage's
+    // allequalimage (stock's rd_amcache) when the tree was high enough for
+    // the fast path; else the metapage
+    let targets = x.target_blocks();
+    let cached = targets.get_with(c, ix.loc);
+    let (allequalimage, fastlevel) = match cached {
+        Some((_, a)) => (a, BTREE_FASTPATH_MIN_LEVEL),
+        None => {
+            let m = r.meta()?;
+            (m.allequalimage, m.fastlevel)
+        }
+    };
+    let mut key = mkscankey(ix, &itup, allequalimage)?;
     let mut checkingunique = check_unique;
     if checkingunique {
         if key.anynullkeys {
@@ -210,9 +224,8 @@ fn insert_once(
     let itemsz = maxalign(tuple_size(&itup));
     // _bt_search_insert: the rightmost leaf an earlier insert cached, if
     // the key goes on it, without descending; else forget it
-    let targets = x.target_blocks();
     let mut fast = None;
-    if let Some(tb) = targets.get(c, ix.loc)
+    if let Some((tb, _)) = cached
         && tb < r.pool.nblocks(&c.smgr, ix.loc, Fork::Main)?
     {
         let p = r.lock_in_place(tb)?;
@@ -285,12 +298,12 @@ fn insert_once(
         && is_leaf(p)
         && opaque_flags(p) & BTP_ROOT == 0
         && free_space(p) >= itemsz
-        && meta.fastlevel >= 2;
+        && fastlevel >= BTREE_FASTPATH_MIN_LEVEL;
     r.insertonpg(
         blk, None, &stack, itup, itemsz, newitemoff, postingoff, false,
     )?;
     if cache {
-        targets.set(c, ix.loc, blk);
+        targets.set_with(c, ix.loc, blk, allequalimage);
     }
     Ok(Ok(unique))
 }
