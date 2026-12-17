@@ -487,10 +487,11 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
                     out[i] = None;
                     continue;
                 }
-                let start;
-                (start, off) = self.step(tp, off, a)?;
+                let (a, start) = (Col::of(a), off);
+                let start = self.step(tp, start, a)?;
+                off = start.1;
                 if wanted(i) {
-                    out[i] = Some(self.fetch(tp, start, a, detoast)?);
+                    out[i] = Some(self.fetch(tp, start.0, a, detoast)?);
                 }
             }
             return Ok(());
@@ -505,12 +506,18 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
             p.prefix = false;
         }
         let mut off = p.next;
-        // (slices of length `end`: no bounds checks in the loop)
-        let (desc, starts, vals) = (&desc[..end], &mut p.starts[..end], &mut out[..end]);
+        // (slices of length `end`: no bounds checks in the loop; columns
+        // past the tuple's natts are NULL, after it)
+        let stop = end.min(natts).max(lo);
+        let (cols, starts, vals) = (&p.cols[..end], &mut p.starts[..end], &mut out[..end]);
         let want = need.map(|n| &n[..end]);
-        for i in lo..end {
+        let nulls = match hasnull {
+            true => &self.data.as_ref()[HEADER_LEN..self.hoff as usize],
+            false => &[][..],
+        };
+        for i in lo..stop {
             let w = want.is_none_or(|n| n[i]);
-            if i >= natts || hasnull && self.is_null(i) {
+            if hasnull && nulls[i >> 3] & (1 << (i & 7)) == 0 {
                 starts[i] = off as u32;
                 if w {
                     vals[i] = None;
@@ -518,10 +525,16 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
                 continue;
             }
             let start;
-            (start, off) = self.step(tp, off, &desc[i])?;
+            (start, off) = self.step(tp, off, cols[i])?;
             starts[i] = start as u32;
             if w {
-                vals[i] = Some(self.fetch(tp, start, &desc[i], detoast)?);
+                vals[i] = Some(self.fetch(tp, start, cols[i], detoast)?);
+            }
+        }
+        for i in stop..end {
+            starts[i] = off as u32;
+            if want.is_none_or(|n| n[i]) {
+                vals[i] = None;
             }
         }
         if end > known {
@@ -530,7 +543,7 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
         let mut one = |i: usize| {
             out[i] = match i >= natts || hasnull && self.is_null(i) {
                 true => None,
-                false => Some(self.fetch(tp, p.starts[i] as usize, &desc[i], detoast)?),
+                false => Some(self.fetch(tp, p.starts[i] as usize, p.cols[i], detoast)?),
             };
             Ok(())
         };
@@ -563,6 +576,7 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
     fn begin(&self, desc: &[Attr], p: &mut DeformPos) -> usize {
         if p.starts.len() < desc.len() {
             p.starts.resize(desc.len(), 0);
+            p.cols = desc.iter().map(Col::of).collect();
             p.fixed = None;
         }
         if p.valid == 0 && self.infomask & HEAP_HASNULL == 0 {
@@ -595,9 +609,9 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
     /// (`att_align_pointer`) and where the next one may (`att_addlength_pointer`).
     /// Unchecked against the tuple's end: reading a value checks.
     #[inline(always)]
-    fn step(&self, tp: &[u8], off: usize, a: &Attr) -> Result<(usize, usize)> {
+    fn step(&self, tp: &[u8], off: usize, a: Col) -> Result<(usize, usize)> {
         let align = |off: usize| {
-            let m = alignby(a.align) - 1;
+            let m = a.mask as usize;
             (off + m) & !m
         };
         if a.len > 0 {
@@ -631,7 +645,7 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
         &self,
         tp: &[u8],
         start: usize,
-        a: &Attr,
+        a: Col,
         detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
     ) -> Result<Datum> {
         let corrupt = || corrupted(self.lp_off, self.data.as_ref().len());
@@ -669,7 +683,7 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
         &self,
         tp: &[u8],
         start: usize,
-        a: &Attr,
+        a: Col,
         detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
     ) -> Result<Datum> {
         use types::varlena::Varlena;
@@ -729,6 +743,8 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
 #[derive(Debug, Default)]
 pub struct DeformPos {
     starts: Vec<u32>,
+    /// The descriptor's columns, packed ([`Col`]).
+    cols: Vec<Col>,
     valid: usize,
     next: usize,
     /// How many leading columns are fixed-width, and the end of the last,
@@ -743,6 +759,25 @@ impl DeformPos {
     /// For the next tuple.
     pub fn reset(&mut self) {
         (self.valid, self.next) = (0, 0);
+    }
+}
+
+/// A column as the deform walk reads it (stock's `CompactAttribute`):
+/// `attlen`, the alignment less one, by value. 4 bytes against `Attr`'s 40.
+#[derive(Clone, Copy, Debug, Default)]
+struct Col {
+    len: i16,
+    mask: u8,
+    byval: bool,
+}
+
+impl Col {
+    fn of(a: &Attr) -> Col {
+        Col {
+            len: a.len,
+            mask: (alignby(a.align) - 1) as u8,
+            byval: a.byval,
+        }
     }
 }
 
