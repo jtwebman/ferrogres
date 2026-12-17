@@ -18,7 +18,9 @@ run() {  # run SCRIPT: sync the source, then run SCRIPT as dev in a throwaway co
   docker run --rm --init --name "ferro-linux-$$" --cpus "${FERRO_LINUX_CPUS:-6}" --shm-size 2g \
     -v "$vol:/work/ferrogres" -v "$root:/src:ro" ${FERRO_LINUX_ARGS:-} "$img" sh -c "
     set -eu
-    rsync -a --delete --exclude /target --exclude /build --exclude /.git --exclude .git /src/ /work/ferrogres/
+    # -rlpD --checksum, not -a: a file whose content changed gets a fresh mtime (no -t), so cargo
+    # rebuilds it even when the synced tree is older than the last build (switching branch -> main).
+    rsync -rlpD --checksum --delete --exclude /target --exclude /build --exclude /.git --exclude .git /src/ /work/ferrogres/
     [ -d .git ] || git init -q .
     $1"
 }
