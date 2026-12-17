@@ -165,9 +165,12 @@ impl HeapCols {
                     }
                 });
             }
-            return cx
-                .xact
-                .fetch_hot_with(&fetch, tid, cx.snapshot, |t| self.row(cx, t));
+            // (in place unless converting text, which may read the catalog)
+            if !self.convert {
+                let row = |t: &storage::heap::HeapTuple<&[u8]>| self.row(cx, t);
+                return cx.xact.fetch_hot_with(&fetch, tid, cx.snapshot, row);
+            }
+            cx.xact.fetch_hot(&fetch, tid, cx.snapshot)?
         } else {
             cx.xact.fetch(self.loc, tid, cx.snapshot)?
         };
