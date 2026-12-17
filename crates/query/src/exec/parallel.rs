@@ -79,7 +79,8 @@ struct Setup {
     params: Vec<Option<types::Datum>>,
     ext_params: Vec<Option<types::Datum>>,
     /// The leader's values of the InitPlans below ([`level_init_plans`]).
-    inits: Vec<((usize, usize), Option<types::Datum>, Arc<Plan>)>,
+    /// (Keyed as `cx.initplans`, at the workers' first parameter generation.)
+    inits: Vec<((usize, usize), super::InitPlanValue)>,
     pscans: Vec<Shared>,
     timing: Option<bool>,
     bound: Option<i64>,
@@ -135,7 +136,12 @@ fn level_init_plans<'p>(p: &'p Plan, out: &mut Vec<&'p crate::nodes::SubPlan>) {
             qual,
             params,
             ..
-        } => es.extend(joinqual.iter().chain(qual).chain(params.iter().map(|p| &p.1))),
+        } => es.extend(
+            joinqual
+                .iter()
+                .chain(qual)
+                .chain(params.iter().map(|p| &p.1)),
+        ),
         Plan::HashJoin {
             hashclauses: c,
             joinqual,
@@ -745,7 +751,9 @@ fn setup(
     let catalog = if std::ptr::eq(&*held, cx.io.cat) {
         held
     } else {
-        match (held.nodetached_for(&cluster, cx.snapshot)).filter(|c| std::ptr::eq(&***c, cx.io.cat)) {
+        match (held.nodetached_for(&cluster, cx.snapshot))
+            .filter(|c| std::ptr::eq(&***c, cx.io.cat))
+        {
             Some(c) => c.clone(),
             None => return Ok(None),
         }
@@ -758,7 +766,8 @@ fn setup(
     for sp in sps {
         let e = crate::nodes::Expr::SubPlan(Box::new(sp.clone()));
         let v = super::expr::compile(cx.io.cat, &e, &super::layout_of(&[]))?.eval(&[], cx, None)?;
-        inits.push(((Arc::as_ptr(&sp.plan) as usize, sp.out_col), v, sp.plan.clone()));
+        let key = (Arc::as_ptr(&sp.plan) as usize, sp.out_col);
+        inits.push((key, (0, v, sp.plan.clone())));
     }
     let planned = crate::plan::Planned {
         plan: (**plan).clone(),
@@ -899,14 +908,14 @@ fn run_worker(
     cx.read_only = read_only;
     *cx.params.get_mut() = params;
     cx.ext_params = ext_params;
-    for (key, v, plan) in inits {
+    for (key, (g, v, plan)) in inits {
         // a copy of its own: the workers' per-row clones of one value
         // would contend on its reference count
         let v = v.map(|d| match d {
             types::Datum::ByRef(b) => types::Datum::from_bytes(&b[..]),
             d => d,
         });
-        cx.initplans.get_mut().insert(key, (0, v, plan));
+        cx.initplans.get_mut().insert(key, (g, v, plan));
     }
     cx.instr = timing.map(Instrumentation::new);
     for (p, b) in aware_nodes(&planned.plan).into_iter().zip(pscans) {
