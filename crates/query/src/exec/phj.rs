@@ -31,8 +31,6 @@ use super::hashjoin::{
 use super::spill::{self, Spill};
 use crate::plan::cost::Params;
 use errors::Result;
-/// Chains by hash value: the keys are already hashes, so FxHash, not SipHash.
-type HashMap<K, V> = std::collections::HashMap<K, V, catalog::FastHash>;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use storage::buffile::SharedFile;
@@ -120,22 +118,31 @@ struct Batch {
     skip_unmatched: bool,
 }
 
-/// A batch's hash table, built: its rows, by hash value (oldest first),
-/// with their match flags.
+/// A batch's hash table, built: its rows with their hash values, match
+/// flags and the next row of their bucket chains, and per bucket
+/// (`hashvalue & (nbuckets - 1)`) its newest row.
 pub(crate) struct Table {
     pub rows: Vec<Row>,
     pub hashes: Vec<u32>,
-    pub chains: HashMap<u32, Vec<usize>>,
+    pub next: Vec<usize>,
+    pub buckets: Vec<usize>,
     pub matched: Vec<AtomicBool>,
-    pub nbuckets: usize,
 }
 
 impl Table {
     fn new(rows: Vec<(Row, u32, usize)>, nbuckets: usize) -> Table {
-        let mut chains: HashMap<u32, Vec<usize>> = HashMap::default();
-        let (mut out, mut hashes) = (Vec::with_capacity(rows.len()), Vec::new());
+        let mut buckets = vec![usize::MAX; nbuckets];
+        let n = rows.len();
+        let (mut out, mut hashes, mut next) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
         for (i, (r, h, _)) in rows.into_iter().enumerate() {
-            chains.entry(h).or_default().push(i);
+            next.push(std::mem::replace(
+                &mut buckets[h as usize & (nbuckets - 1)],
+                i,
+            ));
             out.push(r);
             hashes.push(h);
         }
@@ -143,9 +150,14 @@ impl Table {
             matched: out.iter().map(|_| AtomicBool::new(false)).collect(),
             rows: out,
             hashes,
-            chains,
-            nbuckets,
+            next,
+            buckets,
         }
+    }
+
+    /// The newest row of hash value `h`'s bucket.
+    pub fn head(&self, h: u32) -> usize {
+        self.buckets[h as usize & (self.buckets.len() - 1)]
     }
 }
 
@@ -419,7 +431,7 @@ impl Part {
     fn help_grow(&mut self, st: &mut State) -> Result<bool> {
         match st.growth {
             Growth::NeedBatches => self.increase_batches(st)?,
-            // ExecParallelHashIncreaseNumBuckets (the chains are by hash value)
+            // ExecParallelHashIncreaseNumBuckets (the table is built once loaded)
             Growth::NeedBuckets => {
                 st.nbuckets *= 2;
                 st.growth = Growth::Ok;

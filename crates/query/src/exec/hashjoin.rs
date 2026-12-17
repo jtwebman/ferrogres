@@ -39,8 +39,6 @@ use crate::plan::cost::Params;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use parser::ast::JoinType;
-/// Chains by hash value: the keys are already hashes, so FxHash, not SipHash.
-type HashMap<K, V> = std::collections::HashMap<K, V, catalog::FastHash>;
 use storage::Oid;
 use storage::buffile::BufFile;
 use types::Support;
@@ -68,12 +66,46 @@ pub(crate) fn hash_procs(cat: &CatalogSnapshot, opno: Oid) -> Option<(Oid, Oid)>
         })
 }
 
-/// A memory chunk of the table (`HashMemoryChunkData`): its rows and the
-/// bytes they take.
+/// A memory chunk of the table (`HashMemoryChunkData`): the bytes its rows
+/// take and where their records are in [`Table::arena`] (start, end).
 struct Chunk {
-    ids: Vec<usize>,
+    ranges: Vec<(usize, usize)>,
     used: usize,
     maxlen: usize,
+}
+
+/// The end of a bucket chain.
+const NONE: usize = usize::MAX;
+/// A row's record in [`Table::arena`], stock's `HashJoinTuple` in a dense
+/// chunk: the next row of its bucket chain (`hashchain.unshared`), then
+/// the batch file's record as written (length word, hash value,
+/// `HJTUPLE_OVERHEAD + t_len` with the match flag in its top bit, the row
+/// in the spill format). Rows are decoded only when matched.
+const REC_LEN: usize = 8;
+const REC_HASH: usize = 12;
+const REC_SIZE: usize = 16;
+const REC_ROW: usize = 20;
+/// `HeapTupleHeaderHasMatch`, in the size word.
+const MATCHED: u32 = 1 << 31;
+
+fn rd32(a: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(a[at..at + 4].try_into().unwrap())
+}
+
+fn rec_next(a: &[u8], at: usize) -> usize {
+    u64::from_le_bytes(a[at..at + 8].try_into().unwrap()) as usize
+}
+
+fn rec_end(a: &[u8], at: usize) -> usize {
+    at + REC_HASH + rd32(a, at + REC_LEN) as usize
+}
+
+fn rec_hash(a: &[u8], at: usize) -> u32 {
+    rd32(a, at + REC_HASH)
+}
+
+fn rec_size(a: &[u8], at: usize) -> usize {
+    (rd32(a, at + REC_SIZE) & !MATCHED) as usize
 }
 
 /// The hash table of the current batch (`HashJoinTableData`).
@@ -89,33 +121,19 @@ struct Table {
     grow_enabled: bool,
     /// Rows hashed in while building (`totalTuples`).
     total_tuples: usize,
-    /// The rows in the order they were pushed onto their bucket chains,
-    /// with their hash values, `HJTUPLE_OVERHEAD + t_len`, match flags.
-    rows: Vec<Slot>,
-    /// The batch's rows read back from its file, as written (stock's
-    /// minimal tuples in dense chunks): decoded when first matched,
-    /// freed all at once when the batch ends.
+    /// The rows' records, oldest first (records of rows sent on to a later
+    /// batch's file stay until the table is rebuilt or reset).
     arena: Vec<u8>,
-    hashes: Vec<u32>,
-    sizes: Vec<usize>,
-    matched: Vec<bool>,
-    /// Hash value → its rows, oldest first (a chain read from its end is
-    /// stock's bucket chain for that hash value).
-    chains: HashMap<u32, Vec<usize>>,
+    /// Per bucket (`hashvalue & (nbuckets - 1)`): its newest row's record,
+    /// or [`NONE`].
+    buckets: Vec<usize>,
     /// The chunks, the newest (`hashtable->chunks`) last.
     chunks: Vec<Chunk>,
     skew: Skew,
 }
 
-/// A row of the table: decoded, or a record in [`Table::arena`] (start,
-/// length) not decoded yet.
-enum Slot {
-    Row(Row),
-    Enc(usize, usize),
-}
-
-/// Marks a row id as one of [`Skew::rows`].
-const SKEW_ID: usize = 1 << (usize::BITS - 1);
+/// Marks a row as one of [`Skew::rows`] (not [`NONE`]'s top bit).
+const SKEW_ID: usize = 1 << (usize::BITS - 2);
 /// `SKEW_BUCKET_OVERHEAD`, `SKEW_MIN_OUTER_FRACTION`.
 const SKEW_BUCKET_OVERHEAD: usize = 16;
 const SKEW_MIN_OUTER_FRACTION: f64 = 0.01;
@@ -128,9 +146,11 @@ struct Skew {
     /// bucket in each, an index into `buckets`.
     slots: Vec<Option<usize>>,
     /// The buckets in the order made (most common value first): slot,
-    /// hash value, row ids (oldest first, each `| SKEW_ID`).
-    buckets: Vec<(usize, u32, Vec<usize>)>,
+    /// hash value, newest row (`| SKEW_ID`, or [`NONE`]).
+    buckets: Vec<(usize, u32, usize)>,
+    /// The rows, each with the next row of its bucket.
     rows: Vec<Row>,
+    next: Vec<usize>,
     sizes: Vec<usize>,
     matched: Vec<bool>,
     /// `skewTuples`, `spaceUsedSkew`, `spaceAllowedSkew`.
@@ -163,84 +183,90 @@ impl Table {
         batch_of(h, self.nbuckets, self.nbatch)
     }
 
-    /// `dense_alloc` of row `id`.
-    fn dense_alloc(&mut self, id: usize, size: usize) {
-        let size = size.div_ceil(8) * 8;
+    /// Append a record of `row` (hash value `h`, `size` bytes) to the
+    /// arena: where it starts.
+    fn encode(&mut self, row: &[Option<types::Datum>], h: u32, size: usize) -> usize {
+        let at = self.arena.len();
+        self.arena.extend_from_slice(&[0; REC_LEN]);
+        spill::encode_into(&mut self.arena, &inner_prefix(h, size), row);
+        at
+    }
+
+    /// `dense_alloc` of the record at `at`.
+    fn dense_alloc(&mut self, at: usize) {
+        let end = rec_end(&self.arena, at);
+        let size = rec_size(&self.arena, at).div_ceil(8) * 8;
         if size > HASH_CHUNK_THRESHOLD {
             let c = Chunk {
-                ids: vec![id],
+                ranges: vec![(at, end)],
                 used: size,
                 maxlen: size,
             };
             // after the current chunk, keeping its free space
-            let at = self.chunks.len().saturating_sub(1);
-            self.chunks.insert(at, c);
+            let i = self.chunks.len().saturating_sub(1);
+            self.chunks.insert(i, c);
             return;
         }
         match self.chunks.last_mut() {
             Some(c) if c.maxlen - c.used >= size => {
                 c.used += size;
-                c.ids.push(id);
+                match c.ranges.last_mut() {
+                    Some(r) if r.1 == at => r.1 = end,
+                    _ => c.ranges.push((at, end)),
+                }
             }
             _ => self.chunks.push(Chunk {
-                ids: vec![id],
+                ranges: vec![(at, end)],
                 used: size,
                 maxlen: HASH_CHUNK_SIZE,
             }),
         }
     }
 
-    /// Put a row into the table (the in-memory half of
-    /// `ExecHashTableInsert`, the copy loop of `ExecHashIncreaseNumBatches`).
-    fn push(&mut self, row: Slot, h: u32, size: usize) {
-        let id = self.rows.len();
-        self.dense_alloc(id, size);
-        self.chains.entry(h).or_default().push(id);
-        self.rows.push(row);
-        self.hashes.push(h);
-        self.sizes.push(size);
-        self.matched.push(false);
+    /// Put the record at `at` at the head of its bucket's chain.
+    fn link(&mut self, at: usize) {
+        let b = rec_hash(&self.arena, at) as usize & (self.nbuckets - 1);
+        let head = std::mem::replace(&mut self.buckets[b], at);
+        self.arena[at..at + REC_LEN].copy_from_slice(&(head as u64).to_le_bytes());
     }
 
-    /// The rows in chunk order (newest chunk first, each in allocation
-    /// order), taking them out of the table (the arena stays: rows put
-    /// back still point into it).
-    fn walk(&mut self) -> Vec<(Slot, u32, usize)> {
-        let order: Vec<usize> = (self.chunks.iter().rev())
-            .flat_map(|c| c.ids.iter().copied())
-            .collect();
-        let mut rows: Vec<Option<Slot>> = std::mem::take(&mut self.rows)
-            .into_iter()
-            .map(Some)
-            .collect();
-        let out = (order.into_iter())
-            .map(|i| (rows[i].take().unwrap(), self.hashes[i], self.sizes[i]))
-            .collect();
-        self.clear();
+    /// Put the record at `at` into the table (the in-memory half of
+    /// `ExecHashTableInsert`, the copy loop of `ExecHashIncreaseNumBatches`).
+    fn push(&mut self, at: usize) {
+        if self.buckets.len() != self.nbuckets {
+            self.buckets = vec![NONE; self.nbuckets];
+        }
+        self.dense_alloc(at);
+        self.link(at);
+    }
+
+    /// The records in chunk order (newest chunk first, each in allocation
+    /// order).
+    fn walk(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for c in self.chunks.iter().rev() {
+            for &(mut at, end) in &c.ranges {
+                while at < end {
+                    out.push(at);
+                    at = rec_end(&self.arena, at);
+                }
+            }
+        }
         out
     }
 
-    /// Decode row `j` if it is still a record in the arena.
-    fn materialize(&mut self, j: usize) {
-        if let Slot::Enc(at, n) = self.rows[j] {
-            self.rows[j] =
-                Slot::Row(spill::decode_row::<INNER_PREFIX>(&self.arena[at + 4..at + n]).1);
-        }
+    /// Set the match flag of the record at `at`: whether it was set.
+    fn mark(&mut self, at: usize) -> bool {
+        let w = rd32(&self.arena, at + REC_SIZE);
+        self.arena[at + REC_SIZE..at + REC_SIZE + 4].copy_from_slice(&(w | MATCHED).to_le_bytes());
+        w & MATCHED != 0
     }
 
     /// `ExecHashTableReset`: empty for the next batch.
     fn reset(&mut self) {
-        self.clear();
         self.arena.clear();
-    }
-
-    fn clear(&mut self) {
-        self.rows.clear();
-        self.hashes.clear();
-        self.sizes.clear();
-        self.matched.clear();
-        self.chains.clear();
         self.chunks.clear();
+        self.buckets.clear();
         self.space_used = 0;
     }
 
@@ -251,33 +277,11 @@ impl Table {
             return;
         }
         self.nbuckets = self.nbuckets_optimal;
-        let order: Vec<usize> = (self.chunks.iter().rev())
-            .flat_map(|c| c.ids.iter().copied())
-            .collect();
-        let mut new_id = vec![0; self.rows.len()];
-        for (n, &i) in order.iter().enumerate() {
-            new_id[i] = n;
-        }
-        let mut rows: Vec<Option<Slot>> = std::mem::take(&mut self.rows)
-            .into_iter()
-            .map(Some)
-            .collect();
-        let (hashes, sizes) = (
-            std::mem::take(&mut self.hashes),
-            std::mem::take(&mut self.sizes),
-        );
-        self.chains.clear();
-        for &i in &order {
-            self.chains.entry(hashes[i]).or_default().push(new_id[i]);
-            self.rows.push(rows[i].take().unwrap());
-            self.hashes.push(hashes[i]);
-            self.sizes.push(sizes[i]);
-        }
-        for c in &mut self.chunks {
-            c.ids.iter_mut().for_each(|i| *i = new_id[*i]);
+        self.buckets = vec![NONE; self.nbuckets];
+        for at in self.walk() {
+            self.link(at);
         }
     }
-
     /// `ExecHashBuildSkewHash`: a skew bucket for the hash value (by the
     /// outer key's hash function `f`) of each of up to `mcvs` of the
     /// column's most common values, if they cover enough outer rows.
@@ -322,7 +326,7 @@ impl Table {
                 continue;
             }
             s.slots[slot] = Some(s.buckets.len());
-            s.buckets.push((slot, h, Vec::new()));
+            s.buckets.push((slot, h, NONE));
             s.used += SKEW_BUCKET_OVERHEAD;
             self.space_used += SKEW_BUCKET_OVERHEAD;
             self.space_peak = self.space_peak.max(self.space_used);
@@ -362,8 +366,8 @@ pub struct HashJoin {
     curbatch: usize,
     /// `nbatch_outstart`.
     nbatch_outstart: usize,
-    /// The current outer row, its hash value, how many of its chain's
-    /// rows are left to look at (from the end), and whether it matched.
+    /// The current outer row, its hash value, the next row of its chain
+    /// to look at, and whether it matched.
     cur: Option<(Row, u32, usize, bool)>,
     /// Returning the batch's unmatched inner rows (RIGHT/FULL): the rows
     /// in stock's scan order, and the next one.
@@ -386,7 +390,8 @@ enum UnmatchedRef {
 }
 
 /// The table [`HashJoin`] probes: its own, or the shared one's current
-/// batch.
+/// batch. A row is named by where it is: its record in the arena, a skew
+/// row (`| SKEW_ID`), or a shared table's row number.
 enum Tab<'t> {
     Own(&'t Table),
     Shared(&'t phj::Table),
@@ -400,36 +405,79 @@ impl<'t> Tab<'t> {
         }
     }
 
-    /// The rows of hash value `h`: its skew bucket's if it has one
-    /// (`ExecScanHashBucket`).
-    fn chain(&self, h: u32) -> &'t [usize] {
-        let c = match self {
+    /// The head of the chain hash value `h` is in: its skew bucket's if it
+    /// has one, else its bucket's.
+    fn head(&self, h: u32) -> usize {
+        match self {
             Tab::Own(t) => match t.skew.bucket(h) {
-                Some(b) => return &t.skew.buckets[b].2,
-                None => t.chains.get(&h),
+                Some(b) => t.skew.buckets[b].2,
+                None if t.buckets.is_empty() => NONE,
+                None => t.buckets[h as usize & (t.nbuckets - 1)],
             },
-            Tab::Shared(t) => t.chains.get(&h),
-        };
-        c.map_or(&[], |c| c.as_slice())
+            Tab::Shared(t) => t.head(h),
+        }
     }
 
-    fn row(&self, j: usize) -> &'t Row {
+    /// The next row of `j`'s chain.
+    fn next(&self, j: usize) -> usize {
         match self {
-            Tab::Own(t) if j & SKEW_ID != 0 => &t.skew.rows[j ^ SKEW_ID],
-            Tab::Own(t) => match &t.rows[j] {
-                Slot::Row(r) => r,
-                Slot::Enc(..) => unreachable!("hash join row read before it was decoded"),
-            },
-            Tab::Shared(t) => &t.rows[j],
+            Tab::Own(t) if j & SKEW_ID != 0 => t.skew.next[j ^ SKEW_ID],
+            Tab::Own(t) => rec_next(&t.arena, j),
+            Tab::Shared(t) => t.next[j],
+        }
+    }
+
+    /// The first row from `j` on along its chain of hash value `h`
+    /// (`ExecScanHashBucket`).
+    fn find(&self, h: u32, mut j: usize) -> usize {
+        while j != NONE {
+            let hj = match self {
+                // (a skew bucket's rows all have its hash value)
+                Tab::Own(_) if j & SKEW_ID != 0 => return j,
+                Tab::Own(t) => rec_hash(&t.arena, j),
+                Tab::Shared(t) => t.hashes[j],
+            };
+            if hj == h {
+                return j;
+            }
+            j = self.next(j);
+        }
+        NONE
+    }
+
+    /// Append row `j`'s columns to `out`.
+    fn append(&self, j: usize, out: &mut Row) {
+        match self {
+            Tab::Own(t) if j & SKEW_ID != 0 => out.extend_from_slice(&t.skew.rows[j ^ SKEW_ID]),
+            Tab::Own(t) => spill::decode_into(&t.arena[j + REC_ROW..rec_end(&t.arena, j)], out),
+            Tab::Shared(t) => out.extend_from_slice(&t.rows[j]),
         }
     }
 
     fn matched(&self, j: usize) -> bool {
         match self {
             Tab::Own(t) if j & SKEW_ID != 0 => t.skew.matched[j ^ SKEW_ID],
-            Tab::Own(t) => t.matched[j],
+            Tab::Own(t) => rd32(&t.arena, j + REC_SIZE) & MATCHED != 0,
             Tab::Shared(t) => t.matched[j].load(std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    /// The rows in the order stock scans for unmatched ones: bucket by
+    /// bucket, each chain from its head; then the skew buckets'.
+    fn bucket_order(&self) -> Vec<usize> {
+        let (heads, skew): (&[usize], &[(usize, u32, usize)]) = match self {
+            Tab::Own(t) => (&t.buckets, &t.skew.buckets),
+            Tab::Shared(t) => (&t.buckets, &[]),
+        };
+        let mut out = Vec::new();
+        for &head in heads.iter().chain(skew.iter().map(|b| &b.2)) {
+            let mut j = head;
+            while j != NONE {
+                out.push(j);
+                j = self.next(j);
+            }
+        }
+        out
     }
 }
 
@@ -438,19 +486,8 @@ fn mark(t: &mut Table, par: &Option<phj::Part>, j: usize) -> bool {
     match par.as_ref().and_then(|p| p.table.as_deref()) {
         Some(s) => s.matched[j].swap(true, std::sync::atomic::Ordering::Relaxed),
         None if j & SKEW_ID != 0 => std::mem::replace(&mut t.skew.matched[j ^ SKEW_ID], true),
-        None => std::mem::replace(&mut t.matched[j], true),
+        None => t.mark(j),
     }
-}
-
-/// Rows of hash values `hashes` in the order stock scans buckets
-/// (`hashvalue & (nbuckets - 1)`), each chain newest first.
-fn bucket_order(hashes: &[u32], nbuckets: usize) -> impl Iterator<Item = usize> {
-    let nb = nbuckets as u64 - 1;
-    let mut keyed: Vec<(u64, std::cmp::Reverse<usize>)> = (hashes.iter().enumerate())
-        .map(|(i, &h)| (h as u64 & nb, std::cmp::Reverse(i)))
-        .collect();
-    keyed.sort_unstable();
-    keyed.into_iter().map(|(_, i)| i.0)
 }
 
 /// `ExecHashGetHashValue`: the combined hash of `keys` over `row`, `None`
@@ -490,26 +527,22 @@ fn save(
     spill::write_row(file.as_mut().unwrap(), &h.to_le_bytes(), row)
 }
 
-/// [`save`] of an inner row, a record of `arena` as it is.
-fn save_inner(
-    file: &mut Option<BufFile>,
-    spill: &Spill,
-    arena: &[u8],
-    (row, h, size): (&Slot, u32, usize),
-) -> Result<()> {
+/// An inner file record's prefix.
+fn inner_prefix(h: u32, size: usize) -> [u8; INNER_PREFIX] {
+    let mut p = [0; INNER_PREFIX];
+    p[..4].copy_from_slice(&h.to_le_bytes());
+    p[4..].copy_from_slice(&(size as u32).to_le_bytes());
+    p
+}
+
+/// [`save`] of an inner row: the record at `at` in `arena`, as it is.
+fn save_inner(file: &mut Option<BufFile>, spill: &Spill, arena: &[u8], at: usize) -> Result<()> {
     if file.is_none() {
         *file = Some(spill.file()?);
     }
-    let f = file.as_mut().unwrap();
-    match row {
-        Slot::Row(r) => {
-            let mut p = [0; INNER_PREFIX];
-            p[..4].copy_from_slice(&h.to_le_bytes());
-            p[4..].copy_from_slice(&(size as u32).to_le_bytes());
-            spill::write_row(f, &p, r)
-        }
-        Slot::Enc(at, n) => f.write(&arena[*at..at + n]),
-    }
+    file.as_mut()
+        .unwrap()
+        .write(&arena[at + REC_LEN..rec_end(arena, at)])
 }
 
 impl<'a> HashJoin {
@@ -592,12 +625,8 @@ impl<'a> HashJoin {
             space_peak: 0,
             grow_enabled: true,
             total_tuples: 0,
-            rows: Vec::new(),
             arena: Vec::new(),
-            hashes: Vec::new(),
-            sizes: Vec::new(),
-            matched: Vec::new(),
-            chains: HashMap::default(),
+            buckets: Vec::new(),
             chunks: Vec::new(),
             skew: Skew {
                 allowed: space_allowed * 2 / 100,
@@ -654,26 +683,21 @@ impl<'a> HashJoin {
         )
     }
 
-    /// `ExecHashTableInsert`: into the table if the row is of the current
-    /// batch (more batches if that overfills it), else into its batch's
-    /// file.
+    /// `ExecHashTableInsert` of the record at `at`, the arena's last: into
+    /// the table if the row is of the current batch (more batches if that
+    /// overfills it), else into its batch's file.
     // matches src/backend/executor/nodeHash.c ExecHashTableInsert
-    fn insert(&mut self, row: Slot, h: u32, size: usize) -> Result<()> {
-        let b = self.t.batch_of(h);
+    fn insert(&mut self, at: usize) -> Result<()> {
+        let t = &mut self.t;
+        let (h, size) = (rec_hash(&t.arena, at), rec_size(&t.arena, at));
+        let b = t.batch_of(h);
         if b != self.curbatch {
-            let t = &mut self.t;
             let spill = self.spill.as_ref().unwrap();
-            save_inner(&mut self.inner_files[b], spill, &t.arena, (&row, h, size))?;
-            // (a record just read back that goes to a later batch's file)
-            if let Slot::Enc(at, n) = row
-                && at + n == t.arena.len()
-            {
-                t.arena.truncate(at);
-            }
+            save_inner(&mut self.inner_files[b], spill, &t.arena, at)?;
+            t.arena.truncate(at);
             return Ok(());
         }
-        self.t.push(row, h, size);
-        let t = &mut self.t;
+        t.push(at);
         if t.nbatch == 1 && t.total_tuples - t.skew.tuples > t.nbuckets_optimal {
             t.nbuckets_optimal *= 2;
         }
@@ -692,7 +716,8 @@ impl<'a> HashJoin {
         let size = hash_tuple_size(&row);
         let t = &mut self.t;
         let s = &mut t.skew;
-        s.buckets[b].2.push(s.rows.len() | SKEW_ID);
+        let head = std::mem::replace(&mut s.buckets[b].2, s.rows.len() | SKEW_ID);
+        s.next.push(head);
         s.rows.push(row);
         s.sizes.push(size);
         s.matched.push(false);
@@ -713,24 +738,24 @@ impl<'a> HashJoin {
     /// into the main table (or their batch's file).
     // matches src/backend/executor/nodeHash.c ExecHashRemoveNextSkewBucket
     fn remove_next_skew_bucket(&mut self) -> Result<()> {
-        let (slot, h, ids) = self.t.skew.buckets.pop().unwrap();
+        let (slot, h, mut j) = self.t.skew.buckets.pop().unwrap();
         self.t.skew.slots[slot] = None;
         let b = self.t.batch_of(h);
-        for id in ids.into_iter().rev() {
-            let s = &mut self.t.skew;
-            let (row, size) = (
-                std::mem::take(&mut s.rows[id ^ SKEW_ID]),
-                s.sizes[id ^ SKEW_ID],
-            );
-            s.used -= size;
-            s.tuples -= 1;
+        while j != NONE {
+            let t = &mut self.t;
+            let i = j ^ SKEW_ID;
+            j = t.skew.next[i];
+            let (row, size) = (std::mem::take(&mut t.skew.rows[i]), t.skew.sizes[i]);
+            t.skew.used -= size;
+            t.skew.tuples -= 1;
+            let at = t.encode(&row, h, size);
             if b == self.curbatch {
-                self.t.push(Slot::Row(row), h, size);
+                t.push(at);
             } else {
                 let spill = self.spill.as_ref().unwrap();
-                let row = Slot::Row(row);
-                save_inner(&mut self.inner_files[b], spill, &[], (&row, h, size))?;
-                self.t.space_used -= size;
+                save_inner(&mut self.inner_files[b], spill, &t.arena, at)?;
+                t.arena.truncate(at);
+                t.space_used -= size;
             }
         }
         let t = &mut self.t;
@@ -745,8 +770,8 @@ impl<'a> HashJoin {
 
     /// `ExecHashIncreaseNumBatches`: double the batches (unless doubling
     /// the memory is cheaper, `ExecHashIncreaseBatchSize`) and move the
-    /// table's rows of later batches out to their files; give up on more
-    /// batches if that moved all or none.
+    /// table's rows of later batches out to their files, the rest copied
+    /// into new chunks; give up on more batches if that moved all or none.
     // matches src/backend/executor/nodeHash.c ExecHashIncreaseNumBatches,
     // ExecHashIncreaseBatchSize
     fn increase_batches(&mut self) -> Result<()> {
@@ -762,24 +787,22 @@ impl<'a> HashJoin {
         self.inner_files.resize_with(t.nbatch, || None);
         self.outer_files.resize_with(t.nbatch, || None);
         t.nbuckets = t.nbuckets_optimal;
-        let (used, peak) = (t.space_used, t.space_peak);
         let all = t.walk();
+        let old = std::mem::take(&mut t.arena);
+        t.chunks.clear();
+        t.buckets.clear();
         let (ninmemory, mut nfreed) = (all.len(), 0);
-        self.t.space_used = used;
-        self.t.space_peak = peak;
-        for (row, h, size) in all {
-            let b = self.t.batch_of(h);
+        for at in all {
+            let t = &mut self.t;
+            let b = t.batch_of(rec_hash(&old, at));
             if b == self.curbatch {
-                self.t.push(row, h, size);
+                let to = t.arena.len();
+                t.arena.extend_from_slice(&old[at..rec_end(&old, at)]);
+                t.push(to);
             } else {
                 let spill = self.spill.as_ref().unwrap();
-                save_inner(
-                    &mut self.inner_files[b],
-                    spill,
-                    &self.t.arena,
-                    (&row, h, size),
-                )?;
-                self.t.space_used -= size;
+                save_inner(&mut self.inner_files[b], spill, &old, at)?;
+                t.space_used -= rec_size(&old, at);
                 nfreed += 1;
             }
         }
@@ -819,8 +842,8 @@ impl<'a> HashJoin {
                     match self.t.skew.bucket(h) {
                         Some(b) => self.skew_insert(r, b)?,
                         None => {
-                            let size = hash_tuple_size(&r);
-                            self.insert(Slot::Row(r), h, size)?
+                            let at = self.t.encode(&r, h, hash_tuple_size(&r));
+                            self.insert(at)?
                         }
                     }
                     self.t.total_tuples += 1;
@@ -914,15 +937,13 @@ impl<'a> HashJoin {
             f.rewind()?;
             loop {
                 let at = self.t.arena.len();
+                self.t.arena.extend_from_slice(&[0; REC_LEN]);
                 if !spill::read_record(&mut f, &mut self.t.arena)? {
+                    self.t.arena.truncate(at);
                     break;
                 }
                 cx.check_cancel()?;
-                let r = &self.t.arena[at + 4..];
-                let h = u32::from_le_bytes(r[..4].try_into().unwrap());
-                let size = u32::from_le_bytes(r[4..8].try_into().unwrap()) as usize;
-                let n = self.t.arena.len() - at;
-                self.insert(Slot::Enc(at, n), h, size)?;
+                self.insert(at)?;
             }
         }
         if let Some(f) = &mut self.outer_files[b] {
@@ -986,7 +1007,8 @@ impl<'a> HashJoin {
             return match p.prep_unmatched() {
                 true => {
                     let t = p.table.as_ref().unwrap();
-                    (bucket_order(&t.hashes, t.nbuckets).map(UnmatchedRef::Table)).collect()
+                    let order = Tab::Shared(t).bucket_order();
+                    order.into_iter().map(UnmatchedRef::Table).collect()
                 }
                 false => Vec::new(),
             };
@@ -996,8 +1018,7 @@ impl<'a> HashJoin {
         } else {
             0
         };
-        let skew = (self.t.skew.buckets.iter()).flat_map(|b| b.2.iter().rev().copied());
-        (bucket_order(&self.t.hashes, self.t.nbuckets).chain(skew))
+        (Tab::Own(&self.t).bucket_order().into_iter())
             .map(UnmatchedRef::Table)
             .chain((0..nulls).map(UnmatchedRef::Null))
             .collect()
@@ -1041,17 +1062,12 @@ impl<'a> HashJoin {
                 while *i < order.len() {
                     let u = order[*i];
                     *i += 1;
-                    if let UnmatchedRef::Table(j) = u
-                        && self.par.is_none()
-                        && j & SKEW_ID == 0
-                    {
-                        self.t.materialize(j);
-                    }
                     let tab = Tab::of(&self.t, &self.par);
-                    let inner = match u {
-                        UnmatchedRef::Table(j) if !tab.matched(j) => tab.row(j),
+                    let mut row = vec![None; self.outer_width];
+                    match u {
+                        UnmatchedRef::Table(j) if !tab.matched(j) => tab.append(j, &mut row),
                         UnmatchedRef::Table(_) => continue,
-                        UnmatchedRef::Null(j) => &self.nulls[j],
+                        UnmatchedRef::Null(j) => row.extend_from_slice(&self.nulls[j]),
                         UnmatchedRef::OuterNull(j) => {
                             let mut row = self.outer_nulls[j].clone();
                             row.extend(std::iter::repeat_n(None, self.inner_width));
@@ -1060,9 +1076,7 @@ impl<'a> HashJoin {
                             }
                             continue;
                         }
-                    };
-                    let mut row = vec![None; self.outer_width];
-                    row.extend(inner.iter().cloned());
+                    }
                     if qual_n(&self.qual, &row, cx, 2)? {
                         return Ok(Some(row));
                     }
@@ -1100,22 +1114,21 @@ impl<'a> HashJoin {
                     )?;
                     continue;
                 }
-                let n = Tab::of(&self.t, &self.par).chain(h).len();
-                self.cur = Some((r, h, n, false));
+                let head = Tab::of(&self.t, &self.par).head(h);
+                self.cur = Some((r, h, head, false));
             }
-            let (outer, h, left, matched) = self.cur.as_mut().unwrap();
-            while *left > 0 {
-                *left -= 1;
-                let j = Tab::of(&self.t, &self.par).chain(*h)[*left];
-                if self.par.is_none() && j & SKEW_ID == 0 {
-                    self.t.materialize(j);
-                }
+            let (outer, h, pos, matched) = self.cur.as_mut().unwrap();
+            loop {
                 let tab = Tab::of(&self.t, &self.par);
-                let inner = tab.row(j);
+                let j = tab.find(*h, *pos);
+                if j == NONE {
+                    break;
+                }
+                *pos = tab.next(j);
                 // (one allocation of the joined width, not a clone that regrows)
-                let mut row = Vec::with_capacity(outer.len() + inner.len());
+                let mut row = Vec::with_capacity(outer.len() + self.inner_width);
                 row.extend_from_slice(outer);
-                row.extend_from_slice(inner);
+                tab.append(j, &mut row);
                 if qual_n(&self.hashclauses, &row, cx, 0)? && qual_n(&self.joinqual, &row, cx, 1)? {
                     *matched = true;
                     // matches nodeHashjoin.c ExecHashJoinImpl HJ_SCAN_BUCKET
@@ -1123,11 +1136,11 @@ impl<'a> HashJoin {
                     match self.jointype {
                         JoinType::RightSemi if seen => continue,
                         JoinType::Anti => {
-                            *left = 0;
+                            *pos = NONE;
                             continue;
                         }
                         JoinType::RightAnti => continue,
-                        JoinType::Semi => *left = 0,
+                        JoinType::Semi => *pos = NONE,
                         _ => {}
                     }
                     if qual_n(&self.qual, &row, cx, 2)? {

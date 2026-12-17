@@ -242,9 +242,18 @@ pub(crate) fn read_record(f: &mut BufFile, b: &mut Vec<u8>) -> Result<bool> {
 pub(crate) fn decode_row<const N: usize>(b: &[u8]) -> ([u8; N], Row) {
     let mut prefix = [0; N];
     prefix.copy_from_slice(&b[..N]);
-    let mut c = Cursor(b, N);
-    let ncols = u16::from_le_bytes(c.take(2).try_into().unwrap()) as usize;
+    let ncols = u16::from_le_bytes(b[N..N + 2].try_into().unwrap()) as usize;
     let mut row = Vec::with_capacity(ncols);
+    decode_into(&b[N..], &mut row);
+    (prefix, row)
+}
+
+/// Append the columns of a row [`encode_row`] encoded (from its column
+/// count on) to `row`.
+pub(crate) fn decode_into(b: &[u8], row: &mut Row) {
+    let mut c = Cursor(b, 0);
+    let ncols = u16::from_le_bytes(c.take(2).try_into().unwrap()) as usize;
+    row.reserve(ncols);
     for _ in 0..ncols {
         row.push(match c.take(1)[0] {
             NULL => None,
@@ -275,7 +284,6 @@ pub(crate) fn decode_row<const N: usize>(b: &[u8]) -> ([u8; N], Row) {
             t => Some(Datum::from_slice(c.take((t - SHORT) as usize))),
         });
     }
-    (prefix, row)
 }
 
 struct Cursor<'a>(&'a [u8], usize);

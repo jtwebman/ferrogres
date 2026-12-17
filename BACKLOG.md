@@ -3167,7 +3167,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Q2 Linux ratio before/after closer to 1.0x; EXPLAIN ANALYZE loops match stock on a SubPlan test (stock test added).
 
 ### P5-46 per-row scan overhead: qual leaf calls, heap scan tuple view, deform walk
-- status: todo
+- status: doing (p5-46 agent, macOS only)
 - deps: none
 - owns: crates/query/src/exec/ (expr eval qual paths), crates/storage (heap scan current tuple, deform walk)
 - do: from P5-42 (Q21 lineitem scan profile): qual_n 13% (FuncLeaves clones both args and calls the builtin through a fn pointer; compare two by-value leaves inline like exec::compare does for sort keys), seq_next 15% (HeapScan::current rebuilds the tuple header view per row), advance 7.5%, deform walk ~20% at ~1.4x stock per column (try a compact per-column descriptor instead of the 40-byte Attr; bounds-check removal measured nothing).
@@ -3181,11 +3181,25 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: numbers in baseline/parity.md and a recommendation for the owner (Questions) whether to add the dependency.
 
 ### P5-48 in-memory hash join table: bucket array over dense chunks
-- status: doing (p5-48 agent, macOS only)
+- status: done (p5-48: bucket array of chain heads over packed records in one arena (chain link + P5-45 batch record: hash, size|match flag, compact row), decoded when matched; more batches copy survivors, more buckets relink in place; Parallel Hash chains in arrays; Buckets/Batches/Memory match stock. macOS ours/stock: Q13 serial 2.39 -> 1.70 (default 2.06 -> 1.91), Q21 1.76 -> 1.66, synthetic 1-batch 1.87 -> 1.81, 16-batch 1.87 -> 1.76; md5 identical. Single-batch gain small: decode of matched rows re-allocates long values (Arc per text). Left: per-join output tlist -> P5-50; Parallel Hash SharedFile -> P5-49; length(text) builtin 3x stock)
 - deps: none
 - owns: crates/query/src/exec/ (hash join table)
 - do: from P5-45: our in-memory table (HashMap<u32, Vec<usize>> chains + a Vec per row) makes a 1M x 2M single-batch join 3x stock (2.19 s vs 0.73) and slower than 16 batches; cache misses. Stock nodeHash.c: power-of-2 bucket array of tuple pointers, tuples in dense 32kB chunks (HashMemoryChunk), hash value stored in the tuple header. Also Hash rows should carry only the Hash node's output columns (planner tlist; Q2 15 vs 8 columns).
 - done when: single-batch synthetic join and TPC-H Q9/Q13/Q21 ratios before/after closer to 1.0x; md5 identical; stock binary green.
+
+### P5-49 Parallel Hash spill: SharedFile lock per record, file reopened per flush
+- status: todo
+- deps: none
+- owns: crates/storage (buffile SharedFile), crates/query/src/exec/phj.rs (batch growth)
+- do: from P5-48: TPC-H Q9 default 3-4x stock: `SharedFile::append` takes one lock per record across all participants and reopens the OS file on every 8kB flush; batch growth repartitioned by one participant while others wait. ~45% of the join in that lock or open(2). Stock: per-participant SharedTuplestore write files (sharedtuplestore.c sts_puttuple, one file per participant per batch), parallel repartitioning (ExecParallelHashRepartitionFirst/Rest by all participants).
+- done when: Q9 default ratio before/after closer to its serial ratio; md5 identical; stock binary + isolation green.
+
+### P5-50 planner: per-join output columns (joins pass through every input column)
+- status: todo
+- deps: none
+- owns: crates/query/src/plan/ (create_plan targetlists), crates/query/src/exec/ (use them)
+- do: from P5-45/P5-48: our joins carry every input column; stock's create_plan gives each join/Hash node only the columns its parent needs (build_path_tlist, use_physical_tlist). So Hash rows are wider (Q2 15 vs 8 columns), Memory Usage and batch counts differ (Q21 Hash 47kB vs 34kB, Q9 lineitem Hash 8 batches vs 4), and copies cost more. Put the needed-column list in the plan and have the executor build join rows / Hash rows with only those.
+- done when: EXPLAIN ANALYZE Memory Usage/Batches match stock on Q2/Q9/Q21 (COSTS OFF, TIMING OFF diff); stock binary + regress green.
 
 ### P5-39 TPC-H plans still different from stock: Q9, Q10, Q13, Q16
 - status: done (p5-39: all 22 plans match stock with COSTS OFF at SF1; Q9 2844->1953 ms (stock 475), Q10 367->339 (186), Q13 713->665 (253), Q16 174->153 (89): rest is executor (P5-40). Gaps with costs on: Q9 Partial GroupAggregate cost ~150 off (agg expression), Q10 partial agg width 62 vs 202 (stock keeps GROUP BY-dropped cols in partial target); `group by c + 1` over a subquery: stock keeps a visible Subquery Scan, ours folds it (older); stock adds tlist costs to partial paths before Gather (apply_scanjoin_target_to_paths); single-table ORDER BY Gather Merge rows use our min() approximation)
@@ -4953,6 +4967,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-16 P5-48: hash join bucket array over packed records, macOS Q13 serial 2.39x -> 1.70x, others small; stock 568 (buffer_eviction flaked under load: autovacuum now off on its table).
 - 2026-12-16 P5-43: index fetch in place + btree leaf-hint rescans + path cache, Linux serial Q18 2.12->1.76, Q21 2.51->2.18, Q3 2.00->1.74; stock 568, isolation 139/139.
 - 2026-12-16 P5-47: allocator measurement: mimalloc -16-20% select-only CPU, tpcb/TPC-H flat, +25% RSS; owner question Q12.
 - 2026-12-16 P5-45: hash join spill format + per-batch arena + 64kB BufFile I/O (macOS Q2 1.81x -> ~1.25x), EXPLAIN SubPlan loops fix; check.sh --regress --isolation green on the merge (stock 568, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66).
