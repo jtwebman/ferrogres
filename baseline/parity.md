@@ -436,3 +436,43 @@ test run), run-to-run spread about +-8%, so differences under about 5% are noise
   thin LTO + codegen-units=1 for benchmarks and releases. Peak memory in the container stayed under 2 GB (no OOM).
 - Not measured: TPC-H Q1/Q6 (needs the SF1 data and dbgen kit, local only); fat LTO; x86_64 (confirmed only by config semantics).
 - Old arm64 cores without LSE (Cortex-A53/A72): build with `RUSTFLAGS="-C target-feature=-lse"`.
+
+## P5-47 allocator
+
+Linux container (6 CPUs, aarch64, Ubuntu 26.04 distro `libjemalloc2` 5.3 and `libmimalloc3`), 2026-12-16, host load 1.4-6
+inside the container. Ours only (stock unchanged), `scripts/alloc-bench.sh` (new): same release binary, `LD_PRELOAD` of
+the distro library for jemalloc/mimalloc, nothing for glibc. Server restarted per run (cold shared buffers), pgbench scale
+100, 20 s runs, 3 rounds with the variant order rotated each round; best of 3 shown (max tps, min CPU). CPU = whole
+server process utime+stime per transaction; RSS = `VmHWM` after the run. tpcb c=1 and c=8 are fsync/steal noisy
+(glibc tpcb CPU ranged 247-400 us across rounds, round 1 of every variant was the coldest), so for tpcb read the
+same-round pairs: round 2/3 glibc 260/247 us (c=1), 332/335 (c=8); mimalloc 230/237, 335/357; jemalloc 390/357, 437/447.
+
+| workload | glibc | jemalloc | mimalloc |
+|---|---|---|---|
+| select-only c=1, tps | 12509 | 13405 | 14504 |
+| select-only c=1, CPU us/xact | 61 | 52 | 49 |
+| select-only c=8, tps | 108451 | 107300 | 135189 |
+| select-only c=8, CPU us/xact | 45 | 46 | 38 |
+| tpcb c=1, tps | 1490 | 1600 | 2462 |
+| tpcb c=1, CPU us/xact | 247 | 357 | 230 |
+| tpcb c=8, tps | 9564 | 7072 | 9297 |
+| tpcb c=8, CPU us/xact | 332 | 437 | 335 |
+| TPC-H SF1 serial, 22 queries, s (3 runs) | 20.1 (20.1-21.1) | 19.6 (19.6-20.3) | 20.7 (20.7-21.0) |
+| peak RSS MB (select-only / tpcb c=8 / TPC-H) | 233-259 / 244 / 308 | 290-357 / 363 / 369 | 293-358 / 372 / 370 |
+
+mimalloc cuts select-only CPU per transaction 20% (c=1) and 16% (c=8), tps +16% / +25% by best-of-3 (c=8 glibc runs
+were 102-108k, mimalloc 130-135k in the warm rounds). Its tpcb c=1 tps is +60% in rounds 2 and 3 (2.4k vs 1.2-1.5k)
+but CPU per transaction is flat (230 vs 247-260 us), so that is fsync timing, not allocation; c=8 CPU is equal.
+jemalloc gains less on select-only (c=1 -15% CPU, c=8 nothing) and costs 30-40% more CPU on tpcb in every round
+(cause not investigated; likely its per-thread arenas/background purging against our thread-per-connection sessions).
+TPC-H serial is a wash (all within +-3%, run-to-run noise), so big scans and hash joins are not malloc bound.
+Memory: both add 20-50% peak RSS (+55-120 MB on a 235 MB server; the preloaded allocators keep freed memory).
+
+Recommendation: worth adding, mimalloc, as a `#[global_allocator]` in the server binary only (the `mimalloc` crate,
+which vendors the C source and builds it with `cc`, so no system library; it is the one small dependency, a few
+thousand lines of C). The win is on the short-statement, planning-heavy path (select-only: 16-20% less CPU, the
+same malloc share P5-41 measured), none on TPC-H and none on fsync-bound tpcb. Not jemalloc: no better, and tpcb CPU
+is worse. The gain does not close the select-only gap to stock by itself (ours 49 us vs stock about 25-30), but it
+is the cheapest 15-20% left on the front-end path. It does not cover the macOS planning-time share: `LD_PRELOAD`
+measurements were Linux only, and macOS needs the crate (or the zone allocator) to test. Caveat: the crate's build
+is a C compile (cc is already needed for the stock build tooling, not for `cargo build`), and RSS rises about 25%.
