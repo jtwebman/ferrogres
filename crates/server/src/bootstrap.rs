@@ -1143,6 +1143,9 @@ impl Boot {
         self.x.set_database(1);
         let c = &self.cluster;
         let mut cat = catalog::CatalogSnapshot::load_with(c, "template1", libraries.clone())?;
+        // bootstrap.c's IgnoreSystemIndexes: no lookup through (nor insert
+        // into) an index before it is built
+        cat.rows.pending_reindex = self.indexes.iter().map(|i| i.1).collect();
         for &(heap, index) in self.indexes.iter().rev() {
             let bt = cat.btree(c, index)?;
             let ind = cat.index(index).cloned().ok_or_else(|| {
@@ -1182,6 +1185,7 @@ impl Boot {
                 )
             };
             let n = storage::nbtree::build::build(c, &bt, allequal, tuples, &dup)?;
+            cat.rows.pending_reindex.retain(|&i| i != index);
             cat = cat.index_update_stats(&self.x, heap, true, stats.heap_tuples, true)?;
             cat = cat.index_update_stats(&self.x, index, false, n, true)?;
             self.x.command_counter_increment()?;
