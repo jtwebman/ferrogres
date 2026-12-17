@@ -977,7 +977,7 @@ EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) of Q2, serial, the `min(ps_sup
 | Index Scan nation_pkey (4828 loops) | 4829 | 6035 | 4829 |
 
 Loops identical. The rest of Q2's plan matches stock's counts too, except the Hash's temp buffers (stock's 8
-batches spill; ours don't) and the Sort's memory. Q20's SubPlan (Aggregate over an index scan, 8508 loops) matches
+batches spill; ours don't), the Sort's memory and 9 hits stock's Sort adds over its input. Q20's SubPlan (Aggregate over an index scan, 8508 loops) matches
 stock, before and after.
 
 Left:
