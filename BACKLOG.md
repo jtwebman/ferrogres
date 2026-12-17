@@ -3167,7 +3167,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Q2 Linux ratio before/after closer to 1.0x; EXPLAIN ANALYZE loops match stock on a SubPlan test (stock test added).
 
 ### P5-46 per-row scan overhead: qual leaf calls, heap scan tuple view, deform walk
-- status: todo
+- status: doing (p5-46 agent, macOS only)
 - deps: none
 - owns: crates/query/src/exec/ (expr eval qual paths), crates/storage (heap scan current tuple, deform walk)
 - do: from P5-42 (Q21 lineitem scan profile): qual_n 13% (FuncLeaves clones both args and calls the builtin through a fn pointer; compare two by-value leaves inline like exec::compare does for sort keys), seq_next 15% (HeapScan::current rebuilds the tuple header view per row), advance 7.5%, deform walk ~20% at ~1.4x stock per column (try a compact per-column descriptor instead of the 40-byte Attr; bounds-check removal measured nothing).
