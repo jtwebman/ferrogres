@@ -492,7 +492,8 @@ fn set_var_from_str(s: &str, mut cp: usize) -> Result<(Var, usize)> {
     if !at(b, cp).is_ascii_digit() {
         return Err(invalid_syntax(s));
     }
-    let mut dec = vec![0u8; DEC_DIGITS as usize];
+    let mut dec = Vec::with_capacity(b.len() - cp + 2 * DEC_DIGITS as usize);
+    dec.resize(DEC_DIGITS as usize, 0);
     loop {
         let c = at(b, cp);
         if c.is_ascii_digit() {

@@ -1101,36 +1101,62 @@ fn read_chunk(r: &mut impl Read, buf: &mut Vec<u8>, eof: &mut bool) -> Result<()
     Ok(())
 }
 
+/// A field of a line: its value is `buf[start..end]` of the reader's
+/// attribute buffer (`attribute_buf` / `raw_fields`).
+#[derive(Clone, Copy)]
 enum Field {
     Null,
     Default,
-    Val(Vec<u8>),
+    Val(usize, usize),
 }
 
 fn octal(c: u8) -> bool {
     (b'0'..=b'7').contains(&c)
 }
 
-/// `CopyReadAttributesText`.
-fn attrs_text(line: &[u8], o: &Opts, ncols: usize, ndef: bool) -> Result<Vec<Field>> {
-    if ncols == 0 {
-        if !line.is_empty() {
-            return Err(error!(
-                sqlstate::BAD_COPY_FILE_FORMAT,
-                "extra data after last expected column"
-            ));
-        }
-        return Ok(Vec::new());
+/// The fields of a line with no columns: none, or an error.
+fn no_fields(line: &[u8]) -> Result<()> {
+    if !line.is_empty() {
+        return Err(error!(
+            sqlstate::BAD_COPY_FILE_FORMAT,
+            "extra data after last expected column"
+        ));
     }
-    let _ = ndef;
-    let mut out = Vec::new();
+    Ok(())
+}
+
+/// What a field is, from its raw text (`raw`) and de-escaped value.
+fn field_kind(raw: &[u8], o: &Opts, idx: usize, ncols: usize, quoted: bool, val: (usize, usize)) -> Field {
+    if !quoted && raw == o.null_print.as_bytes() {
+        Field::Null
+    } else if idx < ncols && o.default_print.as_deref().is_some_and(|d| raw == d.as_bytes()) {
+        Field::Default
+    } else {
+        Field::Val(val.0, val.1)
+    }
+}
+
+/// `CopyReadAttributesText`: the fields of `line` into `out`, their
+/// values into `buf`.
+fn attrs_text(line: &[u8], o: &Opts, ncols: usize, buf: &mut Vec<u8>, out: &mut Vec<Field>) -> Result<()> {
+    buf.clear();
+    out.clear();
+    if ncols == 0 {
+        return no_fields(line);
+    }
+    buf.reserve(line.len());
     let mut cur = 0usize;
     loop {
         let start = cur;
-        let mut val = Vec::new();
+        let vs = buf.len();
         let mut found_delim = false;
         let mut end;
         loop {
+            // the plain bytes up to the next delimiter or backslash at once
+            let rest = &line[cur..];
+            let k = rest.iter().position(|&c| c == o.delim || c == b'\\').unwrap_or(rest.len());
+            buf.extend_from_slice(&rest[..k]);
+            cur += k;
             end = cur;
             if cur >= line.len() {
                 break;
@@ -1141,105 +1167,91 @@ fn attrs_text(line: &[u8], o: &Opts, ncols: usize, ndef: bool) -> Result<Vec<Fie
                 found_delim = true;
                 break;
             }
-            if c == b'\\' {
-                if cur >= line.len() {
-                    break;
-                }
-                c = line[cur];
-                cur += 1;
-                match c {
-                    b'0'..=b'7' => {
-                        let mut v = (c - b'0') as u32;
+            // a backslash
+            if cur >= line.len() {
+                break;
+            }
+            c = line[cur];
+            cur += 1;
+            match c {
+                b'0'..=b'7' => {
+                    let mut v = (c - b'0') as u32;
+                    if cur < line.len() && octal(line[cur]) {
+                        v = (v << 3) + (line[cur] - b'0') as u32;
+                        cur += 1;
                         if cur < line.len() && octal(line[cur]) {
                             v = (v << 3) + (line[cur] - b'0') as u32;
                             cur += 1;
-                            if cur < line.len() && octal(line[cur]) {
-                                v = (v << 3) + (line[cur] - b'0') as u32;
-                                cur += 1;
-                            }
+                        }
+                    }
+                    c = (v & 0xff) as u8;
+                }
+                b'x' => {
+                    if cur < line.len() && line[cur].is_ascii_hexdigit() {
+                        let h = |b: u8| (b as char).to_digit(16).unwrap();
+                        let mut v = h(line[cur]);
+                        cur += 1;
+                        if cur < line.len() && line[cur].is_ascii_hexdigit() {
+                            v = (v << 4) + h(line[cur]);
+                            cur += 1;
                         }
                         c = (v & 0xff) as u8;
                     }
-                    b'x' => {
-                        if cur < line.len() && line[cur].is_ascii_hexdigit() {
-                            let h = |b: u8| (b as char).to_digit(16).unwrap();
-                            let mut v = h(line[cur]);
-                            cur += 1;
-                            if cur < line.len() && line[cur].is_ascii_hexdigit() {
-                                v = (v << 4) + h(line[cur]);
-                                cur += 1;
-                            }
-                            c = (v & 0xff) as u8;
-                        }
-                    }
-                    b'b' => c = 8,
-                    b'f' => c = 12,
-                    b'n' => c = b'\n',
-                    b'r' => c = b'\r',
-                    b't' => c = b'\t',
-                    b'v' => c = 11,
-                    _ => {}
                 }
+                b'b' => c = 8,
+                b'f' => c = 12,
+                b'n' => c = b'\n',
+                b'r' => c = b'\r',
+                b't' => c = b'\t',
+                b'v' => c = 11,
+                _ => {}
             }
-            val.push(c);
+            buf.push(c);
         }
-        let raw = &line[start..end];
-        let idx = out.len();
-        out.push(if raw == o.null_print.as_bytes() {
-            Field::Null
-        } else if idx < ncols
-            && o.default_print
-                .as_deref()
-                .is_some_and(|d| raw == d.as_bytes())
-        {
-            Field::Default
-        } else {
-            Field::Val(val)
-        });
+        out.push(field_kind(&line[start..end], o, out.len(), ncols, false, (vs, buf.len())));
         if !found_delim {
             break;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-/// `CopyReadAttributesCSV`.
-fn attrs_csv(line: &[u8], o: &Opts, ncols: usize) -> Result<Vec<Field>> {
+/// `CopyReadAttributesCSV`: the fields of `line` into `out`, their values
+/// into `buf`.
+fn attrs_csv(line: &[u8], o: &Opts, ncols: usize, buf: &mut Vec<u8>, out: &mut Vec<Field>) -> Result<()> {
+    buf.clear();
+    out.clear();
     if ncols == 0 {
-        if !line.is_empty() {
-            return Err(error!(
-                sqlstate::BAD_COPY_FILE_FORMAT,
-                "extra data after last expected column"
-            ));
-        }
-        return Ok(Vec::new());
+        return no_fields(line);
     }
+    buf.reserve(line.len());
     let (delimc, quotec, escapec) = (o.delim, o.quote, o.escape);
-    let mut out = Vec::new();
     let mut cur = 0usize;
     loop {
         let start = cur;
-        let mut val = Vec::new();
+        let vs = buf.len();
         let (mut found_delim, mut saw_quote) = (false, false);
-        let mut end;
+        let end;
         'field: loop {
-            // Not in quote
-            loop {
-                end = cur;
-                if cur >= line.len() {
+            // Not in quote: the bytes up to the next delimiter or quote at once
+            let rest = &line[cur..];
+            match rest.iter().position(|&c| c == delimc || c == quotec) {
+                None => {
+                    buf.extend_from_slice(rest);
+                    cur = line.len();
+                    end = cur;
                     break 'field;
                 }
-                let c = line[cur];
-                cur += 1;
-                if c == delimc {
-                    found_delim = true;
-                    break 'field;
-                }
-                if c == quotec {
+                Some(k) => {
+                    buf.extend_from_slice(&rest[..k]);
+                    cur += k + 1;
+                    if rest[k] == delimc {
+                        end = cur - 1;
+                        found_delim = true;
+                        break 'field;
+                    }
                     saw_quote = true;
-                    break;
                 }
-                val.push(c);
             }
             // In quote
             loop {
@@ -1253,34 +1265,22 @@ fn attrs_csv(line: &[u8], o: &Opts, ncols: usize) -> Result<Vec<Field>> {
                 cur += 1;
                 if c == escapec && cur < line.len() && (line[cur] == escapec || line[cur] == quotec)
                 {
-                    val.push(line[cur]);
+                    buf.push(line[cur]);
                     cur += 1;
                     continue;
                 }
                 if c == quotec {
                     break;
                 }
-                val.push(c);
+                buf.push(c);
             }
         }
-        let raw = &line[start..end];
-        let idx = out.len();
-        out.push(if !saw_quote && raw == o.null_print.as_bytes() {
-            Field::Null
-        } else if idx < ncols
-            && o.default_print
-                .as_deref()
-                .is_some_and(|d| raw == d.as_bytes())
-        {
-            Field::Default
-        } else {
-            Field::Val(val)
-        });
+        out.push(field_kind(&line[start..end], o, out.len(), ncols, saw_quote, (vs, buf.len())));
         if !found_delim {
             break;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The database encoding COPY FROM data in encoding `file` must exist in,
@@ -1304,10 +1304,8 @@ fn limit_len(s: &str) -> String {
     format!("{}...", &s[..n])
 }
 
-fn to_utf8(b: Vec<u8>) -> Result<String> {
-    String::from_utf8(b).map_err(|e| {
-        let u = e.utf8_error();
-        let bytes = e.as_bytes();
+fn to_utf8(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes).map_err(|u| {
         let from = u.valid_up_to();
         let to = from + u.error_len().unwrap_or(bytes.len() - from);
         let hex: Vec<String> = bytes[from..to]
@@ -1329,7 +1327,9 @@ struct Where {
     lineno: u64,
     attname: Option<String>,
     attval: Option<String>,
-    line: Option<String>,
+    /// The line shown when no column is (`line_buf`), if `show_line`.
+    line: Vec<u8>,
+    show_line: bool,
     binary: bool,
 }
 
@@ -1383,7 +1383,8 @@ impl Where {
                 },
             };
         }
-        let (id, args) = match (&self.attname, &self.attval, &self.line) {
+        let line = self.show_line.then(|| String::from_utf8_lossy(&self.line));
+        let (id, args) = match (&self.attname, &self.attval, line) {
             (Some(n), Some(v), _) => (
                 "COPY %s, line %llu, column %s: \"%s\"",
                 a(errors::args![
@@ -1399,7 +1400,7 @@ impl Where {
             ),
             (None, _, Some(l)) => (
                 "COPY %s, line %llu: \"%s\"",
-                a(errors::args![self.rel.clone(), self.lineno, limit_len(l)]),
+                a(errors::args![self.rel.clone(), self.lineno, limit_len(&l)]),
             ),
             _ => (
                 "COPY %s, line %llu",
@@ -1543,6 +1544,11 @@ pub(crate) struct CopyReader<'a> {
     defexprs: Vec<Option<ExprState>>,
     /// The error context (`CopyFromErrorCallback`'s state).
     wh: Where,
+    /// The current line's fields and their values (`attribute_buf`).
+    fields: Vec<Field>,
+    attr_buf: Vec<u8>,
+    /// Per column, the input functions to call directly (set at the first row).
+    plain_io: Vec<Option<types::TypeIo>>,
     pub(crate) num_errors: u64,
     /// LOG_VERBOSITY VERBOSE notices of soft errors, not yet sent.
     pub(crate) notices: Vec<PgError>,
@@ -1596,9 +1602,13 @@ impl<'a> CopyReader<'a> {
                 lineno: 0,
                 attname: None,
                 attval: None,
-                line: None,
+                line: Vec::new(),
+                show_line: false,
                 binary,
             },
+            fields: Vec::new(),
+            attr_buf: Vec::new(),
+            plain_io: Vec::new(),
             num_errors: 0,
             notices: Vec::new(),
         };
@@ -1622,12 +1632,14 @@ impl<'a> CopyReader<'a> {
                     break;
                 }
             }
-            self.wh.line = Some(String::from_utf8_lossy(&self.inp.line).into_owned());
+            self.wh.line.clone_from(&self.inp.line);
+            self.wh.show_line = true;
             if self.o.header.matching {
-                let f = if csv {
-                    attrs_csv(&self.inp.line, &self.o, self.attnums.len())?
+                let (f, buf) = (&mut self.fields, &mut self.attr_buf);
+                if csv {
+                    attrs_csv(&self.inp.line, &self.o, self.attnums.len(), buf, f)?
                 } else {
-                    attrs_text(&self.inp.line, &self.o, self.attnums.len(), false)?
+                    attrs_text(&self.inp.line, &self.o, self.attnums.len(), buf, f)?
                 };
                 if f.len() != self.attnums.len() {
                     return Err(error!(
@@ -1637,16 +1649,17 @@ impl<'a> CopyReader<'a> {
                         self.attnums.len()
                     ));
                 }
-                for (n, (fld, &i)) in f.into_iter().zip(&self.attnums).enumerate() {
+                for (n, (&fld, &i)) in f.iter().zip(&self.attnums).enumerate() {
                     let name = &self.attrs[i].attname;
                     match fld {
-                        Field::Val(v) if v == name.as_bytes() => {}
-                        Field::Val(v) => {
+                        Field::Val(s, e) if &buf[s..e] == name.as_bytes() => {}
+                        Field::Val(s, e) => {
+                            let v = &buf[s..e];
                             return Err(error!(
                                 sqlstate::BAD_COPY_FILE_FORMAT,
                                 "column name mismatch in header line field %d: got \"%s\", expected \"%s\"",
                                 n + 1,
-                                String::from_utf8_lossy(&v).into_owned(),
+                                String::from_utf8_lossy(v).into_owned(),
                                 name
                             ));
                         }
@@ -1670,7 +1683,7 @@ impl<'a> CopyReader<'a> {
         self.wh.lineno = self.inp.lineno;
         self.wh.attname = None;
         self.wh.attval = None;
-        self.wh.line = None;
+        self.wh.show_line = false;
         if binary {
             // CopyFromBinaryOneRow
             let c = self.inp.bin_read(2)?;
@@ -1702,7 +1715,8 @@ impl<'a> CopyReader<'a> {
             types::mb::to_server(db, &self.inp.line)?;
         }
         if !binary {
-            self.wh.line = Some(String::from_utf8_lossy(&self.inp.line).into_owned());
+            self.wh.line.clone_from(&self.inp.line);
+            self.wh.show_line = true;
         }
         if done {
             self.inp.drain()?;
@@ -1710,31 +1724,41 @@ impl<'a> CopyReader<'a> {
                 return Ok(Next::Eof);
             }
         }
-        let fields = if binary {
-            Vec::new()
-        } else if csv {
-            attrs_csv(&self.inp.line, &self.o, self.attnums.len())?
-        } else {
-            attrs_text(&self.inp.line, &self.o, self.attnums.len(), false)?
-        };
-        if !self.attnums.is_empty() && fields.len() > self.attnums.len() {
-            return Err(error!(
-                sqlstate::BAD_COPY_FILE_FORMAT,
-                "extra data after last expected column"
-            ));
+        if !binary {
+            let (f, buf) = (&mut self.fields, &mut self.attr_buf);
+            if csv {
+                attrs_csv(&self.inp.line, &self.o, self.attnums.len(), buf, f)?;
+            } else {
+                attrs_text(&self.inp.line, &self.o, self.attnums.len(), buf, f)?;
+            }
+            if !self.attnums.is_empty() && f.len() > self.attnums.len() {
+                return Err(error!(
+                    sqlstate::BAD_COPY_FILE_FORMAT,
+                    "extra data after last expected column"
+                ));
+            }
+        }
+        if self.plain_io.len() != self.attrs.len() {
+            self.plain_io = (self.attrs.iter())
+                .map(|a| typeio::plain_input(&ecx.io, a.atttypid))
+                .collect();
         }
         // Convert.
         let mut row: Row = vec![None; self.attrs.len()];
-        let mut fields = fields.into_iter();
         let mut skip = false;
         let mut row_erroneous = false;
-        for &m in &self.attnums {
+        for (k, &m) in self.attnums.iter().enumerate() {
             let a = &self.attrs[m];
             let fld = if binary {
-                self.wh.attname = Some(a.attname.clone());
-                read_bin_field(&mut self.inp)?
+                match read_bin_field(&mut self.inp, &mut self.attr_buf) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.wh.attname = Some(a.attname.clone());
+                        return Err(e);
+                    }
+                }
             } else {
-                let Some(fld) = fields.next() else {
+                let Some(&fld) = self.fields.get(k) else {
                     return Err(error!(
                         sqlstate::BAD_COPY_FILE_FORMAT,
                         "missing data for column \"%s\"", &a.attname
@@ -1746,8 +1770,8 @@ impl<'a> CopyReader<'a> {
                 continue;
             }
             let mut is_default = false;
-            let mut bin: Option<Vec<u8>> = None;
-            let mut string: Option<String> = match fld {
+            let mut bin: Option<&[u8]> = None;
+            let mut string: Option<&str> = match fld {
                 Field::Null => None,
                 Field::Default => {
                     if self.defexprs[m].is_none() {
@@ -1761,98 +1785,100 @@ impl<'a> CopyReader<'a> {
                         ));
                     }
                     is_default = true;
-                    Some(String::new())
+                    Some("")
                 }
-                Field::Val(v) if binary => {
-                    bin = Some(v);
+                Field::Val(s, e) if binary => {
+                    bin = Some(&self.attr_buf[s..e]);
                     None
                 }
-                Field::Val(v) => Some(to_utf8(v)?),
+                Field::Val(s, e) => Some(to_utf8(&self.attr_buf[s..e])?),
             };
             if csv {
                 if string.is_none() && self.force_notnull[m] {
-                    string = Some(self.o.null_print.clone());
-                } else if string.as_deref() == Some(self.o.null_print.as_str())
-                    && self.force_null[m]
-                {
+                    string = Some(&self.o.null_print);
+                } else if string == Some(self.o.null_print.as_str()) && self.force_null[m] {
                     string = None;
                 }
             }
-            self.wh.attname = Some(a.attname.clone());
-            self.wh.attval = string.clone();
-            if is_default {
-                row[m] = self.defexprs[m].as_ref().unwrap().eval(&[], ecx, None)?;
+            // (the error context names the column only when converting it
+            // failed: it is set below, not for every value)
+            let r = if is_default {
+                self.defexprs[m].as_ref().unwrap().eval(&[], ecx, None)
             } else {
-                let r = match &string {
-                    _ if binary => match &bin {
+                match string {
+                    _ if binary => match bin {
                         Some(b) => bin_recv_full(&ecx.io, a.atttypid, a.atttypmod, b).map(Some),
                         None => typeio::input_null(&ecx.io, a.atttypid).map(|_| None),
                     },
-                    Some(s) => typeio::input(&ecx.io, a.atttypid, s, a.atttypmod).map(Some),
+                    Some(s) => match &self.plain_io[m] {
+                        Some(io) => io.input_with(s, a.atttypmod, ecx.io.dt).map(Some),
+                        None => typeio::input(&ecx.io, a.atttypid, s, a.atttypmod).map(Some),
+                    },
                     None => typeio::input_null(&ecx.io, a.atttypid).map(|_| None),
-                };
-                match r {
-                    Ok(d) => row[m] = d,
-                    Err(e) if self.o.on_error == OnError::Stop => return Err(e),
-                    // matches fmgr.c InputFunctionCallSafe: C-language input
-                    // functions without errsave (a library may say so) raise ordinary errors
-                    Err(e)
-                        if ecx.io.cat.typ(a.atttypid).is_some_and(|t| {
-                            ecx.io.cat.proc(t.typinput).is_some_and(|p| {
-                                p.prolang == 13
-                                    && !crate::funccmds::c_input_is_soft(
-                                        &ecx.io.cat.rows.libraries,
-                                        p.probin.as_deref(),
-                                    )
-                            })
-                        }) =>
-                    {
-                        return Err(e);
-                    }
-                    Err(_) => {
-                        // matches copyfromparse.c: a domain rejecting NULL
-                        // makes ON_ERROR SET_NULL an error
-                        if self.o.on_error == OnError::SetNull
-                            && typeio::input_null(&ecx.io, a.atttypid).is_err()
-                        {
-                            let io = &ecx.io;
-                            let tn = crate::analyze::format_type_be(io.cat, io.sp, a.atttypid);
-                            let mut e = error!(
-                                sqlstate::NOT_NULL_VIOLATION,
-                                "domain %s does not allow null values",
-                                &tn
-                            )
-                            .detail(
-                                "ON_ERROR SET_NULL cannot be applied because column \"%s\" (domain %s) does not accept null values.",
-                                errors::args![a.attname.clone(), tn],
-                            );
-                            if let Some(t) = io.cat.typ(a.atttypid) {
-                                e.schema =
-                                    io.cat.namespace(t.typnamespace).map(|n| n.nspname.clone());
-                                e.datatype = Some(t.typname.clone());
-                            }
-                            return Err(e);
-                        }
-                        soft_error(
-                            &self.o,
-                            &self.wh,
-                            &mut self.num_errors,
-                            &mut row_erroneous,
-                            &mut self.notices,
-                        );
-                        if self.o.on_error == OnError::Ignore {
-                            skip = true;
-                            break;
-                        }
-                    }
                 }
+            };
+            let e = match r {
+                Ok(d) => {
+                    row[m] = d;
+                    continue;
+                }
+                Err(e) => e,
+            };
+            self.wh.attname = Some(a.attname.clone());
+            self.wh.attval = string.map(str::to_owned);
+            if is_default || self.o.on_error == OnError::Stop {
+                return Err(e);
             }
+            // matches fmgr.c InputFunctionCallSafe: C-language input
+            // functions without errsave (a library may say so) raise ordinary errors
+            if ecx.io.cat.typ(a.atttypid).is_some_and(|t| {
+                ecx.io.cat.proc(t.typinput).is_some_and(|p| {
+                    p.prolang == 13
+                        && !crate::funccmds::c_input_is_soft(
+                            &ecx.io.cat.rows.libraries,
+                            p.probin.as_deref(),
+                        )
+                })
+            }) {
+                return Err(e);
+            }
+            // matches copyfromparse.c: a domain rejecting NULL
+            // makes ON_ERROR SET_NULL an error
+            if self.o.on_error == OnError::SetNull
+                && typeio::input_null(&ecx.io, a.atttypid).is_err()
+            {
+                let io = &ecx.io;
+                let tn = crate::analyze::format_type_be(io.cat, io.sp, a.atttypid);
+                let mut e = error!(
+                    sqlstate::NOT_NULL_VIOLATION,
+                    "domain %s does not allow null values",
+                    &tn
+                )
+                .detail(
+                    "ON_ERROR SET_NULL cannot be applied because column \"%s\" (domain %s) does not accept null values.",
+                    errors::args![a.attname.clone(), tn],
+                );
+                if let Some(t) = io.cat.typ(a.atttypid) {
+                    e.schema = io.cat.namespace(t.typnamespace).map(|n| n.nspname.clone());
+                    e.datatype = Some(t.typname.clone());
+                }
+                return Err(e);
+            }
+            soft_error(
+                &self.o,
+                &self.wh,
+                &mut self.num_errors,
+                &mut row_erroneous,
+                &mut self.notices,
+            );
             self.wh.attname = None;
             self.wh.attval = None;
+            if self.o.on_error == OnError::Ignore {
+                skip = true;
+                break;
+            }
         }
         if skip {
-            self.wh.attname = None;
-            self.wh.attval = None;
             return Ok(Next::Skipped);
         }
         // Defaults for the columns not in the file.
@@ -2285,6 +2311,20 @@ fn copy_from(
         }
     }
     let mut processed = 0u64;
+    // the columns in the data whose type we can't write yet
+    let unwritable: Vec<usize> = (attrs.iter().enumerate())
+        .filter(|&(i, a)| {
+            !a.attbyval
+                && cat.type_io(a.atttypid).is_none()
+                && cat
+                    .typ(cat.base_type(a.atttypid))
+                    .is_none_or(|t| !crate::exec::typeio::user_base_type(t))
+                && cat.element_type(cat.base_type(a.atttypid)) == 0
+                && !modify::is_range_type(cat, cat.base_type(a.atttypid))
+                && attnums.contains(&i)
+        })
+        .map(|(i, _)| i)
+        .collect();
     // CopyFrom: a BulkInsertState always; the FSM is skipped for storage
     // made in this transaction; rows are buffered for heap_multi_insert
     // (CIM_MULTI) unless a BEFORE/INSTEAD row trigger or a volatile default
@@ -2311,7 +2351,7 @@ fn copy_from(
                 if !indexes.is_empty() {
                     // Stock indexes the rows when it flushes its multi-insert
                     // buffer, where the line is no longer at hand.
-                    rd.wh.line = None;
+                    rd.wh.show_line = false;
                     crate::indexcmds::insert_entries(&ecx, loc.unwrap(), &indexes, &row, tid)?;
                 }
                 if let Some(rt) = &trigs {
@@ -2376,23 +2416,12 @@ fn copy_from(
                 continue;
             }
             // ExecConstraints and the writability of each value's type.
-            for ((a, v), i) in attrs.iter().zip(&row).zip(0..) {
-                if v.is_some()
-                    && !a.attbyval
-                    && cat.type_io(a.atttypid).is_none()
-                    && cat
-                        .typ(cat.base_type(a.atttypid))
-                        .is_none_or(|t| !crate::exec::typeio::user_base_type(t))
-                    && cat.element_type(cat.base_type(a.atttypid)) == 0
-                    && !modify::is_range_type(cat, cat.base_type(a.atttypid))
-                    && attnums.contains(&i)
-                {
-                    return Err(error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "writing values of type %s is not supported yet",
-                        cat.typ(a.atttypid).map_or("?", |t| t.typname.as_str())
-                    ));
-                }
+            if let Some(&i) = unwritable.iter().find(|&&i| row[i].is_some()) {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "writing values of type %s is not supported yet",
+                    cat.typ(attrs[i].atttypid).map_or("?", |t| t.typname.as_str())
+                ));
             }
             if let Some(rt) = &trigs {
                 let n0 = ctx.session.notices.borrow().len();
@@ -2458,7 +2487,7 @@ fn copy_from(
                     }
                 };
                 if !l.indexes.is_empty() {
-                    rd.wh.line = None;
+                    rd.wh.show_line = false;
                     crate::indexcmds::insert_entries(&ecx, l.loc, &l.indexes, &lrow, tid)?;
                 }
                 if let Some(rt) = &l.trigs {
@@ -2517,7 +2546,7 @@ fn copy_from(
             let tid = heapam::insert_bulk(ctx.xact, loc, &desc, &row, &mut bi)?;
             after_insert!(row, tid);
         }
-        rd.wh.line = None;
+        rd.wh.show_line = false;
         flush!();
         Ok(())
     })();
@@ -3528,7 +3557,7 @@ fn read_bin_header(inp: &mut Input) -> Result<()> {
 }
 
 /// `CopyReadBinaryAttribute`'s framing: one field's bytes, `Null` for -1.
-fn read_bin_field(inp: &mut Input) -> Result<Field> {
+fn read_bin_field(inp: &mut Input, buf: &mut Vec<u8>) -> Result<Field> {
     let eof = || {
         error!(
             sqlstate::BAD_COPY_FILE_FORMAT,
@@ -3550,7 +3579,8 @@ fn read_bin_field(inp: &mut Input) -> Result<Field> {
     if v.len() != n as usize {
         return Err(eof());
     }
-    Ok(Field::Val(v))
+    *buf = v;
+    Ok(Field::Val(0, n as usize))
 }
 
 fn force_flags_query(sel: &ColSel, names: &[String]) -> Result<Vec<bool>> {

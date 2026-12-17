@@ -164,6 +164,16 @@ pub(crate) fn no_xml_support() -> errors::PgError {
     )
 }
 
+/// The I/O functions [`input`] ends up calling for `typ` when it is a plain
+/// built-in type (no domain, reg* or encoding special case), for callers
+/// converting many values (COPY FROM) to look up once.
+pub fn plain_input(cx: &IoCx, typ: Oid) -> Option<types::TypeIo> {
+    let special = is_reg(typ)
+        || matches!(typ, types::typoid::BYTEA | types::typoid::CHAR)
+        || cx.cat.typ(typ).is_some_and(|t| t.typtype == b'd');
+    if special { None } else { cx.cat.type_io(typ) }
+}
+
 /// The input function (`typinput`) of `typ` applied to `s`.
 pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
     use oid::*;
