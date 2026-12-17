@@ -435,7 +435,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q6/Q10 serial and default before/after on Linux, Q6 <= 1.15x; md5 = stock; stock binary + isolation green.
 
 ### P5-62 columns read only by a scan filter don't travel up; lazy deform for join probes (Q13 1.65x, Q17)
-- status: doing (p5-62 agent)
+- status: done (p5-62: Plan::SeqScan.qual_only: trailing columns only the scan's quals read (in scan_only, not needed above, not read by VIRTUAL columns/PHVs at the scan) deformed for the filter but returned NULL (executor-only; EXPLAIN unchanged); hash join with plain-column outer keys has its outer seq scan deform only key columns, the rest filled from the current tuple at first candidate / unmatched LEFT-FULL / batch spill / Parallel Hash partition; single int4 group key stored in the hash agg entry; stock test hash_lazy (join types, batches, PHJ, UPDATE/DELETE/MERGE/FOR UPDATE). Linux best of 5 ours/stock: Q17 serial 2.09 -> 1.65, default 2.05 -> 1.59; Q13 serial 1.85 -> 1.79, default 1.96 -> 2.02 (noise, stock moved 22%); Q5/Q9/Q18 unchanged. Left: Q13 projection between agg and join + row drops ~9% (P5-50 Left 1), per-group state allocation, spilled batches write whole rows; Q17 per-call deform setup (storage fast path); only seq scans defer columns)
 - deps: none
 - owns: crates/query planner scan_cols / tlist, crates/query/src/exec hash join probe
 - do: from P5-58: Q13 carries o_comment (a heap allocation per row) through the join although only the scan's NOT LIKE reads it: scan_cols appends filter columns to the scan's output, so the executor can't drop them; stock's scan tlist holds only columns needed above (use_physical_tlist aside). Q17 deforms l_quantity/l_extendedprice for all 6M rows while stock deforms only l_partkey until a probe matches (slot_getattr lazily). Also Q13's hash agg: whole first row plus Vec<Group> per group, three pointer hops vs stock's two.
@@ -535,7 +535,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: check.sh --regress --isolation and contrib pass on Linux; an image runs pgbench.
 
 ### P9-55 flaky stock tests under load: logical_replication_conflict_disable_skip, ferro_standby_pin_conflicts
-- status: doing (p9-55 agent, macOS; first merge attempt broke 32 TAP subscription tests (026_stats, 029_on_error, 035_conflicts, 100_bugs): back with the agent)
+- status: done (p9-55: both were real bugs. (1) ferro_standby_pin_conflicts: DROP TABLESPACE replay on the standby rebuilt its conflicting-session list on every wait pass and at the deadline cancelled whatever query ran (often the test's poll), counted twice; now the list is fixed at wait start like GetConflictingVirtualXIDs (walreceiver.rs). (2) logical_replication_conflict_disable_skip: the apply worker's drop of a tablesync origin still held failed at once and disable_on_error disabled the subscription; drop_by_name(nowait) like stock (internal callers wait, retry 10 ms, cancellable; ponytail: no condvar), disable-on-error forgets the start time (immediate restart on ENABLE), errors disable/count only in apply/tablesync (incl. COPY)/sequencesync like stock (first attempt reset the flag before the tablesync error propagated: broke TAP 026/029, fixed). 10/10 each under load; check.sh --regress --isolation green, TAP subscription 615/615 (100_bugs #21-24 also lost on main -> P9-58))
 - deps: none
 - owns: crates/server/tests/stock.rs (those tests), maybe logical apply worker / recovery conflict code
 - do: (1) logical_replication_conflict_disable_skip failed once in a full stock run 2026-12-16 (poll_until 60 s deadline at stock.rs ~17137) while check.sh and an agent ran; passes 3/3 alone. Find what it waits on (apply worker restart after disable/skip?) and whether ours is slow there vs stock or the deadline is just short under load. (2) ferro_standby_pin_conflicts failed once 2026-12-17 in a full stock run under load: a recovery-conflict counter read 2 where 1 was expected; passes alone. Find whether we count a conflict twice (a real bug: stock counts once per cancelled backend) or the test races.
@@ -578,6 +578,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P9-55 + P5-62 (one batch): two flaky tests were real bugs (standby conflict double count, origin drop race); Q17 Linux 2.09x -> 1.65x stock; check.sh --regress --isolation green (stock 572, regress 243/243, isolation 139/139, contrib 197/197), TAP subscription 615/615.
 - 2026-12-17 P5-52: bgwriter not needed (eviction writes ~2% at tpcb c=8/32 Linux); new Linux tpcb baseline 0.79/0.94/0.56 tps, CPU/xact 1.51x/1.34x/1.87x -> P5-63.
 - 2026-12-17 P5-60: heap update/delete/lock/prune change held pages in place, WAL = main; check.sh --regress --isolation green (stock 571, regress 243/243, isolation 139/139, contrib 197/197), crashtest 20/20.
 - 2026-12-17 P5-58: hash join row recycling, inline int4 keys; Linux serial Q17 1.82x -> 1.67x, Q13 1.87x -> 1.65x stock; check.sh --regress --isolation green (stock 571, regress 243/243, isolation 139/139, contrib 197/197).
@@ -612,3 +613,17 @@ Newest first; the last 20 here, the full log in docs/backlog-done.md.
 - 2026-12-16 P5-37a: io_method=worker async seq-scan reads via I/O worker threads (storage aio.rs); flat in the container (cached reads), needs real disk; stock 557, isolation 139/139.
 - 2026-12-15 batch check green on 43b00715: regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66.
 - 2026-12-15 P5-23: disabled nodes counted through Gather and upper paths; crashtest plan check fixed.
+
+### P9-57 TAP recovery/038_save_logical_slots_shutdown flaky (slot confirmed_flush vs shutdown checkpoint)
+- status: todo
+- deps: none
+- owns: crates/storage (checkpointer shutdown, logical slot save), crates/server walsender shutdown
+- do: fails ~3 of 4 runs on main (2026-12-17): "not ok 2 - Check that the slot's confirmed_flush LSN is the same as the latest_checkpoint location". Stock's shutdown waits for walsenders to send all WAL up to the shutdown checkpoint and the subscriber to confirm it, then CheckPointReplicationSlots(is_shutdown=true) saves slots whose confirmed_flush moved (slot.c last_saved_confirmed_flush). Find which step we skip or order differently.
+- done when: 10/10 runs pass; TAP recovery suite no worse.
+
+### P9-58 TAP subscription/100_bugs: injection point logical-replication-relation-received
+- status: todo
+- deps: none
+- owns: crates/server logical apply worker (logicalrep_relation open), ext injection points
+- do: 100_bugs times out after #20 on main: it attaches injection point 'logical-replication-relation-received' with callback logicalrep_relation_redirect (test_decoding? see upstream src/test/subscription/t/100_bugs.pl and the injection_points module) and waits for 'cannot use relation "pg_catalog.pg_class" as logical replication target'. We don't have that injection point. Add it at the matching place (upstream logical/relation.c) and the check that refuses a catalog relation as target.
+- done when: 100_bugs passes all its tests; tap-passlist updated by the lead.
