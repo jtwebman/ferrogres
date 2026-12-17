@@ -515,22 +515,18 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
             true => &self.data.as_ref()[HEADER_LEN..self.hoff as usize],
             false => &[][..],
         };
-        for i in lo..stop {
-            let w = want.is_none_or(|n| n[i]);
-            if hasnull && nulls[i >> 3] & (1 << (i & 7)) == 0 {
-                starts[i] = off as u32;
-                if w {
-                    vals[i] = None;
-                }
-                continue;
-            }
-            let start;
-            (start, off) = self.step(tp, off, cols[i])?;
-            starts[i] = start as u32;
-            if w {
-                vals[i] = Some(self.fetch(tp, start, cols[i], detoast)?);
-            }
-        }
+        let walk = Walk {
+            tp,
+            nulls,
+            cols,
+            want: want.unwrap_or(&[]),
+        };
+        off = match (hasnull, want.is_some()) {
+            (false, true) => self.walk::<false, true>(&walk, lo..stop, off, starts, vals, detoast)?,
+            (true, true) => self.walk::<true, true>(&walk, lo..stop, off, starts, vals, detoast)?,
+            (false, false) => self.walk::<false, false>(&walk, lo..stop, off, starts, vals, detoast)?,
+            (true, false) => self.walk::<true, false>(&walk, lo..stop, off, starts, vals, detoast)?,
+        };
         for i in stop..end {
             starts[i] = off as u32;
             if want.is_none_or(|n| n[i]) {
@@ -565,6 +561,40 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
             }
             None => (0..lo).try_for_each(one),
         }
+    }
+
+    /// The staged deform's walk over present columns `range` from `off`:
+    /// each one's start into `starts`, the wanted ones' values into
+    /// `vals`; where the walk ends. Monomorphized on whether the tuple has
+    /// NULLs and whether only some columns are wanted (the loop tests
+    /// neither per column).
+    #[inline(always)]
+    fn walk<const NULLS: bool, const SOME: bool>(
+        &self,
+        w: &Walk,
+        range: std::ops::Range<usize>,
+        mut off: usize,
+        starts: &mut [u32],
+        vals: &mut [Option<Datum>],
+        detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
+    ) -> Result<usize> {
+        for i in range {
+            let wanted = !SOME || w.want[i];
+            if NULLS && w.nulls[i >> 3] & (1 << (i & 7)) == 0 {
+                starts[i] = off as u32;
+                if wanted {
+                    vals[i] = None;
+                }
+                continue;
+            }
+            let start;
+            (start, off) = self.step(w.tp, off, w.cols[i])?;
+            starts[i] = start as u32;
+            if wanted {
+                vals[i] = Some(self.fetch(w.tp, start, w.cols[i], detoast)?);
+            }
+        }
+        Ok(off)
     }
 
     /// How many columns' starts `p` already holds for this tuple (a slot's
@@ -760,6 +790,15 @@ impl DeformPos {
     pub fn reset(&mut self) {
         (self.valid, self.next) = (0, 0);
     }
+}
+
+/// What [`HeapTuple::walk`] reads: the tuple's data, its null bitmap,
+/// the columns and which are wanted.
+struct Walk<'a> {
+    tp: &'a [u8],
+    nulls: &'a [u8],
+    cols: &'a [Col],
+    want: &'a [bool],
 }
 
 /// A column as the deform walk reads it (stock's `CompactAttribute`):
