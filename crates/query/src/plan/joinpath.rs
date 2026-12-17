@@ -8984,6 +8984,7 @@ impl Planner<'_, '_> {
             ec_made: &ec_made,
             join_order: &self.join_order,
             attr_needed: &self.attr_needed,
+            reltarget: &self.upper_needed,
             top: (&top_rels, &top_order),
             scoped: &scoped,
         };
@@ -9593,6 +9594,8 @@ struct Builder<'b> {
     rels: &'b HashMap<usize, (Oid, bool)>,
     /// [`super::Level::attr_needed`].
     attr_needed: &'b super::AttrNeeded,
+    /// [`super::Level::reltarget`].
+    reltarget: &'b HashMap<usize, super::AttSet>,
     /// The level's relations and its final target list's Vars.
     top: (&'b BTreeSet<usize>, &'b [(usize, i16)]),
     /// [`JoinSearch::scoped`].
@@ -10161,6 +10164,11 @@ impl Builder<'_> {
         if !join && !scan {
             return None;
         }
+        // (a scan's columns read above it, as EXPLAIN shows them)
+        let rt = |&c: &(usize, i16)| {
+            let (r, a) = self.kid.map_or(c, |k| k.parent_col(c, rels).0);
+            self.reltarget.get(&r).is_some_and(|s| s.contains(&a))
+        };
         let keys = inner.layout();
         let order = match join {
             true => self.join_order.order(rels, &keys),
@@ -10168,7 +10176,7 @@ impl Builder<'_> {
         };
         let cols: Vec<(usize, i16)> = (order.into_iter())
             .map(|i| keys[i])
-            .filter(|c| read.contains(c) || self.needed_above(c, rels))
+            .filter(|c| read.contains(c) || self.needed_above(c, rels) || scan && rt(c))
             .collect();
         (cols != keys).then_some(cols)
     }
