@@ -1061,7 +1061,7 @@ fn log_prune(
 ) -> Result<()> {
     let do_prune = !redirected.is_empty() || !dead.is_empty() || !unused.is_empty();
     let do_set_vm = vmflags != 0;
-    let lsn = page::header(&pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?[..]).lsn;
+    let lsn = page::header(pool.lock_page(&c.smgr, rel, Fork::Main, blk)?).lsn;
     let mut regflags = xlog::REGBUF_STANDARD;
     if lsn == 0 {
         regflags |= xlog::REGBUF_FORCE_IMAGE;
@@ -1164,7 +1164,7 @@ fn prune_and_freeze(
     old_vmbits: u8,
 ) -> Result<Plan> {
     let hint_fpi = set_hints(pool, c, rel, blk)?;
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+    let p = pool.lock_page(&c.smgr, rel, Fork::Main, blk)?;
     let mut st = plan(c, &p[..], blk, pp.horizon, pp.freeze, pp.mark_unused_now)?;
     st.set_all_visible &= pp.set_vm;
     st.set_all_frozen &= st.set_all_visible;
@@ -1228,8 +1228,9 @@ fn prune_and_freeze(
         // only a hint: MarkBufferDirtyHint
         (c.buffers).hint_held(pool, rel, Fork::Main, blk, true, hint_prune)?;
     }
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
     if do_prune || do_freeze || do_set_vm {
+        // in place: log_prune's record covers it
+        let p = pool.held_mut(&c.smgr, rel, Fork::Main, blk)?;
         if do_hint_prune {
             hint_prune(p);
         }
@@ -1267,6 +1268,7 @@ fn prune_and_freeze(
             pp.xid,
         )?;
     } else {
+        // (VACUUM's page, taken with a copy: nothing to log)
         pool.skip_wal(rel, Fork::Main, blk);
     }
     st.set_all_visible = do_set_vm && old_vmbits & VM_ALL_VISIBLE == 0;
@@ -1418,8 +1420,7 @@ fn prune_opt_then(
     };
     let st = prune_and_freeze(&mut pool, c, rel, blk, &pp, old_vmbits)?;
     if st.set_all_visible {
-        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
-        let free = page::heap_free_space(&p[..]);
+        let free = page::heap_free_space(pool.lock_page(&c.smgr, rel, Fork::Main, blk)?);
         crate::freespace::record(&mut pool, c, rel, blk, free)?;
     }
     // (pgstat_update_heap_dead_tuples: the items gone for good)

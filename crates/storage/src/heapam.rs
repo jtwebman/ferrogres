@@ -394,11 +394,12 @@ fn clear_all_visible(
     rel: RelFileLocator,
     blk: u32,
 ) -> Result<(bool, Option<u32>)> {
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
-    let flags = page::header(&p[..]).flags;
+    let flags = page::header(pool.lock_page(&c.smgr, rel, Fork::Main, blk)?).flags;
     if flags & PD_ALL_VISIBLE == 0 {
         return Ok((false, None));
     }
+    // in place: the caller's record covers it
+    let p = pool.held_mut(&c.smgr, rel, Fork::Main, blk)?;
     page::set_flags(&mut p[..], flags & !PD_ALL_VISIBLE);
     Ok((true, vm_clear(pool, c, rel, blk, 3)?))
 }
@@ -415,16 +416,13 @@ fn vm_clear(
     // visibilitymap.c: 2 bits per heap block after the page header.
     const PER_PAGE: u32 = (BLCKSZ as u32 - page::HEADER_SIZE as u32) * 4;
     let (map_blk, rest) = (blk / PER_PAGE, blk % PER_PAGE);
-    if map_blk < pool.nblocks(&c.smgr, rel, Fork::Vm)? {
-        let vm = pool.page(&c.smgr, c.checksums(), rel, Fork::Vm, map_blk)?;
-        let (b, mask) = (
-            &mut vm[page::HEADER_SIZE + rest as usize / 4],
-            bits << ((rest % 4) * 2),
-        );
-        if *b & mask != 0 {
-            *b &= !mask;
-            return Ok(Some(map_blk));
-        }
+    let (at, mask) = (page::HEADER_SIZE + rest as usize / 4, bits << ((rest % 4) * 2));
+    if map_blk < pool.nblocks(&c.smgr, rel, Fork::Vm)?
+        && pool.lock_page(&c.smgr, rel, Fork::Vm, map_blk)?[at] & mask != 0
+    {
+        // in place: the caller's record registers the map block
+        pool.held_mut(&c.smgr, rel, Fork::Vm, map_blk)?[at] &= !mask;
+        return Ok(Some(map_blk));
     }
     Ok(None)
 }
@@ -827,7 +825,7 @@ fn replica_identity(
 /// The page holds just the tuple at offset 1: replay can rebuild it from
 /// scratch (`XLOG_HEAP_INIT_PAGE`).
 fn only_tuple(pool: &mut Pool, c: &Cluster, rel: RelFileLocator, tid: Tid) -> Result<bool> {
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+    let p = pool.lock_page(&c.smgr, rel, Fork::Main, tid.0)?;
     Ok(tid.1 == 1 && page::max_offset(&p[..]) == 1)
 }
 
@@ -955,7 +953,7 @@ fn insert_opts(
     let at = put_anywhere(&mut pool, x, rel, &t, xid, save, bi, 1, None, true, true)?;
     if token != 0 {
         // RelationPutHeapTuple leaves the token in place
-        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, at.tid.0)?;
+        let p = pool.held_mut(&c.smgr, rel, Fork::Main, at.tid.0)?;
         let off = page::item_id(&p[..], at.tid.1).off as usize;
         put_ctid(&mut p[off..], (token, SPEC_TOKEN_OFFSET));
     }
@@ -975,8 +973,8 @@ pub fn finish_speculative(x: &Transaction, rel: RelFileLocator, tid: Tid) -> Res
     let xid = x.xid()?;
     let c = x.cluster();
     let mut pool = c.buffers.write(&c.io);
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
-    tuple_on(&p[..], tid)?;
+    tuple_on(pool.lock_page(&c.smgr, rel, Fork::Main, tid.0)?, tid)?;
+    let p = pool.held_mut(&c.smgr, rel, Fork::Main, tid.0)?;
     let at = page::item_id(&p[..], tid.1).off as usize;
     put_ctid(&mut p[at..], tid);
     let mut r = Record::new(xlog::RM_HEAP_ID, XLOG_HEAP_CONFIRM, xid);
@@ -1000,8 +998,7 @@ pub fn abort_speculative(
     let xid = x.xid()?;
     let c = x.cluster();
     let mut pool = c.buffers.write(&c.io);
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
-    let mut t = tuple_on(&p[..], tid)?;
+    let mut t = tuple_on(pool.lock_page(&c.smgr, rel, Fork::Main, tid.0)?, tid)?;
     if t.xmin != xid {
         return Err(error!(
             sqlstate::INTERNAL_ERROR,
@@ -1013,6 +1010,7 @@ pub fn abort_speculative(
     } else {
         Vec::new()
     };
+    let p = pool.held_mut(&c.smgr, rel, Fork::Main, tid.0)?;
     // ponytail: prunable from our xid on, not TransactionXmin (pruned a
     // little later than stock's)
     page::set_prunable(&mut p[..], xid);
@@ -1751,7 +1749,7 @@ pub fn delete_wait(
     if logical == Some(true) {
         log_new_cid(&mut pool, x, rel, &t)?;
     }
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+    let p = pool.held_mut(&c.smgr, rel, Fork::Main, tid.0)?;
     store_header(&mut p[..], &t);
     page::set_prunable(&mut p[..], xid);
     let (cleared, vm) = clear_all_visible(&mut pool, c, rel, tid.0)?;
@@ -1977,7 +1975,7 @@ fn log_lock(
     xid: TransactionId,
 ) -> Result<()> {
     let tid = t.tid;
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+    let p = pool.held_mut(&c.smgr, rel, Fork::Main, tid.0)?;
     store_header(&mut p[..], t);
     let all_visible = page::header(&p[..]).flags & PD_ALL_VISIBLE != 0;
     let vm = if all_visible {
@@ -2307,7 +2305,7 @@ pub fn update_wait(
         // the old page took it after all (space freed while it was let
         // go): heap-only, as stock decides HOT once both pages are locked
         set_im2(&mut newtup, true, heap::HEAP_ONLY_TUPLE);
-        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+        let p = pool.held_mut(&c.smgr, rel, Fork::Main, tid.0)?;
         let at = page::item_id(&p[..], new_tid.1).off as usize;
         p[at + 18..at + 20].copy_from_slice(&newtup[18..20]);
     }
@@ -2322,7 +2320,7 @@ pub fn update_wait(
     if hot_ok && new_tid.0 == tid.0 {
         old.infomask2 |= HEAP_HOT_UPDATED;
     }
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+    let p = pool.held_mut(&c.smgr, rel, Fork::Main, tid.0)?;
     store_header(&mut p[..], &old);
     if new_tid.0 != tid.0 {
         // PageSetFull: the old page could use pruning
@@ -2387,7 +2385,7 @@ fn log_update(
             0 => c.buffers.with_wal(true, |w, _| Ok(w.redo))?,
             r => r,
         };
-        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, new.tid.0)?;
+        let p = pool.lock_page(&c.smgr, rel, Fork::Main, new.tid.0)?;
         if xlog::page_lsn(&p[..]) > redo {
             let o = &old.data[old.hoff as usize..];
             let n = &newtup[hoff..];
@@ -2560,7 +2558,7 @@ pub fn inplace_update(
         // changed (after the wait above, as stock's)
         return Ok(Inplace::Done);
     }
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+    let p = pool.held_mut(&c.smgr, rel, Fork::Main, tid.0)?;
     p[at + hoff..at + new.len()].copy_from_slice(&new[hoff..]);
     // xl_heap_inplace: offnum, dbId, tsId, relcacheInitFileInval, nmsgs.
     // ponytail: no invalidation messages (only a hot standby's backends
