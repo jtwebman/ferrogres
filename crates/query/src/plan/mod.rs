@@ -8858,13 +8858,13 @@ impl Planner<'_, '_> {
 
     fn collect_needed(&mut self) {
         let mut needed: Vec<(usize, i16)> = Vec::new();
-        for e in self.q.exprs() {
+        self.q.for_each_expr(|e| {
             if self.placeholder_expr(e) {
-                continue;
+                return;
             }
             if let Some(r) = joinpath::foreign_whole_row(self.cat, self.q, e) {
                 needed.push((r, 0));
-                continue;
+                return;
             }
             let ret = self.target_returning(e);
             needed.extend(
@@ -8872,7 +8872,7 @@ impl Planner<'_, '_> {
                     .filter(|v| !(ret && v.varno == self.q.result_relation))
                     .map(|v| (v.varno, v.varattno)),
             );
-        }
+        });
         // LATERAL subqueries read columns of this level.
         for rte in &self.q.rtable {
             if let RteKind::Subquery(sq) = &rte.kind {
