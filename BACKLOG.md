@@ -378,7 +378,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q9 estimates and EXPLAIN (COSTS OFF) match stock at SF1 on Linux and macOS.
 
 ### P5-54 btree rescans: reuse one BtScan instead of building one per rescan
-- status: todo
+- status: doing (p5-54 agent, macOS only)
 - deps: none
 - owns: crates/storage (nbtree scan), crates/query/src/exec/ (index scan rescan)
 - do: from P5-35: Q22's inner index-only probes take 11.5 ms vs stock 5.5: every rescan builds a new BtScan (clones BtIndex with its Strings/Vecs and an Arc<Cluster>, copies matching items into a VecDeque); 3.7 buffer pins per probe vs stock 3.0 (EXPLAIN BUFFERS differs); under parallel the probes are half of each worker's time (pin contention). Stock: btrescan reuses the scan opaque, items in a fixed so->currPos array.
