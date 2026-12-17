@@ -11,7 +11,7 @@ that isn't in this file is done.
 - **Phase:** 5, speed (owner: functionality first, then perf to 1.0x stock judged on Linux, then the soak run P9-11).
 - **Last batch check** (P5-50 merge, 2026-12-16): stock 569/569, check ok, regress 243/243, isolation 139/139,
   contrib 197/197, modules 8/8, ecpg 66/66, qfuzz clean. TAP 25,277/25,485 (`tests/tap-passcount.txt`).
-- **Perf next, by impact:** P5-57 COPY (doing), P5-58 TPC-H per-query (Q17/Q6/Q13), P5-56 text builtins, P5-36 rest (planner CPU per statement),
+- **Perf next, by impact:** P5-57 COPY (doing), P5-58 TPC-H per-query (Q17/Q6/Q13), P5-36 rest (planner CPU per statement),
   P5-53 Q9 LIKE estimate, P5-50 rest (join output columns), P5-52 bgwriter (measure first), P5-32 re-baseline
   every benchmark (baseline/parity.md's top tables predate the 2026-12-16 work).
 - **Machine rules:** at most 2 agents; only one while a batch check or whole-stock run is going (memory);
@@ -391,7 +391,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q22/Q21/Q2 serial ratios before/after closer to 1.0x; Q2 SubPlan buffer counts match stock; stock binary + isolation green.
 
 ### P5-56 length(text) and other hot text builtins 2-3x stock
-- status: doing (p5-56 agent, macOS only)
+- status: done (p5-56: mbstrlen_with_len called mb::encoding_mblen("UTF8") per character (name compare + copy); now lead-byte decode with 8-byte ASCII skip (truncation error/NUL stop kept); substring single pass; find/strpos skip to the needle's first byte; dotrim allocation-free; concat uses args in place, text/varchar bytes appended directly; LIKE % jumps to the next possible first byte (deterministic collation, non-continuation byte). macOS ours/stock 2M rows: length 2.98 -> 1.07, multibyte length 3.11 -> 1.02, substring 2.49 -> 1.13, upper 2.48 -> 1.12, || 3.50 -> 1.03, concat 3.71 -> 1.15, btrim 2.34 -> 0.73, Q13 NOT LIKE 1.34 -> 1.10; upstream strings/text/varchar/char SQL identical; check.sh --regress --isolation green. Left: plain count(x) scan 1.4x (scan cost); Q13 join/agg 1.6x (P5-58); concat fast path doesn't mimic textout on invalid UTF-8 (corrupt data only))
 - deps: none
 - owns: crates/types (text functions), crates/query/src/exec/funcs.rs (their wrappers)
 - do: from P5-48/P5-49: `length(text)` is ~0.3 s vs stock ~0.1 on 2M md5 strings (24% of a synthetic join); check the call path (Datum clone/detoast per call, char counting via chars() instead of pg_mbstrlen fast path for ASCII/UTF-8, encoding lookup per call). Also profile substring/position/upper/lower/concat on TPC-H-style data and fix the same patterns.
@@ -542,6 +542,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P5-56: text builtins within ~1.15x stock (length 2.98x -> 1.07x macOS); check.sh --regress --isolation green (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-32b: Linux re-baseline: TPC-H serial 1.37x, default 1.31x (were 2.37/2.65), select-only c=1 0.69, tpcb 0.61-0.85, COPY 2.63x, create/drop 2.93x.
 - 2026-12-17 P5-55: btree compare ~stock speed, correlated SubPlans rescan (Q2 buffers = stock, Q20 1.32 -> 1.07 macOS); check.sh --regress --isolation green (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-49: Parallel Hash per-participant batch files + parallel repartition (spilling PHJ 3.3x -> 1.5x stock; Linux Q9 default 0.77x); check.sh --regress --isolation green on the merge (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
