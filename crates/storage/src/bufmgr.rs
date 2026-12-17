@@ -2148,36 +2148,66 @@ impl Pool {
             sh.set_nblocks(rel, fork, blk + 1);
             return Ok((blk, p));
         }
+        let blk = self.extend_by(smgr, rel, fork, 1, init)?;
+        Ok((blk, &mut self.held.get_mut(&(rel, fork, blk)).unwrap().page))
+    }
+
+    /// Add `n` new blocks, all held, the first initialized by `init`, the
+    /// others zero (`ExtendBufferedRelBy`): the file grows by all of them
+    /// at once (`smgrzeroextend`). The first block's number.
+    pub fn extend_by(
+        &mut self,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+        n: u32,
+        init: impl FnOnce(&mut [u8]),
+    ) -> Result<u32> {
+        if rel.backend.is_some() {
+            let (blk, _) = self.extend(smgr, rel, fork, init)?;
+            fn zero(_: &mut [u8]) {}
+            for _ in 1..n {
+                self.extend(smgr, rel, fork, zero)?;
+            }
+            return Ok(blk);
+        }
         self.need_writer();
-        // The relation extension lock over the size and the new block's
-        // frame, so two extenders never get the same block.
+        // The relation extension lock over the size and the new blocks'
+        // frames, so two extenders never get the same block.
         let k = (rel, fork);
         self.sh.lock_ext(k);
         let r = self.nblocks(smgr, rel, fork).and_then(|blk| {
-            smgr.zero_extend(&rel, fork, blk)?;
-            self.hold(smgr, (rel, fork, blk), true)?;
-            self.sh.set_nblocks(rel, fork, blk + 1);
+            smgr.zero_extend_by(&rel, fork, blk, n)?;
+            self.sh.set_nblocks(rel, fork, blk + n);
+            for b in blk..blk + n {
+                self.hold(smgr, (rel, fork, b), true)?;
+            }
             Ok(blk)
         });
         self.sh.unlock_ext(k);
         let blk = r?;
-        let tag = (rel, fork, blk);
         {
             let mut c = lk(&self.sh.counters);
             if self.bulk {
-                c.ctx[CTX_BULKWRITE].extends += 1;
+                c.ctx[CTX_BULKWRITE].extends += n as u64;
             } else {
-                c.extends += 1;
+                c.extends += n as u64;
             }
         }
-        // (ExtendBufferedRelShared counts the new block written)
-        self.io.count_usage(|u| u.written += 1);
-        self.touched.insert(tag, None);
-        let h = self.held.get_mut(&tag).unwrap();
-        h.dirty = true;
-        h.page.fill(0);
-        init(&mut h.page[..]);
-        Ok((blk, &mut h.page))
+        // (ExtendBufferedRelShared counts the new blocks written)
+        self.io.count_usage(|u| u.written += n as u64);
+        let mut init = Some(init);
+        for b in blk..blk + n {
+            let tag = (rel, fork, b);
+            self.touched.insert(tag, None);
+            let h = self.held.get_mut(&tag).unwrap();
+            h.dirty = true;
+            h.page.fill(0);
+            if let Some(f) = init.take() {
+                f(&mut h.page[..]);
+            }
+        }
+        Ok(blk)
     }
 
     /// Whether block `blk` is in the pool (a buffer hit).

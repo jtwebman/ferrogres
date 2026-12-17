@@ -972,6 +972,18 @@ impl Input<'_> {
             }
         };
         let (line_len, at_eof) = loop {
+            // skip the bytes that mean nothing here, as many as are loaded
+            let avail = &self.buf[(self.pos + n).min(self.buf.len())..];
+            let skip = avail
+                .iter()
+                .position(|&c| {
+                    c == b'\n' || c == b'\r' || c == b'\\' || (csv && (c == quotec || c == escapec))
+                })
+                .unwrap_or(avail.len());
+            if skip > 0 {
+                n += skip;
+                last_esc = false;
+            }
             let Some(c) = self.at(n)? else {
                 break (n, true);
             };
@@ -1126,10 +1138,21 @@ fn no_fields(line: &[u8]) -> Result<()> {
 }
 
 /// What a field is, from its raw text (`raw`) and de-escaped value.
-fn field_kind(raw: &[u8], o: &Opts, idx: usize, ncols: usize, quoted: bool, val: (usize, usize)) -> Field {
+fn field_kind(
+    raw: &[u8],
+    o: &Opts,
+    idx: usize,
+    ncols: usize,
+    quoted: bool,
+    val: (usize, usize),
+) -> Field {
     if !quoted && raw == o.null_print.as_bytes() {
         Field::Null
-    } else if idx < ncols && o.default_print.as_deref().is_some_and(|d| raw == d.as_bytes()) {
+    } else if idx < ncols
+        && o.default_print
+            .as_deref()
+            .is_some_and(|d| raw == d.as_bytes())
+    {
         Field::Default
     } else {
         Field::Val(val.0, val.1)
@@ -1138,7 +1161,13 @@ fn field_kind(raw: &[u8], o: &Opts, idx: usize, ncols: usize, quoted: bool, val:
 
 /// `CopyReadAttributesText`: the fields of `line` into `out`, their
 /// values into `buf`.
-fn attrs_text(line: &[u8], o: &Opts, ncols: usize, buf: &mut Vec<u8>, out: &mut Vec<Field>) -> Result<()> {
+fn attrs_text(
+    line: &[u8],
+    o: &Opts,
+    ncols: usize,
+    buf: &mut Vec<u8>,
+    out: &mut Vec<Field>,
+) -> Result<()> {
     buf.clear();
     out.clear();
     if ncols == 0 {
@@ -1154,7 +1183,10 @@ fn attrs_text(line: &[u8], o: &Opts, ncols: usize, buf: &mut Vec<u8>, out: &mut 
         loop {
             // the plain bytes up to the next delimiter or backslash at once
             let rest = &line[cur..];
-            let k = rest.iter().position(|&c| c == o.delim || c == b'\\').unwrap_or(rest.len());
+            let k = rest
+                .iter()
+                .position(|&c| c == o.delim || c == b'\\')
+                .unwrap_or(rest.len());
             buf.extend_from_slice(&rest[..k]);
             cur += k;
             end = cur;
@@ -1208,7 +1240,14 @@ fn attrs_text(line: &[u8], o: &Opts, ncols: usize, buf: &mut Vec<u8>, out: &mut 
             }
             buf.push(c);
         }
-        out.push(field_kind(&line[start..end], o, out.len(), ncols, false, (vs, buf.len())));
+        out.push(field_kind(
+            &line[start..end],
+            o,
+            out.len(),
+            ncols,
+            false,
+            (vs, buf.len()),
+        ));
         if !found_delim {
             break;
         }
@@ -1218,7 +1257,13 @@ fn attrs_text(line: &[u8], o: &Opts, ncols: usize, buf: &mut Vec<u8>, out: &mut 
 
 /// `CopyReadAttributesCSV`: the fields of `line` into `out`, their values
 /// into `buf`.
-fn attrs_csv(line: &[u8], o: &Opts, ncols: usize, buf: &mut Vec<u8>, out: &mut Vec<Field>) -> Result<()> {
+fn attrs_csv(
+    line: &[u8],
+    o: &Opts,
+    ncols: usize,
+    buf: &mut Vec<u8>,
+    out: &mut Vec<Field>,
+) -> Result<()> {
     buf.clear();
     out.clear();
     if ncols == 0 {
@@ -1275,7 +1320,14 @@ fn attrs_csv(line: &[u8], o: &Opts, ncols: usize, buf: &mut Vec<u8>, out: &mut V
                 buf.push(c);
             }
         }
-        out.push(field_kind(&line[start..end], o, out.len(), ncols, saw_quote, (vs, buf.len())));
+        out.push(field_kind(
+            &line[start..end],
+            o,
+            out.len(),
+            ncols,
+            saw_quote,
+            (vs, buf.len()),
+        ));
         if !found_delim {
             break;
         }
@@ -1743,14 +1795,17 @@ impl<'a> CopyReader<'a> {
                 .map(|a| typeio::plain_input(&ecx.io, a.atttypid))
                 .collect();
         }
-        // Convert.
+        // Convert. (A value is valid if the whole buffer is and it starts
+        // and ends at character boundaries; else it is checked alone.)
+        let whole = std::str::from_utf8(&self.attr_buf).ok().filter(|_| !binary);
         let mut row: Row = vec![None; self.attrs.len()];
+        let mut binv = Vec::new();
         let mut skip = false;
         let mut row_erroneous = false;
         for (k, &m) in self.attnums.iter().enumerate() {
             let a = &self.attrs[m];
             let fld = if binary {
-                match read_bin_field(&mut self.inp, &mut self.attr_buf) {
+                match read_bin_field(&mut self.inp, &mut binv) {
                     Ok(f) => f,
                     Err(e) => {
                         self.wh.attname = Some(a.attname.clone());
@@ -1788,10 +1843,13 @@ impl<'a> CopyReader<'a> {
                     Some("")
                 }
                 Field::Val(s, e) if binary => {
-                    bin = Some(&self.attr_buf[s..e]);
+                    bin = Some(&binv[s..e]);
                     None
                 }
-                Field::Val(s, e) => Some(to_utf8(&self.attr_buf[s..e])?),
+                Field::Val(s, e) => match whole.and_then(|w| w.get(s..e)) {
+                    Some(v) => Some(v),
+                    None => Some(to_utf8(&self.attr_buf[s..e])?),
+                },
             };
             if csv {
                 if string.is_none() && self.force_notnull[m] {
@@ -2420,7 +2478,8 @@ fn copy_from(
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
                     "writing values of type %s is not supported yet",
-                    cat.typ(attrs[i].atttypid).map_or("?", |t| t.typname.as_str())
+                    cat.typ(attrs[i].atttypid)
+                        .map_or("?", |t| t.typname.as_str())
                 ));
             }
             if let Some(rt) = &trigs {

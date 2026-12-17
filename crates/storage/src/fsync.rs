@@ -13,6 +13,29 @@ unsafe extern "C" {
     fn preadv(fd: i32, iov: *const IoVec, iovcnt: i32, offset: i64) -> isize;
 }
 
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn posix_fallocate(fd: i32, offset: i64, len: i64) -> i32;
+}
+
+/// `FileFallocate`: reserve `len` bytes at `offset` without writing them.
+/// False where the OS or file system can't (the caller writes zeros).
+pub fn fallocate_file(f: &std::fs::File, offset: u64, len: u64) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        match unsafe { posix_fallocate(f.as_raw_fd(), offset as i64, len as i64) } {
+            0 => Ok(true),
+            22 | 95 => Ok(false), // EINVAL, EOPNOTSUPP
+            e => Err(std::io::Error::from_raw_os_error(e)),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (f, offset, len);
+        Ok(false)
+    }
+}
+
 /// `struct iovec`.
 #[repr(C)]
 struct IoVec {
