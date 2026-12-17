@@ -1929,8 +1929,6 @@ impl<'a> HeapScan<'a> {
         if self.done {
             return Ok(false);
         }
-        // (the common case builds its own `Ok`: a `Result` moved costs a
-        // copy of the whole `PgError`-sized value)
         match self.step() {
             Ok(true) => Ok(true),
             r => {
