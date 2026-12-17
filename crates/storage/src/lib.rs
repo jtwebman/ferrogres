@@ -276,8 +276,7 @@ pub struct ClusterState {
         std::sync::RwLock<std::collections::HashMap<(Oid, Oid), std::sync::Arc<dbenc::Shape>>>,
     /// Btree heights for the planner ([`nbtree::scan::tree_height`], stock's
     /// `rd_amcache`): (metapage generation, index blocks, height).
-    pub(crate) bt_heights:
-        std::sync::RwLock<FastMap<RelFileLocator, (u64, u32, u32)>>,
+    pub(crate) bt_heights: std::sync::RwLock<FastMap<RelFileLocator, (u64, u32, u32)>>,
     /// Bumped by every btree metapage write: older `bt_heights` are stale.
     pub(crate) bt_meta_gen: std::sync::atomic::AtomicU64,
 }
