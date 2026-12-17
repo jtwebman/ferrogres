@@ -91,6 +91,18 @@ fn inline_expr(
     for c in e.children_mut() {
         inline_expr(cat, sp, dt, user, c, active)?;
     }
+    // (only a SQL function inlines: no copy of the arguments otherwise)
+    let funcid = match e {
+        Expr::Func(f) if !f.funcretset => f.funcid,
+        Expr::Op(o) if o.kind == OpKind::Op => o.opfuncid,
+        _ => return Ok(()),
+    };
+    if cat
+        .proc(funcid)
+        .is_none_or(|p| p.prolang != catalog::SQL_LANGUAGE_ID)
+    {
+        return Ok(());
+    }
     let call = match e {
         Expr::Func(f) if !f.funcretset => Some((
             f.funcid,
