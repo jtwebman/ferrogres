@@ -361,6 +361,9 @@ pub(crate) struct ScanRel<'q> {
     pub relid: Oid,
     /// The columns the scan returns (as `Plan::SeqScan`'s).
     pub cols: Vec<i16>,
+    /// How many of `cols`, at the end, only the scan's quals read
+    /// (`Plan::SeqScan::qual_only`).
+    pub qual_only: usize,
     /// `baserestrictinfo`, in stock's order.
     pub quals: Vec<Expr>,
     /// The columns needed above the scan (`reltarget`).
@@ -611,13 +614,6 @@ pub(crate) fn cheapest_partial(
     })
 }
 
-/// How many of a scan's `cols`, at the end, only its own quals read (not
-/// in the reltarget; `scan_cols` puts them last).
-pub(crate) fn qual_only(cols: &[i16], reltarget: Option<&super::AttSet>) -> usize {
-    let above = |a: &i16| reltarget.is_some_and(|r| r.contains(a));
-    cols.iter().rev().take_while(|a| !above(a)).count()
-}
-
 /// A (with `workers`, parallel) seq scan of `r`.
 pub(crate) fn partial_seqscan(cat: &CatalogSnapshot, r: &ScanRel, workers: u32) -> Plan {
     Plan::SeqScan {
@@ -625,7 +621,7 @@ pub(crate) fn partial_seqscan(cat: &CatalogSnapshot, r: &ScanRel, workers: u32) 
         scanrelid: r.rti,
         relid: r.relid,
         cols: r.cols.clone(),
-        qual_only: qual_only(&r.cols, Some(r.reltarget)),
+        qual_only: r.qual_only,
         qual: super::order_qual_clauses(cat, r.quals.clone(), r.security, r.qual_level),
         sample: None,
         fdw: None,
@@ -655,6 +651,7 @@ pub(crate) fn cluster_use_sort(
         rti: 1,
         relid,
         cols: Vec::new(),
+        qual_only: 0,
         quals: Vec::new(),
         reltarget: &reltarget,
         total_table_pages: cost::rel_size(cat, relid, cur).0,
@@ -832,6 +829,7 @@ pub(crate) fn param_path(
         rti: r.rti,
         relid: r.relid,
         cols: r.cols.clone(),
+        qual_only: r.qual_only,
         quals: r.quals.iter().chain(ppi).cloned().collect(),
         reltarget: r.reltarget,
         total_table_pages: r.total_table_pages,
@@ -878,6 +876,7 @@ pub(crate) fn child_param_path(
         rti: r.rti,
         relid: r.relid,
         cols: r.cols.clone(),
+        qual_only: r.qual_only,
         quals: r.quals.iter().chain(ppi).cloned().collect(),
         reltarget: r.reltarget,
         total_table_pages: r.total_table_pages,

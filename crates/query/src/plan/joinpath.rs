@@ -8507,6 +8507,7 @@ impl Planner<'_, '_> {
                         rti,
                         relid: *relid,
                         cols: cols.clone(),
+                        qual_only: self.qual_only(rti, cols),
                         quals: quals.clone(),
                         reltarget: self.upper_needed.get(&rti).unwrap_or(&empty),
                         total_table_pages: self.total_table_pages,

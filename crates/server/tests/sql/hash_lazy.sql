@@ -27,6 +27,9 @@ explain (verbose, costs off)
   where hl_o.comment not like '%special%';
 select count(*), sum(hl_o.id), md5(string_agg(hl_i.name, ',' order by hl_o.id))
   from hl_o join hl_i on hl_o.k = hl_i.k where hl_o.comment not like '%special%';
+-- a column a PlaceHolderVar computed at the scan reads is returned
+select count(*), sum(s.bb), sum(hl_i.k) from hl_i left join
+    (select k, coalesce(q, 0) + 1 bb from hl_o where comment like '%special%') s on hl_i.k = s.k;
 -- Q13's shape: a right join counting per inner key
 select c, count(*) from (select hl_i.k, count(hl_o.id) c from hl_i left join hl_o
     on hl_i.k = hl_o.k and hl_o.comment not like '%special%' group by hl_i.k) s

@@ -998,6 +998,7 @@ impl MemberScan {
             rti: self.c.rti,
             relid: self.c.relid,
             cols: self.cols.clone(),
+            qual_only: 0,
             quals: self.quals.clone(),
             reltarget: &self.reltarget,
             total_table_pages: p.total_table_pages,

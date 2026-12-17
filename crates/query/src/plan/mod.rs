@@ -8857,6 +8857,15 @@ impl Planner<'_, '_> {
         cols
     }
 
+    /// How many of scan `cols` of `rti`, at the end, only the scan's own
+    /// quals read (`scan_only`; [`Self::scan_cols`] puts them after the
+    /// reltarget's).
+    fn qual_only(&self, rti: usize, cols: &[i16]) -> usize {
+        (cols.iter().rev())
+            .take_while(|&&a| self.scan_only.contains(&(rti, a)))
+            .count()
+    }
+
     fn collect_needed(&mut self) {
         let mut needed: Vec<(usize, i16)> = Vec::new();
         self.q.for_each_expr(|e| {
@@ -9828,6 +9837,7 @@ impl Planner<'_, '_> {
                             let sr = indxpath::ScanRel {
                                 rti,
                                 relid: *relid,
+                                qual_only: self.qual_only(rti, &cols),
                                 cols,
                                 quals: qual,
                                 reltarget: self.upper_needed.get(&rti).unwrap_or(&empty),
@@ -9940,7 +9950,7 @@ impl Planner<'_, '_> {
                                 self.q.rte(rti).perm.as_ref().map_or(0, |p| p.check_as),
                             )?;
                             let qual_only = match fdw {
-                                None => indxpath::qual_only(&cols, self.upper_needed.get(&rti)),
+                                None => self.qual_only(rti, &cols),
                                 Some(_) => 0,
                             };
                             let mut plan = Plan::SeqScan {
