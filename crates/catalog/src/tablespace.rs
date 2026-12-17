@@ -335,7 +335,15 @@ impl CatalogSnapshot {
             v[1].as_ref().map(|d| d.as_oid()) == Some(PG_TABLESPACE)
                 && v[2].as_ref().map(|d| d.as_oid()) == Some(spc.oid)
         })?;
-        if !x.cluster().smgr.destroy_tablespace_dirs(spc.oid)? {
+        // tablespace.c DropTableSpace: dropped relations' tombstones wait
+        // for a checkpoint; force one and try again
+        let c = x.cluster();
+        let mut gone = c.smgr.destroy_tablespace_dirs(spc.oid)?;
+        if !gone {
+            c.checkpoint()?;
+            gone = c.smgr.destroy_tablespace_dirs(spc.oid)?;
+        }
+        if !gone {
             return Err(error!(
                 sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
                 "tablespace \"%s\" is not empty", &spc.spcname

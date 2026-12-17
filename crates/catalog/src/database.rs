@@ -257,6 +257,30 @@ impl CatalogSnapshot {
         Ok(out)
     }
 
+    /// [`Self::scan_rows`] of the rows whose `oid` is `key`, as of `snap`:
+    /// through the catalog's oid index (`SearchSysCache` by OID), a full
+    /// scan without one.
+    pub(crate) fn scan_rows_oid<R: Row>(
+        &self,
+        x: &Transaction,
+        snap: &storage::xact::Snapshot,
+        loc: storage::RelFileLocator,
+        key: Oid,
+    ) -> Result<Found<R>> {
+        let desc = self.tuple_desc(R::RELID);
+        let Some(attno) = desc.iter().position(|a| a.name == "oid") else {
+            return Ok(Vec::new());
+        };
+        let col = [attno as i16 + 1];
+        let probe = [(&col[..], vec![vec![key]])];
+        let hits = self.select_via_snap(x, snap, loc, R::RELID, desc.len(), &probe, |v| {
+            v[attno].as_ref().map(|d| d.as_oid()) == Some(key)
+        })?;
+        Ok((hits.into_iter())
+            .map(|(tid, vals)| (tid, crate::tablecmds::typed(&desc, &vals), vals))
+            .collect())
+    }
+
     /// `get_db_info` by name.
     fn find_database(&self, x: &Transaction, dbname: &str) -> Result<Option<PgDatabase>> {
         Ok(self

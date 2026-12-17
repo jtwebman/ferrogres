@@ -1018,7 +1018,7 @@ impl CatalogSnapshot {
         self.delete_triggers(x, &mut rows, &trigs, &[])?;
         rows.inherits.retain(|i| i.inhrelid != index);
         rows.class.retain(|c| c.oid != index);
-        rows.attribute.retain(|a| a.attrelid != index);
+        rows.attribute.remove_rels([index]);
         rows.index.retain(|i| i.indexrelid != index);
         rows.acls
             .retain(|k, _| !(matches!(k.0, PG_CLASS | PG_ATTRIBUTE) && k.1 == index));

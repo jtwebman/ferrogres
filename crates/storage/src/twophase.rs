@@ -726,7 +726,7 @@ impl Cluster {
         self.proc_array_end(s.xid, &xids);
         let g = list.remove(i);
         for rel in rels {
-            self.drop_rel_files(*rel)?;
+            self.drop_rel_files(*rel, true)?;
         }
         // lock_twophase_postcommit, PredicateLockTwoPhaseFinish
         self.locks.release_all(g.lock_owner);

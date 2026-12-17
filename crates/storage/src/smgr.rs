@@ -122,6 +122,10 @@ pub fn file_error(e: &io::Error) -> (errors::SqlState, String) {
     (code, text)
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn open_error(path: &str, e: &io::Error) -> PgError {
     let (code, m) = file_error(e);
     error!(code, "could not open file \"%s\": %m", path, m)
@@ -209,6 +213,20 @@ pub struct Smgr {
     /// cleared whenever one is replaced or a directory is copied/removed.
     pub(crate) relmaps:
         Arc<std::sync::RwLock<std::collections::HashMap<String, Arc<crate::relmap::RelMap>>>>,
+    /// Dropped relations' main forks kept empty until after the next
+    /// checkpoint ([`Smgr::unlink_later`]).
+    tombstones: Arc<Mutex<Tombstones>>,
+}
+
+/// The checkpointer's `pendingUnlinks` (sync.c): tombstone files by
+/// `(db, relfilenode)` (one per pair: [`Smgr::file_number_taken`] keeps a
+/// pending one from being reused in any tablespace), with their tablespace
+/// and the checkpoint cycle they were registered in.
+#[derive(Debug, Default)]
+struct Tombstones {
+    /// `checkpoint_cycle_ctr`.
+    cycle: u64,
+    files: HashMap<(Oid, Oid), (Oid, u64)>,
 }
 
 impl Smgr {
@@ -223,6 +241,7 @@ impl Smgr {
             full_switch: Arc::default(),
             stopped: Arc::default(),
             relmaps: Arc::default(),
+            tombstones: Arc::default(),
         }
     }
 
@@ -630,14 +649,55 @@ impl Smgr {
         Ok(())
     }
 
-    /// Remove every fork and segment of a relation (`mdunlink`). Upstream
-    /// keeps an empty first segment until the next checkpoint so the
-    /// relfilenode isn't reused meanwhile; our OID counter only wraps after
-    /// 4 billion OIDs, so we unlink right away.
+    /// Remove every fork and segment of a relation at once (`mdunlink` in
+    /// redo, binary upgrade or for a temporary relation).
     pub fn unlink(&self, rel: &RelFileLocator) -> Result<()> {
+        self.unlink_forks(rel, true)
+    }
+
+    /// Remove a dropped relation's files (`mdunlink`, not in redo): the
+    /// main fork's first segment is truncated and kept until after the
+    /// next checkpoint, the rest goes now. The empty file keeps its
+    /// relfilenode from being reused before then: a crash would replay
+    /// the drop over the new relation's file, which at wal_level minimal
+    /// isn't in WAL. [`Smgr::post_checkpoint`] removes it.
+    // matches src/backend/storage/smgr/md.c mdunlinkfork, register_unlink_segment
+    pub fn unlink_later(&self, rel: &RelFileLocator) -> Result<()> {
+        if rel.backend.is_some() {
+            return self.unlink(rel);
+        }
+        let path = rel.path(Fork::Main);
+        let cached = self.fds().files.remove(&path).map(|(f, ..)| f);
+        // do_truncate: release the space now (other sessions may still hold it open)
+        let r = match cached {
+            Some(f) => f.set_len(0),
+            None => OpenOptions::new()
+                .write(true)
+                .open(self.root.join(&path))
+                .and_then(|f| f.set_len(0)),
+        };
+        match r {
+            Ok(()) => {
+                let mut t = lock(&self.tombstones);
+                let cycle = t.cycle;
+                t.files.insert((rel.db, rel.rel), (rel.spc, cycle));
+            }
+            // never created (or already gone): nothing to keep
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let (code, m) = file_error(&e);
+                return Err(error!(code, "could not truncate file \"%s\": %m", &path, m));
+            }
+        }
+        self.unlink_forks(rel, false)
+    }
+
+    /// Every segment of every fork, the main fork's first one only if `main`.
+    fn unlink_forks(&self, rel: &RelFileLocator, main: bool) -> Result<()> {
         let mut fds = self.fds();
         for fork in [Fork::Main, Fork::Fsm, Fork::Vm, Fork::Init] {
-            for segno in 0.. {
+            let first = u32::from(fork == Fork::Main && !main);
+            for segno in first.. {
                 let path = Self::seg_path(rel, fork, segno);
                 fds.forget(&path);
                 match std::fs::remove_file(self.root.join(&path)) {
@@ -651,6 +711,69 @@ impl Smgr {
             }
         }
         Ok(())
+    }
+
+    /// `SyncPreCheckpoint`: tombstones made from now on wait for the next
+    /// checkpoint. Call before the checkpoint's redo point is chosen: what
+    /// was registered before has its drop's commit record before it.
+    pub fn pre_checkpoint(&self) {
+        lock(&self.tombstones).cycle += 1;
+    }
+
+    /// `SyncPostCheckpoint`: remove the tombstones registered before the
+    /// checkpoint began (their drops are behind its redo point now, so no
+    /// crash replays them). Failures are WARNINGs, as stock's.
+    pub fn post_checkpoint(&self) {
+        let mut t = lock(&self.tombstones);
+        let cycle = t.cycle;
+        t.files.retain(|&(db, node), &mut (spc, c)| {
+            if c == cycle {
+                return true;
+            }
+            let rel = RelFileLocator {
+                spc,
+                db,
+                rel: node,
+                backend: None,
+            };
+            let path = rel.path(Fork::Main);
+            self.fds().forget(&path);
+            match std::fs::remove_file(self.root.join(&path)) {
+                // DROP DATABASE may have removed it first
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    let (code, m) = file_error(&e);
+                    let w = report!(Warning, code, "could not remove file \"%s\": %m", &path, m);
+                    eprintln!("{w}");
+                }
+                _ => {}
+            }
+            false
+        });
+    }
+
+    /// `ForgetDatabaseSyncRequests` for the directory of database `db` in
+    /// tablespace `spc`, about to be removed: a database made later with
+    /// its OID must not lose files to these.
+    pub fn forget_tombstones(&self, db: Oid, spc: Oid) {
+        lock(&self.tombstones)
+            .files
+            .retain(|&(d, _), &mut (s, _)| d != db || s != spc);
+    }
+
+    /// `GetNewRelFileNumber`'s check: `rel`'s main fork exists, or a
+    /// tombstone with its number waits in any tablespace.
+    pub fn file_number_taken(&self, rel: &RelFileLocator) -> bool {
+        self.exists(rel, Fork::Main)
+            || lock(&self.tombstones)
+                .files
+                .contains_key(&(rel.db, rel.rel))
+    }
+
+    /// Whether `rel`'s main fork is a tombstone (the relation was dropped).
+    pub fn is_tombstone(&self, rel: &RelFileLocator) -> bool {
+        rel.backend.is_none()
+            && (lock(&self.tombstones).files.get(&(rel.db, rel.rel)))
+                .is_some_and(|t| t.0 == rel.spc)
     }
 
     /// Cut a fork down to `nblocks` blocks (`mdtruncate`): later segments
@@ -974,8 +1097,14 @@ impl Smgr {
     /// it); [`Smgr::sync_dir`] fsyncs them, which copydir does after the
     /// copy loop too. `pg_internal.init` (the relcache init file) is left
     /// out, as the default WAL_LOG strategy leaves it out: it is rebuilt on
-    /// connect.
+    /// connect. So are dropped relations' tombstones (stock checkpoints
+    /// before the copy to remove them); none goes while we copy.
     pub fn copy_dir(&self, src: &str, dst: &str) -> Result<()> {
+        let tombstones = lock(&self.tombstones);
+        let dead: std::collections::HashSet<String> = (tombstones.files.iter())
+            .filter(|&(&(db, _), &(spc, _))| db_path(spc, db) == src)
+            .map(|(&(_, node), _)| node.to_string())
+            .collect();
         self.relmaps
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -993,7 +1122,7 @@ impl Smgr {
             let ent = ent.map_err(|e| io("could not read directory \"%s\": %m", src, &e))?;
             let name = ent.file_name();
             let is_file = ent.file_type().is_ok_and(|t| t.is_file());
-            if !is_file || name == "pg_internal.init" {
+            if !is_file || name == "pg_internal.init" || dead.contains(&*name.to_string_lossy()) {
                 continue;
             }
             let (from, dest) = (ent.path(), to.join(&name));

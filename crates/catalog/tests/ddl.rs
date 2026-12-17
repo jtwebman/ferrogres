@@ -329,8 +329,13 @@ fn create_and_drop_like_stock() {
     let tmp_loc = cat3.locator(&c, tmp).unwrap();
     let cat3 = cat3.drop_table(&x, tmp).unwrap();
     x.commit().unwrap();
+    // empty tombstones until the next checkpoint (md.c mdunlinkfork)
+    assert_eq!(std::fs::metadata(&victim_file).unwrap().len(), 0);
+    assert!(c.smgr.is_tombstone(&tmp_loc) && c.smgr.file_number_taken(&tmp_loc));
+    c.checkpoint().unwrap();
     assert!(!victim_file.exists());
     assert!(!c.smgr.exists(&tmp_loc, storage::Fork::Main));
+    assert!(!c.smgr.file_number_taken(&tmp_loc));
     // Published `cat` while step 1 and 2 committed: merging step 2's
     // changes rereads what it touched and matches a fresh load.
     let fresh = CatalogSnapshot::load(&c, "postgres").unwrap();
@@ -345,6 +350,8 @@ fn create_and_drop_like_stock() {
     let ab_loc = cat4.locator(&c, ab).unwrap();
     assert!(c.smgr.exists(&ab_loc, storage::Fork::Main));
     x.abort().unwrap();
+    assert!(c.smgr.is_tombstone(&ab_loc));
+    c.checkpoint().unwrap();
     assert!(!c.smgr.exists(&ab_loc, storage::Fork::Main));
 
     // Reloading from disk gives the same tables as the edited snapshots.

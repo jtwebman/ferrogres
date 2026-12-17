@@ -226,7 +226,7 @@ impl CatalogSnapshot {
                 rel: o,
                 ..old
             };
-            if !c.smgr.exists(&l, storage::Fork::Main) {
+            if !c.smgr.file_number_taken(&l) {
                 break l;
             }
         };
