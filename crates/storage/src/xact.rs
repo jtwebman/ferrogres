@@ -112,9 +112,29 @@ pub(crate) struct Transam {
     /// `OidGenLock`: OID assignment (its `XLOG_NEXTOID` records).
     oids: Mutex<OidGen>,
     /// Notified when transactions or subtransactions leave the running
-    /// set: what `XactLockTableWait` blocks on (with `ended_lock`).
-    pub(crate) ended: Condvar,
-    pub(crate) ended_lock: Mutex<()>,
+    /// set: what `XactLockTableWait` blocks on, the one of `xid %
+    /// XID_WAIT_SHARDS` (stock waits on the xid's own lock), so an end
+    /// wakes only waiters of xids like its own.
+    pub(crate) ended: [XidWaits; XID_WAIT_SHARDS],
+}
+
+pub(crate) const XID_WAIT_SHARDS: usize = 16;
+
+/// [`Transam::ended`]'s shard: a waiter holds `lock` from its last look
+/// until it waits, and counts itself in `waiters` before its first look,
+/// so an end with none counted skips the wake.
+#[derive(Debug, Default)]
+pub(crate) struct XidWaits {
+    pub(crate) lock: Mutex<()>,
+    pub(crate) cv: Condvar,
+    pub(crate) waiters: std::sync::atomic::AtomicUsize,
+}
+
+impl XidWaits {
+    /// The shard of `xid`.
+    pub(crate) fn of(t: &Transam, xid: TransactionId) -> &XidWaits {
+        &t.ended[xid as usize % XID_WAIT_SHARDS]
+    }
 }
 
 /// A snapshot holder's `PGPROC.xmin`, with its serial, `databaseId`,
@@ -356,8 +376,7 @@ impl Transam {
             }),
             slots: RwLock::default(),
             xmin_serial: AtomicU64::new(0),
-            ended: Condvar::new(),
-            ended_lock: Mutex::new(()),
+            ended: Default::default(),
         }
     }
 
@@ -371,12 +390,26 @@ impl Transam {
         self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Wake `XactLockTableWait`ers: a transaction or subtransaction ended
-    /// (taken out of `running` already, the `ProcArrayLock` let go). A
-    /// waiter holds `ended_lock` from its last look until it waits.
-    pub(crate) fn notify_ended(&self) {
-        drop(self.ended_lock.lock().unwrap_or_else(|e| e.into_inner()));
-        self.ended.notify_all();
+    /// Wake `XactLockTableWait`ers: transactions or subtransactions
+    /// `xids` ended (taken out of `running` already, the `ProcArrayLock`
+    /// let go); `None`: any may have. Only shards with waiters are woken.
+    pub(crate) fn notify_ended(&self, xids: Option<&[TransactionId]>) {
+        let mut shards = 0u32;
+        match xids {
+            Some(xids) => {
+                (xids.iter()).for_each(|&x| shards |= 1 << (x as usize % XID_WAIT_SHARDS))
+            }
+            None => shards = !0,
+        }
+        // pairs with the fence after a waiter counts itself: either it
+        // is counted here, or its look sees the xid gone
+        std::sync::atomic::fence(SeqCst);
+        for (i, w) in self.ended.iter().enumerate() {
+            if shards & (1 << i) != 0 && w.waiters.load(SeqCst) > 0 {
+                drop(w.lock.lock().unwrap_or_else(|e| e.into_inner()));
+                w.cv.notify_all();
+            }
+        }
     }
 
     /// A free xmin slot for lock owner `owner`.
@@ -1009,7 +1042,7 @@ impl Cluster {
             }
         }
         drop(st);
-        self.transam.notify_ended();
+        self.transam.notify_ended(Some(xids));
     }
 
     /// Hot standby's `RecordKnownAssignedTransactionIds`: xids from
@@ -1061,7 +1094,7 @@ impl Cluster {
             }
         }
         drop(st);
-        self.transam.notify_ended();
+        self.transam.notify_ended(Some(xids));
     }
 
     /// `ExpireOldKnownAssignedTransactionIds`: xids before `oldest` (an
@@ -1073,7 +1106,7 @@ impl Cluster {
             p.owner != KNOWN_ASSIGNED || oldest.is_some_and(|o| !xid_precedes(p.xid, o))
         });
         drop(st);
-        self.transam.notify_ended();
+        self.transam.notify_ended(None);
     }
 
     /// Replay moved `nextXid` / `nextOid` on.
@@ -2304,7 +2337,7 @@ impl Transaction {
                 proc.subxids.retain(|s| !xids.contains(s));
             }
             drop(st);
-            c.transam.notify_ended();
+            c.transam.notify_ended(Some(&xids));
         }
         let mut mine = Vec::new();
         self.pending_deletes.borrow_mut().retain(|p| {

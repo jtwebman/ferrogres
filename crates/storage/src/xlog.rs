@@ -1230,8 +1230,9 @@ impl Wal {
             end - end % XLOG_BLCKSZ
         };
         let n = upto.saturating_sub(self.tail_start) as usize;
-        let mut data = self.tail[..n].to_vec();
-        data.resize(n.next_multiple_of(XLOG_BLCKSZ as usize), 0);
+        let mut data = Vec::with_capacity(n.next_multiple_of(XLOG_BLCKSZ as usize));
+        data.extend_from_slice(&self.tail[..n]);
+        data.resize(data.capacity(), 0);
         Ok(Chunk {
             io: self.io.clone(),
             start: self.tail_start,
