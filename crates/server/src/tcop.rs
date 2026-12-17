@@ -856,8 +856,11 @@ impl Session {
         }
         if self.stmt_timer.is_none() {
             let flags = self.flags.clone();
+            // the lock is held until the deadline is set: a 1 ms timer can't fire first
+            let mut deadline = self.flags.stmt_deadline.lock().unwrap();
             let key = self.shared.timer.arm(ms, move || flags.fire_timeout());
-            *self.flags.stmt_deadline.lock().unwrap() = Some(key.0);
+            *deadline = Some(key.0);
+            drop(deadline);
             self.stmt_timer = Some(key);
         }
     }

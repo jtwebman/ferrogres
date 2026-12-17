@@ -78,8 +78,12 @@ pub struct Flags {
 
 impl Flags {
     /// The statement timeout handler (timeout.c): flag it and cancel.
+    /// Once per arming: the timer thread and a polling wait can both get
+    /// here, and a second firing would cancel what the handler resumed.
     pub fn fire_timeout(&self) {
-        *self.stmt_deadline.lock().unwrap() = None;
+        if self.stmt_deadline.lock().unwrap().take().is_none() {
+            return;
+        }
         self.timeout.store(true, Ordering::SeqCst);
         self.cancel.store(true, Ordering::SeqCst);
     }
