@@ -1181,3 +1181,32 @@ cloned argument row in `concat`). Everything above that used `length()` (upper/l
 Floor for the scan itself: `count(x)` 0.14 s ours vs 0.10 s stock on this table, so ratios near 1.1 are scan overhead
 (not text functions). TPC-H Q13 (customer/orders only, SF1, serial): 0.56 s vs 0.35 s (1.6x); the NOT LIKE alone is
 now 0.254 s vs 0.234 s, so the rest is the outer join and the aggregate, not text.
+
+## P5-20d: create/drop table loop (macOS, 2026-12-17)
+
+100x `create table t (a int primary key, b text); drop table t` in one psql session, best of 5, the machine loaded
+(load average 21-29 from other agents), stock / before (main 1cf9a313) / after side by side in the same run:
+
+| run | stock s | before s | ratio | after s | ratio |
+|---|---|---|---|---|---|
+| 1 | 0.156 | 0.349 | 2.24 | 0.215 | 1.38 |
+| 2 | 0.154 | 0.350 | 2.28 | 0.231 | 1.50 |
+| 3 | 0.155 | 0.385 | 2.49 | 0.276 | 1.78 |
+
+CPU seconds of the serving process for 500 iterations: stock 0.54-0.68, before 1.58-1.62, after 0.79-1.04.
+
+- DROP TABLE leaves tombstones like md.c (`mdunlinkfork`, `register_unlink_segment`): the main fork's first segment is
+  truncated to 0 and unlinked after the next checkpoint (`SyncPreCheckpoint`/`SyncPostCheckpoint` cycle counter);
+  other forks and segments go at once. Redo, temp relations and binary upgrade unlink at once. A tombstone keeps its
+  relfilenode from being handed out again (`GetNewRelFileNumber`), DROP DATABASE forgets its tombstones, DROP
+  TABLESPACE checkpoints and retries when not empty, CREATE DATABASE's file copy skips them. A crash before the
+  checkpoint replays the drop (the WAL is unchanged), which removes the file; stock test `drop_table_crash_tombstones`.
+- Catalog updates by OID (pg_class stats, in-place updates, the shared catalog snapshot's reread) probe the oid
+  index instead of scanning the catalog.
+- pg_attribute rows are split into system and user parts, so DDL copies only the user part; pg_class/pg_type name
+  lookups use a hash-keyed index (no name copies per snapshot).
+
+After the loop plus CHECKPOINT: catalog row counts (pg_class, pg_attribute, pg_type, pg_depend, pg_constraint,
+pg_index) equal stock's; files in the database directory 300 vs stock 301, the same 52 empty files, no file outside
+pg_class on either. Left: the open() of each new file (~26% of samples, as in stock), commit's WAL write, and catalog
+btree inserts (nbtree insert, P5-59's area).
