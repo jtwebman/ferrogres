@@ -359,6 +359,12 @@ impl<'a> InstrNode {
         }
     }
 
+    /// [`Node::rescan`] of the node inside: its next row starts a loop.
+    pub(super) fn rescan(&mut self) -> bool {
+        self.started = false;
+        self.inner.rescan()
+    }
+
     pub(super) fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         let Some(ins) = &cx.instr else {
             return self.inner.next(cx);

@@ -807,7 +807,10 @@ pub struct IndexScanNode {
     started: bool,
     sets: std::vec::IntoIter<Vec<ScanKey>>,
     recheck: Vec<usize>,
+    /// The btree scan, kept across rescans (`btrescan`); `live` while it
+    /// runs a key set.
     cur: Option<BtScan<'static>>,
+    live: bool,
     /// A Parallel Index Scan's shared btree position, its key sets (one
     /// primitive scan each) and the one `cur` runs.
     par: Option<std::sync::Arc<storage::nbtree::scan::BtParallel>>,
@@ -815,9 +818,6 @@ pub struct IndexScanNode {
     par_set: usize,
     /// The heap row returned last.
     last: Option<storage::Tid>,
-    /// The leaf the last btree scan got to, where the next one tries
-    /// starting ([`BtScan::near`]).
-    leaf: Option<u32>,
 }
 
 impl<'a> IndexScanNode {
@@ -881,6 +881,7 @@ impl<'a> IndexScanNode {
             sets: Vec::new().into_iter(),
             recheck: Vec::new(),
             cur: None,
+            live: false,
             par: match cx.shared(plan) {
                 Some(super::parallel::Shared::Btree(b)) => Some(b),
                 _ => None,
@@ -888,7 +889,6 @@ impl<'a> IndexScanNode {
             par_sets: Vec::new(),
             par_set: 0,
             last: None,
-            leaf: None,
         })
     }
 
@@ -902,22 +902,15 @@ impl<'a> IndexScanNode {
         self.started = false;
         self.sets = Vec::new().into_iter();
         self.recheck.clear();
-        self.end_scan();
+        self.live = false;
         self.last = None;
-        // (index_rescan: table_index_fetch_reset)
-        self.heap.done();
+        // (index_rescan's table_index_fetch_reset keeps the heap block
+        // pinned: the next probe often reads the same one)
         true
     }
 
     pub fn recycle(&self, r: Row) {
         self.heap.recycle(r);
-    }
-
-    /// Drop the btree scan running, keeping the leaf it got to.
-    fn end_scan(&mut self) {
-        if let Some(s) = self.cur.take() {
-            self.leaf = s.leaf().or(self.leaf);
-        }
     }
 
     pub fn current_tid(&self) -> Option<(Oid, storage::Tid)> {
@@ -995,7 +988,7 @@ impl<'a> IndexScanNode {
         self.last = None;
         loop {
             cx.check_cancel()?;
-            if self.cur.is_none() {
+            if !self.live {
                 let keys = match &self.par {
                     None => self.sets.next(),
                     Some(p) => {
@@ -1004,10 +997,22 @@ impl<'a> IndexScanNode {
                         s.map(|s| self.par_sets[s].clone())
                     }
                 };
+                // (the heap block stays pinned, as table_index_fetch_reset
+                // keeps it: matches heapam_indexscan.c heapam_index_fetch_reset)
                 let Some(keys) = keys else {
-                    self.heap.done();
                     return Ok(None);
                 };
+                self.live = true;
+                // Start on the leaf the last key set got to (BtScan::near),
+                // except under EXPLAIN ANALYZE, whose Buffers count stock's
+                // descents.
+                let near = (self.cur.as_ref())
+                    .and_then(BtScan::leaf)
+                    .filter(|_| cx.instr.is_none());
+                if let Some(s) = self.cur.as_mut().filter(|_| self.par.is_none()) {
+                    s.rescan(keys, near)?;
+                    continue;
+                }
                 let mut scan = BtScan::shared(
                     cx.xact.cluster().clone(),
                     self.keys.as_ref().unwrap().bt.clone(),
@@ -1021,7 +1026,7 @@ impl<'a> IndexScanNode {
                 let scan = scan.predicate(cx.xact);
                 self.cur = Some(match &self.par {
                     Some(p) => scan.parallel(p.clone(), self.par_set, self.par_sets.len()),
-                    None => scan.near(self.leaf),
+                    None => scan,
                 });
             }
             let r = self.cur.as_mut().unwrap().next();
@@ -1040,7 +1045,10 @@ impl<'a> IndexScanNode {
                 }
             }
             let Some(r) = r else {
-                self.end_scan();
+                self.live = false;
+                if self.par.is_some() {
+                    self.cur = None;
+                }
                 continue;
             };
             let (tid, itup) = r?;

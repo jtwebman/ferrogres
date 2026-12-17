@@ -873,3 +873,57 @@ Left (serial 1.28x; per query from `sample`, ours vs stock): btree probes 11.5 v
 only scan also pins 3.7 buffers per probe against stock's 3.0), the outer scan's deform and heap walk ~5 ms more, the
 quals themselves (bpchar to text, substring, `= ANY` memcmp) and the InitPlan's scan cost the same as stock. All of
 that is in storage (nbtree scan reuse, deform), not this task's crates.
+
+## P5-54 btree rescans (macOS)
+
+macOS, SF1, 2026-12-17, both servers on one stock-loaded data dir (copied), default `postgresql.conf`; each cell best
+of 5, best of two rounds alternating stock / before (main 77ec2af4) / after, ms (ours/stock). Load average 12-28 (other
+agents). Output md5 identical to stock for all four queries in both modes.
+
+| query | stock serial | before | after | stock default | before | after |
+|---|---|---|---|---|---|---|
+| Q22 | 50.4 | 71.9 (1.43) | 63.3 (1.26) | 27.4 | 32.9 (1.20) | 26.8 (0.98) |
+| Q21 | 536.6 | 775.0 (1.44) | 732.0 (1.36) | 241.8 | 317.4 (1.31) | 284.4 (1.18) |
+| Q18 | 778.9 | 1130.3 (1.45) | 1102.6 (1.42) | 884.7 | 1186.2 (1.34) | 1234.3 (1.40) |
+| Q2 | 143.9 | 187.3 (1.30) | 166.2 (1.15) | 152.9 | 159.5 (1.04) | 158.2 (1.03) |
+
+(Q18's index scan is one full scan per process, not probes: unchanged, the default-mode spread is noise.)
+
+What changed:
+
+- An index scan keeps its `BtScan` across rescans (`BtScan::rescan`, nbtree.c `btrescan`): no `BtIndex` clone,
+  `Arc<Cluster>` clone or key/insertion-key `Vec`s per probe; the killed items of the page it was on are marked first,
+  as stock does.
+- Matches are plain `(tid, place, len, offset)` items (`so->currPos.items`); the matched tuples are copied into one
+  page-sized room (`so->currTuples`), reused while no returned `Itup` holds it, instead of an 8 KB `Arc` copy of every
+  page read plus an `Arc` clone and drop per TID. No boxed iterator per page.
+- `_bt_readpage`'s high-key check: a forward scan whose last item still matched stops when the high key shows no
+  match can be on the right sibling, instead of reading it.
+- The heap block stays pinned across rescans and at the end of a scan (upstream's `heapam_index_fetch_reset` is a
+  no-op): a nested loop whose consecutive probes land on the same heap page reads it once.
+- NestLoop rescans the inner index scan under EXPLAIN ANALYZE too (it built a new node per loop there, which re-read
+  the visibility map page per probe), and the last-leaf hint (`BtScan::near`, P5-43) is off under EXPLAIN ANALYZE, so
+  Buffers count stock's descents.
+
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF), serial, shared hit+read of the inner index scans:
+
+| | stock | before | after |
+|---|---|---|---|
+| Q22 Index Only Scan orders_o_custkey_idx (19000 loops) | 57001 | 69696 | 57001 |
+| Q21 Index Scan lineitem l3 (156739 loops) | 556027 | 629244* | 556027 |
+| Q21 Index Scan lineitem l2 (13859 loops) | 54705 | 55489* | 54705 |
+
+(* not main: this branch before the heap block stayed pinned across rescans.)
+
+Q22 parallel: 57003 against stock's 57005. Q18's and Q2's index scan totals match stock too, except Q2's correlated
+SubPlan (below).
+
+Left:
+
+1. Key comparisons are half of the probe now (`compare` building a `Datum` per column through `AttCursor`, the
+   `support_cmp` lookup per call): ~22 ns per compare against stock's ~10 (from `sample`). The hint saves descents but
+   each probe still costs about 1.4x stock's.
+2. A correlated SubPlan builds its plan's nodes again per run instead of rescanning them: Q2's `nation_pkey` probes
+   under the `min(ps_supplycost)` SubPlan read the heap page again per SubPlan run (6035 hits against stock's 4829).
+3. `IndexKeys::key_sets` evaluates the keys into new `Vec`s per probe and clones the `Support` (an `Arc` shared by
+   all workers) per key: ~8% of the probe.
