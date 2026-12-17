@@ -83,6 +83,19 @@ fn match_nd(
                 } else {
                     g(p[0])
                 };
+                // plain bytes: jump to the next possible match (a continuation byte
+                // never equals a first byte, so stepping by byte equals stepping by character)
+                if nd.is_none() && (!utf8 || first & 0xC0 != 0x80) {
+                    while let Some(i) = t.iter().position(|&c| g(c) == first) {
+                        t = &t[i..];
+                        let m = match_nd(t, p, utf8, lower, nd)?;
+                        if m != Like::False {
+                            return Ok(m);
+                        }
+                        t = &t[1..];
+                    }
+                    return Ok(Like::Abort);
+                }
                 while !t.is_empty() {
                     if g(t[0]) == first || nd.is_some() {
                         let m = match_nd(t, p, utf8, lower, nd)?;

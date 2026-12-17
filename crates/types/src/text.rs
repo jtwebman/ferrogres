@@ -95,9 +95,32 @@ pub fn mbstrlen_with_len(t: &[u8], bytes: bool) -> Result<usize> {
     if bytes {
         return Ok(t.iter().position(|&c| c == 0).unwrap_or(t.len()));
     }
+    // matches src/backend/utils/mb/mbutils.c pg_mbstrlen_with_len; the lead byte decides the
+    // length (no per-character encoding lookup or 4-byte copy).
     let (mut p, mut n) = (0, 0);
-    while p < t.len() && t[p] != 0 {
-        p += mblen_with_len(&t[p..], false)?;
+    while p < t.len() {
+        // eight plain ASCII bytes (no NUL, no high bit) at a time
+        while let Some(w) = t.get(p..p + 8) {
+            let w = u64::from_le_bytes(w.try_into().unwrap());
+            if (w.wrapping_sub(0x0101_0101_0101_0101) | w) & 0x8080_8080_8080_8080 != 0 {
+                break;
+            }
+            p += 8;
+            n += 8;
+        }
+        let Some(&c) = t.get(p) else { break };
+        if c == 0 {
+            break;
+        }
+        let l = if c < 0x80 {
+            1
+        } else {
+            crate::mb::utf8_lead_len(c)
+        };
+        if p + l > t.len() {
+            return Err(crate::mb::invalid_encoding("UTF8", &t[p..]));
+        }
+        p += l;
         n += 1;
     }
     Ok(n)

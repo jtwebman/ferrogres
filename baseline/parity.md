@@ -1112,3 +1112,39 @@ Left:
    with `dbenc::from_disk`'s per-column check, and the per-probe executor bookkeeping (`IndexScanNode::next`, stats).
 3. Nodes without a rescan (Hash Join, Sort, Limit, Material over a parameter-free side, CTE scans) still make a
    correlated SubPlan build its whole plan per run.
+
+## P5-56: hot text builtins (macOS, 2026-12-17)
+
+2M-row table of md5 strings (`x`, 32 ASCII), `m` (md5 + 2 spaces + `é日` x3, 70 bytes / 40 chars), `mix` (half with a
+leading `Ünï`), `c` (comments with `special ... requests` in 1 of 5); `max_parallel_workers_per_gather=0`, psql wall
+time, best of 5, ours release build against stock, same machine. Cause: `textlen` (`mbstrlen_with_len`) went through
+`mb::encoding_mblen("UTF8", ..)` per character (a string compare, a 4-byte copy and a bounds check for every
+character), and `substring`, `strpos`, `btrim`, `concat` and LIKE had the same kind of per-character or per-call
+overhead (a second counting pass, windows() compares, two Vec allocations per trim, `typeio::output` Strings and a
+cloned argument row in `concat`). Everything above that used `length()` (upper/lower/`||` rows) was mostly length.
+
+| query (2M rows) | stock ms | ours before | ratio before | ours after | ratio after |
+|---|---|---|---|---|---|
+| sum(length(x)) | 172 | 512 | 2.98 | 188 | 1.07 |
+| sum(length(m)) (multibyte) | 195 | 607 | 3.11 | 212 | 1.02 |
+| sum(length(mix)) | 202 | 543 | 2.69 | 200 | 0.96 |
+| substring(x from 3 for 10) | 222 | 553 | 2.49 | 261 | 1.13 |
+| substr(m, 5, 8) | 215 | 530 | 2.47 | 261 | 1.12 |
+| position('ab' in x) | 240 | 352 | 1.47 | 244 | 0.97 |
+| strpos(m, 'é') | 284 | 382 | 1.35 | 216 | 0.74 |
+| upper(x) | 233 | 578 | 2.48 | 263 | 1.12 |
+| lower(m) | 272 | 676 | 2.49 | 300 | 1.09 |
+| x \|\| m | 287 | 1005 | 3.50 | 292 | 1.03 |
+| concat(x, m) | 345 | 1279 | 3.71 | 400 | 1.15 |
+| x like '%ab%cd%' | 197 | 221 | 1.12 | 218 | 1.03 |
+| m like '%ab%cd%' | 213 | 237 | 1.11 | 224 | 0.99 |
+| x not like '%ab%cd%' | 219 | 265 | 1.21 | 254 | 1.11 |
+| x like 'ab%' | 129 | 139 | 1.08 | 151 | 1.14 |
+| cm not like '%special%requests%' | 177 | 237 | 1.34 | 210 | 1.10 |
+| btrim(x, 'a') | 316 | 741 | 2.34 | 238 | 0.73 |
+| left(m,5) \|\| right(m,5) | 369 | 458 | 1.24 | 333 | 0.89 |
+| left(x, 5) | 176 | 330 | 1.88 | 212 | 1.16 |
+
+Floor for the scan itself: `count(x)` 0.14 s ours vs 0.10 s stock on this table, so ratios near 1.1 are scan overhead
+(not text functions). TPC-H Q13 (customer/orders only, SF1, serial): 0.56 s vs 0.35 s (1.6x); the NOT LIKE alone is
+now 0.254 s vs 0.234 s, so the rest is the outer join and the aggregate, not text.
