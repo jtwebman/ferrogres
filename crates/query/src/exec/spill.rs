@@ -3,8 +3,8 @@
 //! (`temp_tablespaces`), and rows in them.
 //!
 //! Rows are written in our own layout (a length word, then per column a
-//! tag and its bytes), not as stock's minimal tuples: no one else reads
-//! these files.
+//! tag and its bytes, about as compact as stock's minimal tuples), not as
+//! minimal tuples: no one else reads these files.
 
 use super::ExecCx;
 use super::expr::Row;
@@ -149,45 +149,67 @@ fn put_u32(b: &mut Vec<u8>, v: u32) {
     b.extend_from_slice(&v.to_le_bytes());
 }
 
+/// Column tags of the row format: NULL; a by-value word in 1-8 bytes
+/// (the tag is the count, high zero bytes left out); a by-reference value with a
+/// length word; a toasted value; else a by-reference value of
+/// `tag - SHORT` bytes (most are: no length word, as a short varlena).
+const NULL: u8 = 0;
+const LONG: u8 = 9;
+const TOASTED: u8 = 10;
+const SHORT: u8 = 11;
+
 /// Append `row` to `f`, after `prefix` (a hash value, say).
 pub(crate) fn write_row(f: &mut BufFile, prefix: &[u8], row: &[Option<Datum>]) -> Result<()> {
-    f.write(&encode_row(prefix, row))
+    f.append_with(|b| encode_into(b, prefix, row))
 }
 
 /// `row` after `prefix` as [`write_row`] writes it, length word first.
 pub(crate) fn encode_row(prefix: &[u8], row: &[Option<Datum>]) -> Vec<u8> {
     let mut b = Vec::with_capacity(64);
+    encode_into(&mut b, prefix, row);
+    b
+}
+
+/// Append the encoding of `row` (length word, `prefix`, column count,
+/// columns) to `b`.
+pub(crate) fn encode_into(b: &mut Vec<u8>, prefix: &[u8], row: &[Option<Datum>]) {
+    let at = b.len();
     b.extend_from_slice(&[0; 4]);
     b.extend_from_slice(prefix);
     b.extend_from_slice(&(row.len() as u16).to_le_bytes());
     for d in row {
         match d {
-            None => b.push(0),
+            None => b.push(NULL),
             Some(Datum::ByVal(v)) => {
-                b.push(1);
-                b.extend_from_slice(&v.to_le_bytes());
+                let n = (8 - v.leading_zeros() as usize / 8).max(1);
+                b.push(n as u8);
+                b.extend_from_slice(&v.to_le_bytes()[..n]);
             }
             Some(v @ (Datum::ByRef(_) | Datum::Inline(_))) => {
                 let v = v.as_bytes();
-                b.push(2);
-                put_u32(&mut b, v.len() as u32);
+                match v.len() {
+                    n if n <= (u8::MAX - SHORT) as usize => b.push(SHORT + n as u8),
+                    n => {
+                        b.push(LONG);
+                        put_u32(b, n as u32);
+                    }
+                }
                 b.extend_from_slice(v);
             }
             Some(Datum::Toasted(t)) => {
-                b.push(3);
-                put_u32(&mut b, t.bytes.len() as u32);
+                b.push(TOASTED);
+                put_u32(b, t.bytes.len() as u32);
                 b.extend_from_slice(&t.bytes);
-                put_u32(&mut b, t.size);
+                put_u32(b, t.size);
                 b.push(t.method.unwrap_or(u8::MAX));
                 b.push(t.chunk_id.is_some() as u8);
-                put_u32(&mut b, t.chunk_id.unwrap_or(0));
-                put_u32(&mut b, t.toastrelid);
+                put_u32(b, t.chunk_id.unwrap_or(0));
+                put_u32(b, t.toastrelid);
             }
         }
     }
-    let n = (b.len() - 4) as u32;
-    b[..4].copy_from_slice(&n.to_le_bytes());
-    b
+    let n = (b.len() - at - 4) as u32;
+    b[at..at + 4].copy_from_slice(&n.to_le_bytes());
 }
 
 /// `markrunend`: what [`read_row`] takes for the end of a run.
@@ -198,13 +220,22 @@ pub(crate) fn write_run_end(f: &mut BufFile) -> Result<()> {
 /// The next row [`write_row`] wrote with a `prefix` of `N` bytes, or
 /// `None` at the end of the file or run.
 pub(crate) fn read_row<const N: usize>(f: &mut BufFile) -> Result<Option<([u8; N], Row)>> {
+    let mut b = Vec::new();
+    Ok(read_record(f, &mut b)?.then(|| decode_row(&b[4..])))
+}
+
+/// Append the next record [`write_row`] wrote, length word included, to
+/// `b`; false (`b` as it was) at the end of the file or run.
+pub(crate) fn read_record(f: &mut BufFile, b: &mut Vec<u8>) -> Result<bool> {
     let mut len = [0; 4];
     if !f.read(&mut len)? || len == [0; 4] {
-        return Ok(None);
+        return Ok(false);
     }
-    let mut b = vec![0; u32::from_le_bytes(len) as usize];
-    f.read(&mut b)?;
-    Ok(Some(decode_row(&b)))
+    let at = b.len();
+    b.extend_from_slice(&len);
+    b.resize(at + 4 + u32::from_le_bytes(len) as usize, 0);
+    f.read(&mut b[at + 4..])?;
+    Ok(true)
 }
 
 /// A row [`encode_row`] encoded, without its length word.
@@ -216,15 +247,17 @@ pub(crate) fn decode_row<const N: usize>(b: &[u8]) -> ([u8; N], Row) {
     let mut row = Vec::with_capacity(ncols);
     for _ in 0..ncols {
         row.push(match c.take(1)[0] {
-            0 => None,
-            1 => Some(Datum::ByVal(u64::from_le_bytes(
-                c.take(8).try_into().unwrap(),
-            ))),
-            2 => {
+            NULL => None,
+            t @ 1..=8 => {
+                let mut v = [0; 8];
+                v[..t as usize].copy_from_slice(c.take(t as usize));
+                Some(Datum::ByVal(u64::from_le_bytes(v)))
+            }
+            LONG => {
                 let n = c.u32() as usize;
                 Some(Datum::from_slice(c.take(n)))
             }
-            _ => {
+            TOASTED => {
                 let n = c.u32() as usize;
                 let bytes = c.take(n).into();
                 let size = c.u32();
@@ -239,6 +272,7 @@ pub(crate) fn decode_row<const N: usize>(b: &[u8]) -> ([u8; N], Row) {
                     toastrelid: c.u32(),
                 })))
             }
+            t => Some(Datum::from_slice(c.take((t - SHORT) as usize))),
         });
     }
     (prefix, row)
@@ -254,5 +288,44 @@ impl<'a> Cursor<'a> {
 
     fn u32(&mut self) -> u32 {
         u32::from_le_bytes(self.take(4).try_into().unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_round_trip() {
+        let long = vec![7u8; 300];
+        let row = vec![
+            None,
+            Some(Datum::ByVal(0)),
+            Some(Datum::ByVal(5)),
+            Some(Datum::ByVal(u64::MAX)),
+            Some(Datum::ByVal(1 << 40)),
+            Some(Datum::from_slice(b"")),
+            Some(Datum::from_slice(b"short")),
+            Some(Datum::from_slice(&[1; 200])),
+            Some(Datum::from_slice(&long[..244])),
+            Some(Datum::from_slice(&long[..245])),
+            Some(Datum::from_slice(&long)),
+        ];
+        let b = encode_row(&[1, 2, 3], &row);
+        assert_eq!(
+            u32::from_le_bytes(b[..4].try_into().unwrap()) as usize,
+            b.len() - 4
+        );
+        let (p, r) = decode_row::<3>(&b[4..]);
+        assert_eq!(p, [1, 2, 3]);
+        assert_eq!(r.len(), row.len());
+        for (a, b) in r.iter().zip(&row) {
+            match (a, b) {
+                (None, None) => {}
+                (Some(Datum::ByVal(x)), Some(Datum::ByVal(y))) => assert_eq!(x, y),
+                (Some(x), Some(y)) => assert_eq!(x.as_bytes(), y.as_bytes()),
+                _ => panic!("{a:?} != {b:?}"),
+            }
+        }
     }
 }

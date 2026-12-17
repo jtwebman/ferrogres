@@ -38,6 +38,12 @@ pub type OnClose = Box<dyn Fn(&str, u64, i32)>;
 /// a hash join may have thousands of batch files).
 const MAX_OPEN: usize = 64;
 
+/// What a session's files buffer at most between them beyond a block each:
+/// up to [`MAX_CHUNK`] each while there are few, as fewer, larger writes
+/// and reads cost much less than one per block (about 6x on macOS).
+const BUFFERED: usize = 1 << 20;
+const MAX_CHUNK: usize = 64 * 1024;
+
 /// A session's temporary files (fd.c's per-backend state).
 pub struct TempFiles {
     root: PathBuf,
@@ -188,11 +194,27 @@ impl BufFile {
 
     /// `BufFileWrite`.
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
-        self.buf.extend_from_slice(data);
-        if self.buf.len() >= crate::BLCKSZ {
+        self.append_with(|b| b.extend_from_slice(data))
+    }
+
+    /// `BufFileWrite` of what `f` appends to the buffer (a record encoded
+    /// in place, no copy of its own).
+    pub fn append_with(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+        f(&mut self.buf);
+        if self.buf.len() >= self.chunk() {
             self.flush()?;
         }
         Ok(())
+    }
+
+    /// How many bytes to write or read at a time: a block as stock's
+    /// buffile.c under `temp_file_limit` (checked per write), else
+    /// [`BUFFERED`] shared by the session's files, at least a block each.
+    fn chunk(&self) -> usize {
+        if self.space.limit_kb.get() >= 0 {
+            return crate::BLCKSZ;
+        }
+        (BUFFERED / self.space.alive.get().max(1)).clamp(crate::BLCKSZ, MAX_CHUNK)
     }
 
     /// `BufFileDumpBuffer` → `FileWrite`, with its `temp_file_limit` check.
@@ -305,19 +327,17 @@ impl BufFile {
         Ok(n)
     }
 
-    /// `BufFileLoadBuffer`: the block of the file holding byte `pos`.
+    /// `BufFileLoadBuffer`: the chunk of the file holding byte `pos`.
     fn fill(&mut self, pos: u64) -> Result<()> {
-        let bs = crate::BLCKSZ as u64;
+        let bs = self.chunk() as u64;
         self.rstart = pos / bs * bs;
         let n = (self.size - self.rstart).min(bs) as usize;
         self.rbuf.resize(n, 0);
         if self.file.is_none() {
             self.reopen()?;
         }
-        let f = self.file.as_mut().unwrap();
-        let r = f
-            .seek(SeekFrom::Start(self.rstart))
-            .and_then(|_| f.read_exact(&mut self.rbuf));
+        let f = self.file.as_ref().unwrap();
+        let r = std::os::unix::fs::FileExt::read_exact_at(f, &mut self.rbuf, self.rstart);
         if let Err(e) = r {
             self.rbuf.clear();
             return Err(self.io_error("could not read file \"%s\": %m", &e));
