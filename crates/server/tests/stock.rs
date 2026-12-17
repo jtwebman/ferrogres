@@ -15319,6 +15319,149 @@ fn stock_recovers_our_wal() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P5-20d: DROP TABLE truncates the main forks and keeps them as empty
+/// files until the next checkpoint (md.c's tombstones); the other forks
+/// and segments go at once. A crash before that checkpoint replays the
+/// drop, after which the files are gone; a CHECKPOINT removes them too.
+/// The files match stock's at each step. Then the dropped relfilenode,
+/// handed out again (`pg_resetwal -o`), makes a table whose rows survive
+/// the next crash: nothing replays the old drop over it.
+#[test]
+fn drop_table_crash_tombstones() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let make = |t: &str| {
+        format!(
+            "create table {t} (a int primary key, b text); \
+             insert into {t} select g, (select string_agg(md5(g::text || i), '') \
+             from generate_series(1, 100) i) from generate_series(1, 300) g"
+        )
+    };
+    let paths = |s: &Server, t: &str| -> Vec<(&'static str, String)> {
+        let q = format!(
+            "select pg_relation_filepath(c) from (values (1, '{t}'::regclass), (2, '{t}_pkey'), \
+             (3, (select reltoastrelid from pg_class where relname = '{t}')), \
+             (4, (select indexrelid from pg_index where indrelid = \
+                  (select reltoastrelid from pg_class where relname = '{t}')))) v(k, c) order by k"
+        );
+        let out = s.psql(&["-Atc", &q]);
+        let roles = ["heap", "pkey", "toast", "toastidx"];
+        assert_eq!(out.lines().count(), 4, "{out}");
+        roles
+            .into_iter()
+            .zip(out.lines().map(String::from))
+            .collect()
+    };
+    // each relation's files (forks, segments) with their sizes
+    let files = |s: &Server, rels: &[(&str, String)]| -> String {
+        let mut out = Vec::new();
+        for (role, path) in rels {
+            let full = s.dir.join("data").join(path);
+            let node = full.file_name().unwrap().to_string_lossy().into_owned();
+            for e in std::fs::read_dir(full.parent().unwrap()).unwrap() {
+                let e = e.unwrap();
+                let name = e.file_name().to_string_lossy().into_owned();
+                let Some(rest) = name.strip_prefix(&node) else {
+                    continue;
+                };
+                if rest.is_empty() || rest.starts_with(['_', '.']) {
+                    out.push(format!("{role}{rest} {}", e.metadata().unwrap().len()));
+                }
+            }
+        }
+        out.sort();
+        out.join("\n")
+    };
+    let setup = format!(
+        "{}; create table keep (a int); insert into keep values (1); checkpoint",
+        make("dtc")
+    );
+    let mut rels = Vec::new();
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-c", &setup]);
+        assert!(out.trim().is_empty(), "{out}");
+        rels.push(paths(s, "dtc"));
+    }
+    let before = files(&ours, &rels[1]);
+    assert!(
+        before.contains("heap ") && !before.contains(" 0\n"),
+        "{before}"
+    );
+    for s in [&stock, &ours] {
+        assert_eq!(s.psql(&["-c", "drop table dtc"]), "DROP TABLE\n");
+    }
+    let want = files(&stock, &rels[0]);
+    assert_eq!(want, "heap 0\npkey 0\ntoast 0\ntoastidx 0");
+    assert_eq!(files(&ours, &rels[1]), want);
+    // crash before the next checkpoint: both replay the drop
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(stock.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output_l()
+        .unwrap();
+    assert!(st.status.success());
+    restart(&bin, &mut stock, true);
+    restart(&bin, &mut ours, false);
+    for (s, r) in [(&stock, &rels[0]), (&ours, &rels[1])] {
+        assert_eq!(files(s, r), "");
+        assert_eq!(s.psql(&["-Atc", "select count(*) from keep"]), "1\n");
+    }
+    // a CHECKPOINT removes the tombstones
+    let mut rels2 = Vec::new();
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-c", &make("dtc2")]);
+        assert!(out.trim().is_empty(), "{out}");
+        rels2.push(paths(s, "dtc2"));
+        assert_eq!(s.psql(&["-c", "drop table dtc2"]), "DROP TABLE\n");
+    }
+    assert_eq!(files(&ours, &rels2[1]), files(&stock, &rels2[0]));
+    for (s, r) in [(&stock, &rels2[0]), (&ours, &rels2[1])] {
+        assert_eq!(s.psql(&["-c", "checkpoint"]), "CHECKPOINT\n");
+        assert_eq!(files(s, r), "");
+    }
+    // the dropped relfilenode again
+    let node = std::path::Path::new(&rels[1][0].1)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    stop(&bin, &mut ours);
+    let st = Command::new(bin.join("pg_resetwal"))
+        .arg("-D")
+        .arg(ours.dir.join("data"))
+        .args(["-o", &node])
+        .output_l()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    restart(&bin, &mut ours, false);
+    let out = ours.psql(&["-q", "-c", &make("reuse")]);
+    assert!(out.trim().is_empty(), "{out}");
+    let got = ours.psql(&["-Atc", "select pg_relation_filenode('reuse')"]);
+    assert_eq!(got.trim(), node);
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    restart(&bin, &mut ours, false);
+    let out = ours.psql(&[
+        "-Atc",
+        "set enable_seqscan = off; select count(*), sum(length(b)) from reuse; \
+         select b = (select string_agg(md5('7' || i), '') from generate_series(1, 100) i) \
+         from reuse where a = 7",
+    ]);
+    assert_eq!(out, "SET\n300|960000\nt\n");
+}
+
 /// P9-15: `synchronous_commit = off` and the clog LSN rule for hint bits.
 /// A row inserted before a checkpoint, then committed asynchronously,
 /// read (which would set its committed hint bit: no checksums, so no WAL
