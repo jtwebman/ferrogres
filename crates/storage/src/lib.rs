@@ -956,4 +956,8 @@ impl TargetBlocks {
     pub(crate) fn set(&self, c: &Cluster, rel: RelFileLocator, blk: u32) {
         self.0.borrow_mut().insert(rel, (blk, c.target_gen(rel)));
     }
+
+    pub(crate) fn forget(&self, rel: RelFileLocator) {
+        self.0.borrow_mut().remove(&rel);
+    }
 }
