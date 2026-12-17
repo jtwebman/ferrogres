@@ -2334,6 +2334,9 @@ fn pg_sleep(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let end = std::time::Instant::now() + std::time::Duration::from_micros(usecs as u64);
     let _w = (env.xact.cluster().io.wait).start(storage::wait_event::PG_SLEEP);
     loop {
+        if let Some(end) = &env.session.xact_end {
+            end.poll_timeout();
+        }
         if env.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(error!(
                 sqlstate::QUERY_CANCELED,
@@ -2344,7 +2347,12 @@ fn pg_sleep(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
         if left.is_zero() {
             return Ok(Some(Datum::ByVal(0)));
         }
-        std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
+        // matches misc.c pg_sleep: WaitLatch takes whole milliseconds, rounded
+        // up, so the sleep ends a little after `end` and a statement_timeout
+        // armed just before it (timer thread wake-up lag) fires inside the
+        // sleep, not in the gap before the next statement
+        let ms = left.as_micros().div_ceil(1000) as u64;
+        std::thread::sleep(std::time::Duration::from_millis(ms.min(10)));
     }
 }
 
