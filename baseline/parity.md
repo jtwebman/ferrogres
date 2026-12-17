@@ -472,7 +472,6 @@ Recommendation: worth adding, mimalloc, as a `#[global_allocator]` in the server
 which vendors the C source and builds it with `cc`, so no system library; it is the one small dependency, a few
 thousand lines of C). The win is on the short-statement, planning-heavy path (select-only: 16-20% less CPU, the
 same malloc share P5-41 measured), none on TPC-H and none on fsync-bound tpcb. Not jemalloc: no better, and tpcb CPU
-is worse. The gain does not close the select-only gap to stock by itself (ours 49 us vs stock about 25-30), but it
-is the cheapest 15-20% left on the front-end path. It does not cover the macOS planning-time share: `LD_PRELOAD`
+is worse. Stock was not re-measured here; the gain is the cheapest 15-20% left on the front-end path. It does not cover the macOS planning-time share: `LD_PRELOAD`
 measurements were Linux only, and macOS needs the crate (or the zone allocator) to test. Caveat: the crate's build
-is a C compile (cc is already needed for the stock build tooling, not for `cargo build`), and RSS rises about 25%.
+is a C compile, and RSS rises about 25%.
