@@ -2384,6 +2384,7 @@ impl<'a> Node {
         match self {
             Node::SeqScan { spare, .. } | Node::Result { spare, .. } => *spare = r,
             Node::IndexScan(n) => n.recycle(r),
+            Node::HashJoin(n) => n.recycle(r),
             Node::Instr(i) => i.inner.recycle(r),
             _ => {}
         }
