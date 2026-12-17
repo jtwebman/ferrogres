@@ -11,7 +11,7 @@ that isn't in this file is done.
 - **Phase:** 5, speed (owner: functionality first, then perf to 1.0x stock judged on Linux, then the soak run P9-11).
 - **Last batch check** (P5-50 merge, 2026-12-16): stock 569/569, check ok, regress 243/243, isolation 139/139,
   contrib 197/197, modules 8/8, ecpg 66/66, qfuzz clean. TAP 25,277/25,485 (`tests/tap-passcount.txt`).
-- **Perf next, by impact:** P5-55 btree compare + SubPlan rescan (doing), P5-56 text builtins, P5-36 rest (planner CPU per statement),
+- **Perf next, by impact:** P5-57 COPY (doing), P5-58 TPC-H per-query (Q17/Q6/Q13), P5-56 text builtins, P5-36 rest (planner CPU per statement),
   P5-53 Q9 LIKE estimate, P5-50 rest (join output columns), P5-52 bgwriter (measure first), P5-32 re-baseline
   every benchmark (baseline/parity.md's top tables predate the 2026-12-16 work).
 - **Machine rules:** at most 2 agents; only one while a batch check or whole-stock run is going (memory);
@@ -321,7 +321,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: 100x create/drop table loop at 1.0x stock (owner target; 2026-12-15: ~0.30 s vs ~0.13 s).
 
 ### P5-32 parity sweep: re-baseline every benchmark against stock, one task per gap
-- status: doing (p5-32b agent: Linux re-baseline), slice a done (p5-32a: `FERRO_PROFILE=select-only:32 scripts/linux-check.sh profile` (perf, profiling cargo profile, frame pointers; VM has no HW counters, on-CPU only); `FERRO_BENCH=tpch scripts/linux-check.sh bench`; baseline/parity.md. Linux arm64 container, load 17-21: pgbench tpcb c=1 0.86, c=8 0.65, c=32 0.65; select-only c=1 0.54, prepared 0.70, c=8 0.52, c=32 0.54 (flat 125k tps c=8..32: CPU per statement). TPC-H SF1 22 queries identical results; serial total 2.37x (Q2 0.86x .. Q22 7.6x), default total 2.65x (Q22 13.2x, Q21 6.0, Q7 5.7, Q4 3.6, Q9 3.3, Q17 3.2). Tasks made: P5-33..P5-37. Left: create/drop + COPY on Linux; x86_64 via WSL2 when the owner's machine is free)
+- status: todo, slice b done (p5-32b 2026-12-17, Linux, load 17-24: TPC-H SF1 serial 2.37x -> 1.37x, default 2.65x -> 1.31x, all 22 md5 = stock; pgbench tpcb c=1/8/32 0.85/0.65/0.61 (CPU/xact 238/406/297 vs stock 144/234/184 us), select-only c=1 0.69, prepared 0.79, c=8 0.50, c=32 0.67; create/drop 2.93x, COPY lineitem 2.63x (new; macOS was 1.2x). linux-bench.sh: CPU/xact columns, `ddl` mode. Tasks: P5-57 COPY, P5-58 TPC-H per-query. Left: x86_64 via WSL2; a quiet-host run (P0-6)), slice a done (p5-32a: `FERRO_PROFILE=select-only:32 scripts/linux-check.sh profile` (perf, profiling cargo profile, frame pointers; VM has no HW counters, on-CPU only); `FERRO_BENCH=tpch scripts/linux-check.sh bench`; baseline/parity.md. Linux arm64 container, load 17-21: pgbench tpcb c=1 0.86, c=8 0.65, c=32 0.65; select-only c=1 0.54, prepared 0.70, c=8 0.52, c=32 0.54 (flat 125k tps c=8..32: CPU per statement). TPC-H SF1 22 queries identical results; serial total 2.37x (Q2 0.86x .. Q22 7.6x), default total 2.65x (Q22 13.2x, Q21 6.0, Q7 5.7, Q4 3.6, Q9 3.3, Q17 3.2). Tasks made: P5-33..P5-37. Left: create/drop + COPY on Linux; x86_64 via WSL2 when the owner's machine is free)
 - deps: none (best on an idle machine, see P0-6)
 - owns: baseline/, BACKLOG.md
 - do: owner target is 1.0x stock, judged on Linux. In the Linux container (scripts/linux-check.sh, linux-bench.sh; extend linux-bench.sh for TPC-H and the DDL loop) re-run TPC-H all 22 queries at SF1 (serial and default), pgbench select-only and tpcb at c=1/8/32, the create/drop loop and COPY load, alternating with stock in the same container; write baseline/parity.md (Linux ratio per benchmark, macOS ratio alongside where known). Set up Linux profiling in the container (perf with the needed caps, or samply) and for each benchmark above 1.05x profile on Linux and add a P5 task with its top costs (or attach to an open one). Check Linux-specific gaps vs stock: stock's io_method (worker / io_uring if built with liburing) and read-ahead (posix_fadvise), huge pages, futex-based locks vs our mutexes, fdatasync/O_DSYNC WAL sync.
@@ -384,7 +384,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q22 serial and Q21/Q18 ratios before/after closer to 1.0x; EXPLAIN (ANALYZE, BUFFERS) shared hit counts match stock on Q22; stock binary + isolation green.
 
 ### P5-55 btree probe compare + correlated SubPlan rescan
-- status: doing (p5-55 agent, macOS only)
+- status: done (p5-55: comparators resolved once per scan, int/date/timestamp keys compared from index tuple bytes with precomputed offsets, per-item key check reads fixed-width columns in place (~22 -> ~10 ns/compare, stock ~10); per-probe key setup re-evaluates args into the existing scan (no Vecs/Arc clones) without array/row keys; correlated SubPlans keep one shared plan tree in ExecCx and rescan it (SeqScan, BitmapHeapScan, Result, SubqueryScan, plain/sorted Agg, NestLoop; others rebuild as before; rebuild when an inner InitPlan cached a value). Q2 SubPlan buffers/loops = stock (nation_pkey 6035 -> 4829). macOS ours/stock serial (default): Q20 1.32 -> 1.07 (1.24 -> 0.99), Q21 1.24 -> 1.17 (1.08 -> 1.03), Q2 0.98 -> 0.96 (1.06 -> 0.96), Q22 1.03 -> 0.99 (0.87 -> 0.82), Q17 1.44 -> 1.48 (outside the SubPlan); check.sh --regress --isolation green. Left: index-only scans read the VM through the buffer pool per tuple (~8%, stock keeps it pinned) and an encoding check per output column; no rescan for Hash Join/Sort/Limit/CTE scan in SubPlans; Q17 Bitmap Index Scan has no Buffers line (pre-existing))
 - deps: none
 - owns: crates/storage (nbtree compare, IndexKeys), crates/query/src/exec/ (SubPlan rescan)
 - do: from P5-54: (1) btree key comparison builds a Datum per column and looks up the comparison function per call: ~22 ns vs stock ~10, about half of each probe (probes ~1.4x stock); precompute per-key comparator + compare in place from the index tuple bytes (like _bt_compare with cached ScanKey sk_func, and the inlined comparators P5-43/P5-46 added). IndexKeys::key_sets builds Vecs per probe and clones an Arc comparator per key shared by all workers (~8%). (2) a correlated SubPlan rebuilds its plan nodes on every run instead of ExecReScan (Q2 nation_pkey probes re-read the heap page: 6035 vs stock 4829 hits).
@@ -396,6 +396,20 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: crates/types (text functions), crates/query/src/exec/funcs.rs (their wrappers)
 - do: from P5-48/P5-49: `length(text)` is ~0.3 s vs stock ~0.1 on 2M md5 strings (24% of a synthetic join); check the call path (Datum clone/detoast per call, char counting via chars() instead of pg_mbstrlen fast path for ASCII/UTF-8, encoding lookup per call). Also profile substring/position/upper/lower/concat on TPC-H-style data and fix the same patterns.
 - done when: length/substring/position/upper/lower within ~1.2x stock on a 2M-row microbenchmark (macOS or Linux), results identical.
+
+### P5-57 COPY FROM 2.6x stock on Linux
+- status: doing (p5-57 agent)
+- deps: none
+- owns: crates/query (COPY FROM path), crates/storage (heap multi-insert, bulk-write strategy, multi-insert WAL), crates/types (input functions if hot)
+- do: from P5-32b: COPY SF1 lineitem (6M rows, CSV, no indexes) stock 5.46 s, ours 14.37 s (`scripts/linux-bench.sh ddl`). Profile; likely per-row allocation/Datum building, generic input-function path, CSV parse, per-row heap insert + WAL (stock: CopyMultiInsertBuffer + heap_multi_insert + XLOG_HEAP2_MULTI_INSERT, BAS_BULKWRITE ring), FSM/extension per row.
+- done when: COPY lineitem (with and without an index) ratio before/after recorded and closer to 1.0x; WAL record types like stock's; stock binary green.
+
+### P5-58 TPC-H per-query gaps after the 2026-12-17 baseline (Q17, Q6, Q13, Q8, Q10)
+- status: todo
+- deps: none
+- owns: crates/query/src/exec/, crates/storage (scan paths)
+- do: from P5-32b (Linux): serial Q17 1.91, Q6 1.88, Q13 1.68, Q21 1.53, Q10 1.52; default Q13 1.98, Q17 1.90, Q8 1.57, Q10 1.49. Q6 is a pure scan + filter on lineitem (per-tuple scan/expression cost; P5-46 measured Q6 0.82x on macOS, so check Linux-specific costs: seq scan page copy `copy_pinned` ~4%, read path, atomics without LSE). Q17: lineitem seq scan + hash join outside its SubPlan. Q13: left join + count with NOT LIKE. Profile each on Linux (`FERRO_PROFILE=tpch:Q6:serial scripts/linux-check.sh profile`) and fix the top items; split into one task per query if they differ.
+- done when: those queries' Linux ratios before/after closer to 1.0x; md5 identical; stock binary green.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -528,6 +542,8 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P5-32b: Linux re-baseline: TPC-H serial 1.37x, default 1.31x (were 2.37/2.65), select-only c=1 0.69, tpcb 0.61-0.85, COPY 2.63x, create/drop 2.93x.
+- 2026-12-17 P5-55: btree compare ~stock speed, correlated SubPlans rescan (Q2 buffers = stock, Q20 1.32 -> 1.07 macOS); check.sh --regress --isolation green (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-49: Parallel Hash per-participant batch files + parallel repartition (spilling PHJ 3.3x -> 1.5x stock; Linux Q9 default 0.77x); check.sh --regress --isolation green on the merge (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-54: btree scans reused across rescans, buffer counts = stock on Q22/Q21, macOS Q22 default 0.98x, serial 1.26x; stock 570, isolation 139/139.
 - 2026-12-17 P5-51: own Rust global allocator on by default (macOS planning 14-17% faster, Linux allocator CPU halved, RSS below mimalloc); check.sh --regress --isolation green with it (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
