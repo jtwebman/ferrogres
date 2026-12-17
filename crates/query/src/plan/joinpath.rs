@@ -10124,6 +10124,43 @@ impl Builder<'_> {
         needed_above(self.attr_needed, self.scan_only, self.kid, c, rels)
     }
 
+    /// [`Plan::Hash`]'s `cols` over `inner` (of `rels`): its columns
+    /// needed above it, in its target list's order (a join's relation
+    /// order); `None` if that's all of them, or `inner` isn't a scan or join
+    /// (createplan.c create_hashjoin_plan's CP_SMALL_TLIST inner plan).
+    fn hash_cols(&self, inner: &Plan, rels: &BTreeSet<usize>) -> Option<Vec<(usize, i16)>> {
+        let is_join = |p: &Plan| {
+            matches!(
+                p,
+                Plan::NestLoop { .. } | Plan::HashJoin { .. } | Plan::MergeJoin { .. }
+            )
+        };
+        let join = match inner {
+            Plan::Project { child, .. } => is_join(child),
+            p => is_join(p),
+        };
+        let scan = matches!(
+            inner,
+            Plan::SeqScan { .. }
+                | Plan::IndexScan { .. }
+                | Plan::BitmapHeapScan { .. }
+                | Plan::TidScan { .. }
+        );
+        if !join && !scan {
+            return None;
+        }
+        let keys = inner.layout();
+        let order = match join {
+            true => self.join_order.order(rels, &keys),
+            false => (0..keys.len()).collect(),
+        };
+        let cols: Vec<(usize, i16)> = (order.into_iter())
+            .map(|i| keys[i])
+            .filter(|c| self.needed_above(c, rels))
+            .collect();
+        (cols != keys).then_some(cols)
+    }
+
     /// The Var of column `a` of relation `r` a join returns, typed (a
     /// table's column or a join PlaceHolderVar; else untyped).
     /// The columns of `rels`' base relations needed above their join
@@ -10907,6 +10944,7 @@ impl Builder<'_> {
                         jointype: *jointype,
                         outer: Box::new(outer),
                         inner: Box::new(Plan::Hash {
+                            cols: self.hash_cols(&inner, &shape_rels(si)),
                             child: Box::new(inner),
                             parallel: *parallel,
                             rows: size.0,
