@@ -407,7 +407,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: COPY lineitem (with and without an index) ratio before/after recorded and closer to 1.0x; WAL record types like stock's; stock binary green.
 
 ### P5-58 TPC-H per-query gaps after the 2026-12-17 baseline (Q17, Q6, Q13, Q8, Q10)
-- status: doing (p5-58 agent)
+- status: done (p5-58: re-measured start serial Q6 1.29-1.43, Q17 1.67, Q13 1.87, Q21 1.52, Q10 1.68, Q8 1.16. Landed: hash join recycles rows (outer rows back to the outer scan, joined rows reused, last match takes the outer row, put back on failed quals for LEFT/ANTI), column keys hashed without clone; int4 keys hashed/compared inline (hash join + hashed grouping; test int4_keys_inline); deform need flags stop at the last wanted column; simplehash division only when needed. Linux best of 5 ours/stock serial: Q17 1.82 -> 1.67, Q13 1.87 -> 1.65, Q21 1.51 -> 1.31 (mostly stock noise), Q6 1.42 -> 1.41, Q10 1.77 -> 1.53 (stock noise), Q8 ~1.0; default Q17 1.87 -> 1.61, Q13 2.16 -> 1.88. md5 = stock; check.sh --regress --isolation green. Seen once under load: ferro_standby_pin_conflicts counter 2 vs 1 (passes alone and in the batch run). Left -> P5-61 (seq scan per-row cost on Linux), P5-62 (filter-only columns dropped at the scan, lazy deform for probes))
 - deps: none
 - owns: crates/query/src/exec/, crates/storage (scan paths)
 - do: from P5-32b (Linux): serial Q17 1.91, Q6 1.88, Q13 1.68, Q21 1.53, Q10 1.52; default Q13 1.98, Q17 1.90, Q8 1.57, Q10 1.49. Q6 is a pure scan + filter on lineitem (per-tuple scan/expression cost; P5-46 measured Q6 0.82x on macOS, so check Linux-specific costs: seq scan page copy `copy_pinned` ~4%, read path, atomics without LSE). Q17: lineitem seq scan + hash join outside its SubPlan. Q13: left join + count with NOT LIKE. Profile each on Linux (`FERRO_PROFILE=tpch:Q6:serial scripts/linux-check.sh profile`) and fix the top items; split into one task per query if they differ.
@@ -426,6 +426,20 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: crates/storage (heapam update/delete/lock, HOT, prune on the write path)
 - do: from P5-59: inserts now change the held page in place (Pool::held_mut), but heap update, delete, lock tuple and the opportunistic prune still use Pool::page (copy out, compare/log, copy back). tpcb is three UPDATEs + an INSERT + a SELECT per transaction; ours uses 1.5x stock's CPU per transaction. Move update/delete/lock (incl. HOT updates and the old/new page pair of a non-HOT update) and prune to held_mut with records like stock's (XLOG_HEAP_UPDATE / HOT_UPDATE / DELETE / LOCK, PRUNE_ON_ACCESS), then profile tpcb again.
 - done when: tpcb c=1 and c=8 CPU/xact before/after recorded (macOS, and Linux when the container is free) and closer to stock; WAL record list unchanged (pg_waldump diff vs main and stock); check.sh --regress --isolation + crashtest green.
+
+### P5-61 seq scan per-row cost on Linux (Q6 1.4x, Q10, Q17's scan)
+- status: todo
+- deps: none
+- owns: crates/storage heap scan page access, crates/query/src/exec seq scan
+- do: from P5-58: with every page in shared_buffers Q6 is still 1.25-1.28x on Linux (1.03x macOS); per row our deform and scan bookkeeping take 2-3x stock's, no single hot spot. (1) The scan copies each page out of the buffer (memcpy ~3%); stock reads tuples in place under a pin (heapgettup_pagemode + page-at-a-time visibility). Needs the bufmgr guarantee that a pinned page is not rewritten under a reader (see the bufmgr.rs design note from P5-59: held pages are moved out of the frame). (2) Fuse advance/current/seq_next per-row checks into one loop per page. (3) Compare aarch64 codegen (LSE atomics, bounds checks in deform) on Linux.
+- done when: Q6/Q10 serial and default before/after on Linux, Q6 <= 1.15x; md5 = stock; stock binary + isolation green.
+
+### P5-62 columns read only by a scan filter don't travel up; lazy deform for join probes (Q13 1.65x, Q17)
+- status: todo
+- deps: none
+- owns: crates/query planner scan_cols / tlist, crates/query/src/exec hash join probe
+- do: from P5-58: Q13 carries o_comment (a heap allocation per row) through the join although only the scan's NOT LIKE reads it: scan_cols appends filter columns to the scan's output, so the executor can't drop them; stock's scan tlist holds only columns needed above (use_physical_tlist aside). Q17 deforms l_quantity/l_extendedprice for all 6M rows while stock deforms only l_partkey until a probe matches (slot_getattr lazily). Also Q13's hash agg: whole first row plus Vec<Group> per group, three pointer hops vs stock's two.
+- done when: Q13/Q17 serial and default before/after on Linux; EXPLAIN VERBOSE output still = stock; md5 = stock; stock binary + regress green.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -558,6 +572,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P5-58: hash join row recycling, inline int4 keys; Linux serial Q17 1.82x -> 1.67x, Q13 1.87x -> 1.65x stock; check.sh --regress --isolation green (stock 571, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-20d: deferred unlink (tombstones), catalog OID-index updates, pg_attribute system/user split; macOS create/drop ~2.3x -> 1.4-1.8x stock; check.sh --regress --isolation green (stock 571, regress 243/243, isolation 139/139, contrib 197/197), crashtest 20/20.
 - 2026-12-17 P5-59: btree/heap inserts change held pages in place (Linux COPY with index 2.16x -> 1.46x); check.sh --regress --isolation green (stock 570, regress 243/243, isolation 139/139, contrib 197/197), crashtest 30/30.
 - 2026-12-17 P5-36d: planner CPU slice 4, ~8-10% fewer instructions per statement (boxed Query, expr visitor, shared colnames); check.sh --regress --isolation green (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
