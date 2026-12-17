@@ -1514,21 +1514,23 @@ impl Dedup {
 
     /// `_bt_dedup_start_pending`.
     pub fn start_pending(&mut self, base: &[u8]) {
-        self.htids = heap_tids(base);
+        self.htids.clear();
+        push_heap_tids(base, &mut self.htids);
         self.basetupsize = if is_posting(base) {
             posting_offset(base)
         } else {
             tuple_size(base)
         };
         self.nitems = 1;
-        self.base = base[..tuple_size(base)].to_vec();
+        self.base.clear();
+        self.base.extend_from_slice(&base[..tuple_size(base)]);
         self.phystupsize = maxalign(tuple_size(base)) + ITEMID;
     }
 
     /// `_bt_dedup_save_htid`.
     pub fn save_htid(&mut self, t: &[u8]) -> bool {
-        let tids = heap_tids(t);
-        let merged = maxalign(self.basetupsize + (self.htids.len() + tids.len()) * TID_SIZE);
+        let ntids = if is_posting(t) { nposting(t) } else { 1 };
+        let merged = maxalign(self.basetupsize + (self.htids.len() + ntids) * TID_SIZE);
         if merged > self.maxpostingsize {
             if self.htids.len() > 50 {
                 self.nmaxitems += 1;
@@ -1536,7 +1538,7 @@ impl Dedup {
             return false;
         }
         self.nitems += 1;
-        self.htids.extend(tids);
+        push_heap_tids(t, &mut self.htids);
         self.phystupsize += maxalign(tuple_size(t)) + ITEMID;
         true
     }

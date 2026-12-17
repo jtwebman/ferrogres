@@ -1923,22 +1923,30 @@ impl Pool {
     /// checked like a scan checks it; `new`: a block being added, whose
     /// content the caller sets.
     fn hold(&mut self, smgr: &Smgr, tag: Tag, new: bool) -> Result<&mut Held> {
-        if !self.held.contains_key(&tag) {
-            let h = self.take(smgr, tag, new, false)?.expect("waited for it");
-            self.held.insert(tag, h);
+        match self.held.entry(tag) {
+            std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let h = Self::take(&self.sh, &self.io, smgr, tag, new, false)?;
+                Ok(e.insert(h.expect("waited for it")))
+            }
         }
-        Ok(self.held.get_mut(&tag).unwrap())
     }
 
     /// Take `tag` out of its frame: [`Self::hold`]'s work. `nowait`
     /// (`ConditionalLockBuffer`): `None` if someone else has it out.
-    fn take(&self, smgr: &Smgr, tag: Tag, new: bool, nowait: bool) -> Result<Option<Held>> {
-        let sh = &*self.sh;
-        let ring = self.io.ring_ctx().is_some();
+    fn take(
+        sh: &Shared,
+        io: &Arc<SessionIo>,
+        smgr: &Smgr,
+        tag: Tag,
+        new: bool,
+        nowait: bool,
+    ) -> Result<Option<Held>> {
+        let ring = io.ring_ctx().is_some();
         loop {
-            let i = match sh.lookup_pin(&self.io, &tag, ring) {
+            let i = match sh.lookup_pin(io, &tag, ring) {
                 Some(i) => i,
-                None if new => match sh.alloc(&self.io, smgr, tag, true, &self.io.ring)? {
+                None if new => match sh.alloc(io, smgr, tag, true, &io.ring)? {
                     Err(j) => j,
                     Ok(Some((v, page))) => {
                         return Ok(Some(Held {
@@ -1957,7 +1965,7 @@ impl Pool {
                         }));
                     }
                 },
-                None => match sh.load(&self.io, smgr, tag, true)? {
+                None => match sh.load(io, smgr, tag, true)? {
                     Loaded::Mapped(j) => j,
                     Loaded::Fresh { idx, page, ok } => {
                         if !ok {
@@ -2034,7 +2042,7 @@ impl Pool {
             return self.lock_page(smgr, rel, fork, blk).map(Some);
         }
         self.need_writer();
-        match self.take(smgr, tag, false, true)? {
+        match Self::take(&self.sh, &self.io, smgr, tag, false, true)? {
             None => Ok(None),
             Some(h) => Ok(Some(&self.held.entry(tag).or_insert(h).page)),
         }

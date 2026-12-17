@@ -417,10 +417,16 @@ pub fn max_heap_tid(t: &[u8]) -> Tid {
 }
 /// The heap TIDs of a leaf tuple.
 pub fn heap_tids(t: &[u8]) -> Vec<Tid> {
+    let mut v = Vec::new();
+    push_heap_tids(t, &mut v);
+    v
+}
+/// [`heap_tids`] appended to `out`.
+pub fn push_heap_tids(t: &[u8], out: &mut Vec<Tid>) {
     if is_posting(t) {
-        (0..nposting(t)).map(|n| posting_tid(t, n)).collect()
+        out.extend((0..nposting(t)).map(|n| posting_tid(t, n)));
     } else {
-        vec![read_tid(t, 0)]
+        out.push(read_tid(t, 0));
     }
 }
 /// `BTreeTupleGetDownLink`.
@@ -631,15 +637,27 @@ fn image_eq(a: &Datum, b: &Datum, att: &Attr) -> bool {
 /// values are image-equal.
 pub(crate) fn keep_natts_fast(ix: &BtIndex, a: &[u8], b: &[u8]) -> Result<usize> {
     let n = ix.nkeyatts();
-    let va = deform(a, &ix.atts, n.min(tuple_natts(a, ix)))?;
-    let vb = deform(b, &ix.atts, n.min(tuple_natts(b, ix)))?;
+    let (na, nb) = (n.min(tuple_natts(a, ix)), n.min(tuple_natts(b, ix)));
+    let (mut ca, mut cb) = (AttCursor::new(a)?, AttCursor::new(b)?);
     let mut keep = 1;
-    for i in 0..n {
-        let (x, y) = (va.get(i).cloned().flatten(), vb.get(i).cloned().flatten());
-        match (x, y) {
-            (None, None) => {}
-            (Some(x), Some(y)) if image_eq(&x, &y, &ix.atts[i]) => {}
-            _ => break,
+    for (i, att) in ix.atts[..n].iter().enumerate() {
+        // (a truncated column counts as NULL)
+        let eq = if att.len > 0 {
+            // a fixed-width column's image is its stored bytes
+            let x = if i < na { ca.next_fixed(att)? } else { None };
+            let y = if i < nb { cb.next_fixed(att)? } else { None };
+            x == y
+        } else {
+            let x = if i < na { ca.next(att)? } else { None };
+            let y = if i < nb { cb.next(att)? } else { None };
+            match (x, y) {
+                (None, None) => true,
+                (Some(x), Some(y)) => image_eq(&x, &y, att),
+                _ => false,
+            }
+        };
+        if !eq {
+            break;
         }
         keep += 1;
     }

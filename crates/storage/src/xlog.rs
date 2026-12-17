@@ -320,7 +320,10 @@ pub fn assemble_counted(
     usage: &mut WalUsage,
 ) -> Vec<u8> {
     let mut hdr: Vec<u8> = vec![0; RECORD_HEADER];
-    let mut payload: Vec<u8> = Vec::new();
+    // The data after the headers, copied once at the end: slices of the
+    // pages and block data, or compressed images (`Err(i)`: `images[i]`).
+    let mut payload: Vec<std::result::Result<&[u8], usize>> = Vec::new();
+    let mut images: Vec<Vec<u8>> = Vec::new();
     let mut prev_rel: Option<RelFileLocator> = None;
     for (b, page) in rec.blocks.iter().zip(pages) {
         let needs_backup = if b.flags & REGBUF_FORCE_IMAGE != 0 {
@@ -345,8 +348,7 @@ pub fn assemble_counted(
                 None => (0, 0),
             };
             fork_flags |= BKPBLOCK_HAS_IMAGE;
-            let mut bytes = page[..hole_off].to_vec();
-            bytes.extend_from_slice(&page[hole_off + hole_len..]);
+            let (lo, hi) = (&page[..hole_off], &page[hole_off + hole_len..]);
             let mut info = BKPIMAGE_APPLY;
             if hole_len != 0 {
                 info |= BKPIMAGE_HAS_HOLE;
@@ -354,19 +356,26 @@ pub fn assemble_counted(
             // a compressed image with a hole has its hole length after
             // the image header (XLogRecordBlockCompressHeader)
             let mut cbimg = None;
-            if let Some((c, flag)) = compress_image(&bytes, compression, hole_len != 0) {
+            let mut len = lo.len() + hi.len();
+            let compressed = (compression != 0)
+                .then(|| compress_image(&[lo, hi].concat(), compression, hole_len != 0))
+                .flatten();
+            if let Some((c, flag)) = compressed {
                 info |= flag;
-                bytes = c;
+                len = c.len();
                 cbimg = (hole_len != 0).then_some(hole_len as u16);
+                payload.push(Err(images.len()));
+                images.push(c);
+            } else {
+                payload.extend([Ok(lo), Ok(hi)]);
             }
-            payload.extend_from_slice(&bytes);
-            image = Some((bytes.len() as u16, hole_off as u16, info, cbimg));
+            image = Some((len as u16, hole_off as u16, info, cbimg));
             usage.fpi += 1;
-            usage.fpi_bytes += bytes.len() as u64;
+            usage.fpi_bytes += len as u64;
         }
         if needs_data {
             fork_flags |= BKPBLOCK_HAS_DATA;
-            payload.extend_from_slice(&b.data);
+            payload.push(Ok(&b.data));
         }
         let samerel = prev_rel == Some(b.rel);
         if samerel {
@@ -396,14 +405,26 @@ pub fn assemble_counted(
         } else {
             hdr.u8(XLR_BLOCK_ID_DATA_SHORT).u8(rec.main.len() as u8);
         }
-        payload.extend_from_slice(&rec.main);
+        payload.push(Ok(&rec.main));
     }
-    let total = hdr.len() + payload.len();
+    fn piece<'a>(p: &std::result::Result<&'a [u8], usize>, images: &'a [Vec<u8>]) -> &'a [u8] {
+        match *p {
+            Ok(s) => s,
+            Err(i) => &images[i][..],
+        }
+    }
+    let total = hdr.len()
+        + (payload.iter())
+            .map(|p| piece(p, &images).len())
+            .sum::<usize>();
     hdr[0..4].copy_from_slice(&(total as u32).to_le_bytes());
     hdr[4..8].copy_from_slice(&rec.xid.to_le_bytes());
     hdr[16] = rec.info;
     hdr[17] = rec.rmid;
-    hdr.extend_from_slice(&payload);
+    hdr.reserve_exact(total - hdr.len());
+    for p in &payload {
+        hdr.extend_from_slice(piece(p, &images));
+    }
     hdr
 }
 
