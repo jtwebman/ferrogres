@@ -577,6 +577,10 @@ pub trait XactEnd {
         false
     }
 
+    /// A wait calls this before `CHECK_FOR_INTERRUPTS`: if the statement
+    /// timeout is due but its timer thread hasn't run yet, fire it now.
+    fn poll_timeout(&self) {}
+
     /// A new transaction started inside the statement with this
     /// `transaction_timeout` (ms): restart its timer.
     fn started(&self, _timeout_ms: i32) {}

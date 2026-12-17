@@ -58,6 +58,10 @@ pub struct Flags {
     pub terminate: AtomicBool,
     /// `statement_timeout` expired (and set `cancel`).
     pub timeout: AtomicBool,
+    /// When the armed `statement_timeout` expires: a wait that sees it
+    /// pass raises the timeout itself instead of racing the timer thread
+    /// (stock's SIGALRM handler runs the moment it is due).
+    pub stmt_deadline: std::sync::Mutex<Option<std::time::Instant>>,
     /// `transaction_timeout` expired (and set `cancel`): end the session.
     pub xact_timeout: AtomicBool,
     /// Recovery conflicts (and set `cancel`): hot standby replay needs
@@ -70,6 +74,15 @@ pub struct Flags {
     /// The session's buffer accounting, which knows the buffer pins it
     /// holds (hot standby's buffer pin conflicts).
     pub io: std::sync::OnceLock<Arc<storage::bufmgr::SessionIo>>,
+}
+
+impl Flags {
+    /// The statement timeout handler (timeout.c): flag it and cancel.
+    pub fn fire_timeout(&self) {
+        *self.stmt_deadline.lock().unwrap() = None;
+        self.timeout.store(true, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::SeqCst);
+    }
 }
 
 /// A live session as other threads see it.
@@ -507,6 +520,13 @@ impl query::XactEnd for EndHook {
 
     fn committed(&self) -> Result<Arc<CatalogSnapshot>, PgError> {
         self.catalogs.get(self.db, &self.dbname)
+    }
+
+    fn poll_timeout(&self) {
+        let due = *self.flags.stmt_deadline.lock().unwrap();
+        if due.is_some_and(|d| d <= std::time::Instant::now()) {
+            self.flags.fire_timeout();
+        }
     }
 
     fn cancel_caught(&self) -> bool {

@@ -856,10 +856,9 @@ impl Session {
         }
         if self.stmt_timer.is_none() {
             let flags = self.flags.clone();
-            self.stmt_timer = Some(self.shared.timer.arm(ms, move || {
-                flags.timeout.store(true, Ordering::SeqCst);
-                flags.cancel.store(true, Ordering::SeqCst);
-            }));
+            let key = self.shared.timer.arm(ms, move || flags.fire_timeout());
+            *self.flags.stmt_deadline.lock().unwrap() = Some(key.0);
+            self.stmt_timer = Some(key);
         }
     }
 
@@ -894,6 +893,7 @@ impl Session {
     /// `disable_statement_timeout`.
     fn disarm_timeout(&mut self) {
         if let Some(k) = self.stmt_timer.take() {
+            *self.flags.stmt_deadline.lock().unwrap() = None;
             self.shared.timer.cancel(k);
         }
     }
