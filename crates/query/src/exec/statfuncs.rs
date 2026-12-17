@@ -439,9 +439,9 @@ fn txt(s: &str) -> Option<Datum> {
 fn wal_row(v: &IoView, reset: i64) -> Vec<Option<Datum>> {
     vec![
         i8d(v.wal_records),
-        i8d(0),
+        i8d(v.wal_fpi),
         num(v.wal_bytes),
-        num(0),
+        num(v.wal_fpi_bytes),
         i8d(0),
         ts(reset),
     ]

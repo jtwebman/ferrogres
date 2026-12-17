@@ -225,6 +225,8 @@ pub struct IoView {
     pub wal_fsyncs: i64,
     pub wal_records: i64,
     pub wal_bytes: i64,
+    pub wal_fpi: i64,
+    pub wal_fpi_bytes: i64,
     /// WAL reads by walsenders.
     pub wal_sender_reads: i64,
     pub wal_receiver_writes: i64,
@@ -253,6 +255,8 @@ impl IoView {
             wal_fsyncs: wal.fsyncs as i64,
             wal_records: wal.records as i64,
             wal_bytes: wal.bytes as i64,
+            wal_fpi: wal.fpi as i64,
+            wal_fpi_bytes: wal.fpi_bytes as i64,
             wal_sender_reads: c
                 .walsnds
                 .wal_reads
@@ -286,6 +290,8 @@ impl IoView {
             wal_fsyncs: self.wal_fsyncs - b.wal_fsyncs,
             wal_records: self.wal_records - b.wal_records,
             wal_bytes: self.wal_bytes - b.wal_bytes,
+            wal_fpi: self.wal_fpi - b.wal_fpi,
+            wal_fpi_bytes: self.wal_fpi_bytes - b.wal_fpi_bytes,
             wal_sender_reads: self.wal_sender_reads - b.wal_sender_reads,
             wal_receiver_writes: self.wal_receiver_writes - b.wal_receiver_writes,
             local: std::array::from_fn(|i| self.local[i] - b.local[i]),
