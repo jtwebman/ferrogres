@@ -2178,10 +2178,11 @@ impl Pool {
         self.sh.lock_ext(k);
         let r = self.nblocks(smgr, rel, fork).and_then(|blk| {
             smgr.zero_extend_by(&rel, fork, blk, n)?;
-            self.sh.set_nblocks(rel, fork, blk + n);
+            // (held before anyone can see them in the size)
             for b in blk..blk + n {
                 self.hold(smgr, (rel, fork, b), true)?;
             }
+            self.sh.set_nblocks(rel, fork, blk + n);
             Ok(blk)
         });
         self.sh.unlock_ext(k);
