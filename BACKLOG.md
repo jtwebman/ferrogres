@@ -418,6 +418,13 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - do: from P5-57: COPY into a table with a btree is 2.26x stock; the btree insert is ~60% of the run: each insert copies the leaf page out of the buffer pool (13%), builds its WAL record (11%), lock/unlock through the pool (7.5% each). Stock modifies the page in the shared buffer under the exclusive content lock (_bt_insertonpg, PageAddItem in place, XLogRegisterBufData of just the tuple). Design note first (how page access in place interacts with our bufmgr frames and checksums/FPI), then implement. Also heap insert's buffer-map lookup per tuple (5.7%): keep the target buffer pinned across the batch like stock's BulkInsertState.
 - done when: COPY lineitem with an index and pgbench tpcb CPU/xact before/after on Linux, closer to 1.0x; WAL identical to stock; stock binary + isolation + crash tests green.
 
+### P5-60 heap update/delete/lock change the held page in place (tpcb CPU 1.5x)
+- status: doing (p5-60 agent, macOS)
+- deps: P5-59
+- owns: crates/storage (heapam update/delete/lock, HOT, prune on the write path)
+- do: from P5-59: inserts now change the held page in place (Pool::held_mut), but heap update, delete, lock tuple and the opportunistic prune still use Pool::page (copy out, compare/log, copy back). tpcb is three UPDATEs + an INSERT + a SELECT per transaction; ours uses 1.5x stock's CPU per transaction. Move update/delete/lock (incl. HOT updates and the old/new page pair of a non-HOT update) and prune to held_mut with records like stock's (XLOG_HEAP_UPDATE / HOT_UPDATE / DELETE / LOCK, PRUNE_ON_ACCESS), then profile tpcb again.
+- done when: tpcb c=1 and c=8 CPU/xact before/after recorded (macOS, and Linux when the container is free) and closer to stock; WAL record list unchanged (pg_waldump diff vs main and stock); check.sh --regress --isolation + crashtest green.
+
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
 
