@@ -93,6 +93,8 @@ pub struct BtScan<'a> {
     vals: std::cell::RefCell<Vec<Option<Datum>>>,
     /// Pages read since [`BtScan::take_pages`]: buffer hits, reads.
     pages: std::cell::Cell<(u32, u32)>,
+    /// [`BtScan::near`]: a leaf to try starting on before descending.
+    hint: Option<u32>,
 }
 
 /// One participant's view of a parallel scan: the shared position, the
@@ -279,7 +281,22 @@ impl<'a> BtScan<'a> {
             recycled: 0,
             vals: Default::default(),
             pages: Default::default(),
+            hint: None,
         }
+    }
+
+    /// Try starting on leaf `blk` (where an earlier scan of the index got
+    /// to, [`Self::leaf`]) before descending from the root: a nested
+    /// loop's rescans in key order mostly start on the leaf the last one
+    /// ended on. Not in stock, whose `_bt_first` always descends.
+    pub fn near(mut self, blk: Option<u32>) -> Self {
+        self.hint = blk;
+        self
+    }
+
+    /// The leaf the scan read last, if any.
+    pub fn leaf(&self) -> Option<u32> {
+        (self.cur != P_NONE).then_some(self.cur)
     }
 
     /// Give each match's heap TID with an empty index tuple (no copy per
@@ -533,6 +550,31 @@ impl<'a> BtScan<'a> {
             }
             break;
         }
+        // Cross-type keys compare index value against arg; the insertion
+        // key compares the same way, so only same-type cmp procs work in
+        // _bt_compare. ponytail: a key with another cmp than the column's
+        // can't position the scan; start from the end instead.
+        let positions = !start.is_empty()
+            && (start.iter()).all(|k| k.k.cmp.same(&self.ix.keys[k.k.attno - 1].cmp));
+        let (nextkey, goback) = match (self.backward, strat_total) {
+            (false, BT_EQUAL | BT_GREATER_EQUAL) => (false, false),
+            (false, _) => (true, false),
+            (true, BT_LESS) => (false, true),
+            (true, _) => (true, true),
+        };
+        let mut key = ScanInsert {
+            keys: start.iter().map(|k| k.k.arg.clone()).collect(),
+            scantid: None,
+            nextkey,
+            backward: goback,
+            allequalimage: false,
+            anynullkeys: false,
+        };
+        if let Some(blk) = self.hint.take().filter(|_| positions && self.ssi.is_none())
+            && self.start_on(&key, blk)
+        {
+            return Ok(());
+        }
         let meta = self.in_place(BTREE_METAPAGE, |p| read_meta(p, &self.ix.name))?;
         if meta.root == P_NONE {
             // an empty index: lock it all
@@ -540,34 +582,41 @@ impl<'a> BtScan<'a> {
             self.done = true;
             return Ok(());
         }
-        if start.is_empty() {
+        if !positions {
             return self.endpoint(meta);
         }
-        // Cross-type keys compare index value against arg; the insertion
-        // key compares the same way, so only same-type cmp procs work in
-        // _bt_compare. ponytail: a key with another cmp than the column's
-        // can't position the scan; start from the end instead.
-        if start
-            .iter()
-            .any(|k| !k.k.cmp.same(&self.ix.keys[k.k.attno - 1].cmp))
-        {
-            return self.endpoint(meta);
-        }
-        let (nextkey, goback) = match (self.backward, strat_total) {
-            (false, BT_EQUAL | BT_GREATER_EQUAL) => (false, false),
-            (false, _) => (true, false),
-            (true, BT_LESS) => (false, true),
-            (true, _) => (true, true),
-        };
-        let key = ScanInsert {
-            keys: start.iter().map(|k| k.k.arg.clone()).collect(),
-            scantid: None,
-            nextkey,
-            backward: goback,
-            allequalimage: meta.allequalimage,
-            anynullkeys: false,
-        };
+        key.allequalimage = meta.allequalimage;
         self.search(&key, meta.fastroot)
+    }
+
+    /// [`Self::first`] on leaf `blk` ([`Self::near`]) when `key`'s start is
+    /// surely there: a live leaf whose first item `key` sorts after (so no
+    /// page to its left holds the start) and that `_bt_moveright` wouldn't
+    /// leave (`key` not past its high key). Read in place, so a split or
+    /// deletion since is seen; anything else (an error too) and the caller
+    /// descends.
+    fn start_on(&mut self, key: &ScanInsert, blk: u32) -> bool {
+        let cmpval = if key.nextkey { 0 } else { 1 };
+        let mut buf = std::mem::take(&mut self.buf);
+        let read = self.in_place(blk, |p| {
+            let first = first_data_key(p);
+            if !is_leaf(p) || ignore(p) || first > page::max_offset(p) {
+                return Ok(None);
+            }
+            if compare(&self.ix, key, p, first)? < cmpval
+                || !is_rightmost(p) && compare(&self.ix, key, p, P_HIKEY)? >= cmpval
+            {
+                return Ok(None);
+            }
+            let off = binsrch(&self.ix, key, p)?;
+            self.read_items(p, off, &mut buf).map(Some)
+        });
+        let read = read.ok().flatten();
+        if read.is_none() {
+            buf.clear();
+        }
+        self.buf = buf;
+        read.map(|r| self.at_page(blk, r)).is_some()
     }
 
     /// `_bt_endpoint`: the first (or last) leaf page.
@@ -622,7 +671,7 @@ impl<'a> BtScan<'a> {
                 }
                 (Some(arg), Some(v)) => {
                     // (call_cmp with the key's comparison)
-                    let c = k.k.cmp.compare(v, arg)?;
+                    let c = support_cmp(&k.k.cmp, v, arg)?;
                     match k.k.strategy {
                         BT_LESS => c < 0,
                         BT_LESS_EQUAL => c <= 0,

@@ -3146,14 +3146,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Linux TPC-H Q12, Q21, Q3 ratios recorded before/after and closer to 1.0x; outputs identical; stock binary green.
 
 ### P5-43 index scan heap fetch and btree rescan cost (Q18 23%, Q21 17%)
-- status: doing (p5-43 agent)
+- status: done (p5-43: index fetch builds the row in place from the pinned page (IndexFetch::hot_search_in_place; copy path kept for HOT chains/redirects, hint-setting visibility, TOAST/encoding conversion, SSI); btree rescans start on the previous leaf when the key must start there (BtScan::near, not in stock; root descents 17% -> 4% of Q21); inline int/date/timestamp btree comparators; smgr segment path cached under the fd-cache lock; index scan deform keeps fixed-width offsets (DeformPos). Linux ours/stock serial (default): Q18 2.12->1.76 (2.46->1.75), Q21 2.51->2.18 (2.17->1.92), Q3 2.00->1.74 (1.86->1.53); md5 identical; stock 568 + isolation 139/139 on the merge. Left: Q3 move_to ~20% (lineitem pages from OS cache: compare buffer replacement with stock), Q18 default vs serial = P5-44, leaf binary search + checkkeys 5-7%, index scans not staged like P5-42)
 - deps: none
 - owns: crates/storage (heapam fetch, btree search), crates/query/src/exec/ (index scan node)
 - do: from P5-40: heap fetch per index tuple copies the tuple into a new buffer and frees it (read in place under the pin like heapam_index_fetch_tuple); btree descent on every nested-loop rescan (stock _bt_first reuses the root/fastpath); smgr::db_path formats the path string per block read (~1% of Q18/Q3), cache it per relation.
 - done when: Linux Q18 and Q21 ratios before/after closer to 1.0x; outputs identical; stock binary green.
 
 ### P5-44 parallel index scan workers slower than serial (buffer pin contention?)
-- status: todo
+- status: doing (p5-44 agent)
 - deps: none
 - owns: crates/storage (bufmgr pin/unpin)
 - do: from P5-40: TPC-H Q18 default mode, each of 3 processes runs the full lineitem index scan (as stock): ours 3.0 s each vs 2.0 s serial, stock 1.4 vs 1.1. Profile (offcpu + cpu) on Linux and fix shared pin/lookup contention (stock: per-buffer header spinlock, private refcount array).
@@ -3181,7 +3181,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: numbers in baseline/parity.md and a recommendation for the owner (Questions) whether to add the dependency.
 
 ### P5-48 in-memory hash join table: bucket array over dense chunks
-- status: todo
+- status: doing (p5-48 agent, macOS only)
 - deps: none
 - owns: crates/query/src/exec/ (hash join table)
 - do: from P5-45: our in-memory table (HashMap<u32, Vec<usize>> chains + a Vec per row) makes a 1M x 2M single-batch join 3x stock (2.19 s vs 0.73) and slower than 16 batches; cache misses. Stock nodeHash.c: power-of-2 bucket array of tuple pointers, tuples in dense 32kB chunks (HashMemoryChunk), hash value stored in the tuple header. Also Hash rows should carry only the Hash node's output columns (planner tlist; Q2 15 vs 8 columns).
@@ -4953,6 +4953,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-16 P5-43: index fetch in place + btree leaf-hint rescans + path cache, Linux serial Q18 2.12->1.76, Q21 2.51->2.18, Q3 2.00->1.74; stock 568, isolation 139/139.
 - 2026-12-16 P5-47: allocator measurement: mimalloc -16-20% select-only CPU, tpcb/TPC-H flat, +25% RSS; owner question Q12.
 - 2026-12-16 P5-45: hash join spill format + per-batch arena + 64kB BufFile I/O (macOS Q2 1.81x -> ~1.25x), EXPLAIN SubPlan loops fix; check.sh --regress --isolation green on the merge (stock 568, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66).
 - 2026-12-16 P5-42: staged deform one-pass reads, Linux serial Q12 2.27->2.09, Q21 2.89->2.52 (ours -15%), Q3 unchanged; stock 567/567 on the merge.
