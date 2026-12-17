@@ -78,6 +78,8 @@ struct Setup {
     planned: Arc<crate::plan::Planned>,
     params: Vec<Option<types::Datum>>,
     ext_params: Vec<Option<types::Datum>>,
+    /// The leader's values of the InitPlans below ([`level_init_plans`]).
+    inits: Vec<((usize, usize), Option<types::Datum>, Arc<Plan>)>,
     pscans: Vec<Shared>,
     timing: Option<bool>,
     bound: Option<i64>,
@@ -88,6 +90,81 @@ fn preorder<'p>(p: &'p Plan, out: &mut Vec<&'p Plan>) {
     out.push(p);
     for c in crate::explain::plan_children(p) {
         preorder(c, out);
+    }
+}
+
+/// The InitPlans that the nodes of `p`'s query level read (stock's Gather
+/// `initParam`, setrefs.c set_param_references): the leader evaluates them
+/// before it launches the workers and sends them the values
+/// (execParallel.c ExecInitParallelPlan), so no worker runs one again.
+/// Stops at a Subquery Scan (another level's). ponytail: only the usual
+/// nodes' expressions are looked at; an InitPlan elsewhere still runs in
+/// each worker, as before.
+fn level_init_plans<'p>(p: &'p Plan, out: &mut Vec<&'p crate::nodes::SubPlan>) {
+    use crate::nodes::{Expr, SubLinkType};
+    fn inits<'p>(e: &'p Expr, out: &mut Vec<&'p crate::nodes::SubPlan>) {
+        if let Expr::SubPlan(sp) = e
+            && sp.par_params.is_empty()
+            && match sp.sub_link_type {
+                SubLinkType::Exists | SubLinkType::Expr | SubLinkType::Array => true,
+                SubLinkType::MultiExpr => sp.out_col > 0,
+                _ => false,
+            }
+            && !(out.iter()).any(|o| Arc::ptr_eq(&o.plan, &sp.plan) && o.out_col == sp.out_col)
+        {
+            out.push(sp);
+        }
+        e.children().for_each(|c| inits(c, out));
+    }
+    let mut es: Vec<&Expr> = Vec::new();
+    match p {
+        Plan::Result { tlist, qual, .. } => es.extend(tlist.iter().chain(qual)),
+        Plan::Project { tlist, .. } => es.extend(tlist),
+        Plan::SeqScan { qual, .. }
+        | Plan::SubqueryScan { qual, .. }
+        | Plan::CteScan { qual, .. }
+        | Plan::ValuesScan { qual, .. }
+        | Plan::FunctionScan { qual, .. } => es.extend(qual),
+        Plan::IndexScan { qual, index, .. } => {
+            es.extend(qual.iter().chain(index.quals.iter().map(|q| &q.1)))
+        }
+        Plan::BitmapIndexScan { index, .. } => es.extend(index.quals.iter().map(|q| &q.1)),
+        Plan::BitmapHeapScan { qual, recheck, .. } => es.extend(qual.iter().chain(recheck)),
+        Plan::NestLoop {
+            joinqual,
+            qual,
+            params,
+            ..
+        } => es.extend(joinqual.iter().chain(qual).chain(params.iter().map(|p| &p.1))),
+        Plan::HashJoin {
+            hashclauses: c,
+            joinqual,
+            qual,
+            ..
+        }
+        | Plan::MergeJoin {
+            mergeclauses: c,
+            joinqual,
+            qual,
+            ..
+        } => es.extend(c.iter().chain(joinqual).chain(qual)),
+        Plan::Sort { exprs, .. } => es.extend(exprs),
+        Plan::Limit { offset, count, .. } => es.extend(offset.iter().chain(count)),
+        Plan::Agg { aggs, .. } => {
+            for a in aggs {
+                es.extend(a.aggdirectargs.iter().chain(&a.aggfilter));
+                es.extend(a.args.iter().map(|t| &t.expr));
+            }
+        }
+        _ => {}
+    }
+    for e in es {
+        inits(e, out);
+    }
+    if !matches!(p, Plan::SubqueryScan { .. }) {
+        for c in crate::explain::plan_children(p) {
+            level_init_plans(c, out);
+        }
     }
 }
 
@@ -417,7 +494,7 @@ impl Gather {
     // nodeGatherMerge.c ExecGatherMerge
     fn start(&mut self, cx: &ExecCx) -> Result<()> {
         let setup = match &self.plan {
-            Some(p) => setup(cx, p, &self.pscans, self.bound),
+            Some(p) => setup(cx, p, &self.pscans, self.bound)?,
             None => None,
         };
         let (guc_ok, regress, participate) = match &cx.io.env {
@@ -645,24 +722,44 @@ fn reserve(count: &AtomicU32, want: u32, max: u32) -> u32 {
 /// What workers of a Gather over `plan` start with; `None` if they
 /// can't run here (no session, a parallel worker itself, serializable,
 /// catalogs the session doesn't hold).
-fn setup(cx: &ExecCx, plan: &Arc<Plan>, pscans: &[Shared], bound: Option<i64>) -> Option<Setup> {
-    let env = cx.io.env.as_ref()?;
+fn setup(
+    cx: &ExecCx,
+    plan: &Arc<Plan>,
+    pscans: &[Shared],
+    bound: Option<i64>,
+) -> Result<Option<Setup>> {
+    let Some(env) = cx.io.env.as_ref() else {
+        return Ok(None);
+    };
     let session = env.session;
     if session.parallel_worker
         || storage::predicate::sxact(cx.xact).is_some()
         || cx.epq.scans.borrow().is_some()
     {
-        return None;
+        return Ok(None);
     }
     let cluster = cx.xact.cluster().clone();
-    let held = session.catalog.borrow().clone()?;
+    let Some(held) = session.catalog.borrow().clone() else {
+        return Ok(None);
+    };
     let catalog = if std::ptr::eq(&*held, cx.io.cat) {
         held
     } else {
-        (held.nodetached_for(&cluster, cx.snapshot))
-            .filter(|c| std::ptr::eq(&***c, cx.io.cat))?
-            .clone()
+        match (held.nodetached_for(&cluster, cx.snapshot)).filter(|c| std::ptr::eq(&***c, cx.io.cat)) {
+            Some(c) => c.clone(),
+            None => return Ok(None),
+        }
     };
+    // ExecSetParamPlanMulti(sendParams): computed here once (and kept in
+    // `cx.initplans` for the leader's own copy of the plan)
+    let mut sps = Vec::new();
+    level_init_plans(plan, &mut sps);
+    let mut inits = Vec::new();
+    for sp in sps {
+        let e = crate::nodes::Expr::SubPlan(Box::new(sp.clone()));
+        let v = super::expr::compile(cx.io.cat, &e, &super::layout_of(&[]))?.eval(&[], cx, None)?;
+        inits.push(((Arc::as_ptr(&sp.plan) as usize, sp.out_col), v, sp.plan.clone()));
+    }
     let planned = crate::plan::Planned {
         plan: (**plan).clone(),
         nparams: cx.params.borrow().len(),
@@ -673,7 +770,7 @@ fn setup(cx: &ExecCx, plan: &Arc<Plan>, pscans: &[Shared], bound: Option<i64>) -
         levels: Vec::new(),
         expr_stats_denied: Vec::new(),
     };
-    Some(Setup {
+    Ok(Some(Setup {
         xact: cx.xact.parallel_state(),
         snapshot: cx.snapshot.clone(),
         xact_snapshot: cx.xact_snapshot,
@@ -694,11 +791,12 @@ fn setup(cx: &ExecCx, plan: &Arc<Plan>, pscans: &[Shared], bound: Option<i64>) -
         planned: Arc::new(planned),
         params: cx.params.borrow().clone(),
         ext_params: cx.ext_params.clone(),
+        inits,
         pscans: pscans.to_vec(),
         timing: cx.instr.as_ref().map(|i| i.timing),
         bound,
         cluster,
-    })
+    }))
 }
 
 /// A worker thread (`ParallelWorkerMain`, `ParallelQueryMain`): run the
@@ -748,6 +846,7 @@ fn run_worker(
         planned,
         params,
         ext_params,
+        inits,
         pscans,
         timing,
         bound,
@@ -800,6 +899,15 @@ fn run_worker(
     cx.read_only = read_only;
     *cx.params.get_mut() = params;
     cx.ext_params = ext_params;
+    for (key, v, plan) in inits {
+        // a copy of its own: the workers' per-row clones of one value
+        // would contend on its reference count
+        let v = v.map(|d| match d {
+            types::Datum::ByRef(b) => types::Datum::from_bytes(&b[..]),
+            d => d,
+        });
+        cx.initplans.get_mut().insert(key, (0, v, plan));
+    }
     cx.instr = timing.map(Instrumentation::new);
     for (p, b) in aware_nodes(&planned.plan).into_iter().zip(pscans) {
         cx.pscans.get_mut().insert(instr::key(p), b);

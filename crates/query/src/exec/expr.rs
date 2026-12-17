@@ -3140,7 +3140,9 @@ impl SubPlanState {
             && let Some((g, v, _)) = cx.initplans.borrow().get(&key)
             && *g == cx.param_gen.get()
         {
-            return Ok(v.clone());
+            // kept here too: the next rows skip the map
+            let c = self.cache.get_or_init(|| Cached::Value(v.clone()));
+            return self.cached(c, row, cx);
         }
         if correlated {
             let vals = self
