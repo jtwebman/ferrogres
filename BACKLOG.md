@@ -11,7 +11,7 @@ that isn't in this file is done.
 - **Phase:** 5, speed (owner: functionality first, then perf to 1.0x stock judged on Linux, then the soak run P9-11).
 - **Last batch check** (P5-50 merge, 2026-12-16): stock 569/569, check ok, regress 243/243, isolation 139/139,
   contrib 197/197, modules 8/8, ecpg 66/66, qfuzz clean. TAP 25,277/25,485 (`tests/tap-passcount.txt`).
-- **Perf next, by impact:** P5-54 btree rescans (doing), P5-49 Parallel Hash spill (Q9 default), P5-36 rest (planner CPU per statement),
+- **Perf next, by impact:** P5-49 Parallel Hash spill (Q9 default, doing), P5-55 btree compare + SubPlan rescan, P5-36 rest (planner CPU per statement),
   P5-53 Q9 LIKE estimate, P5-50 rest (join output columns), P5-52 bgwriter (measure first), P5-32 re-baseline
   every benchmark (baseline/parity.md's top tables predate the 2026-12-16 work).
 - **Machine rules:** at most 2 agents; only one while a batch check or whole-stock run is going (memory);
@@ -377,11 +377,18 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q9 estimates and EXPLAIN (COSTS OFF) match stock at SF1 on Linux and macOS.
 
 ### P5-54 btree rescans: reuse one BtScan instead of building one per rescan
-- status: doing (p5-54 agent, macOS only)
+- status: done (p5-54: BtScan::rescan reuses the scan (no BtIndex/Arc<Cluster> clones, no key Vecs per probe; killed items marked before restart); matches are (tid, place, len, offset) items copied into one reused page buffer (no 8 KB copy per page, no Arc per TID); forward scans stop on the high key; heap block pin kept across rescans/end (as heapam_index_fetch_reset); nested loops rescan the inner index scan under EXPLAIN ANALYZE too (VM page re-read per probe was the 3.7 vs 3.0 pins); BtScan::near off under EXPLAIN ANALYZE so Buffers match stock. Buffers: Q22 orders IOS 69696 -> 57001 (= stock), Q21 l3 -> 556027 (= stock), l2 -> 54705 (= stock). macOS ours/stock serial (default): Q22 1.43 -> 1.26 (1.20 -> 0.98), Q21 1.44 -> 1.36 (1.31 -> 1.18), Q2 1.30 -> 1.15 (1.04 -> 1.03), Q18 unchanged (one full scan); stock 570 + isolation 139/139. Left: compare builds a Datum per column + looks up the comparator per call (~22 ns vs stock 10, half of each probe) -> P5-55; correlated SubPlan rebuilds its nodes per run instead of rescanning (Q2 nation_pkey 6035 vs 4829 hits) -> P5-55; IndexKeys::key_sets Vecs + Arc comparator clone per key per probe ~8%)
 - deps: none
 - owns: crates/storage (nbtree scan), crates/query/src/exec/ (index scan rescan)
 - do: from P5-35: Q22's inner index-only probes take 11.5 ms vs stock 5.5: every rescan builds a new BtScan (clones BtIndex with its Strings/Vecs and an Arc<Cluster>, copies matching items into a VecDeque); 3.7 buffer pins per probe vs stock 3.0 (EXPLAIN BUFFERS differs); under parallel the probes are half of each worker's time (pin contention). Stock: btrescan reuses the scan opaque, items in a fixed so->currPos array.
 - done when: Q22 serial and Q21/Q18 ratios before/after closer to 1.0x; EXPLAIN (ANALYZE, BUFFERS) shared hit counts match stock on Q22; stock binary + isolation green.
+
+### P5-55 btree probe compare + correlated SubPlan rescan
+- status: doing (p5-55 agent, macOS only)
+- deps: none
+- owns: crates/storage (nbtree compare, IndexKeys), crates/query/src/exec/ (SubPlan rescan)
+- do: from P5-54: (1) btree key comparison builds a Datum per column and looks up the comparison function per call: ~22 ns vs stock ~10, about half of each probe (probes ~1.4x stock); precompute per-key comparator + compare in place from the index tuple bytes (like _bt_compare with cached ScanKey sk_func, and the inlined comparators P5-43/P5-46 added). IndexKeys::key_sets builds Vecs per probe and clones an Arc comparator per key shared by all workers (~8%). (2) a correlated SubPlan rebuilds its plan nodes on every run instead of ExecReScan (Q2 nation_pkey probes re-read the heap page: 6035 vs stock 4829 hits).
+- done when: Q22/Q21/Q2 serial ratios before/after closer to 1.0x; Q2 SubPlan buffer counts match stock; stock binary + isolation green.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -514,6 +521,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P5-54: btree scans reused across rescans, buffer counts = stock on Q22/Q21, macOS Q22 default 0.98x, serial 1.26x; stock 570, isolation 139/139.
 - 2026-12-17 P5-51: own Rust global allocator on by default (macOS planning 14-17% faster, Linux allocator CPU halved, RSS below mimalloc); check.sh --regress --isolation green with it (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-35: Gather evaluates InitPlans once in the leader (Q22 default 1.48x -> 1.17x macOS); check.sh --regress --isolation green on the merge (stock 570, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66).
 - 2026-12-16 P5-15: wal_fpi counted, EXPLAIN (ANALYZE, WAL) lines like stock; tpcb c=1 reads no longer slow; stock 570/570 on the merge.
