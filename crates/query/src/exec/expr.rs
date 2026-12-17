@@ -22,6 +22,89 @@ pub enum Leaf {
     Const(Datum),
 }
 
+impl Leaf {
+    #[inline(always)]
+    fn get<'r>(&'r self, row: &'r [Option<Datum>]) -> Option<&'r Datum> {
+        match self {
+            Leaf::Slot(i) => row[*i].as_ref(),
+            Leaf::Const(v) => Some(v),
+        }
+    }
+}
+
+/// A comparison operator's built-in that [`ExprState::FuncLeaves`] runs
+/// inline (no argument clones, no call): how to compare, and which of
+/// less/equal/greater (bits 0-2) are true.
+#[derive(Clone, Copy)]
+pub struct Cmp(CmpKind, u8);
+
+#[derive(Clone, Copy)]
+enum CmpKind {
+    I16,
+    I32,
+    I64,
+    Oid,
+    DateTs,
+    TsDate,
+    Numeric,
+}
+
+impl Cmp {
+    /// The operator's result for two non-NULL arguments.
+    #[inline(always)]
+    fn test(self, x: &Datum, y: &Datum) -> bool {
+        use types::datetime::date::date_cmp_timestamp;
+        let o = match self.0 {
+            CmpKind::I16 => x.as_i16().cmp(&y.as_i16()),
+            CmpKind::I32 => x.as_i32().cmp(&y.as_i32()),
+            CmpKind::I64 => x.as_i64().cmp(&y.as_i64()),
+            CmpKind::Oid => x.as_oid().cmp(&y.as_oid()),
+            CmpKind::DateTs => date_cmp_timestamp(x.as_i32(), y.as_i64()),
+            CmpKind::TsDate => date_cmp_timestamp(y.as_i32(), x.as_i64()).reverse(),
+            CmpKind::Numeric => types::numeric_cmp(x.as_bytes(), y.as_bytes()),
+        };
+        self.1 >> (o as i8 + 1) & 1 != 0
+    }
+
+    /// `f` if it is one of the comparisons [`Self::test`] knows (the
+    /// same functions `types::builtin` registers under these names).
+    fn of(f: Builtin) -> Option<Cmp> {
+        static T: std::sync::LazyLock<Vec<(Builtin, Cmp)>> = std::sync::LazyLock::new(|| {
+            let ops = [
+                ("eq", 0b010),
+                ("ne", 0b101),
+                ("lt", 0b001),
+                ("le", 0b011),
+                ("gt", 0b100),
+                ("ge", 0b110),
+            ];
+            let kinds = [
+                ("int2", "", CmpKind::I16),
+                ("int4", "", CmpKind::I32),
+                ("date_", "", CmpKind::I32),
+                ("int8", "", CmpKind::I64),
+                ("timestamp_", "", CmpKind::I64),
+                ("oid", "", CmpKind::Oid),
+                ("date_", "_timestamp", CmpKind::DateTs),
+                ("timestamp_", "_date", CmpKind::TsDate),
+                ("numeric_", "", CmpKind::Numeric),
+            ];
+            let mut t = Vec::new();
+            for (pre, post, k) in kinds {
+                for (op, mask) in ops {
+                    if let Some(f) = types::builtin(&format!("{pre}{op}{post}")) {
+                        t.push((f, Cmp(k, mask)));
+                    }
+                }
+            }
+            t
+        });
+        T.iter()
+            .find(|(g, _)| std::ptr::fn_addr_eq(f, *g))
+            .map(|(_, c)| *c)
+    }
+}
+
 /// A built-in's call, [`ExprState::FuncLeaves`] when it fits.
 fn func(f: Builtin, strict: bool, args: Vec<ExprState>) -> ExprState {
     let leaf = |a: &ExprState| match a {
@@ -32,7 +115,7 @@ fn func(f: Builtin, strict: bool, args: Vec<ExprState>) -> ExprState {
     if let (true, [a, b]) = (strict, &args[..])
         && let (Some(a), Some(b)) = (leaf(a), leaf(b))
     {
-        return ExprState::FuncLeaves(f, [a, b]);
+        return ExprState::FuncLeaves(f, [a, b], Cmp::of(f));
     }
     match <[ExprState; 2]>::try_from(args) {
         Ok(ab) if strict => ExprState::Func2(f, Box::new(ab)),
@@ -60,8 +143,8 @@ pub enum ExprState {
     },
     /// A strict built-in of two leaves, the usual qual's shape: no
     /// general-path checks per row (execExprInterp.c's `ExecJust*` fast
-    /// paths). Built by [`func`].
-    FuncLeaves(Builtin, [Leaf; 2]),
+    /// paths), a common comparison inline ([`Cmp`]). Built by [`func`].
+    FuncLeaves(Builtin, [Leaf; 2], Option<Cmp>),
     /// Any other strict built-in of two arguments (`a * (1 - b)`), also
     /// evaluated in [`ExprState::eval`]. Built by [`func`].
     Func2(Builtin, Box<[ExprState; 2]>),
@@ -2043,7 +2126,7 @@ impl ExprState {
                 out.push(*i);
                 true
             }
-            ExprState::FuncLeaves(_, args) => {
+            ExprState::FuncLeaves(_, args, _) => {
                 out.extend(args.iter().filter_map(|a| match a {
                     Leaf::Slot(i) => Some(*i),
                     Leaf::Const(_) => None,
@@ -2096,15 +2179,14 @@ impl ExprState {
         match self {
             ExprState::Slot(i) => Ok(row[*i].clone()),
             ExprState::Const(v) => Ok(v.clone()),
-            ExprState::FuncLeaves(f, [a, b]) => {
-                let arg = |l: &Leaf| match l {
-                    Leaf::Slot(i) => row[*i].clone(),
-                    Leaf::Const(v) => Some(v.clone()),
-                };
-                let (Some(x), Some(y)) = (arg(a), arg(b)) else {
+            ExprState::FuncLeaves(f, [a, b], cmp) => {
+                let (Some(x), Some(y)) = (a.get(row), b.get(row)) else {
                     return Ok(None);
                 };
-                let args = [x, y];
+                if let Some(c) = cmp {
+                    return Ok(Some(Datum::from_bool(c.test(x, y))));
+                }
+                let args = [x.clone(), y.clone()];
                 let r = f(&args);
                 if args.iter().all(|d| matches!(d, Datum::ByVal(_))) {
                     // nothing to drop: skip the out-of-line drop glue
