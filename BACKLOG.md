@@ -329,7 +329,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: baseline/parity.md exists and every gap > 1.05x has an open task.
 
 ### P5-35 TPC-H Q22 executor/planner gaps (13.2x on Linux)
-- status: doing (p5-35 agent, macOS only)
+- status: done (p5-35: 13x/7.6x already gone (P5-32a/39/40); plan matched. Real gap: each parallel worker re-ran the InitPlan (Finalize Aggregate loops=3); Gather now evaluates the InitPlans its level reads once in the leader and passes values to workers (execParallel.c initParam); SubPlanState caches a found initplan value. macOS Q22 default 29.4/43.6 -> 33.3 ms (1.48x -> 1.17x), serial 1.28x unchanged; plans + EXPLAIN ANALYZE identical; Q2/Q4/Q16 unchanged; parallel_workers.sql extended. Left: btree probe per rescan 2x stock -> P5-54; heap deform/walk ~5 ms; InitPlans under node types the walker misses still run per worker; rescanned Gather re-runs all its InitPlans on any changed param)
 - deps: P5-33
 - owns: crates/query (plan: anti join placement under Gather; exec: InitPlan, ScalarArrayOp)
 - do: from P5-32a's Q22 profile after the index-only fix: anti join runs in the leader above Gather Merge (stock: inside each worker under the partial agg); InitPlan value re-evaluated through SubPlanState::eval (28% inclusive; stock evaluates once per rescan); `= ANY` constant array decoded per row (stock: ScalarArrayOpExpr caches the deconstructed array / hashed SAOP for > 8 elements, EEOP_HASHED_SCALARARRAYOP); a builtin (#253, probably substring) 10% self; format! on a hot path 0.9%.
@@ -376,6 +376,13 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: crates/query/src/plan/ (LIKE selectivity), crates/types (pattern selectivity)
 - do: from P5-50: `p_name like '%green%'` estimated 16162 rows on Linux (12121 macOS) vs stock 6061 (8081): Q9's part Hash sized for 8 batches from the start and the default-mode plan differs; Buckets line `16384` vs stock `16384 (originally 8192)`. Compare with selfuncs.c patternsel/like_selectivity (fixed-prefix-less pattern: histogram scan via histogram_selectivity when the histogram has >= 100 entries, else the heuristic) and the ANALYZE sample of p_name.
 - done when: Q9 estimates and EXPLAIN (COSTS OFF) match stock at SF1 on Linux and macOS.
+
+### P5-54 btree rescans: reuse one BtScan instead of building one per rescan
+- status: todo
+- deps: none
+- owns: crates/storage (nbtree scan), crates/query/src/exec/ (index scan rescan)
+- do: from P5-35: Q22's inner index-only probes take 11.5 ms vs stock 5.5: every rescan builds a new BtScan (clones BtIndex with its Strings/Vecs and an Arc<Cluster>, copies matching items into a VecDeque); 3.7 buffer pins per probe vs stock 3.0 (EXPLAIN BUFFERS differs); under parallel the probes are half of each worker's time (pin contention). Stock: btrescan reuses the scan opaque, items in a fixed so->currPos array.
+- done when: Q22 serial and Q21/Q18 ratios before/after closer to 1.0x; EXPLAIN (ANALYZE, BUFFERS) shared hit counts match stock on Q22; stock binary + isolation green.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -508,6 +515,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P5-35: Gather evaluates InitPlans once in the leader (Q22 default 1.48x -> 1.17x macOS); check.sh --regress --isolation green on the merge (stock 570, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66).
 - 2026-12-16 P5-15: wal_fpi counted, EXPLAIN (ANALYZE, WAL) lines like stock; tpcb c=1 reads no longer slow; stock 570/570 on the merge.
 - 2026-12-16 P5-50: Hash keeps only needed columns (Memory/Batches match stock on Q2/Q21), attr_needed outer-join fix, no speed change; check.sh --regress --isolation green on the merge (stock 569, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66).
 - 2026-12-16 P9-56: two stock flakes fixed at the cause (AIO completion pin order skipped prunes; statement timeout raised late between statements); stock 568/568, isolation 139/139.
