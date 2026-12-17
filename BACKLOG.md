@@ -4451,7 +4451,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: cause known; 10 runs under a parallel full stock run pass.
 
 ### P9-56 flaky stock tests: buffer_eviction ctid, timeouts_extended_functions_locks CONTEXT
-- status: todo
+- status: doing (p9-56 agent)
 - deps: none
 - owns: crates/server/tests/stock.rs (those tests), crates/query/src/exec/funcs.rs (pg_sleep), whatever the cause needs
 - do: (1) timeouts_extended_functions_locks fails ~1/3 even alone (2026-12-16): `do $$ ... loop perform pg_sleep(0.05) ...` with statement_timeout 200ms gives CONTEXT "PL/pgSQL function inline_code_block line 1 at PERFORM" where stock gives "SQL statement \"SELECT pg_sleep(0.05)\"" first: our pg_sleep polls env.cancel every 10 ms but the statement timeout seems to be raised elsewhere (after pg_sleep returns), so it races the statement end. Stock: the timeout sets the latch, pg_sleep's WaitLatch wakes and CHECK_FOR_INTERRUPTS raises inside the statement. Make pg_sleep (and other waits) see a pending statement/lock timeout. (2) buffer_eviction (shared_buffers 1MB): ctid of id 25999 (808,8) vs stock (808,4), once in a slow full run and once in an agent's first run after autovacuum was turned off on its table; passes 11+ times alone. Find the nondeterminism (bgwriter/checkpointer timing vs FSM updates? opportunistic prune horizon? hint bits on evicted pages?) and whether it is a real placement difference from stock.
