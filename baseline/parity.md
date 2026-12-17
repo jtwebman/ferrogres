@@ -402,8 +402,10 @@ transaction: stock = its backends, ours = the whole server), before = main run i
 |---|---|---|
 | COPY plain | 1.19 (6.89 s / 5.81) | 1.13 (6.54 s / 5.79) |
 | COPY btree index | 2.16 (17.60 s / 8.14) | 1.46 (11.29 s / 7.74) |
-| tpcb c=1, CPU us/xact | 1.53 (230 / 150) | 1.56 (228 / 146) |
-| tpcb c=8, CPU us/xact | 1.48 (340 / 229) | 1.36 (304 / 223) |
+| tpcb c=1, CPU us/xact (min) | 1.53 (230 / 150) | 1.53 (213 / 139) |
+| tpcb c=8, CPU us/xact (min) | 1.48 (340 / 229) | 1.43 (325 / 228) |
+
+(pgbench: both with P5-36d; ours' medians c=1 248 -> 226 us, c=8 noisy, host load 1.5-7; the VM swings +-30%.)
 
 WAL: COPY 1073 MB both (stock 1073-1283 MB: its checkpoints fell inside the COPY in some rounds, adding images). A
 mixed workload (COPY of 20k rows into a table with two btrees, one unique; inserts, a checkpoint, more inserts,
