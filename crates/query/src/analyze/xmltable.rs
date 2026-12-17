@@ -54,7 +54,7 @@ impl ParseState<'_> {
 
         let alias = rtf.alias.as_ref().map(|a| Alias {
             aliasname: a.aliasname.clone(),
-            colnames: a.colnames.clone(),
+            colnames: a.colnames.clone().into(),
         });
         let aliasname = alias
             .as_ref()
@@ -73,7 +73,8 @@ impl ParseState<'_> {
             aliasname,
             colnames: (tf.colnames.iter().enumerate())
                 .map(|(i, c)| aliases.get(i).unwrap_or(c).clone())
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
         };
         let rtindex = self.rtable.len() + 1;
         let columns = (0..tf.colnames.len())

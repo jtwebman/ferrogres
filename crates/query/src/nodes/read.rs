@@ -1286,7 +1286,7 @@ impl Reader<'_> {
         self.expect("}")?;
         Ok(Some(Alias {
             aliasname,
-            colnames,
+            colnames: colnames.into(),
         }))
     }
 

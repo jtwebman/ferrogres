@@ -392,7 +392,7 @@ impl FlatRte {
             alias: None,
             eref: Alias {
                 aliasname: "*RESULT*".into(),
-                colnames: Vec::new(),
+                colnames: Default::default(),
             },
             relkind: 0,
             perm: false,
@@ -11526,7 +11526,7 @@ fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
             .collect(),
         row_typeid: catalog::pseudo::RECORD,
         row_format: parser::ast::CoercionForm::ImplicitCast,
-        colnames: rte.eref.colnames.clone(),
+        colnames: rte.eref.colnames.to_vec(),
         wholerow: Syn(r, 0, 0),
         location: Loc(-1),
     }))

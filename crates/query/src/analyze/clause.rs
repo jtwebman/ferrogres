@@ -57,17 +57,18 @@ impl ParseState<'_> {
                 let sub = sub?;
                 let alias = rs.alias.as_ref().map(|a| Alias {
                     aliasname: a.aliasname.clone(),
-                    colnames: a.colnames.clone(),
+                    colnames: a.colnames.clone().into(),
                 });
                 let mut eref = alias.clone().unwrap_or(Alias {
                     aliasname: "unnamed_subquery".into(),
-                    colnames: Vec::new(),
+                    colnames: Default::default(),
                 });
                 let naliases = eref.colnames.len();
                 let outputs: Vec<&TargetEntry> =
                     sub.target_list.iter().filter(|t| !t.resjunk).collect();
                 for te in outputs.iter().skip(naliases) {
-                    eref.colnames.push(te.resname.clone().unwrap_or_default());
+                    std::sync::Arc::make_mut(&mut eref.colnames)
+                        .push(te.resname.clone().unwrap_or_default());
                 }
                 if outputs.len() < naliases {
                     return Err(error!(
@@ -388,7 +389,7 @@ impl ParseState<'_> {
             natural: j.is_natural,
             using_alias: j.join_using_alias.as_ref().map(|a| Alias {
                 aliasname: a.aliasname.clone(),
-                colnames: a.colnames.clone(),
+                colnames: a.colnames.clone().into(),
             }),
             mergedcols: using.len(),
             leftcols: l_used.iter().map(|i| i + 1).collect(),
@@ -411,14 +412,14 @@ impl ParseState<'_> {
             },
             alias: j.alias.as_ref().map(|a| Alias {
                 aliasname: a.aliasname.clone(),
-                colnames: a.colnames.clone(),
+                colnames: a.colnames.clone().into(),
             }),
             eref: Alias {
                 aliasname: j
                     .alias
                     .as_ref()
                     .map_or("unnamed_join".into(), |a| a.aliasname.clone()),
-                colnames: res_colnames.clone(),
+                colnames: res_colnames.clone().into(),
             },
             security_barrier: false,
             security_quals: Vec::new(),
@@ -428,7 +429,7 @@ impl ParseState<'_> {
         debug_assert_eq!(rtindex, jindex);
         let mut names = Alias {
             aliasname: "unnamed_join".into(),
-            colnames: res_colnames,
+            colnames: res_colnames.into(),
         };
         if let Some(a) = &j.alias {
             if a.colnames.len() > names.colnames.len() {
@@ -441,7 +442,10 @@ impl ParseState<'_> {
                 ));
             }
             names.aliasname = a.aliasname.clone();
-            for (c, n) in names.colnames.iter_mut().zip(&a.colnames) {
+            for (c, n) in std::sync::Arc::make_mut(&mut names.colnames)
+                .iter_mut()
+                .zip(a.colnames.iter())
+            {
                 *c = n.clone();
             }
         }
@@ -476,7 +480,7 @@ impl ParseState<'_> {
             let jns = vec![NsItem {
                 names: Alias {
                     aliasname: ua.aliasname.clone(),
-                    colnames: using.clone(),
+                    colnames: using.clone().into(),
                 }
                 .into(),
                 columns: ns.columns[..using.len()].to_vec().into(),
@@ -1445,7 +1449,7 @@ impl ParseState<'_> {
         }
         let alias = rf.alias.as_ref().map(|a| Alias {
             aliasname: a.aliasname.clone(),
-            colnames: a.colnames.clone(),
+            colnames: a.colnames.clone().into(),
         });
         let aliasname = alias
             .as_ref()
@@ -1471,7 +1475,7 @@ impl ParseState<'_> {
             .collect();
         let eref = Alias {
             aliasname,
-            colnames,
+            colnames: colnames.into(),
         };
         let rtindex = self.rtable.len() + 1;
         let columns = cols

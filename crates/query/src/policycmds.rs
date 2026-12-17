@@ -181,7 +181,7 @@ pub(crate) fn stored_refs(
         None,
         crate::nodes::Alias {
             aliasname: rv.relname,
-            colnames: Vec::new(),
+            colnames: Default::default(),
         },
     ));
     crate::view::expr_references_in(cat, e, &q)

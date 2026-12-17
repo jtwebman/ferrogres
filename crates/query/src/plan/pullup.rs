@@ -1106,7 +1106,7 @@ fn compact_result(q: &mut Query, rti: usize) {
         );
         t.resno = i as i16 + 1;
     }
-    q.rtable[rti - 1].eref.colnames = names;
+    q.rtable[rti - 1].eref.colnames = names.into();
     map_query_vars(q, 0, &mut |v, d| {
         if v.varno != rti || v.varlevelsup != d {
             return None;
@@ -1229,11 +1229,11 @@ pub(super) fn one_item_from(q: &mut Query, item: JoinNode, slot: usize) -> JoinN
         RteKind::Subquery(Box::new(crate::analyze::empty_query(CmdType::Select))),
         Some(Alias {
             aliasname: FROM_MARKER.into(),
-            colnames: Vec::new(),
+            colnames: Default::default(),
         }),
         Alias {
             aliasname: "*RESULT*".into(),
-            colnames: Vec::new(),
+            colnames: Default::default(),
         },
     );
     from_node(vec![item, JoinNode::Rel(slot)])

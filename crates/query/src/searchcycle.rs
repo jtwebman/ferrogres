@@ -33,7 +33,7 @@ fn subquery_rte(name: &str, colnames: Vec<String>, q: Query) -> RangeTblEntry {
         alias: None,
         eref: Alias {
             aliasname: name.into(),
-            colnames,
+            colnames: colnames.into(),
         },
         security_barrier: false,
         security_quals: Vec::new(),
@@ -233,9 +233,7 @@ pub(crate) fn rewrite_search_and_cycle(
         cycle_row = Some(row);
     }
     ctequery.rtable[rti1 - 1].kind = RteKind::Subquery(Box::new(newq1));
-    ctequery.rtable[rti1 - 1]
-        .eref
-        .colnames
+    std::sync::Arc::make_mut(&mut ctequery.rtable[rti1 - 1].eref.colnames)
         .extend(extra.iter().cloned());
 
     // ---- new right subquery
@@ -394,9 +392,7 @@ pub(crate) fn rewrite_search_and_cycle(
             .push(tle(path_cat(row, cpa_attno), n + 1, &c.path_column));
     }
     ctequery.rtable[rti2 - 1].kind = RteKind::Subquery(Box::new(newq2));
-    ctequery.rtable[rti2 - 1]
-        .eref
-        .colnames
+    std::sync::Arc::make_mut(&mut ctequery.rtable[rti2 - 1].eref.colnames)
         .extend(extra.iter().cloned());
 
     // ---- the set operation and the CTE's own columns

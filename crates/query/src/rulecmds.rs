@@ -96,7 +96,7 @@ pub(crate) fn placeholder(
         .into();
     let eref = Alias {
         aliasname: name.into(),
-        colnames,
+        colnames: colnames.into(),
     };
     let rte = RangeTblEntry {
         kind: RteKind::Relation {
@@ -106,7 +106,7 @@ pub(crate) fn placeholder(
         },
         alias: Some(Alias {
             aliasname: name.into(),
-            colnames: Vec::new(),
+            colnames: Default::default(),
         }),
         eref: eref.clone(),
         security_barrier: false,

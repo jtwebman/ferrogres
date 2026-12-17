@@ -107,7 +107,7 @@ impl ParseState<'_> {
             .collect();
         let alias = rv.alias.as_ref().map(|a| Alias {
             aliasname: a.aliasname.clone(),
-            colnames: a.colnames.clone(),
+            colnames: a.colnames.clone().into(),
         });
         let aliasname = alias
             .as_ref()
@@ -127,7 +127,7 @@ impl ParseState<'_> {
             let live = (colnames.iter_mut())
                 .zip(attrs.iter())
                 .filter(|(_, a)| !a.attisdropped);
-            for ((c, _), n) in live.zip(&a.colnames) {
+            for ((c, _), n) in live.zip(a.colnames.iter()) {
                 *c = n.clone();
             }
         }
@@ -142,7 +142,7 @@ impl ParseState<'_> {
             .into();
         let eref = Alias {
             aliasname,
-            colnames,
+            colnames: colnames.into(),
         };
         self.add_rte(RangeTblEntry {
             kind: RteKind::Relation {

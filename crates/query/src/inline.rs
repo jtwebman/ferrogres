@@ -818,7 +818,8 @@ fn fit_result(
         let colnames = (q.target_list.iter())
             .filter(|t| !t.resjunk)
             .map(|t| t.resname.clone().unwrap_or_default())
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         let has_row_security = q.has_row_security;
         let body = std::mem::replace(q, crate::analyze::empty_query(CmdType::Select));
         q.rtable.push(RangeTblEntry::new(

@@ -1286,7 +1286,7 @@ pub(crate) fn complete_rel_expr(
         None,
         Alias {
             aliasname: rel.relname.clone(),
-            colnames: Vec::new(),
+            colnames: Default::default(),
         },
     ));
     let mut stack = vec![row_templates(cat, &q)];
@@ -2332,7 +2332,8 @@ fn expand_whole_row_vars(
                         true => String::new(),
                         false => next.next().unwrap_or(&a.attname).clone(),
                     })
-                    .collect();
+                    .collect::<Vec<_>>()
+                    .into();
             }
             _ => {}
         }

@@ -770,7 +770,8 @@ pub(super) fn parse_check_aggregates(cx: &Cx, q: &mut Query) -> Result<()> {
                 (q.target_list.iter()).find(|t| t.ressortgroupref == g.tle_sort_group_ref)
             })
             .map(|t| t.resname.clone().unwrap_or_else(|| "?column?".into()))
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         q.rtable.push(RangeTblEntry {
             kind: RteKind::Group {
                 exprs: group_tles.into_iter().map(|g| g.1).collect(),

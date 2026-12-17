@@ -501,7 +501,7 @@ fn add_antijoin_rte(q: &mut Query) -> usize {
         None,
         Alias {
             aliasname: "*ANTI*".into(),
-            colnames: Vec::new(),
+            colnames: Default::default(),
         },
     ));
     q.rtable.len()
@@ -594,7 +594,8 @@ fn convert_any(
     let colnames = outs
         .iter()
         .map(|t| t.resname.clone().unwrap_or_default())
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     q.rtable.push(RangeTblEntry::new(
         RteKind::Subquery(sub.clone()),
         None,

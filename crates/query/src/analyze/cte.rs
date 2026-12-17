@@ -640,11 +640,11 @@ impl ParseState<'_> {
         };
         let alias = rv.alias.as_ref().map(|a| Alias {
             aliasname: a.aliasname.clone(),
-            colnames: a.colnames.clone(),
+            colnames: a.colnames.clone().into(),
         });
         let mut eref = alias.clone().unwrap_or(Alias {
             aliasname: item.name.clone(),
-            colnames: Vec::new(),
+            colnames: Default::default(),
         });
         let naliases = eref.colnames.len();
         if cols.names.len() < naliases {
@@ -656,13 +656,13 @@ impl ParseState<'_> {
                 naliases
             ));
         }
-        eref.colnames.extend(cols.names[naliases..].iter().cloned());
+        std::sync::Arc::make_mut(&mut eref.colnames).extend(cols.names[naliases..].iter().cloned());
         // The SEARCH and CYCLE columns follow, hidden from `*`.
         let (mut types, mut typmods, mut colls) =
             (cols.types.clone(), cols.typmods.clone(), cols.colls.clone());
         let mut dontexpand = 0;
         if let Some(s) = &item.search {
-            eref.colnames.push(s.seq_column.clone());
+            std::sync::Arc::make_mut(&mut eref.colnames).push(s.seq_column.clone());
             types.push(if s.breadth_first {
                 catalog::pseudo::RECORD
             } else {
@@ -673,11 +673,11 @@ impl ParseState<'_> {
             dontexpand += 1;
         }
         if let Some(cy) = item.cycle.borrow().as_ref() {
-            eref.colnames.push(cy.mark_column.clone());
+            std::sync::Arc::make_mut(&mut eref.colnames).push(cy.mark_column.clone());
             types.push(cy.mark_type);
             typmods.push(cy.mark_typmod);
             colls.push(cy.mark_collation);
-            eref.colnames.push(cy.path_column.clone());
+            std::sync::Arc::make_mut(&mut eref.colnames).push(cy.path_column.clone());
             types.push(catalog::pseudo::RECORDARRAY);
             typmods.push(-1);
             colls.push(0);
@@ -731,14 +731,14 @@ impl ParseState<'_> {
         let cols = self.cx.params?.enr(&rv.relname)?;
         let alias = rv.alias.as_ref().map(|a| Alias {
             aliasname: a.aliasname.clone(),
-            colnames: a.colnames.clone(),
+            colnames: a.colnames.clone().into(),
         });
         let mut eref = alias.clone().unwrap_or(Alias {
             aliasname: rv.relname.clone(),
-            colnames: Vec::new(),
+            colnames: Default::default(),
         });
         let naliases = eref.colnames.len().min(cols.len());
-        eref.colnames
+        std::sync::Arc::make_mut(&mut eref.colnames)
             .extend(cols[naliases..].iter().map(|c| c.0.clone()));
         let rtindex = self.add_rte(RangeTblEntry {
             kind: RteKind::Enr {

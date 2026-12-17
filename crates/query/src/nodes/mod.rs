@@ -1476,7 +1476,9 @@ pub enum CmdType {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Alias {
     pub aliasname: String,
-    pub colnames: Vec<String>,
+    /// Shared: the query is copied per planning level and the parse state
+    /// keeps a copy of every entry's names (`Arc::make_mut` to change).
+    pub colnames: std::sync::Arc<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
