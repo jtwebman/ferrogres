@@ -755,7 +755,7 @@ per iteration as above (the SELECT row includes `query::run`).
 
 What landed, biggest first: the statement's `Query` (960 bytes) goes boxed through `prepare_full` and the rewriter
 (it was copied ~10 times, 3% of prepare: memmove was the top self-time entry); `Query::for_each_expr(_mut)` visits a
-query's expressions without building the list (walk_query and 17 other walkers; `exprs()` was ~5% of prepare);
+query's expressions without building the list (walk_query and ~20 other walkers; `exprs()` was ~5% of prepare);
 `eref.colnames` is `Arc<Vec<String>>` (no copy per planning level or for the parse state); constant folding and
 `inline_expr` stop copying every operator's arguments (inline checks for a SQL function first); the planning timer
 runs only when statement hooks get a query id (two clock reads, 1.2%); pg_statistic and `tree_height`'s cache keyed
