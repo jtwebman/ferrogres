@@ -416,7 +416,10 @@ fn vm_clear(
     // visibilitymap.c: 2 bits per heap block after the page header.
     const PER_PAGE: u32 = (BLCKSZ as u32 - page::HEADER_SIZE as u32) * 4;
     let (map_blk, rest) = (blk / PER_PAGE, blk % PER_PAGE);
-    let (at, mask) = (page::HEADER_SIZE + rest as usize / 4, bits << ((rest % 4) * 2));
+    let (at, mask) = (
+        page::HEADER_SIZE + rest as usize / 4,
+        bits << ((rest % 4) * 2),
+    );
     if map_blk < pool.nblocks(&c.smgr, rel, Fork::Vm)?
         && pool.lock_page(&c.smgr, rel, Fork::Vm, map_blk)?[at] & mask != 0
     {
