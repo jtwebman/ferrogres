@@ -1476,6 +1476,17 @@ impl BitmapHeapNode {
         Ok(Some((*blk, offs.clone())))
     }
 
+    /// `ExecReScanBitmapHeapScan`: the bitmap is built again at the next
+    /// row. Not for a parallel scan.
+    pub fn rescan(&mut self) -> bool {
+        if self.par.is_some() {
+            return false;
+        }
+        self.tids = None;
+        self.page = Vec::new().into_iter();
+        true
+    }
+
     pub fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
         if self.tids.is_none() && self.par.is_none() {
             let set = self.tree.exec(cx)?;

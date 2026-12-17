@@ -1981,6 +1981,17 @@ impl<'a> AggNode {
         Ok(out)
     }
 
+    /// `ExecReScanAgg` of plain and sorted aggregation: the input starts
+    /// over. Not for hashed aggregation or grouping sets.
+    pub(super) fn rescan(&mut self) -> bool {
+        if self.sets.is_some() || self.hash.is_some() || !self.child.rescan() {
+            return false;
+        }
+        self.pending = None;
+        self.done = false;
+        true
+    }
+
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         if self.sets.is_some() || self.hash.is_some() {
             if self.out.is_none() {

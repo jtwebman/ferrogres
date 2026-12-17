@@ -120,6 +120,15 @@ pub struct ExecCx<'a> {
     pub(crate) held: RefCell<Vec<Oid>>,
     /// Bumped whenever a `PARAM_EXEC` value is set.
     pub(crate) param_gen: std::cell::Cell<u64>,
+    /// Bumped whenever an uncorrelated SubPlan keeps its answer: a
+    /// correlated SubPlan whose run did that builds its plan again for the
+    /// next run (the kept answer may depend on its parameters), instead of
+    /// rescanning it.
+    pub(crate) subplans_cached: std::cell::Cell<u64>,
+    /// Correlated SubPlans' plan states between runs, by plan (stock's
+    /// `es_subplanstates`: one per SubPlan, whichever expression runs it).
+    /// The plan is kept too, so its address names no other plan meanwhile.
+    pub(crate) subplan_nodes: RefCell<HashMap<usize, (std::sync::Arc<Plan>, Node)>>,
     /// Rows of FunctionScan calls whose arguments never change, by call.
     /// Compiled calls of user support functions ([`types::SupportCx`]).
     pub(crate) procs: RefCell<HashMap<Oid, Rc<expr::ExprState>>>,
@@ -243,6 +252,8 @@ impl<'a> ExecCx<'a> {
             direct_row: Default::default(),
             held: Default::default(),
             param_gen: Default::default(),
+            subplans_cached: Default::default(),
+            subplan_nodes: Default::default(),
             procs: Default::default(),
             fn_cache: Default::default(),
             initplans: Default::default(),
@@ -1153,6 +1164,9 @@ pub struct NestLoop {
     /// join goes (`ExecProcNode(innerPlan)`), so a semi/anti/unique join
     /// stops at its first match instead of reading every inner row.
     stream: Option<Node>,
+    /// The unparameterized inner side once read into `inner`, kept for a
+    /// rescan of the join.
+    read: Option<Node>,
 }
 
 /// `ExecInitNode`.
@@ -1622,6 +1636,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 tail: None,
                 rescan: None,
                 stream: None,
+                read: None,
             }))
         }
         Plan::HashJoin { .. } => Node::HashJoin(Box::new(hashjoin::HashJoin::new(cx, plan)?)),
@@ -2341,6 +2356,26 @@ impl<'a> Node {
         match self {
             Node::IndexScan(n) => n.rescan(),
             Node::Instr(i) => i.rescan(),
+            // (ExecReScanSeqScan: table_rescan)
+            Node::SeqScan {
+                scan,
+                last,
+                counted,
+                sample: None,
+                ..
+            } => {
+                *last = None;
+                *counted = false;
+                scan.rescan().unwrap_or(false)
+            }
+            Node::BitmapHeapScan(n) => n.rescan(),
+            Node::Result { child, done, .. } => {
+                *done = false;
+                child.as_mut().is_none_or(|c| c.rescan())
+            }
+            Node::Subquery { child, .. } => child.rescan(),
+            Node::Agg(a) => a.rescan(),
+            Node::NestLoop(n) => n.rescan(),
             _ => false,
         }
     }
@@ -3204,6 +3239,36 @@ impl<'a> RecursiveUnion {
 }
 
 impl<'a> NestLoop {
+    /// `ExecReScanNestLoop` (a SubPlan's next run): the outer side starts
+    /// over, and the inner side with it: a parameterized one at the next
+    /// outer row as usual, an unparameterized one read again (its rows may
+    /// depend on the SubPlan's parameters: no chgParam to tell). Not with
+    /// a Memoize inner side (its cache would need purging).
+    fn rescan(&mut self) -> bool {
+        if self.memo.is_some() || !self.outer.rescan() {
+            return false;
+        }
+        if self.inner_plan.is_some() {
+            if let Some(n) = self.stream.take() {
+                self.rescan = Some(n);
+            }
+        } else {
+            let mut n = self.lazy.take().or_else(|| self.read.take());
+            if !n.as_mut().is_some_and(|n| n.rescan()) {
+                return false;
+            }
+            self.lazy = n;
+        }
+        // (ExecReScanMaterial: a new tuplestore)
+        self.inner.restart();
+        self.inner_matched.clear();
+        self.cur = None;
+        self.cur_matched = false;
+        self.pos = 0;
+        self.tail = None;
+        true
+    }
+
     /// Done with the current outer row's inner side: keep it to start over
     /// in place for the next one where that is allowed (see `rescan`).
     fn end_stream(&mut self, cx: &ExecCx<'a>) {
@@ -3254,6 +3319,7 @@ impl<'a> NestLoop {
                 && let Some(mut n) = self.lazy.take()
             {
                 self.load(&mut n, cx)?;
+                self.read = Some(n);
             }
             if let Some(i) = &mut self.tail {
                 while *i < self.inner.len() {
@@ -3400,7 +3466,7 @@ impl<'a> NestLoop {
                     match n.next(cx)? {
                         Some(r) => self.push_inner(r, cx)?,
                         None => {
-                            self.lazy = None;
+                            self.read = self.lazy.take();
                             self.note_storage(cx);
                         }
                     }

@@ -328,9 +328,10 @@ pub enum ExprState {
     Xml(Box<super::xmlfuncs::XmlState>),
 }
 
-/// A compiled [`SubPlan`] (`SubPlanState`, nodeSubplan.c). The plan is
-/// started afresh per evaluation; without parameters the answer (or, for
-/// ANY/ALL/ROWCOMPARE, the rows) is kept after the first.
+/// A compiled [`SubPlan`] (`SubPlanState`, nodeSubplan.c). A correlated
+/// one rescans its plan per evaluation (`ExecReScan`, where its nodes
+/// can); without parameters the answer (or, for ANY/ALL/ROWCOMPARE, the
+/// rows) is kept after the first.
 pub struct SubPlanState {
     kind: SubLinkType,
     testexpr: Option<ExprState>,
@@ -1412,6 +1413,8 @@ pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>)
         direct_row: Default::default(),
         held: Default::default(),
         param_gen: Default::default(),
+        subplans_cached: Default::default(),
+        subplan_nodes: Default::default(),
         procs: Default::default(),
         fn_cache: Default::default(),
         initplans: Default::default(),
@@ -3141,6 +3144,7 @@ impl SubPlanState {
             && *g == cx.param_gen.get()
         {
             // kept here too: the next rows skip the map
+            cx.subplans_cached.set(cx.subplans_cached.get() + 1);
             let c = self.cache.get_or_init(|| Cached::Value(v.clone()));
             return self.cached(c, row, cx);
         }
@@ -3160,10 +3164,27 @@ impl SubPlanState {
         // EvalPlanQual's test tuples are the outer query's: a subplan
         // scans its own range table normally.
         let _epq = super::EpqOff::new(cx);
-        let mut node = super::init(cx, &self.plan)?;
         if correlated {
-            return self.scan(&mut || node.next(cx), row, cx);
+            // matches nodeSubplan.c ExecScanSubPlan: ExecReScan of the plan
+            // with its parameters changed (out of the map while it runs:
+            // it may run this SubPlan again)
+            let kept = cx.subplan_nodes.borrow_mut().remove(&key.0);
+            let mut node = match kept {
+                Some((_, mut n)) => match n.rescan() {
+                    true => n,
+                    false => super::init(cx, &self.plan)?,
+                },
+                None => super::init(cx, &self.plan)?,
+            };
+            let cached = cx.subplans_cached.get();
+            let r = self.scan(&mut || node.next(cx), row, cx);
+            if r.is_ok() && cx.subplans_cached.get() == cached {
+                let e = (self.plan.clone(), node);
+                cx.subplan_nodes.borrow_mut().insert(key.0, e);
+            }
+            return r;
         }
+        let mut node = super::init(cx, &self.plan)?;
         let c = match self.kind {
             SubLinkType::Any if self.hash.is_some() => {
                 let keys = self.hash.as_ref().unwrap();
@@ -3204,6 +3225,7 @@ impl SubPlanState {
             let e = (cx.param_gen.get(), v.clone(), self.plan.clone());
             cx.initplans.borrow_mut().insert(key, e);
         }
+        cx.subplans_cached.set(cx.subplans_cached.get() + 1);
         let c = self.cache.get_or_init(|| c);
         self.cached(c, row, cx)
     }
