@@ -33,6 +33,26 @@
 //! when the guard drops, as `XLOG_FPI` images (`log_newpages`: up to 32
 //! blocks per record), which stock replays whatever the access method.
 //!
+//! Changing a page in place (stock's `START_CRIT_SECTION`, change,
+//! `MarkBufferDirty`, `XLogInsert`, `PageSetLSN`). A page held for change
+//! is the frame's own page: [`Pool::hold`] moves its `Box` out of the slot
+//! (no copy) and marks the slot `held`, which is the exclusive content
+//! lock; the pin keeps the frame from being reused. Readers wait for it,
+//! and a held page can't be written out, so no one sees a half-changed
+//! page and no torn one reaches the disk. Code with its own record changes
+//! it through [`Pool::held_mut`] and logs; [`Buffers::log`] takes a
+//! full-page image of the page as changed if its LSN is at or before the
+//! redo pointer (as stock), stamps `pd_lsn` and marks it dirty. It goes
+//! back to its frame with `BM_DIRTY` set under the slot lock before
+//! `held` clears, so dirty before anyone else can see it. WAL before
+//! data: only `flush_frame` writes a frame, after flushing WAL up to its
+//! `pd_lsn`; checksums are set on the frame just before the write
+//! (`write_page`). Other changes go through [`Pool::page`], which keeps a
+//! copy as of hand-out to find the changes no record covered and log them
+//! as images when the page goes back. `held_mut` keeps none: a page it
+//! handed out that no record covered by then (an error between change and
+//! record) is logged whole, so no unlogged change reaches the disk.
+//!
 //! Temporary relations' pages are the owning session's local buffers
 //! ([`crate::localbuf`]), never logged nor checkpointed, and need no
 //! lock: a pool takes its session's out of the table while it uses them.
