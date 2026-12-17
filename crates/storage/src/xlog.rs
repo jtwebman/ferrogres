@@ -667,6 +667,10 @@ pub(crate) struct Writer {
     /// Segments written since the last fsync, and the one last made full size.
     unsynced: Vec<String>,
     ready_seg: Option<u64>,
+    /// [`Chunk::data`]'s buffer between writes: a fresh one each time
+    /// would be mapped and unmapped when large (every thread's TLB
+    /// flushed).
+    buf: Vec<u8>,
 }
 
 /// WAL inserted but not yet written, copied out under the WAL lock
@@ -724,9 +728,9 @@ pub(crate) fn flush_upto(smgr: &Smgr, mut take: impl FnMut() -> Result<Take>) ->
                     return Ok(());
                 }
             }
-            Take::Mine(mut st, c) => {
+            Take::Mine(mut st, mut c) => {
                 let io = c.io.clone();
-                io.write(&mut st, smgr, &c)?;
+                io.write(&mut st, smgr, &mut c)?;
                 io.sync(&mut st, smgr, c.sync_method, &c.wakeup)?;
                 drop(st);
                 c.wakeup.wake();
@@ -800,9 +804,9 @@ impl WalIo {
     /// `XLogWrite`'s write part: `c` to its segments unless WAL past it
     /// was written already (a newer chunk got the lock first); pages
     /// before the one `written` is in are skipped, they are on disk.
-    fn write(&self, st: &mut Writer, smgr: &Smgr, c: &Chunk) -> Result<()> {
-        self.check()?;
-        let r = self.write_inner(st, smgr, c);
+    fn write(&self, st: &mut Writer, smgr: &Smgr, c: &mut Chunk) -> Result<()> {
+        let r = self.check().and_then(|()| self.write_inner(st, smgr, c));
+        st.buf = std::mem::take(&mut c.data);
         if let Err(e) = &r {
             let _ = self.failed.set(e.clone());
         }
@@ -1175,8 +1179,8 @@ impl Wal {
             // holding its insertion lock too)
             let io = self.io.clone();
             let mut st = io.lock();
-            let c = self.take_chunk(false)?;
-            io.write(&mut st, smgr, &c)?;
+            let mut c = self.take_chunk(false, &mut st)?;
+            io.write(&mut st, smgr, &mut c)?;
         }
         Ok(end)
     }
@@ -1215,7 +1219,7 @@ impl Wal {
     /// The unwritten tail, copied out for [`WalIo::write`]: up to the
     /// insert position (the last page zero-padded) with `partial`, else
     /// complete pages only. Pages written already are dropped first.
-    pub(crate) fn take_chunk(&mut self, partial: bool) -> Result<Chunk> {
+    pub(crate) fn take_chunk(&mut self, partial: bool, st: &mut Writer) -> Result<Chunk> {
         self.io.check()?;
         let written = self.io.written.load(Ordering::Acquire);
         let floor = written - written % XLOG_BLCKSZ;
@@ -1230,9 +1234,10 @@ impl Wal {
             end - end % XLOG_BLCKSZ
         };
         let n = upto.saturating_sub(self.tail_start) as usize;
-        let mut data = Vec::with_capacity(n.next_multiple_of(XLOG_BLCKSZ as usize));
+        let mut data = std::mem::take(&mut st.buf);
+        data.clear();
         data.extend_from_slice(&self.tail[..n]);
-        data.resize(data.capacity(), 0);
+        data.resize(n.next_multiple_of(XLOG_BLCKSZ as usize), 0);
         Ok(Chunk {
             io: self.io.clone(),
             start: self.tail_start,
@@ -1262,7 +1267,9 @@ impl Wal {
                 return Ok(Take::Busy { io, released, lsn });
             }
         };
-        Ok(Take::Mine(st, self.take_chunk(true)?))
+        let mut st = st;
+        let c = self.take_chunk(true, &mut st)?;
+        Ok(Take::Mine(st, c))
     }
 
     /// `XLogFlush`: make everything inserted so far durable, holding the
@@ -1275,8 +1282,8 @@ impl Wal {
         }
         let io = self.io.clone();
         let mut st = io.lock();
-        let c = self.take_chunk(true)?;
-        io.write(&mut st, smgr, &c)?;
+        let mut c = self.take_chunk(true, &mut st)?;
+        io.write(&mut st, smgr, &mut c)?;
         io.sync(&mut st, smgr, c.sync_method, &self.wakeup)?;
         drop(st);
         self.wakeup.wake();

@@ -198,6 +198,43 @@ fn wr<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 use crate::{FastMap as TagMap, FastSet};
 
 /// `BufTableHashPartition`.
+const IO_SHARDS: usize = 16;
+
+/// A shard of [`Shared::io`]: a waiter counts itself in `waiters`, then
+/// looks again and waits under `lock`, which a wake takes when any count.
+#[derive(Default)]
+struct IoWaits {
+    lock: Mutex<()>,
+    cv: Condvar,
+    waiters: AtomicUsize,
+}
+
+impl IoWaits {
+    /// Wait under `lock` until `done` (looked at under it), at most 1 ms
+    /// at a time: a frame reused meanwhile is noticed by the time out.
+    fn wait_until(&self, mut done: impl FnMut() -> bool) {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        // pairs with the waker's fence: it sees us counted, or we see
+        // what it changed
+        fence(Ordering::SeqCst);
+        let mut g = lk(&self.lock);
+        while !done() {
+            g = (self.cv.wait_timeout(g, Duration::from_millis(1)))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(g);
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn wake(&self) {
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let _g = lk(&self.lock);
+            self.cv.notify_all();
+        }
+    }
+}
+
 fn partition(t: &Tag) -> usize {
     let h = (t.0.rel ^ t.0.db.rotate_left(11) ^ (t.1 as u32).rotate_left(29))
         .wrapping_mul(0x9E37_79B1)
@@ -268,10 +305,11 @@ struct Shared {
     parts: Vec<Part>,
     /// The clock hand (`nextVictimBuffer`).
     next_victim: AtomicUsize,
-    /// Waiting for a held frame to come back (`WaitIO`).
-    io: Mutex<()>,
-    io_cv: Condvar,
-    io_waiters: AtomicUsize,
+    /// Waiting for a held frame to come back (`WaitIO`), for its pins
+    /// to go, or for a frameless block: by frame (or the block's mapping
+    /// partition), so a put-back wakes only waiters of frames like its own
+    /// (stock: each buffer's own lock and condition variable).
+    io: [IoWaits; IO_SHARDS],
     /// The writer lock of [`Buffers::lock`] pools (`true`: free).
     writer: Mutex<bool>,
     writer_cv: Condvar,
@@ -686,9 +724,7 @@ impl Shared {
                 .map(|_| Part::default())
                 .collect(),
             next_victim: AtomicUsize::new(0),
-            io: Mutex::new(()),
-            io_cv: Condvar::new(),
-            io_waiters: AtomicUsize::new(0),
+            io: Default::default(),
             writer: Mutex::new(true),
             writer_cv: Condvar::new(),
             local: Mutex::default(),
@@ -777,15 +813,8 @@ impl Shared {
 
     /// Until no pool holds `tag` without a frame.
     fn wait_frameless(&self, tag: &Tag) {
-        self.io_waiters.fetch_add(1, Ordering::SeqCst);
-        let mut g = lk(&self.io);
-        while lk(&self.frameless).contains(tag) {
-            g = (self.io_cv.wait_timeout(g, Duration::from_millis(1)))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        drop(g);
-        self.io_waiters.fetch_sub(1, Ordering::SeqCst);
+        let w = &self.io[partition(tag) % IO_SHARDS];
+        w.wait_until(|| !lk(&self.frameless).contains(tag));
     }
 
     /// `PinBuffer`: one more pin, and a usage count (a strategy only
@@ -820,7 +849,7 @@ impl Shared {
         if old & BM_PIN_COUNT_WAITER != 0 {
             self.state(i)
                 .fetch_and(!BM_PIN_COUNT_WAITER, Ordering::Relaxed);
-            self.wake();
+            self.wake(i);
         }
     }
 
@@ -828,23 +857,20 @@ impl Shared {
     /// `pins` pins (or is gone from the pool), woken by an unpin.
     // matches src/backend/storage/buffer/bufmgr.c LockBufferForCleanup
     fn wait_pins(&self, tag: &Tag, pins: u32, until: Option<Instant>) {
-        self.io_waiters.fetch_add(1, Ordering::SeqCst);
-        let mut g = lk(&self.io);
+        let Some(i) = self.mapped(tag) else {
+            return;
+        };
         // (the flag set under the mutex the unpin's wake takes: no lost
         // wakeup; the timeout covers a frame reused meanwhile)
-        while let Some(i) = self.mapped(tag) {
+        self.io[i % IO_SHARDS].wait_until(|| {
+            let Some(i) = self.mapped(tag) else {
+                return true;
+            };
             let s = self
                 .state(i)
                 .fetch_or(BM_PIN_COUNT_WAITER, Ordering::SeqCst);
-            if refcount(s) <= pins || until.is_some_and(|u| Instant::now() >= u) {
-                break;
-            }
-            g = (self.io_cv.wait_timeout(g, Duration::from_millis(1)))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        drop(g);
-        self.io_waiters.fetch_sub(1, Ordering::SeqCst);
+            refcount(s) <= pins || until.is_some_and(|u| Instant::now() >= u)
+        });
     }
 
     fn dirty(&self, i: usize) -> bool {
@@ -882,32 +908,18 @@ impl Shared {
         }
     }
 
-    /// Wake whoever waits for a frame that came back.
-    fn wake(&self) {
+    /// Wake whoever waits for frame `i` (that came back, or lost a pin).
+    fn wake(&self, i: usize) {
         fence(Ordering::SeqCst);
-        if self.io_waiters.load(Ordering::SeqCst) > 0 {
-            let _g = lk(&self.io);
-            self.io_cv.notify_all();
-        }
+        self.io[i % IO_SHARDS].wake();
     }
 
     /// `WaitIO`: until frame `i` no longer holds `tag` out.
     fn wait_io(&self, i: usize, tag: &Tag) {
-        self.io_waiters.fetch_add(1, Ordering::SeqCst);
-        let mut g = lk(&self.io);
-        loop {
-            {
-                let s = rd(self.slot(i));
-                if !s.held || s.tag != Some(*tag) {
-                    break;
-                }
-            }
-            g = (self.io_cv.wait_timeout(g, Duration::from_millis(1)))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        drop(g);
-        self.io_waiters.fetch_sub(1, Ordering::SeqCst);
+        self.io[i % IO_SHARDS].wait_until(|| {
+            let s = rd(self.slot(i));
+            !s.held || s.tag != Some(*tag)
+        });
     }
 
     /// Put back a page taken out of frame `i` (`TerminateBufferIO` /
@@ -921,7 +933,7 @@ impl Shared {
                 io.count_usage(|u| u.dirtied += 1);
             }
         }
-        self.wake();
+        self.wake(i);
         self.unpin(i);
     }
 
@@ -929,7 +941,7 @@ impl Shared {
     /// dropped): the frame holds nothing after, and is unpinned.
     fn put_back_invalid(&self, i: usize, tag: Tag, page: Page) {
         self.drop_page(i, tag, page);
-        self.wake();
+        self.wake(i);
         self.unpin(i);
     }
 
@@ -967,7 +979,9 @@ impl Shared {
         // unpins inside the completion, before the waiter wakes), else its
         // ConditionalLockBufferForCleanup fails and the opportunistic prune
         // is skipped. The scan holds a pin of its own on the frame meanwhile.
+        let mut shards = 0u32;
         for (k, (v, page)) in run.into_iter().enumerate() {
+            shards |= 1 << (v % IO_SHARDS);
             let t = (rel, fork, blk + k as u32);
             self.unpin(v);
             if k < got && page::verify(&page[..], t.2, self.checksums).is_ok() {
@@ -978,14 +992,19 @@ impl Shared {
                 self.drop_page(v, t, page);
             }
         }
-        self.wake();
+        fence(Ordering::SeqCst);
+        for (k, w) in self.io.iter().enumerate() {
+            if shards & (1 << k) != 0 {
+                w.wake();
+            }
+        }
     }
 
     /// A block held without a frame is let go.
     fn forget_frameless(&self, tag: &Tag) {
         if lk(&self.frameless).remove(tag) {
             self.frameless_n.fetch_sub(1, Ordering::SeqCst);
-            self.wake();
+            self.wake(partition(tag));
         }
     }
 
