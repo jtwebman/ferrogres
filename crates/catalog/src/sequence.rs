@@ -12,7 +12,6 @@ use crate::ddl::{
     AttRow, ClassRow, PG_ATTRIBUTE, PG_CLASS, PG_DEPEND, PG_NAMESPACE, PG_SHDEPEND, Writer,
     attribute_vals, boolean, ch, class_vals, int4, oid, with_col,
 };
-use crate::tablecmds::swap_in;
 use crate::{AclKind, CatalogSnapshot, PgAttribute};
 use errors::{Result, error, sqlstate};
 use storage::sequence::SeqData;
@@ -412,7 +411,7 @@ impl CatalogSnapshot {
             |_, e| e.set("attidentity", ch(ident)),
         )?;
         let mut rows = self.rows.clone();
-        swap_in(&mut rows.attribute, new, |a| (a.attrelid, a.attnum));
+        rows.attribute.swap_in(new);
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 

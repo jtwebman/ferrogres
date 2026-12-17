@@ -103,6 +103,90 @@ impl<R> Cat<R> {
     }
 }
 
+/// `pg_attribute`'s rows in two [`Cat`]s: those of relations initdb made
+/// (`attrelid` below `FirstNormalObjectId`), which hardly ever change, and
+/// the rest. A DDL statement copies and reindexes only the part it
+/// changes, not the ~3000 rows of the system catalogs every time.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Attrs {
+    pub sys: Cat<crate::PgAttribute>,
+    pub user: Cat<crate::PgAttribute>,
+}
+
+impl Attrs {
+    /// Whether relation `relid`'s rows are in [`Self::sys`].
+    pub fn is_sys(relid: crate::Oid) -> bool {
+        relid < storage::xact::FIRST_NORMAL_OBJECT_ID
+    }
+
+    fn part(&mut self, relid: crate::Oid) -> &mut Cat<crate::PgAttribute> {
+        match Self::is_sys(relid) {
+            true => &mut self.sys,
+            false => &mut self.user,
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &crate::PgAttribute> {
+        self.sys.iter().chain(self.user.iter())
+    }
+
+    pub fn len(&self) -> usize {
+        self.sys.len() + self.user.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn push(&mut self, a: crate::PgAttribute) {
+        self.part(a.attrelid).push(a);
+    }
+
+    /// `Vec::retain`, copying a part only if it loses rows.
+    pub fn retain(&mut self, keep: impl Fn(&crate::PgAttribute) -> bool) {
+        for c in [&mut self.sys, &mut self.user] {
+            if !c.iter().all(&keep) {
+                c.retain(&keep);
+            }
+        }
+    }
+
+    /// Rows replaced by `(attrelid, attnum)`, or added.
+    pub fn swap_in(&mut self, new: Vec<crate::PgAttribute>) {
+        for n in new {
+            let part = self.part(n.attrelid);
+            match (part.iter()).position(|r| (r.attrelid, r.attnum) == (n.attrelid, n.attnum)) {
+                Some(i) => part[i] = n,
+                None => part.push(n),
+            }
+        }
+    }
+}
+
+impl From<Vec<crate::PgAttribute>> for Attrs {
+    fn from(rows: Vec<crate::PgAttribute>) -> Self {
+        let (sys, user): (Vec<_>, Vec<_>) =
+            (rows.into_iter()).partition(|a| Self::is_sys(a.attrelid));
+        Attrs {
+            sys: sys.into(),
+            user: user.into(),
+        }
+    }
+}
+
+/// The row type of a [`crate::Rows`] field (for macros over the fields).
+pub(crate) trait RowsOf {
+    type R;
+}
+
+impl<R> RowsOf for Cat<R> {
+    type R = R;
+}
+
+impl RowsOf for Attrs {
+    type R = crate::PgAttribute;
+}
+
 #[cfg(test)]
 mod tests {
     use super::Cat;

@@ -81,7 +81,7 @@ pub use acl::*;
 pub use aclcheck::*;
 pub use altertable::ConstraintChange;
 pub use castagg::{AggDef, PG_TRANSFORM};
-pub use cat::Cat;
+pub use cat::{Attrs, Cat};
 pub use collation::{NewCollation, PG_COLLATION};
 pub use constraint::{FkSide, IndexConstraint, NewCheck, NewForeignKey};
 pub use conversion::PG_CONVERSION;
@@ -147,7 +147,7 @@ pub struct Rows {
     pub acls: HashMap<(Oid, Oid, i16), Vec<AclItem>>,
     pub namespace: Cat<PgNamespace>,
     pub class: Cat<PgClass>,
-    pub attribute: Cat<PgAttribute>,
+    pub attribute: cat::Attrs,
     pub typ: Cat<PgType>,
     pub proc: Cat<PgProc>,
     pub aggregate: Cat<PgAggregate>,
@@ -288,7 +288,8 @@ pub struct CatalogSnapshot {
     rel_oid: Ix<Oid>,
     rel_name_nsp: Ix<(String, Oid)>,
     /// `attrelid` → attributes sorted by `attnum` (system columns first).
-    att_rel: Multi<Oid>,
+    /// By `attrelid`: [`cat::Attrs::sys`]'s, [`cat::Attrs::user`]'s.
+    att_rel: (Multi<Oid>, Multi<Oid>),
     /// Some column is a VIRTUAL generated one (every query's rewrite asks).
     pub has_virtual: bool,
     type_oid: Ix<Oid>,
@@ -1021,14 +1022,21 @@ impl CatalogSnapshot {
         x: &storage::Transaction,
         want: impl Fn(Oid, &dyn Fn(&Rows, &Rows) -> bool) -> bool,
     ) -> Result<Option<CatalogSnapshot>> {
-        fn relid_of<R: Row>(_: &[R]) -> Oid {
-            R::RELID
+        fn relid_of<C: cat::RowsOf<R: Row>>(_: &C) -> Oid {
+            C::R::RELID
         }
-        fn get_in<R: Row>(
+        fn get_in<C: cat::RowsOf<R: Row>>(
             x: &storage::Transaction,
             snap: &storage::Snapshot,
             s: &CatalogSnapshot,
-            _: &[R],
+            _: &C,
+        ) -> Result<Vec<C::R>> {
+            get_rows(x, snap, s)
+        }
+        fn get_rows<R: Row>(
+            x: &storage::Transaction,
+            snap: &storage::Snapshot,
+            s: &CatalogSnapshot,
         ) -> Result<Vec<R>> {
             let c = x.cluster();
             let desc = s.tuple_desc(R::RELID);
@@ -1294,12 +1302,15 @@ impl CatalogSnapshot {
     pub fn new(db: Db, mut rows: Rows) -> CatalogSnapshot {
         // The orders syscache lists come in (their index order); a catalog
         // with cached indexes is sorted already.
-        if !rows.attribute.has_index() {
-            rows.attribute.sort_by_key(|a| (a.attrelid, a.attnum));
+        for part in [&mut rows.attribute.sys, &mut rows.attribute.user] {
+            if part.has_index() {
+                continue;
+            }
+            part.sort_by_key(|a| (a.attrelid, a.attnum));
             // two versions of one row read (P1-393)
             #[cfg(debug_assertions)]
             {
-                let dup = (rows.attribute.windows(2))
+                let dup = (part.windows(2))
                     .find(|w| (w[0].attrelid, w[0].attnum) == (w[1].attrelid, w[1].attnum));
                 assert!(
                     dup.is_none(),
@@ -1452,10 +1463,13 @@ impl CatalogSnapshot {
             )
         });
 
-        let att_rel = r.attribute.indexed(|v| {
-            let virt = v.iter().any(|a| a.attgenerated == b'v');
-            (multi(v, |a| a.attrelid), virt)
-        });
+        let att_ix = |c: &Cat<PgAttribute>| {
+            c.indexed(|v| {
+                let virt = v.iter().any(|a| a.attgenerated == b'v');
+                (multi(v, |a| a.attrelid), virt)
+            })
+        };
+        let (att_sys, att_user) = (att_ix(&r.attribute.sys), att_ix(&r.attribute.user));
         CatalogSnapshot {
             db,
             spc_costs: std::sync::OnceLock::new(),
@@ -1469,8 +1483,8 @@ impl CatalogSnapshot {
             nsp_name,
             rel_oid,
             rel_name_nsp,
-            att_rel: att_rel.0,
-            has_virtual: att_rel.1,
+            att_rel: (att_sys.0, att_user.0),
+            has_virtual: att_sys.1 || att_user.1,
             type_oid,
             type_name_nsp,
             proc_oid,
@@ -1694,8 +1708,12 @@ impl CatalogSnapshot {
     /// All `pg_attribute` rows of a relation by `attnum`, system columns
     /// (negative `attnum`) first.
     pub fn attributes(&self, relid: Oid) -> &[PgAttribute] {
-        match self.att_rel.get(&relid) {
-            Some(v) => &self.rows.attribute[v[0]..v[0] + v.len()],
+        let (rows, ix) = match cat::Attrs::is_sys(relid) {
+            true => (&self.rows.attribute.sys, &self.att_rel.0),
+            false => (&self.rows.attribute.user, &self.att_rel.1),
+        };
+        match ix.get(&relid) {
+            Some(v) => &rows[v[0]..v[0] + v.len()],
             None => &[],
         }
     }
@@ -1994,8 +2012,9 @@ impl CatalogSnapshot {
         let class_ok = changed(&a.class, &b.class, |c| c.oid)
             .iter()
             .all(|o| !deps.contains(o));
-        let att_ok = changed(&a.attribute, &b.attribute, |c| (c.attrelid, c.attnum))
-            .iter()
+        let att_key = |c: &PgAttribute| (c.attrelid, c.attnum);
+        let att_ok = (changed(&a.attribute.sys, &b.attribute.sys, att_key).iter())
+            .chain(&changed(&a.attribute.user, &b.attribute.user, att_key))
             .all(|(r, _)| !deps.contains(r));
         let typ_ok =
             changed(&a.typ, &b.typ, |t| t.oid)

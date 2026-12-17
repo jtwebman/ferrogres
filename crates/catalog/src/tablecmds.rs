@@ -425,7 +425,7 @@ impl CatalogSnapshot {
         edit: impl FnMut(&PgAttribute, &mut Ed),
     ) -> Result<()> {
         let new = self.update::<PgAttribute>(x, pred, edit)?;
-        swap_in(&mut rows.attribute, new, |r| (r.attrelid, r.attnum));
+        rows.attribute.swap_in(new);
         Ok(())
     }
 
