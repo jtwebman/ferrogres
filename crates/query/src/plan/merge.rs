@@ -40,7 +40,7 @@ fn source_marker(q: &mut Query, n: &JoinNode) -> Option<Expr> {
                     resjunk: false,
                     ..junk(crate::plan::clauses::bool_const(Some(true)), n, "?column?")
                 });
-                q.rtable[r - 1].eref.colnames.push(String::new());
+                std::sync::Arc::make_mut(&mut q.rtable[r - 1].eref.colnames).push(String::new());
                 Some(var(r, n as i16, BOOL, -1, 0))
             }
             _ => None,
@@ -99,7 +99,7 @@ fn view_marker(cat: &catalog::CatalogSnapshot, q: &mut Query, rti: usize) -> Exp
         ..junk(crate::plan::clauses::bool_const(Some(true)), n, "?column?")
     });
     outer.kind = RteKind::Subquery(Box::new(w));
-    outer.eref.colnames.push(String::new());
+    std::sync::Arc::make_mut(&mut outer.eref.colnames).push(String::new());
     var(rti, n as i16, BOOL, -1, 0)
 }
 
@@ -137,7 +137,7 @@ pub(super) fn merge_join(q: &mut Query) {
         alias: None,
         eref: Alias {
             aliasname: "*MERGE*".into(),
-            colnames: Vec::new(),
+            colnames: Default::default(),
         },
         security_barrier: false,
         security_quals: Vec::new(),

@@ -545,7 +545,7 @@ impl eh::PlannedStmt for StmtView<'_, '_> {
         let top = ex.p.levels.len().saturating_sub(1);
         let alias = |a: &Alias| eh::Alias {
             aliasname: a.aliasname.clone(),
-            colnames: a.colnames.clone(),
+            colnames: a.colnames.to_vec(),
         };
         let mut perminfo = 0;
         let mut out = Vec::new();

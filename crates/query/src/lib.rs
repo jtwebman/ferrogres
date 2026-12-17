@@ -1363,7 +1363,8 @@ pub(crate) fn prepare_full(
         warnings: Default::default(),
         opened: Default::default(),
     };
-    let mut query = analyze::analyze(&cx, &stmt.stmt)?;
+    // (boxed: the rewriter and planner pass it on by value)
+    let mut query = Box::new(analyze::analyze(&cx, &stmt.stmt)?);
     // parse_analyze: JumbleQuery, then post_parse_analyze_hook
     let span = (stmt.stmt_location, stmt.stmt_len);
     let query_id = modules::analyzed(&io_cx(ctx), sql, span, &query)?;
@@ -1421,7 +1422,8 @@ pub(crate) fn prepare_full(
     env.spc_costs = ctx.catalog.tablespace_page_costs(ctx.xact)?;
     env.inh_pins = ctx.xact.inh_pins();
     env.planner_hooks = modules::planner_setup(ctx, query_id)?;
-    let plan_start = std::time::Instant::now();
+    // (timed only for the statement hooks, which need a query id)
+    let plan_start = (query_id != 0).then(std::time::Instant::now);
     let fold_cx = copy::bare_cx(ctx);
     let refold = |q: &mut Query| plan::clauses::refold_query(&fold_cx, q, bound);
     env.fold = Some(&refold);
@@ -1432,7 +1434,7 @@ pub(crate) fn prepare_full(
     env.fdw = pcx.clone();
     let mut plan_error = None;
     let mut rls_used = false;
-    let mut plan_one = |mut query: Query| -> Result<(Query, plan::Planned)> {
+    let mut plan_one = |mut query: Box<Query>| -> Result<(Box<Query>, plan::Planned)> {
         inline::inline_query(
             ctx.catalog,
             ctx.search_path,
@@ -1494,19 +1496,20 @@ pub(crate) fn prepare_full(
         let planned = plan_one(q)?;
         match tag {
             Some(t) if t == i => main = Some(planned),
-            _ if main.is_none() => rules.before.push(planned),
-            _ => rules.after.push(planned),
+            _ if main.is_none() => rules.before.push((*planned.0, planned.1)),
+            _ => rules.after.push((*planned.0, planned.1)),
         }
     }
     let (query, plan) = match main {
         Some(m) => m,
         None => {
             rules.skip_main = Some(orig_cmd);
-            plan_one(analyze::empty_query(CmdType::Select))?
+            plan_one(Box::new(analyze::empty_query(CmdType::Select)))?
         }
     };
     drop(nest);
-    modules::planned(&io_cx(ctx), sql, span, query_id, plan_start.elapsed())?;
+    let elapsed = plan_start.map_or(Default::default(), |t| t.elapsed());
+    modules::planned(&io_cx(ctx), sql, span, query_id, elapsed)?;
     let none = rules.skip_main.is_some();
     // the rows of a rule's SELECT (or RETURNING) go to the client too
     let rule_tl = || {
@@ -1556,7 +1559,7 @@ pub(crate) fn prepare_full(
             .collect()
     });
     Ok(Prepared {
-        query,
+        query: *query,
         plan,
         perms,
         columns,

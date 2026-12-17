@@ -29,9 +29,13 @@ pub(crate) fn inline_query(
     user: Option<Oid>,
     q: &mut Query,
 ) -> Result<()> {
-    for e in q.exprs_mut() {
-        inline_expr(cat, sp, dt, user, e, &mut Vec::new())?;
-    }
+    let mut res = Ok(());
+    q.for_each_expr_mut(|e| {
+        if res.is_ok() {
+            res = inline_expr(cat, sp, dt, user, e, &mut Vec::new());
+        }
+    });
+    res?;
     for rte in &mut q.rtable {
         match &mut rte.kind {
             RteKind::Subquery(sq) => inline_query(cat, sp, dt, user, sq)?,
@@ -90,6 +94,18 @@ fn inline_expr(
     }
     for c in e.children_mut() {
         inline_expr(cat, sp, dt, user, c, active)?;
+    }
+    // (only a SQL function inlines: no copy of the arguments otherwise)
+    let funcid = match e {
+        Expr::Func(f) if !f.funcretset => f.funcid,
+        Expr::Op(o) if o.kind == OpKind::Op => o.opfuncid,
+        _ => return Ok(()),
+    };
+    if cat
+        .proc(funcid)
+        .is_none_or(|p| p.prolang != catalog::SQL_LANGUAGE_ID)
+    {
+        return Ok(());
     }
     let call = match e {
         Expr::Func(f) if !f.funcretset => Some((
@@ -818,7 +834,8 @@ fn fit_result(
         let colnames = (q.target_list.iter())
             .filter(|t| !t.resjunk)
             .map(|t| t.resname.clone().unwrap_or_default())
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         let has_row_security = q.has_row_security;
         let body = std::mem::replace(q, crate::analyze::empty_query(CmdType::Select));
         q.rtable.push(RangeTblEntry::new(
@@ -852,9 +869,9 @@ fn put_columns(e: &mut Expr, cols: &[Expr]) {
 /// `substitute_actual_parameters_in_from`: the parameters of a body
 /// inlined `up` levels below the call become the call's arguments.
 fn substitute_query(q: &mut Query, args: &[Expr], up: u32) {
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         substitute_up(e, args, up);
-    }
+    });
     for rte in &mut q.rtable {
         if let RteKind::Subquery(sq) = &mut rte.kind {
             substitute_query(sq, args, up + 1);

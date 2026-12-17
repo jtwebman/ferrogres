@@ -392,7 +392,7 @@ impl FlatRte {
             alias: None,
             eref: Alias {
                 aliasname: "*RESULT*".into(),
-                colnames: Vec::new(),
+                colnames: Default::default(),
             },
             relkind: 0,
             perm: false,
@@ -2250,9 +2250,9 @@ pub(crate) fn prune_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
     for c in &mut q.cte_list {
         prune_subquery_outputs(cat, &mut c.query);
     }
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         crate::rewrite::sublinks_mut(e, &mut |s| prune_subquery_outputs(cat, s));
-    }
+    });
 }
 
 /// The other relations' Vars an UPDATE or DELETE's RETURNING reads, which
@@ -2434,9 +2434,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             .map(|t| t.expr.clone())
             .collect();
         if !junk.is_empty() {
-            for e in q.exprs_mut() {
+            q.for_each_expr_mut(|e| {
                 crate::analyze::multiexpr_to_sublinks(e, &junk);
-            }
+            });
         }
     }
     // (before the sublinks' outer aggregates come up as this level's)
@@ -2453,9 +2453,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         q.target_list = tl;
         q.having_qual = hv;
     }
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         replace_correlation(g, e);
-    }
+    });
     convert_level_sublinks(g, &mut q)?;
     // After preprocessing, so the GROUP BY expressions' subplans are made
     // once (subquery_planner); then the projection above the grouping
@@ -7595,9 +7595,6 @@ impl Planner<'_, '_> {
         {
             return Vec::new();
         }
-        let Some(est) = self.estimator() else {
-            return Vec::new();
-        };
         let (limit, below) = match plan {
             Plan::Limit {
                 offset,
@@ -7642,6 +7639,9 @@ impl Planner<'_, '_> {
         if !sorted && !fdw_sorted && (limit.is_none() || !order.is_empty()) {
             return Vec::new();
         }
+        let Some(est) = self.estimator() else {
+            return Vec::new();
+        };
         let sort: Vec<crate::fdw::SortSpec> = (order.iter())
             .filter(|_| sorted)
             .map(|sc| crate::fdw::SortSpec {
@@ -8858,13 +8858,13 @@ impl Planner<'_, '_> {
 
     fn collect_needed(&mut self) {
         let mut needed: Vec<(usize, i16)> = Vec::new();
-        for e in self.q.exprs() {
+        self.q.for_each_expr(|e| {
             if self.placeholder_expr(e) {
-                continue;
+                return;
             }
             if let Some(r) = joinpath::foreign_whole_row(self.cat, self.q, e) {
                 needed.push((r, 0));
-                continue;
+                return;
             }
             let ret = self.target_returning(e);
             needed.extend(
@@ -8872,7 +8872,7 @@ impl Planner<'_, '_> {
                     .filter(|v| !(ret && v.varno == self.q.result_relation))
                     .map(|v| (v.varno, v.varattno)),
             );
-        }
+        });
         // LATERAL subqueries read columns of this level.
         for rte in &self.q.rtable {
             if let RteKind::Subquery(sq) = &rte.kind {
@@ -11526,7 +11526,7 @@ fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
             .collect(),
         row_typeid: catalog::pseudo::RECORD,
         row_format: parser::ast::CoercionForm::ImplicitCast,
-        colnames: rte.eref.colnames.clone(),
+        colnames: rte.eref.colnames.to_vec(),
         wholerow: Syn(r, 0, 0),
         location: Loc(-1),
     }))
@@ -11581,9 +11581,9 @@ fn whole_row_tables(q: &Query) -> BTreeSet<usize> {
         }
         true
     };
-    for e in q.exprs() {
+    q.for_each_expr(|e| {
         walk_expr(e, 0, &mut f);
-    }
+    });
     for p in &q.placeholders {
         walk_expr(&p.expr, 0, &mut f);
     }

@@ -555,30 +555,29 @@ pub(crate) fn whole_row_junk(
     junk: Vec<Expr>,
     returning: &[TargetEntry],
 ) -> Vec<TargetEntry> {
-    let mut tl: Vec<TargetEntry> = attrs
-        .iter()
-        .map(|a| {
-            let expr = if a.attisdropped {
-                null_const(UNKNOWN)
-            } else if let Some((_, e)) = set.iter().find(|s| s.0 == a.attnum) {
-                e.clone()
-            } else if a.attgenerated == b'v' {
-                // a virtual column stores NULL
-                null_const(a.atttypid)
-            } else {
-                var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation)
-            };
-            TargetEntry {
-                expr,
-                resno: a.attnum,
-                resname: Some(a.attname.clone()),
-                ressortgroupref: 0,
-                resorigtbl: 0,
-                resorigcol: 0,
-                resjunk: false,
-            }
-        })
-        .collect();
+    // (room for the junk entries too: no regrowth)
+    let mut tl: Vec<TargetEntry> = Vec::with_capacity(attrs.len() + junk.len() + 2);
+    tl.extend(attrs.iter().map(|a| {
+        let expr = if a.attisdropped {
+            null_const(UNKNOWN)
+        } else if let Some((_, e)) = set.iter().find(|s| s.0 == a.attnum) {
+            e.clone()
+        } else if a.attgenerated == b'v' {
+            // a virtual column stores NULL
+            null_const(a.atttypid)
+        } else {
+            var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation)
+        };
+        TargetEntry {
+            expr,
+            resno: a.attnum,
+            resname: Some(a.attname.clone()),
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: false,
+        }
+    }));
     for expr in junk {
         tl.push(TargetEntry {
             expr,
