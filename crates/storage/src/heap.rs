@@ -438,13 +438,7 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
             pos,
         )?;
         if convert && let Some(rel) = self.rel {
-            crate::dbenc::from_disk(
-                || crate::dbenc::of(c, rel.db),
-                Some(c),
-                &crate::dbenc::types(c, rel.db),
-                desc,
-                out,
-            )?;
+            convert_from_disk(c, rel.db, desc, out)?;
         }
         Ok(())
     }
@@ -475,90 +469,118 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
     ) -> Result<()> {
         let tp = &self.data.as_ref()[self.hoff as usize..];
         let end = match need {
-            Some(n) => {
-                out.resize(desc.len(), None);
-                n.iter().rposition(|&b| b).map_or(0, |i| i + 1)
-            }
+            Some(n) => n.iter().rposition(|&b| b).map_or(0, |i| i + 1),
             None => {
                 out.clear();
                 desc.len()
             }
         };
+        out.resize(desc.len(), None);
         let natts = self.natts();
-        let put = |out: &mut Vec<Option<Datum>>, i: usize, v| match need {
-            Some(_) => out[i] = v,
-            None => out.push(v),
-        };
+        let hasnull = self.infomask & HEAP_HASNULL != 0;
+        let wanted = |i: usize| need.is_none_or(|n| n[i]);
         let Some(p) = pos else {
             // one pass: each column's start is needed only once
             let mut off = 0usize;
             for (i, a) in desc[..end].iter().enumerate() {
-                if i >= natts || self.is_null(i) {
-                    put(out, i, None);
+                if i >= natts || hasnull && self.is_null(i) {
+                    out[i] = None;
                     continue;
                 }
                 let start;
                 (start, off) = self.step(tp, off, a)?;
-                if need.is_none_or(|n| n[i]) {
-                    put(out, i, Some(self.value_at(tp, start, a, detoast)?));
+                if wanted(i) {
+                    out[i] = Some(self.fetch(tp, start, a, detoast)?);
                 }
             }
             return Ok(());
         };
-        self.walk(tp, desc, end, p)?;
-        let mut one = |i: usize, out: &mut Vec<Option<Datum>>| {
-            let v = match i >= natts || self.is_null(i) {
+        // Stages (slot_getsomeattrs): walk on from where earlier calls on
+        // this tuple got to, reading the columns wanted past there as it
+        // goes; then the wanted ones before it, from the starts kept.
+        let known = self.begin(desc, p);
+        let lo = known.min(end);
+        if lo < end && lo < p.fixed.map_or(0, |f| f.0) {
+            // the walk overwrites the prefix's starts
+            p.prefix = false;
+        }
+        let mut off = p.next;
+        // (slices of length `end`: no bounds checks in the loop)
+        let (desc, starts, vals) = (&desc[..end], &mut p.starts[..end], &mut out[..end]);
+        let want = need.map(|n| &n[..end]);
+        for i in lo..end {
+            let w = want.is_none_or(|n| n[i]);
+            if i >= natts || hasnull && self.is_null(i) {
+                starts[i] = off as u32;
+                if w {
+                    vals[i] = None;
+                }
+                continue;
+            }
+            let start;
+            (start, off) = self.step(tp, off, &desc[i])?;
+            starts[i] = start as u32;
+            if w {
+                vals[i] = Some(self.fetch(tp, start, &desc[i], detoast)?);
+            }
+        }
+        if end > known {
+            (p.valid, p.next) = (end, off);
+        }
+        let mut one = |i: usize| {
+            out[i] = match i >= natts || hasnull && self.is_null(i) {
                 true => None,
-                false => Some(self.value_at(tp, p.starts[i] as usize, &desc[i], detoast)?),
+                false => Some(self.fetch(tp, p.starts[i] as usize, &desc[i], detoast)?),
             };
-            put(out, i, v);
             Ok(())
         };
-        // (a loop per case: this runs for every column of every tuple)
         match need {
             Some(n) => {
                 // eight flags at a time: most columns aren't needed
-                let (words, rest) = n[..end].as_chunks::<8>();
+                let (words, rest) = n[..lo].as_chunks::<8>();
                 for (k, w) in words.iter().enumerate() {
                     let mut bits = u64::from_le_bytes(w.map(u8::from));
                     while bits != 0 {
-                        one(k * 8 + bits.trailing_zeros() as usize / 8, out)?;
+                        one(k * 8 + bits.trailing_zeros() as usize / 8)?;
                         bits &= bits - 1;
                     }
                 }
                 let base = words.len() * 8;
                 (rest.iter().enumerate())
                     .filter(|(_, b)| **b)
-                    .try_for_each(|(i, _)| one(base + i, out))
+                    .try_for_each(|(i, _)| one(base + i))
             }
-            None => (0..end).try_for_each(|i| one(i, out)),
+            None => (0..lo).try_for_each(one),
         }
     }
 
-    /// Record the starts of columns up to `end` in `p`, after those an
-    /// earlier call on this tuple recorded (a slot's `tts_nvalid`).
-    fn walk(&self, tp: &[u8], desc: &[Attr], end: usize, p: &mut DeformPos) -> Result<()> {
-        let natts = self.natts();
-        // with no NULLs, the leading fixed-width columns' starts are the
-        // same in every tuple (attcacheoff), kept in `p.starts` while no
-        // tuple with NULLs overwrites them
-        let prefix = |starts: &mut Vec<u32>| {
-            starts.clear();
-            let mut off = 0usize;
-            for a in desc.iter().take_while(|a| a.len > 0) {
-                let s = off.next_multiple_of(alignby(a.align));
-                starts.push(s as u32);
-                off = s + a.len as usize;
-            }
-            off
-        };
+    /// How many columns' starts `p` already holds for this tuple (a slot's
+    /// `tts_nvalid`), sizing it for `desc`. At a tuple's first call: with
+    /// no NULLs, the leading fixed-width columns' starts, the same in
+    /// every tuple (attcacheoff), kept in `p.starts` while no tuple with
+    /// NULLs overwrites them.
+    #[inline]
+    fn begin(&self, desc: &[Attr], p: &mut DeformPos) -> usize {
+        if p.starts.len() < desc.len() {
+            p.starts.resize(desc.len(), 0);
+            p.fixed = None;
+        }
         if p.valid == 0 && self.infomask & HEAP_HASNULL == 0 {
+            let prefix = |starts: &mut [u32]| {
+                let mut off = 0usize;
+                let mut n = 0;
+                for (a, s) in desc.iter().take_while(|a| a.len > 0).zip(starts) {
+                    *s = off.next_multiple_of(alignby(a.align)) as u32;
+                    off = *s as usize + a.len as usize;
+                    n += 1;
+                }
+                (n, off)
+            };
             let (n, next) = *p.fixed.get_or_insert_with(|| {
                 p.prefix = true;
-                let next = prefix(&mut p.starts);
-                (p.starts.len(), next)
+                prefix(&mut p.starts)
             });
-            if natts >= n {
+            if self.natts() >= n {
                 if !p.prefix {
                     prefix(&mut p.starts);
                     p.prefix = true;
@@ -566,27 +588,7 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
                 (p.valid, p.next) = (n, next);
             }
         }
-        let (known, mut off) = (p.valid, p.next);
-        if known < end && known < p.fixed.map_or(0, |f| f.0) {
-            p.prefix = false;
-        }
-        for (a, i) in desc[known.min(end)..end].iter().zip(known..) {
-            let start = match i >= natts || self.is_null(i) {
-                true => off,
-                false => {
-                    let start;
-                    (start, off) = self.step(tp, off, a)?;
-                    start
-                }
-            };
-            match p.starts.get_mut(i) {
-                Some(s) => *s = start as u32,
-                None => p.starts.push(start as u32),
-            }
-        }
-        p.valid = known.max(end);
-        p.next = off;
-        Ok(())
+        p.valid
     }
 
     /// A present column at `off` (after the one before it): where it starts
@@ -622,8 +624,47 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
         Ok((start, start + n))
     }
 
+    /// [`Self::value_at`], with the usual cases (by value, fixed width, a
+    /// short varlena) inline.
+    #[inline(always)]
+    fn fetch(
+        &self,
+        tp: &[u8],
+        start: usize,
+        a: &Attr,
+        detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
+    ) -> Result<Datum> {
+        let corrupt = || corrupted(self.lp_off, self.data.as_ref().len());
+        if a.len > 0 {
+            let b = tp.get(start..start + a.len as usize).ok_or_else(corrupt)?;
+            if !a.byval {
+                return Ok(Datum::from_slice(b));
+            }
+            return Ok(Datum::ByVal(match *b {
+                [x] => x as u64,
+                [x, y] => u16::from_le_bytes([x, y]) as u64,
+                [x, y, z, w] => u32::from_le_bytes([x, y, z, w]) as u64,
+                _ => u64::from_le_bytes(b.try_into().map_err(|_| corrupt())?),
+            }));
+        }
+        // a 1-byte header (not a TOAST pointer's 0x01): the length, then
+        // the bytes
+        if a.len == -1
+            && let Some(&h) = tp.get(start)
+            && h & 1 != 0
+            && h != 0x01
+        {
+            let b = tp
+                .get(start + 1..start + (h >> 1) as usize)
+                .ok_or_else(corrupt)?;
+            return Ok(Datum::from_slice(b));
+        }
+        self.value_at(tp, start, a, detoast)
+    }
+
     /// The value of a present column starting at `start` (`fetchatt`, then
     /// detoasted).
+    #[inline(never)]
     fn value_at(
         &self,
         tp: &[u8],
@@ -705,6 +746,19 @@ impl DeformPos {
     }
 }
 
+/// [`HeapTuple::deform_some`]'s encoding conversion (out of its way).
+#[inline(never)]
+fn convert_from_disk(c: &Cluster, db: Oid, desc: &[Attr], out: &mut [Option<Datum>]) -> Result<()> {
+    crate::dbenc::from_disk(
+        || crate::dbenc::of(c, db),
+        Some(c),
+        &crate::dbenc::types(c, db),
+        desc,
+        out,
+    )
+}
+
+#[cold]
 fn corrupted(lp_off: u16, len: usize) -> PgError {
     error!(
         sqlstate::DATA_CORRUPTED,

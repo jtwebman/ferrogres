@@ -3137,7 +3137,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: server CPU per xact at tpcb c=1 and c=8 measurably closer to stock (recorded in baseline/parity.md, measured as CPU/xact since tps is fsync-noisy in the container); stock binary + isolation green.
 
 ### P5-42 tuple deform only up to the needed column (15-20% of TPC-H Q12/Q21/Q3)
-- status: doing (p5-42 agent)
+- status: done (p5-42: seq scan was already staged-lazy; each stage now walks and reads wanted columns in one pass, short varlena/fixed-width inline (heap fetch), by-value columns moved to the first stage that walks past them (Q12 3 -> 1 deform calls/row, Q21 2 -> 1). Linux ours/stock serial (default): Q12 2.27->2.09 (1.89->1.58), Q21 2.89->2.52 (2.69->2.35), Q3 ~same (index-fetch bound -> P5-43); scans alone ~15% faster; md5 identical. Left -> P5-46; index scans (HeapCols::row) deform the whole row unstaged)
 - deps: none
 - owns: crates/storage (heap tuple access), crates/query/src/exec/ (scan projection)
 - do: from P5-40: every needed column is turned into an owned value before quals run; stock's slot_getsomeattrs deforms lazily up to the highest attno a qual/hash key/projection needs (execTuples.c, heaptuple.c heap_deform_tuple, attcacheoff). Deform lazily / in place, borrow varlena bytes from the pinned page where possible.
@@ -3158,11 +3158,25 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Q18 default ratio closer to its serial ratio; stock binary + isolation green.
 
 ### P5-45 hash join batch files cost (Q2, 25%); EXPLAIN ANALYZE loops squared under SubPlan
-- status: todo
+- status: doing (p5-45 agent, macOS only)
 - deps: none
 - owns: crates/query/src/exec/ (hash join batching, explain instrumentation)
 - do: from P5-40: Q2 with 8 batches spends ~25% writing/reading batch files and freeing rows between batches (nodeHashjoin.c ExecHashJoinSaveTuple / buffile: write minimal tuples, bulk reset with a per-batch arena). Bug (display only): under a SubPlan, EXPLAIN ANALYZE reports inner node loops squared (Q2 loops=1456849 = 1207^2) -- instrumentation counted per rescan of the parent as well.
 - done when: Q2 Linux ratio before/after closer to 1.0x; EXPLAIN ANALYZE loops match stock on a SubPlan test (stock test added).
+
+### P5-46 per-row scan overhead: qual leaf calls, heap scan tuple view, deform walk
+- status: todo
+- deps: none
+- owns: crates/query/src/exec/ (expr eval qual paths), crates/storage (heap scan current tuple, deform walk)
+- do: from P5-42 (Q21 lineitem scan profile): qual_n 13% (FuncLeaves clones both args and calls the builtin through a fn pointer; compare two by-value leaves inline like exec::compare does for sort keys), seq_next 15% (HeapScan::current rebuilds the tuple header view per row), advance 7.5%, deform walk ~20% at ~1.4x stock per column (try a compact per-column descriptor instead of the 40-byte Attr; bounds-check removal measured nothing).
+- done when: Linux TPC-H Q12/Q21/Q6/Q1 serial ratios before/after closer to 1.0x; md5 identical; stock binary green.
+
+### P5-47 measure a global allocator (jemalloc/mimalloc) before asking the owner
+- status: doing (p5-47 agent)
+- deps: none
+- owns: baseline/parity.md (allocator section), scripts/linux-check.sh (an LD_PRELOAD/allocator option if needed)
+- do: malloc/free is ~10% of Linux tpcb CPU and 25-35% of macOS prepare (P5-36b/c, P5-41). In the Linux container, run pgbench select-only c=1/c=8 and tpcb c=1/c=8 plus TPC-H serial totals with glibc malloc vs LD_PRELOAD jemalloc vs mimalloc (distro packages in the container; no code or Cargo change). Report CPU/xact, tps ratios and RSS.
+- done when: numbers in baseline/parity.md and a recommendation for the owner (Questions) whether to add the dependency.
 
 ### P5-39 TPC-H plans still different from stock: Q9, Q10, Q13, Q16
 - status: done (p5-39: all 22 plans match stock with COSTS OFF at SF1; Q9 2844->1953 ms (stock 475), Q10 367->339 (186), Q13 713->665 (253), Q16 174->153 (89): rest is executor (P5-40). Gaps with costs on: Q9 Partial GroupAggregate cost ~150 off (agg expression), Q10 partial agg width 62 vs 202 (stock keeps GROUP BY-dropped cols in partial target); `group by c + 1` over a subquery: stock keeps a visible Subquery Scan, ours folds it (older); stock adds tlist costs to partial paths before Gather (apply_scanjoin_target_to_paths); single-table ORDER BY Gather Merge rows use our min() approximation)
@@ -4930,6 +4944,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-16 P5-42: staged deform one-pass reads, Linux serial Q12 2.27->2.09, Q21 2.89->2.52 (ours -15%), Q3 unchanged; stock 567/567 on the merge.
 - 2026-12-16 P5-36c: planner/analyze CPU slice 3, ~12% fewer instructions per statement (select-only prepare 8.66 -> 7.71 us macOS); stock 567/567 on the merge with P5-40.
 - 2026-12-16 P5-40: TPC-H executor, Linux serial ratios Q12 3.40->2.32, Q21 4.08->2.78, Q3 2.90->1.94, Q18 2.21->1.83, Q2 2.19->1.91; stock 567/567 on the branch.
 - 2026-12-16 P5-41: server CPU per write xact ~5% less at tpcb c=1, 5-9% at c=8 (still ~1.5x stock; remaining split in baseline/parity.md); check.sh --regress --isolation green (stock 567, regress 243/243, isolation 139/139, contrib 197/197).
