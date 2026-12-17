@@ -7989,12 +7989,16 @@ impl Planner<'_, '_> {
             };
             add(&p.expr, &at);
         }
-        // (a clause over Vars an outer join nulls is evaluated above that
-        // join: its `required_relids` have the `ojrelid`)
+        // (a WHERE or inner join clause over Vars an outer join nulls is
+        // evaluated above that join: its `required_relids` have the
+        // `ojrelid`; an outer join's own ON clause goes by its scope, which
+        // may commute below it)
         let nulled = null_scopes(q);
         for (i, c) in clauses.iter().enumerate() {
             let mut at = phv_varnos(c, phvs);
-            at.extend(nulled_rels(c, &nulled));
+            if !scopes.contains_key(&i) {
+                at.extend(nulled_rels(c, &nulled));
+            }
             at.extend(req.get(&i).into_iter().flatten());
             at.extend(scopes.get(&i).into_iter().flatten());
             add(c, &at);
@@ -8016,7 +8020,7 @@ impl Planner<'_, '_> {
             let mut cs = Vec::new();
             conjuncts(w.clone(), &mut cs);
             for c in &cs {
-                add(c, &(&phv_varnos(c, phvs) | &nulled_rels(c, &nulled)));
+                add(c, &phv_varnos(c, phvs));
             }
         }
         for ec in ecs.iter().filter(|ec| !ec.has_const()) {
