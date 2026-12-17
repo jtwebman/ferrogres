@@ -153,6 +153,9 @@ pub(crate) fn reads_result(q: &Query) -> bool {
     // ON CONFLICT ON CONSTRAINT reads the constraint's columns
     let mut found = q.on_conflict.as_ref().is_some_and(|oc| oc.constraint != 0);
     for e in q.exprs() {
+        if found {
+            break;
+        }
         if skip.contains(&(e as *const Expr)) {
             continue;
         }

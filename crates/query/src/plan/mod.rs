@@ -7595,9 +7595,6 @@ impl Planner<'_, '_> {
         {
             return Vec::new();
         }
-        let Some(est) = self.estimator() else {
-            return Vec::new();
-        };
         let (limit, below) = match plan {
             Plan::Limit {
                 offset,
@@ -7642,6 +7639,9 @@ impl Planner<'_, '_> {
         if !sorted && !fdw_sorted && (limit.is_none() || !order.is_empty()) {
             return Vec::new();
         }
+        let Some(est) = self.estimator() else {
+            return Vec::new();
+        };
         let sort: Vec<crate::fdw::SortSpec> = (order.iter())
             .filter(|_| sorted)
             .map(|sc| crate::fdw::SortSpec {
