@@ -527,13 +527,12 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: development is on macOS; production is Linux. Build and run the full local checks on Linux (x86_64 + aarch64): fsync/fdatasync/O_DIRECT semantics, huge pages, shm limits, signals (signals.rs has a linux cfg). Release profile, a static-ish binary + Docker image, a minimal deploy doc (what is supported, DEVIATIONS.md).
 - done when: check.sh --regress --isolation and contrib pass on Linux; an image runs pgbench.
 
-### P9-55 flaky stock test logical_replication_conflict_disable_skip under load
-- status: todo
+### P9-55 flaky stock tests under load: logical_replication_conflict_disable_skip, ferro_standby_pin_conflicts
+- status: doing (p9-55 agent, macOS)
 - deps: none
-- owns: crates/server/tests/stock.rs (that test), maybe logical apply worker
-- do: failed once in a full stock run 2026-12-16 (poll_until 60 s deadline at stock.rs ~17137) while check.sh and an agent ran; passes 3/3 alone. Find what it waits on (apply worker restart after disable/skip?) and whether ours is slow there vs stock or the deadline is just short under load.
-- done when: cause known; 10 runs under a parallel full stock run pass.
-
+- owns: crates/server/tests/stock.rs (those tests), maybe logical apply worker / recovery conflict code
+- do: (1) logical_replication_conflict_disable_skip failed once in a full stock run 2026-12-16 (poll_until 60 s deadline at stock.rs ~17137) while check.sh and an agent ran; passes 3/3 alone. Find what it waits on (apply worker restart after disable/skip?) and whether ours is slow there vs stock or the deadline is just short under load. (2) ferro_standby_pin_conflicts failed once 2026-12-17 in a full stock run under load: a recovery-conflict counter read 2 where 1 was expected; passes alone. Find whether we count a conflict twice (a real bug: stock counts once per cancelled backend) or the test races.
+- done when: cause known for each and fixed (code if ours differs from stock, test if it races); 10 runs of each under a parallel full stock run pass.
 ### P9-11 long crash/soak run
 - status: todo
 - deps: P0-6, P5-1, P5-2, P5-3 and the P5 tasks it files (owner 2026-12-14: performance tuning before the soak run)
