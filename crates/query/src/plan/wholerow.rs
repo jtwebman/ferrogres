@@ -51,9 +51,9 @@ pub(crate) fn null_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
     for c in &mut q.cte_list {
         null_whole_rows(cat, &mut c.query);
     }
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         crate::rewrite::sublinks_mut(e, &mut |sq| null_whole_rows(cat, sq));
-    }
+    });
     let mut nulls = BTreeSet::new();
     for n in &q.jointree.fromlist {
         nullable_items(n, false, &mut nulls);
@@ -632,9 +632,9 @@ fn map_rows(e: &mut Expr, depth: u32, f: &mut dyn FnMut(&RowExpr, u32) -> Option
 }
 
 fn map_query_rows(q: &mut Query, depth: u32, f: &mut dyn FnMut(&RowExpr, u32) -> Option<Expr>) {
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         map_rows(e, depth, f);
-    }
+    });
     for rte in &mut q.rtable {
         if let RteKind::Subquery(sq) = &mut rte.kind {
             map_query_rows(sq, depth + 1, f);
@@ -663,9 +663,9 @@ pub(super) fn offset_rows(q: &mut Query, depth: u32, off: usize) {
             expr(c, depth, off);
         }
     }
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         expr(e, depth, off);
-    }
+    });
     for rte in &mut q.rtable {
         if let RteKind::Subquery(sq) = &mut rte.kind {
             offset_rows(sq, depth + 1, off);

@@ -175,9 +175,9 @@ pub(crate) fn expand_whole_row_null_tests(q: &mut Query, depth: u32, rti: usize)
             _ => {}
         }
     }
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         expr(e, depth, rti);
-    }
+    });
     for rte in &mut q.rtable {
         if let RteKind::Subquery(sq) = &mut rte.kind {
             expand_whole_row_null_tests(sq, depth + 1, rti);
@@ -530,9 +530,13 @@ impl Ece<'_, '_> {
             true => qual_slots(q).into_iter().map(Option::take).collect(),
             false => Vec::new(),
         };
-        for e in q.exprs_mut() {
-            self.fold_mut(e)?;
-        }
+        let mut res = Ok(());
+        q.for_each_expr_mut(|e| {
+            if res.is_ok() {
+                res = self.fold_mut(e);
+            }
+        });
+        res?;
         if split {
             qual_slots(q)
                 .into_iter()

@@ -214,9 +214,9 @@ pub(crate) fn lock_query(ctx: &QueryCtx, q: &Query, cx: Option<&Cx>) -> Result<(
         lock_query(ctx, &c.query, cx)?;
     }
     let mut err = None;
-    for e in q.exprs() {
+    q.for_each_expr(|e| {
         lock_sublinks(ctx, e, cx, &mut err);
-    }
+    });
     err.map_or(Ok(()), Err)
 }
 
@@ -341,9 +341,9 @@ impl Lock<'_, '_> {
             self.query(&c.query, as_user, ancestors)?;
         }
         let mut err = None;
-        for e in q.exprs() {
+        q.for_each_expr(|e| {
             self.expr(e, as_user, ancestors, &mut err);
-        }
+        });
         err.map_or(Ok(()), Err)
     }
 

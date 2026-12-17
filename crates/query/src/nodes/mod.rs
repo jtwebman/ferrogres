@@ -2188,7 +2188,23 @@ impl Query {
     /// This query's own expressions, not those of queries nested in its
     /// range table or WITH list (`query_tree_walker`'s expression part).
     pub fn exprs(&self) -> ExprList<&Expr> {
-        fn join<'a>(n: &'a JoinNode, out: &mut ExprList<&'a Expr>) {
+        let mut out = ExprList::default();
+        self.visit_exprs(&mut out);
+        out
+    }
+
+    /// [`exprs`](Self::exprs) one by one, without making the list.
+    pub fn for_each_expr<'a>(&'a self, f: impl FnMut(&'a Expr)) {
+        self.visit_exprs(&mut Each(f));
+    }
+
+    /// [`exprs_mut`](Self::exprs_mut) one by one, without making the list.
+    pub fn for_each_expr_mut<'a>(&'a mut self, f: impl FnMut(&'a mut Expr)) {
+        self.visit_exprs_mut(&mut Each(f));
+    }
+
+    fn visit_exprs<'a, O: Extend<&'a Expr>>(&'a self, out: &mut O) {
+        fn join<'a, O: Extend<&'a Expr>>(n: &'a JoinNode, out: &mut O) {
             if let JoinNode::Join(j) = n {
                 join(&j.larg, out);
                 join(&j.rarg, out);
@@ -2197,12 +2213,11 @@ impl Query {
         }
         // (subquery_planner's preprocess_expression order, which numbers
         // the SubPlans)
-        let mut out = ExprList::default();
         out.extend(self.target_list.iter().map(|t| &t.expr));
         out.extend(self.with_check_options.iter().flat_map(|w| &w.qual));
         out.extend(self.returning_list.iter().map(|t| &t.expr));
         for n in &self.jointree.fromlist {
-            join(n, &mut out);
+            join(n, out);
         }
         out.extend(&self.jointree.quals);
         for a in &self.merge_action_list {
@@ -2236,12 +2251,17 @@ impl Query {
             }
         }
         out.extend(self.placeholders.iter().map(|p| &p.expr));
-        out
     }
 
     /// [`exprs`](Self::exprs), mutable.
     pub fn exprs_mut(&mut self) -> ExprList<&mut Expr> {
-        fn join<'a>(n: &'a mut JoinNode, out: &mut ExprList<&'a mut Expr>) {
+        let mut out = ExprList::default();
+        self.visit_exprs_mut(&mut out);
+        out
+    }
+
+    fn visit_exprs_mut<'a, O: Extend<&'a mut Expr>>(&'a mut self, out: &mut O) {
+        fn join<'a, O: Extend<&'a mut Expr>>(n: &'a mut JoinNode, out: &mut O) {
             if let JoinNode::Join(j) = n {
                 let j = &mut **j;
                 join(&mut j.larg, out);
@@ -2249,12 +2269,11 @@ impl Query {
                 out.extend(&mut j.quals);
             }
         }
-        let mut out = ExprList::default();
         out.extend(self.target_list.iter_mut().map(|t| &mut t.expr));
         out.extend(self.with_check_options.iter_mut().flat_map(|w| &mut w.qual));
         out.extend(self.returning_list.iter_mut().map(|t| &mut t.expr));
         for n in &mut self.jointree.fromlist {
-            join(n, &mut out);
+            join(n, out);
         }
         out.extend(&mut self.jointree.quals);
         for a in &mut self.merge_action_list {
@@ -2288,7 +2307,15 @@ impl Query {
             }
         }
         out.extend(self.placeholders.iter_mut().map(|p| &mut p.expr));
-        out
+    }
+}
+
+/// A closure as an [`Extend`] sink ([`Query::for_each_expr`]).
+struct Each<F>(F);
+
+impl<T, F: FnMut(T)> Extend<T> for Each<F> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, it: I) {
+        it.into_iter().for_each(&mut self.0);
     }
 }
 
@@ -2362,9 +2389,7 @@ pub fn walk_expr(e: &Expr, depth: u32, f: &mut dyn FnMut(&Expr, u32) -> bool) {
 /// queries nested in it (deeper).
 pub fn walk_query(q: &Query, depth: u32, f: &mut dyn FnMut(&Expr, u32) -> bool) {
     errors::check_stack_depth_unwind();
-    for e in q.exprs() {
-        walk_expr(e, depth, f);
-    }
+    q.for_each_expr(|e| walk_expr(e, depth, f));
     for rte in &q.rtable {
         if let RteKind::Subquery(sq) = &rte.kind {
             walk_query(sq, depth + 1, f);

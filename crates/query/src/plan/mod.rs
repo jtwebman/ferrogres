@@ -2250,9 +2250,9 @@ pub(crate) fn prune_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
     for c in &mut q.cte_list {
         prune_subquery_outputs(cat, &mut c.query);
     }
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         crate::rewrite::sublinks_mut(e, &mut |s| prune_subquery_outputs(cat, s));
-    }
+    });
 }
 
 /// The other relations' Vars an UPDATE or DELETE's RETURNING reads, which
@@ -2434,9 +2434,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             .map(|t| t.expr.clone())
             .collect();
         if !junk.is_empty() {
-            for e in q.exprs_mut() {
+            q.for_each_expr_mut(|e| {
                 crate::analyze::multiexpr_to_sublinks(e, &junk);
-            }
+            });
         }
     }
     // (before the sublinks' outer aggregates come up as this level's)
@@ -2453,9 +2453,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         q.target_list = tl;
         q.having_qual = hv;
     }
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         replace_correlation(g, e);
-    }
+    });
     convert_level_sublinks(g, &mut q)?;
     // After preprocessing, so the GROUP BY expressions' subplans are made
     // once (subquery_planner); then the projection above the grouping
@@ -11581,9 +11581,9 @@ fn whole_row_tables(q: &Query) -> BTreeSet<usize> {
         }
         true
     };
-    for e in q.exprs() {
+    q.for_each_expr(|e| {
         walk_expr(e, 0, &mut f);
-    }
+    });
     for p in &q.placeholders {
         walk_expr(&p.expr, 0, &mut f);
     }

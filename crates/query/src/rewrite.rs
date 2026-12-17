@@ -1380,9 +1380,9 @@ fn complete_query(cx: &Cx, q: &mut Query) -> Result<()> {
         complete_query(cx, &mut c.query)?;
     }
     let mut res = Ok(());
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         complete_expr(cx, e, &mut res);
-    }
+    });
     res?;
     if let Some(mut op) = q.set_operations.take() {
         let r = setop_tlists(cx, &q.rtable, &mut op);
@@ -2315,9 +2315,9 @@ fn expand_whole_row_vars(
     mark: bool,
 ) {
     stack.push(row_templates(cat, q));
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         expand_expr(cat, e, stack, mark);
-    }
+    });
     for rte in &mut q.rtable {
         match &mut rte.kind {
             RteKind::Subquery(sq) => expand_whole_row_vars(cat, sq, stack, mark),

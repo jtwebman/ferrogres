@@ -29,9 +29,13 @@ pub(crate) fn inline_query(
     user: Option<Oid>,
     q: &mut Query,
 ) -> Result<()> {
-    for e in q.exprs_mut() {
-        inline_expr(cat, sp, dt, user, e, &mut Vec::new())?;
-    }
+    let mut res = Ok(());
+    q.for_each_expr_mut(|e| {
+        if res.is_ok() {
+            res = inline_expr(cat, sp, dt, user, e, &mut Vec::new());
+        }
+    });
+    res?;
     for rte in &mut q.rtable {
         match &mut rte.kind {
             RteKind::Subquery(sq) => inline_query(cat, sp, dt, user, sq)?,
@@ -865,9 +869,9 @@ fn put_columns(e: &mut Expr, cols: &[Expr]) {
 /// `substitute_actual_parameters_in_from`: the parameters of a body
 /// inlined `up` levels below the call become the call's arguments.
 fn substitute_query(q: &mut Query, args: &[Expr], up: u32) {
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         substitute_up(e, args, up);
-    }
+    });
     for rte in &mut q.rtable {
         if let RteKind::Subquery(sq) = &mut rte.kind {
             substitute_query(sq, args, up + 1);

@@ -576,9 +576,9 @@ fn mark_query(
     for c in &mut q.cte_list {
         mark_query(cat, &mut c.query, None, check_as);
     }
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         crate::rewrite::sublinks_mut(e, &mut |s| mark_query(cat, s, None, check_as));
-    }
+    });
 }
 
 /// `ExecCheckOneRelPerms`.
