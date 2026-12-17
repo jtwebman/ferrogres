@@ -611,6 +611,13 @@ pub(crate) fn cheapest_partial(
     })
 }
 
+/// How many of a scan's `cols`, at the end, only its own quals read (not
+/// in the reltarget; `scan_cols` puts them last).
+pub(crate) fn qual_only(cols: &[i16], reltarget: Option<&super::AttSet>) -> usize {
+    let above = |a: &i16| reltarget.is_some_and(|r| r.contains(a));
+    cols.iter().rev().take_while(|a| !above(a)).count()
+}
+
 /// A (with `workers`, parallel) seq scan of `r`.
 pub(crate) fn partial_seqscan(cat: &CatalogSnapshot, r: &ScanRel, workers: u32) -> Plan {
     Plan::SeqScan {
@@ -618,6 +625,7 @@ pub(crate) fn partial_seqscan(cat: &CatalogSnapshot, r: &ScanRel, workers: u32) 
         scanrelid: r.rti,
         relid: r.relid,
         cols: r.cols.clone(),
+        qual_only: qual_only(&r.cols, Some(r.reltarget)),
         qual: super::order_qual_clauses(cat, r.quals.clone(), r.security, r.qual_level),
         sample: None,
         fdw: None,

@@ -697,6 +697,9 @@ pub enum Node {
         relid: Oid,
         desc: Vec<Attr>,
         cols: Vec<i16>,
+        /// How many of `cols` the row returns; the others only the quals
+        /// read (`Plan::SeqScan::qual_only`): NULL in the row.
+        ret: usize,
         missing: Vec<Option<Datum>>,
         qual: Vec<ExprState>,
         /// What to deform before each qual (and, last, before returning
@@ -1486,6 +1489,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         Plan::SeqScan {
             relid,
             cols,
+            qual_only,
             qual,
             sample,
             ..
@@ -1514,6 +1518,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 relid: *relid,
                 desc,
                 cols: cols.clone(),
+                ret: cols.len() - qual_only,
                 missing,
                 qual,
                 stages,
@@ -2409,6 +2414,7 @@ impl<'a> Node {
             relid,
             desc,
             cols,
+            ret,
             missing,
             qual: q,
             stages,
@@ -2534,11 +2540,15 @@ impl<'a> Node {
                     let mut out = std::mem::take(spare);
                     out.clear();
                     out.reserve(cols.len());
-                    for &a in cols.iter() {
+                    for &a in &cols[..*ret] {
                         out.push(std::mem::take(&mut vals[a as usize - 1]));
                     }
+                    // (the quals' own columns stay in `vals`: the next
+                    // tuple's deform drops them)
+                    out.resize(cols.len(), None);
                     return Ok(Some(out));
                 }
+                row[*ret..].fill(None);
                 return Ok(Some(std::mem::take(row)));
             }
         }

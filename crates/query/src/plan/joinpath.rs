@@ -3705,6 +3705,7 @@ impl<'a> Solver<'_, 'a> {
             scanrelid: sr.rti,
             relid: sr.relid,
             cols: cols.clone(),
+            qual_only: 0,
             qual: local,
             sample: None,
             fdw: Some(Box::new(scan)),

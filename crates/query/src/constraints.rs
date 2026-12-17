@@ -509,6 +509,7 @@ pub(crate) fn verify_checks(
             scanrelid: 1,
             relid,
             cols,
+            qual_only: 0,
             qual: Vec::new(),
             sample: None,
             fdw: None,

@@ -5224,6 +5224,7 @@ fn direct_scan(
         scanrelid: rti,
         relid,
         cols,
+        qual_only: 0,
         qual: Vec::new(),
         sample: None,
         fdw: Some(Box::new(ForeignScan {
@@ -9626,6 +9627,7 @@ impl Planner<'_, '_> {
                     scanrelid: rti,
                     relid,
                     cols: self.scan_cols(rti),
+                    qual_only: 0,
                     qual: Vec::new(),
                     sample: None,
                     fdw: None,
@@ -9784,6 +9786,7 @@ impl Planner<'_, '_> {
                         scanrelid: rti,
                         relid: *relid,
                         cols,
+                        qual_only: 0,
                         qual: Vec::new(),
                         sample: None,
                         fdw: None,
@@ -9936,11 +9939,16 @@ impl Planner<'_, '_> {
                                 lock,
                                 self.q.rte(rti).perm.as_ref().map_or(0, |p| p.check_as),
                             )?;
+                            let qual_only = match fdw {
+                                None => indxpath::qual_only(&cols, self.upper_needed.get(&rti)),
+                                Some(_) => 0,
+                            };
                             let mut plan = Plan::SeqScan {
                                 parallel: 0,
                                 scanrelid: rti,
                                 relid: *relid,
                                 cols,
+                                qual_only,
                                 qual,
                                 sample,
                                 fdw,

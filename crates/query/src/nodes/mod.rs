@@ -2667,6 +2667,10 @@ pub enum Plan {
         relid: Oid,
         /// The attnums we read, in output order (system columns too).
         cols: Vec<i16>,
+        /// How many of `cols`, at the end, only `qual` reads (not needed
+        /// above the scan): the executor deforms them for the quals and
+        /// returns them NULL (no value carried up through joins).
+        qual_only: usize,
         qual: Vec<Expr>,
         /// `TABLESAMPLE`: a Sample Scan (nodeSamplescan.c).
         sample: Option<Box<TableSampleClause>>,

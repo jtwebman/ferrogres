@@ -2040,6 +2040,7 @@ impl Planner<'_, '_> {
                     scanrelid: c.rti,
                     relid: c.relid,
                     cols: cols0,
+                    qual_only: 0,
                     qual: qual0,
                     sample: sample.clone(),
                     fdw,
