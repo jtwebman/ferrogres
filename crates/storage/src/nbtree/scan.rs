@@ -300,26 +300,26 @@ impl<'a> BtScan<'a> {
         }
         self.keys.clear();
         self.keys.extend(keys.into_iter().map(|k| {
-                let desc = ix.keys.get(k.attno - 1).is_some_and(|c| c.desc);
-                let eff = if desc && k.strategy != BT_EQUAL {
-                    commute(k.strategy)
-                } else {
-                    k.strategy
-                };
-                let (req_fwd, req_bkwd) = if k.attno <= neq {
-                    (true, true)
-                } else if k.attno == neq + 1 {
-                    (eff <= BT_LESS_EQUAL, eff >= BT_GREATER_EQUAL)
-                } else {
-                    (false, false)
-                };
-                Key {
-                    k,
-                    eff,
-                    req_fwd,
-                    req_bkwd,
-                }
-            }));
+            let desc = ix.keys.get(k.attno - 1).is_some_and(|c| c.desc);
+            let eff = if desc && k.strategy != BT_EQUAL {
+                commute(k.strategy)
+            } else {
+                k.strategy
+            };
+            let (req_fwd, req_bkwd) = if k.attno <= neq {
+                (true, true)
+            } else if k.attno == neq + 1 {
+                (eff <= BT_LESS_EQUAL, eff >= BT_GREATER_EQUAL)
+            } else {
+                (false, false)
+            };
+            Key {
+                k,
+                eff,
+                req_fwd,
+                req_bkwd,
+            }
+        }));
     }
 
     /// Try starting on leaf `blk` (where an earlier scan of the index got
@@ -761,12 +761,7 @@ impl<'a> BtScan<'a> {
     }
 
     /// [`Self::readpage`]'s reading of the page: its matches into `buf`.
-    fn read_items(
-        &self,
-        p: &[u8],
-        off: u16,
-        buf: &mut VecDeque<Match>,
-    ) -> Result<PageRead> {
+    fn read_items(&self, p: &[u8], off: u16, buf: &mut VecDeque<Match>) -> Result<PageRead> {
         let next = if self.backward {
             opaque_prev(p)
         } else {
