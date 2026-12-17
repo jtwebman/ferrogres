@@ -450,6 +450,11 @@ struct Apply<'a> {
     skip: u64,
     /// A parallel apply worker.
     parallel: bool,
+    /// Inside start_apply's (start_table_sync's, start_sequence_sync's)
+    /// PG_TRY: an error disables the subscription (`disable_on_error`)
+    /// and counts in pg_stat_subscription_stats; one connecting or
+    /// starting the stream does neither.
+    applying: bool,
     kind: Kind,
     /// The apply worker: when it last started each table's tablesync
     /// worker.
@@ -624,7 +629,8 @@ fn pa_savepoint(subid: Oid, xid: u32) -> String {
 
 /// What makes an apply worker stop.
 enum Stop {
-    /// It is to be started again at once (parameter change).
+    /// It is to be started again at once (parameter change), or once
+    /// enabled again (disabled by an error): its start time is forgotten.
     Restart,
     Exit,
     /// A parallel apply worker finished its transaction.
@@ -814,6 +820,7 @@ fn apply_worker(
         ectx: ErrCtx::default(),
         skip: 0,
         parallel: feed.is_some(),
+        applying: false,
         kind,
         table_starts: HashMap::new(),
         seq_start: None,
@@ -822,7 +829,7 @@ fn apply_worker(
         nonremovable,
         rdt: Rdt::default(),
     };
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match (&feed, kind) {
+    let mut r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match (&feed, kind) {
         (Some(f), _) => a.run_parallel(f),
         (None, Kind::Seq) => a.run_seq(),
         _ => a.run(),
@@ -832,7 +839,7 @@ fn apply_worker(
         a.sess.error(&mut a.out, e.clone());
         // pgstat_report_subscription_error (a parallel worker's error is
         // its leader's)
-        if !a.parallel && e.severity < errors::Severity::Fatal {
+        if !a.parallel && a.applying && e.severity < errors::Severity::Fatal {
             let i = match kind {
                 Kind::Seq => 1,
                 Kind::Table(_) => 2,
@@ -842,11 +849,18 @@ fn apply_worker(
         }
         // DisableSubscriptionAndExit
         if !a.parallel
+            && a.applying
             && a.sub.subdisableonerr
             && e.severity < errors::Severity::Fatal
-            && let Err(e) = a.disable()
         {
-            a.sess.error(&mut a.out, e);
+            match a.disable() {
+                Err(e) => a.sess.error(&mut a.out, e),
+                // ApplyLauncherForgetWorkerStartTime: ALTER SUBSCRIPTION
+                // ENABLE starts it again at once, not wal_retrieve_retry_interval
+                // after this start
+                Ok(()) if kind == Kind::Apply => r = Ok(Stop::Restart),
+                Ok(()) => {}
+            }
         }
     }
     // logicalrep_worker_detach: the parallel workers go with the leader
@@ -1295,9 +1309,11 @@ impl Apply<'_> {
         let (slot, appname) = if let Kind::Table(relid) = self.kind {
             // run_tablesync_worker: the copy, then the stream from the
             // table's own slot and origin up to the apply worker's position
+            self.applying = true;
             let Some(slot) = self.table_sync_start(relid)? else {
                 return Ok(Stop::Exit);
             };
+            self.applying = false;
             (slot.clone(), slot)
         } else {
             let Some(slot) = self.sub.subslotname.clone() else {
@@ -1377,6 +1393,7 @@ impl Apply<'_> {
                 args![r.error_message().trim_end().to_string()],
             ));
         }
+        self.applying = true;
         self.received = start;
         self.applied = start;
         // retention enabled after the launcher started us: it sets the xid
@@ -1588,7 +1605,7 @@ impl Apply<'_> {
                 x.set_origin((origin, pos, 0));
                 // the tablesync origin, if its worker left it
                 let oname = format!("pg_{subid}_{relid}");
-                query::exec::originfuncs::drop_by_name(cat, x, &oname, true)?;
+                query::exec::originfuncs::drop_by_name(cat, x, &oname, true, false)?;
                 let n = cat.sub_rel_set(x, subid, relid, b'r', Some(lsn as i64))?;
                 Ok(((), Some(n)))
             })?;
@@ -1612,6 +1629,7 @@ impl Apply<'_> {
         if let Some(s) = self.reread()? {
             return Ok(s);
         }
+        self.applying = true;
         let name = self.sub.subname.clone();
         self.log(
             "logical replication sequence synchronization worker for subscription \"%s\" has started",
@@ -2281,7 +2299,7 @@ impl Apply<'_> {
         self.shared.cluster().origins.release_all(self.pid);
         let oname = format!("pg_{}_{relid}", self.sub.oid);
         self.with_xact(|cat, x| {
-            query::exec::originfuncs::drop_by_name(cat, x, &oname, true)?;
+            query::exec::originfuncs::drop_by_name(cat, x, &oname, true, false)?;
             Ok(((), None))
         })?;
         self.log_sync_finished(relid);

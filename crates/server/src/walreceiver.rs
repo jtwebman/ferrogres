@@ -540,8 +540,17 @@ impl Hooks for Startup {
         let delay = self.standby_delay();
         let since = Instant::now();
         let deadline = since + Duration::from_millis(delay.max(0) as u64);
+        // GetConflictingVirtualXIDs once, as the wait starts: sessions
+        // that take a snapshot later are neither waited for nor cancelled
+        // (pids are never reused)
+        let first = c.snapshot_conflicts(horizon, db);
+        let conflicts = || {
+            let mut pids = c.snapshot_conflicts(horizon, db);
+            pids.retain(|p| first.contains(p));
+            pids
+        };
         loop {
-            let pids = c.snapshot_conflicts(horizon, db);
+            let pids = conflicts();
             if pids.is_empty() || c.recovery.stop.load(Ordering::SeqCst) {
                 break;
             }
@@ -550,7 +559,7 @@ impl Hooks for Startup {
                 self.signal_conflict(&pids, reason);
                 // give them a moment to let go of their snapshots
                 let until = Instant::now() + Duration::from_secs(1);
-                while Instant::now() < until && !c.snapshot_conflicts(horizon, db).is_empty() {
+                while Instant::now() < until && !conflicts().is_empty() {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 break;
