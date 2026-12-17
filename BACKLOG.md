@@ -11,7 +11,7 @@ that isn't in this file is done.
 - **Phase:** 5, speed (owner: functionality first, then perf to 1.0x stock judged on Linux, then the soak run P9-11).
 - **Last batch check** (P5-50 merge, 2026-12-16): stock 569/569, check ok, regress 243/243, isolation 139/139,
   contrib 197/197, modules 8/8, ecpg 66/66, qfuzz clean. TAP 25,277/25,485 (`tests/tap-passcount.txt`).
-- **Perf next, by impact:** P5-57 COPY (doing), P5-58 TPC-H per-query (Q17/Q6/Q13), P5-36 rest (planner CPU per statement),
+- **Perf next, by impact:** P5-36d planner CPU (doing), P5-59 btree insert in place (COPY with index, tpcb), P5-58 TPC-H per-query (Q17/Q6/Q13), P5-36 rest (planner CPU per statement),
   P5-53 Q9 LIKE estimate, P5-50 rest (join output columns), P5-52 bgwriter (measure first), P5-32 re-baseline
   every benchmark (baseline/parity.md's top tables predate the 2026-12-16 work).
 - **Machine rules:** at most 2 agents; only one while a batch check or whole-stock run is going (memory);
@@ -398,7 +398,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: length/substring/position/upper/lower within ~1.2x stock on a 2M-row microbenchmark (macOS or Linux), results identical.
 
 ### P5-57 COPY FROM 2.6x stock on Linux
-- status: doing (p5-57 agent)
+- status: done (p5-57: heap side already stock-like (1000-row/64kB batches, bulk-insert state, one MULTI_INSERT per page, same WAL); cost was session CPU: per-row error-context line copy, per-field value/name/value copies, hashed input-function + type lookups per field, general date parser (12%), byte-wise line/CSV splitting, one 8 kB zero write per new page. Now: one reused field buffer, run-copy splitting, UTF-8 checked per row, error context built on failure only, typeio::plain_input per column (domains/reg*/bytea/char keep the old path), fast YYYY-MM-DD date input (unit test vs slow path), text/short numeric without extra alloc; heap extends once per batch, posix_fallocate past 8 blocks (fsync.rs); btree rightmost-leaf insert fast path per session (_bt_search_insert, BTREE_FASTPATH_MIN_LEVEL). Linux ours/stock: plain 2.55 -> 1.23-1.28, btree l_orderkey 4.19 -> 2.26, FREEZE 2.56 -> 1.06-1.20; WAL MB identical (639 / 1023); COPY regress files identical; check.sh --regress --isolation green. Left: btree insert ~60% with an index (leaf page copied out of the pool 13%, WAL record build 11%, lock/unlock 7.5% each) -> P5-59; plain flat profile: field/line split 13.5%, tuple form 4%, buffer-map lookup per tuple in heap insert 5.7%, numeric parse allocs)
 - deps: none
 - owns: crates/query (COPY FROM path), crates/storage (heap multi-insert, bulk-write strategy, multi-insert WAL), crates/types (input functions if hot)
 - do: from P5-32b: COPY SF1 lineitem (6M rows, CSV, no indexes) stock 5.46 s, ours 14.37 s (`scripts/linux-bench.sh ddl`). Profile; likely per-row allocation/Datum building, generic input-function path, CSV parse, per-row heap insert + WAL (stock: CopyMultiInsertBuffer + heap_multi_insert + XLOG_HEAP2_MULTI_INSERT, BAS_BULKWRITE ring), FSM/extension per row.
@@ -410,6 +410,13 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: crates/query/src/exec/, crates/storage (scan paths)
 - do: from P5-32b (Linux): serial Q17 1.91, Q6 1.88, Q13 1.68, Q21 1.53, Q10 1.52; default Q13 1.98, Q17 1.90, Q8 1.57, Q10 1.49. Q6 is a pure scan + filter on lineitem (per-tuple scan/expression cost; P5-46 measured Q6 0.82x on macOS, so check Linux-specific costs: seq scan page copy `copy_pinned` ~4%, read path, atomics without LSE). Q17: lineitem seq scan + hash join outside its SubPlan. Q13: left join + count with NOT LIKE. Profile each on Linux (`FERRO_PROFILE=tpch:Q6:serial scripts/linux-check.sh profile`) and fix the top items; split into one task per query if they differ.
 - done when: those queries' Linux ratios before/after closer to 1.0x; md5 identical; stock binary green.
+
+### P5-59 btree insert works on the held buffer in place (COPY with index 2.3x)
+- status: todo
+- deps: none
+- owns: crates/storage (nbtree insert, bufmgr page access, WAL record build)
+- do: from P5-57: COPY into a table with a btree is 2.26x stock; the btree insert is ~60% of the run: each insert copies the leaf page out of the buffer pool (13%), builds its WAL record (11%), lock/unlock through the pool (7.5% each). Stock modifies the page in the shared buffer under the exclusive content lock (_bt_insertonpg, PageAddItem in place, XLogRegisterBufData of just the tuple). Design note first (how page access in place interacts with our bufmgr frames and checksums/FPI), then implement. Also heap insert's buffer-map lookup per tuple (5.7%): keep the target buffer pinned across the batch like stock's BulkInsertState.
+- done when: COPY lineitem with an index and pgbench tpcb CPU/xact before/after on Linux, closer to 1.0x; WAL identical to stock; stock binary + isolation + crash tests green.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -542,6 +549,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P5-57: COPY FROM Linux 2.55x -> ~1.25x stock (index 4.19x -> 2.26x), WAL = stock, btree insert fast path; check.sh --regress --isolation green (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-56: text builtins within ~1.15x stock (length 2.98x -> 1.07x macOS); check.sh --regress --isolation green (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-32b: Linux re-baseline: TPC-H serial 1.37x, default 1.31x (were 2.37/2.65), select-only c=1 0.69, tpcb 0.61-0.85, COPY 2.63x, create/drop 2.93x.
 - 2026-12-17 P5-55: btree compare ~stock speed, correlated SubPlans rescan (Q2 buffers = stock, Q20 1.32 -> 1.07 macOS); check.sh --regress --isolation green (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
