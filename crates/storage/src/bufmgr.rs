@@ -1002,7 +1002,7 @@ impl Shared {
             let mut g = lk(&self.wal);
             let Some(w) = g.as_mut() else {
                 open = false;
-                return Ok(None);
+                return Ok(xlog::Take::Done);
             };
             w.chunk_unless_flushed(lsn)
         })?;
