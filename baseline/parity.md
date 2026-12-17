@@ -784,3 +784,31 @@ Fixed here: `pg_stat_wal.wal_fpi`/`wal_fpi_bytes` were always 0 (the per-session
 (now each node's records, fpi, bytes, fpi bytes as explain.c `show_wal_usage`; stock test `wal_stats`). Gaps:
 `wal_buffers_full` stays 0 (ours writes the WAL tail at a fixed 1 MB, not by `wal_buffers`); parallel workers' WAL is not
 added to their nodes' WAL lines.
+
+## P5-35 TPC-H Q22 (macOS)
+
+macOS, SF1, 2026-12-17, both servers on the same stock-loaded data dir (copied), default `postgresql.conf`; best of 5
+per run, two runs alternating before/after, ms (ours/stock). Load average ~15 (other agents). Output md5 identical to
+stock in both modes.
+
+| mode | stock | before | after |
+|---|---|---|---|
+| serial | 57.1 | 73.3 (1.28x) | 74.5 (1.28x) |
+| default | 29.4 | 43.6 (1.48x) | 33.3 (1.17x) |
+
+The 13.2x/7.6x of the last full baseline was gone before this task (P5-32a's index-only fix, P5-39's plans, P5-40's
+`= ANY` decode): `EXPLAIN (COSTS OFF)` of Q22 already matched stock in both modes (the anti join runs in the workers
+under Gather Merge, GroupAggregate on top), and `SubPlanState::eval`'s 28% was the InitPlan's one run (its own scan of
+customer), not a per-row cost: the per-row compare against the cached value is ~1% of samples. No `format!` is left on
+the path. What was left in the default mode: the InitPlan ran again in each worker (EXPLAIN ANALYZE `Finalize
+Aggregate loops=3`, `Partial Aggregate loops=5`: every worker scanned customer serially before its first row). Now a
+Gather evaluates the InitPlans its plan reads in the leader before it launches workers and hands them the values
+(execParallel.c `ExecInitParallelPlan`'s `initParam`); EXPLAIN ANALYZE of Q22 is stock's line for line in both modes.
+Q2, Q4, Q16 plans and results still match stock.
+
+Left (serial 1.28x; per query from `sample`, ours vs stock): btree probes 11.5 vs 5.5 ms (a new `BtScan` per rescan:
+`BtIndex` clone with its Strings/Vecs and an `Arc<Cluster>` clone per probe, the matching items copied into a
+`VecDeque` of `Itup`s; under parallel these probes are half of each worker's time, buffer pins contending; the index
+only scan also pins 3.7 buffers per probe against stock's 3.0), the outer scan's deform and heap walk ~5 ms more, the
+quals themselves (bpchar to text, substring, `= ANY` memcmp) and the InitPlan's scan cost the same as stock. All of
+that is in storage (nbtree scan reuse, deform), not this task's crates.
