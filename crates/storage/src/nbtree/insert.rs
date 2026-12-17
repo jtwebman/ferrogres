@@ -48,7 +48,9 @@ struct InsertState {
     itemsz: usize,
     key: ScanInsert,
     blk: u32,
-    page: Page,
+    /// A copy of page `blk` where it isn't held for change (a unique
+    /// check's); `None`: the page held, read in place.
+    page: Option<Page>,
     bounds_valid: bool,
     low: u16,
     stricthigh: u16,
@@ -195,7 +197,7 @@ fn insert_once(
         xid,
         top_xid: x.top_xid_if_any().unwrap_or(0),
     };
-    let (_, meta) = r.meta()?;
+    let meta = r.meta()?;
     let mut key = mkscankey(ix, &itup, meta.allequalimage)?;
     let mut checkingunique = check_unique;
     if checkingunique {
@@ -213,7 +215,7 @@ fn insert_once(
     if let Some(tb) = targets.get(c, ix.loc)
         && tb < r.pool.nblocks(&c.smgr, ix.loc, Fork::Main)?
     {
-        let p = r.lock(tb)?;
+        let p = r.lock_in_place(tb)?;
         if is_rightmost(&p[..])
             && is_leaf(&p[..])
             && !ignore(&p[..])
@@ -221,20 +223,21 @@ fn insert_once(
             && page::max_offset(&p[..]) >= P_HIKEY
             && compare(ix, &key, &p[..], P_HIKEY)? > 0
         {
-            fast = Some((tb, p, Vec::new()));
+            fast = Some((tb, Vec::new()));
         } else {
             r.unlock(tb)?;
             targets.forget(ix.loc);
         }
     }
-    let (blk, page, stack) = match fast {
+    // (the descent's copy of the leaf isn't needed: it is held)
+    let (blk, stack) = match fast {
         Some(v) => v,
         None => loop {
-            if let Some(v) = r.search(&key, true)? {
-                break v;
+            if let Some((b, _, s)) = r.search(&key, true)? {
+                break (b, s);
             }
-            if let Some(v) = r.new_root()? {
-                break v;
+            if let Some((b, _, s)) = r.new_root()? {
+                break (b, s);
             }
         },
     };
@@ -243,7 +246,7 @@ fn insert_once(
         itup,
         key,
         blk,
-        page,
+        page: None,
         bounds_valid: false,
         low: 0,
         stricthigh: 0,
@@ -256,9 +259,12 @@ fn insert_once(
         heap,
     };
     if checkingunique {
+        // (on a copy: the heap fetches go through the pool)
+        st.page = Some(r.read(st.blk)?);
         if let Some((xwait, token)) = r.check_unique(&mut st, x, heap, dup)? {
             return Ok(Err((xwait, token, st.conflict.unwrap_or(htid))));
         }
+        st.page = None;
         st.key.scantid = Some(htid);
     }
     let unique = st.conflict.is_none();
@@ -267,7 +273,6 @@ fn insert_once(
     let newitemoff = r.findinsertloc(&mut st, checkingunique, &stack)?;
     let InsertState {
         blk,
-        page,
         itup,
         itemsz,
         postingoff,
@@ -275,14 +280,14 @@ fn insert_once(
     } = st;
     // _bt_insertonpg caches the rightmost leaf (not the root) it inserts
     // on without a split, once the tree is BTREE_FASTPATH_MIN_LEVEL high
-    let p = &page[..];
+    let p = r.held(blk)?;
     let cache = is_rightmost(p)
         && is_leaf(p)
         && opaque_flags(p) & BTP_ROOT == 0
         && free_space(p) >= itemsz
         && meta.fastlevel >= 2;
     r.insertonpg(
-        blk, page, None, &stack, itup, itemsz, newitemoff, postingoff, false,
+        blk, None, &stack, itup, itemsz, newitemoff, postingoff, false,
     )?;
     if cache {
         targets.set(c, ix.loc, blk);
@@ -385,7 +390,7 @@ fn find_once(
         xid: 0,
         top_xid: 0,
     };
-    let (_, meta) = r.meta()?;
+    let meta = r.meta()?;
     let mut key = mkscankey(ix, &itup, meta.allequalimage)?;
     if key.anynullkeys {
         return Ok(Ok(None));
@@ -399,7 +404,7 @@ fn find_once(
         itup,
         key,
         blk,
-        page,
+        page: Some(page),
         bounds_valid: false,
         low: 0,
         stricthigh: 0,
@@ -535,8 +540,12 @@ impl Rel<'_> {
 
     /// `_bt_binsrch_insert`: where on the leaf the new item goes, also
     /// saving the bounds of the equal keys for reuse.
-    fn binsrch_insert(&self, st: &mut InsertState) -> Result<u16> {
-        let p = &st.page[..];
+    fn binsrch_insert(&mut self, st: &mut InsertState) -> Result<u16> {
+        let ix = self.ix;
+        let p: &[u8] = match &st.page {
+            Some(p) => &p[..],
+            None => &self.held(st.blk)?[..],
+        };
         let (mut low, mut high) = if st.bounds_valid {
             (st.low, st.stricthigh)
         } else {
@@ -554,7 +563,7 @@ impl Rel<'_> {
         let mut stricthigh = high;
         while high > low {
             let mid = low + (high - low) / 2;
-            let result = compare(self.ix, &st.key, p, mid)?;
+            let result = compare(ix, &st.key, p, mid)?;
             if result >= 1 {
                 low = mid + 1;
             } else {
@@ -575,7 +584,7 @@ impl Rel<'_> {
                         low as u32,
                         stricthigh as u32,
                         st.blk,
-                        &self.ix.name
+                        &ix.name
                     ));
                 }
                 st.postingoff = binsrch_posting(&st.key, p, mid);
@@ -660,14 +669,14 @@ impl Rel<'_> {
         let mut offset = self.binsrch_insert(st)?;
         // The page being looked at: the insertion page, or one to its right.
         let mut nbuf: Option<Page> = None;
-        let mut maxoff = page::max_offset(&st.page[..]);
+        let mut maxoff = page::max_offset(st.page.as_deref().expect("a copy"));
         let mut inposting = false;
         let mut curposti = 0usize;
         let mut curitup: Vec<u8> = Vec::new();
         loop {
             let p: &[u8] = match &nbuf {
                 Some(n) => &n[..],
-                None => &st.page[..],
+                None => st.page.as_deref().expect("a copy"),
             };
             if offset <= maxoff {
                 if nbuf.is_none() && offset == st.stricthigh {
@@ -759,27 +768,26 @@ impl Rel<'_> {
     /// `_bt_stepright`: the right sibling locked before the current page
     /// is let go.
     fn stepright(&mut self, st: &mut InsertState, stack: &[(u32, u16)]) -> Result<()> {
-        let mut rblk = opaque_next(&st.page[..]);
+        let mut rblk = opaque_next(self.held(st.blk)?);
         loop {
-            let p = self.lock(rblk)?;
-            if opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
+            let p = self.lock_in_place(rblk)?;
+            let (flags, rightmost, next) = (opaque_flags(p), is_rightmost(p), opaque_next(p));
+            if flags & BTP_INCOMPLETE_SPLIT != 0 {
                 self.finish_split(rblk, stack)?;
                 continue;
             }
-            if !ignore(&p[..]) {
+            if !ignore(p) {
                 self.unlock(st.blk)?;
                 st.blk = rblk;
-                st.page = p;
                 st.bounds_valid = false;
                 return Ok(());
             }
-            if is_rightmost(&p[..]) {
+            if rightmost {
                 return Err(error!(
                     sqlstate::INTERNAL_ERROR,
                     "fell off the end of index \"%s\"", &self.ix.name
                 ));
             }
-            let next = opaque_next(&p[..]);
             self.unlock(rblk)?;
             rblk = next;
         }
@@ -800,23 +808,23 @@ impl Rel<'_> {
             if st.low < st.stricthigh {
                 uniquedup = true;
             }
+            let ix = self.ix;
             loop {
+                let p = self.held(st.blk)?;
                 if st.bounds_valid
                     && st.low <= st.stricthigh
-                    && st.stricthigh <= page::max_offset(&st.page[..])
+                    && st.stricthigh <= page::max_offset(p)
                 {
                     break;
                 }
-                if is_rightmost(&st.page[..])
-                    || compare(self.ix, &st.key, &st.page[..], P_HIKEY)? <= 0
-                {
+                if is_rightmost(p) || compare(ix, &st.key, p, P_HIKEY)? <= 0 {
                     break;
                 }
                 self.stepright(st, stack)?;
                 uniquedup = true;
             }
         }
-        if free_space(&st.page[..]) < st.itemsz {
+        if free_space(self.held(st.blk)?) < st.itemsz {
             self.delete_or_dedup(st, false, checkingunique, uniquedup)?;
         }
         let mut newitemoff = self.binsrch_insert(st)?;
@@ -838,7 +846,9 @@ impl Rel<'_> {
         checkingunique: bool,
         mut uniquedup: bool,
     ) -> Result<()> {
-        let p = &st.page[..];
+        // (on a copy, written back with each pass's record: rare)
+        let mut page = self.read(st.blk)?;
+        let p = &page[..];
         let dead: Vec<u16> = (first_data_key(p)..=page::max_offset(p))
             .filter(|&o| item_is_dead(p, o))
             .collect();
@@ -849,9 +859,9 @@ impl Rel<'_> {
         };
         if !dead.is_empty() {
             let h = heap(self.c);
-            super::delete::simpledel_pass(self, st.blk, &mut st.page[..], &h, &dead, &st.itup)?;
+            super::delete::simpledel_pass(self, st.blk, &mut page[..], &h, &dead, &st.itup)?;
             st.bounds_valid = false;
-            if free_space(&st.page[..]) >= st.itemsz {
+            if free_space(&page[..]) >= st.itemsz {
                 return Ok(());
             }
             uniquedup = true;
@@ -863,16 +873,16 @@ impl Rel<'_> {
         let bottomup = st.unchanged || uniquedup;
         if bottomup {
             let h = heap(self.c);
-            if super::delete::bottomupdel_pass(self, st.blk, &mut st.page[..], &h, st.itemsz)? {
+            if super::delete::bottomupdel_pass(self, st.blk, &mut page[..], &h, st.itemsz)? {
                 return Ok(());
             }
         }
         if self.ix.deduplicate
             && st.key.allequalimage
             && let Some(intervals) =
-                dedup_pass(self.ix, &mut st.page[..], &st.itup, st.itemsz, bottomup)?
+                dedup_pass(self.ix, &mut page[..], &st.itup, st.itemsz, bottomup)?
         {
-            self.write(st.blk, &st.page[..])?;
+            self.write(st.blk, &page[..])?;
             // xl_btree_dedup {nintervals}; the intervals (baseoff, nitems)
             // on the page's block
             let mut main = Vec::new();
@@ -890,12 +900,12 @@ impl Rel<'_> {
     /// `_bt_insertonpg`: put `itup` at `newitemoff` on page `blk`,
     /// splitting it if it doesn't fit. Above the leaves, `cbuf` is the
     /// child whose split this finishes. `blk` and `cbuf` are held for
-    /// change, and let go by the end.
+    /// change, and let go by the end. Without a split the page changes in
+    /// place, and the record carries only the new item.
     #[allow(clippy::too_many_arguments)]
     fn insertonpg(
         &mut self,
         blk: u32,
-        mut page: Page,
         cbuf: Option<u32>,
         stack: &[(u32, u16)],
         mut itup: Vec<u8>,
@@ -904,9 +914,10 @@ impl Rel<'_> {
         postingoff: i32,
         split_only_page: bool,
     ) -> Result<()> {
-        let p = &page[..];
+        let p = self.held(blk)?;
         let isroot = opaque_flags(p) & BTP_ROOT != 0;
         let isonly = is_leftmost(p) && is_rightmost(p);
+        let (level, fits) = (opaque_level(p), free_space(p) >= itemsz);
         let mut origitup = None;
         let mut nposting = None;
         if postingoff != 0 {
@@ -927,7 +938,9 @@ impl Rel<'_> {
             nposting = Some(swap_posting(&mut itup, oposting, postingoff as usize)?);
             newitemoff += 1;
         }
-        if free_space(&page[..]) < itemsz {
+        if !fits {
+            // (splits work on a copy)
+            let page = self.read(blk)?;
             let rblk = self.split(
                 blk,
                 &page[..],
@@ -947,7 +960,6 @@ impl Rel<'_> {
         if split_only_page {
             let mut mp = self.lock(BTREE_METAPAGE)?;
             let mut m = read_meta(&mp[..], &self.ix.name)?;
-            let level = opaque_level(&page[..]);
             if m.fastlevel < level {
                 m.fastroot = blk;
                 m.fastlevel = level;
@@ -958,6 +970,8 @@ impl Rel<'_> {
                 self.unlock(BTREE_METAPAGE)?;
             }
         }
+        // START_CRIT_SECTION: the page changes in place, logged below
+        let page = self.held_mut(blk)?;
         if let Some(np) = &nposting {
             let id = page::item_id(&page[..], newitemoff - 1);
             let at = id.off as usize;
@@ -969,7 +983,6 @@ impl Rel<'_> {
                 "failed to add new item to block %u in index \"%s\"", blk, &self.ix.name
             ));
         }
-        self.write(blk, &page[..])?;
         if let Some(c) = cbuf {
             self.clear_incomplete_split(c)?;
         }
@@ -1298,23 +1311,14 @@ impl Rel<'_> {
             ));
         };
         self.unlock(rblk)?;
+        drop(pp);
         let sz = maxalign(tuple_size(&new_item));
-        self.insertonpg(
-            pblk,
-            pp,
-            Some(lblk),
-            parents,
-            new_item,
-            sz,
-            poff + 1,
-            0,
-            isonly,
-        )
+        self.insertonpg(pblk, Some(lblk), parents, new_item, sz, poff + 1, 0, isonly)
     }
 
     /// `_bt_get_endpoint(rel, level, false)`: the leftmost page on `level`.
     fn get_endpoint(&self, level: u32) -> Result<u32> {
-        let (_, m) = self.meta()?;
+        let m = self.meta()?;
         let mut blk = m.root;
         loop {
             let mut p = self.read(blk)?;
@@ -1343,7 +1347,7 @@ impl Rel<'_> {
         let lp = self.read(lblk)?;
         let rblk = opaque_next(&lp[..]);
         let rp = self.lock(rblk)?;
-        let wasroot = stack.is_empty() && self.meta()?.1.root == lblk;
+        let wasroot = stack.is_empty() && self.meta()?.root == lblk;
         let wasonly = is_leftmost(&lp[..]) && is_rightmost(&rp[..]);
         self.insert_parent(lblk, rblk, stack, wasroot, wasonly)
     }

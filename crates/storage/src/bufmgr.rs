@@ -1584,6 +1584,10 @@ struct Held {
     idx: Option<usize>,
     page: Page,
     dirty: bool,
+    /// Changed in place ([`Pool::held_mut`]) since its last record, with
+    /// no copy kept to compare: logged as an image if no record covers
+    /// it by the time it is let go.
+    unlogged: bool,
 }
 
 /// One connection's use of the pool: the pages it holds for change (out
@@ -1818,31 +1822,38 @@ impl Pool {
     fn return_held_where(&mut self, pick: &dyn Fn(&Tag) -> bool) {
         let tags: Vec<Tag> = self.held.keys().filter(|t| pick(t)).copied().collect();
         for tag in tags {
-            let h = self.held.remove(&tag).unwrap();
-            match h.idx {
-                Some(i) => self.sh.put_back(&self.io, i, h.page, h.dirty),
-                None => {
-                    let sh = &self.sh;
-                    if h.dirty {
-                        let mut p = h.page;
-                        // A page that can't be written has no frame to
-                        // stay in (stock errors earlier: "no unpinned
-                        // buffers available"): PANIC, so no checkpoint
-                        // passes it and crash recovery restores it.
-                        // ponytail: readers see the old page until the
-                        // server restarts (no PANIC crash-restart yet).
-                        let lsn = xlog::page_lsn(&p[..]);
-                        if let Err(e) = (sh.flush_wal(&sh.smgr, lsn))
-                            .and_then(|()| sh.write_page(&sh.smgr, tag, &mut p))
-                        {
-                            panic(&sh.wal, e);
-                        }
-                        let mut c = lk(&sh.counters);
-                        c.evictions += 1;
-                        c.evict_writes += 1;
+            self.return_one(tag);
+        }
+    }
+
+    /// Put back block `tag` if held ([`Self::return_held_where`] of one).
+    fn return_one(&mut self, tag: Tag) {
+        let Some(h) = self.held.remove(&tag) else {
+            return;
+        };
+        match h.idx {
+            Some(i) => self.sh.put_back(&self.io, i, h.page, h.dirty),
+            None => {
+                let sh = &self.sh;
+                if h.dirty {
+                    let mut p = h.page;
+                    // A page that can't be written has no frame to
+                    // stay in (stock errors earlier: "no unpinned
+                    // buffers available"): PANIC, so no checkpoint
+                    // passes it and crash recovery restores it.
+                    // ponytail: readers see the old page until the
+                    // server restarts (no PANIC crash-restart yet).
+                    let lsn = xlog::page_lsn(&p[..]);
+                    if let Err(e) = (sh.flush_wal(&sh.smgr, lsn))
+                        .and_then(|()| sh.write_page(&sh.smgr, tag, &mut p))
+                    {
+                        panic(&sh.wal, e);
                     }
-                    sh.forget_frameless(&tag);
+                    let mut c = lk(&sh.counters);
+                    c.evictions += 1;
+                    c.evict_writes += 1;
                 }
+                sh.forget_frameless(&tag);
             }
         }
     }
@@ -1934,6 +1945,7 @@ impl Pool {
                             idx: Some(v),
                             page,
                             dirty: true,
+                            unlogged: false,
                         }));
                     }
                     Ok(None) => {
@@ -1941,6 +1953,7 @@ impl Pool {
                             idx: None,
                             page: new_page(),
                             dirty: true,
+                            unlogged: false,
                         }));
                     }
                 },
@@ -1958,6 +1971,7 @@ impl Pool {
                             idx,
                             page,
                             dirty: false,
+                            unlogged: false,
                         }));
                     }
                 },
@@ -1984,6 +1998,7 @@ impl Pool {
                 idx: Some(i),
                 page,
                 dirty: new,
+                unlogged: false,
             }));
         }
     }
@@ -2056,6 +2071,32 @@ impl Pool {
         Ok(&mut h.page)
     }
 
+    /// A page to change in place for a change its own record covers
+    /// (`ReadBuffer` + exclusive lock + `MarkBufferDirty` in a critical
+    /// section): unlike [`Self::page`] no copy is kept to find unlogged
+    /// changes by, so the caller logs the change ([`Buffers::log`]) before
+    /// letting the block go; if it doesn't (an error came first) the page
+    /// is logged whole when let go, as an image. Disk pages are checked
+    /// like a scan checks them.
+    pub fn held_mut(
+        &mut self,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+    ) -> Result<&mut [u8; BLCKSZ]> {
+        if let Some(b) = rel.backend {
+            let checksums = self.sh.checksums;
+            let (lb, io, sio) = self.local_mut(b);
+            return lb.page(smgr, checksums, io, sio, (rel, fork, blk));
+        }
+        self.need_writer();
+        let h = self.hold(smgr, (rel, fork, blk), false)?;
+        h.dirty = true;
+        h.unlogged = true;
+        Ok(&mut h.page)
+    }
+
     /// The page of a shared block held for change under this guard.
     fn frame_of(&mut self, tag: &Tag) -> Option<&mut [u8; BLCKSZ]> {
         self.held.get_mut(tag).map(|h| &mut *h.page)
@@ -2064,15 +2105,22 @@ impl Pool {
     /// `MarkBufferDirty` without a record: the change to a block made under
     /// the current guard is not to be logged (nextval's unlogged fetches).
     pub fn skip_wal(&mut self, rel: RelFileLocator, fork: Fork, blk: u32) {
-        self.touched.remove(&(rel, fork, blk));
+        let tag = (rel, fork, blk);
+        self.touched.remove(&tag);
+        if let Some(h) = self.held.get_mut(&tag) {
+            h.unlogged = false;
+        }
     }
 
     /// Whether a block was changed under the current guard and not logged
     /// since.
     pub fn has_unlogged(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
         let tag = (rel, fork, blk);
-        let p = self.held.get(&tag).map(|h| &h.page);
-        match (self.touched.get(&tag), p) {
+        let h = self.held.get(&tag);
+        if h.is_some_and(|h| h.unlogged) {
+            return true;
+        }
+        match (self.touched.get(&tag), h.map(|h| &h.page)) {
             (Some(Some(before)), Some(p)) => before[..] != p[..],
             (Some(None), Some(p)) => !page::is_new(&p[..]),
             _ => false,
@@ -2126,6 +2174,34 @@ impl Pool {
         }
         match self.sh.read(&self.io, smgr, tag, buf)? {
             (_, true) => Ok(()),
+            (_, false) => Err(invalid_page(&rel, fork, blk)),
+        }
+    }
+
+    /// [`Self::get`] without the copy: `f` sees the page in place (under
+    /// the frame's share lock, or held by this pool), so it must not
+    /// touch the buffer pool. A temporary relation's block is copied.
+    pub fn read_with<R>(
+        &self,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+        f: impl FnOnce(&[u8; BLCKSZ]) -> R,
+    ) -> Result<R> {
+        let tag = (rel, fork, blk);
+        if let Some(h) = self.held.get(&tag) {
+            return Ok(f(&h.page));
+        }
+        if rel.backend.is_some() {
+            let mut p = new_page();
+            self.get(smgr, self.sh.checksums, rel, fork, blk, &mut p)?;
+            return Ok(f(&p));
+        }
+        let (mut f, mut r) = (Some(f), None);
+        let mut g = |p: &[u8; BLCKSZ]| r = f.take().map(|f| f(p));
+        match self.sh.read_with(&self.io, smgr, tag, &mut g)? {
+            (_, true) => Ok(r.expect("read_with calls f")),
             (_, false) => Err(invalid_page(&rel, fork, blk)),
         }
     }
@@ -2621,7 +2697,9 @@ impl Buffers {
         if rel.backend.is_some() || !pool.held.contains_key(&tag) {
             return Ok(());
         }
-        self.log_touched_where(pool, &|t| *t == tag)?;
+        self.log_changed_where(pool, &|t| *t == tag)?;
+        pool.touched.remove(&tag);
+        pool.return_one(tag);
         self.shared().jitter();
         Ok(())
     }
@@ -2759,13 +2837,10 @@ impl Buffers {
                 xlog::set_page_lsn(&mut h.page[..], lsn);
             }
             h.dirty = true;
-            // (the copy as logged, into the one taken at hand-out if any)
-            match pool.touched.get_mut(&tag) {
-                Some(Some(before)) => before.copy_from_slice(&h.page[..]),
-                _ => {
-                    pool.touched.insert(tag, Some(copy_page(&h.page)));
-                }
-            }
+            // Logged as it is now: no unlogged change left (a later
+            // [`Pool::page`] copies it again as the new baseline).
+            h.unlogged = false;
+            pool.touched.remove(&tag);
         }
         Ok(lsn)
     }
@@ -2804,12 +2879,28 @@ impl Buffers {
     }
 
     fn log_changed_where(&self, pool: &mut Pool, pick: &dyn Fn(&Tag) -> bool) -> Result<()> {
-        if pool.touched.is_empty() {
+        let in_place = pool.held.iter().any(|(t, h)| h.unlogged && pick(t));
+        if pool.touched.is_empty() && !in_place {
             return Ok(());
         }
         let touched: Vec<(Tag, Option<Page>)> = pool.touched.extract_if(|t, _| pick(t)).collect();
         let mut tags: Vec<Tag> = Vec::new();
+        if in_place {
+            // changed in place with no record since: no copy to compare
+            let held: Vec<Tag> = (pool.held.iter())
+                .filter(|(t, h)| h.unlogged && pick(t))
+                .map(|(t, _)| *t)
+                .collect();
+            for t in held {
+                if pool.needs_wal(&self.smgr, t.0, t.1) {
+                    tags.push(t);
+                }
+            }
+        }
         for (tag, before) in touched {
+            if tags.contains(&tag) {
+                continue;
+            }
             let Some(p) = pool.frame_of(&tag) else {
                 continue;
             };

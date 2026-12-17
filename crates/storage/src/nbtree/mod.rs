@@ -1309,6 +1309,22 @@ impl Rel<'_> {
     pub fn unlock(&mut self, blk: u32) -> Result<()> {
         (self.c.buffers).unlock(self.pool, self.ix.loc, Fork::Main, blk)
     }
+    /// [`Rel::lock`] without the copy: the page as locked, in place.
+    pub fn lock_in_place(&mut self, blk: u32) -> Result<&[u8; BLCKSZ]> {
+        let p = (self.pool).lock_page(&self.c.smgr, self.ix.loc, Fork::Main, blk)?;
+        check_page(self.ix, blk, &p[..])?;
+        Ok(p)
+    }
+    /// Page `blk`, held for change already, in place.
+    pub fn held(&mut self, blk: u32) -> Result<&[u8; BLCKSZ]> {
+        (self.pool).lock_page(&self.c.smgr, self.ix.loc, Fork::Main, blk)
+    }
+    /// Page `blk`, held for change already, to change in place
+    /// ([`Pool::held_mut`]): a record covering the change follows
+    /// ([`Rel::log`]) before the lock goes.
+    pub fn held_mut(&mut self, blk: u32) -> Result<&mut [u8; BLCKSZ]> {
+        (self.pool).held_mut(&self.c.smgr, self.ix.loc, Fork::Main, blk)
+    }
     pub fn write(&mut self, blk: u32, p: &[u8]) -> Result<()> {
         let dst = (self.pool).page(
             &self.c.smgr,
@@ -1375,10 +1391,13 @@ impl Rel<'_> {
         out.copy_from_slice(&p[..]);
         Ok((blk, out))
     }
-    pub fn meta(&self) -> Result<(Page, Meta)> {
-        let p = self.read(BTREE_METAPAGE)?;
-        let m = read_meta(&p[..], &self.ix.name)?;
-        Ok((p, m))
+    /// The metapage's fields (`_bt_getmeta`), read in place.
+    pub fn meta(&self) -> Result<Meta> {
+        let (c, ix) = (self.c, self.ix);
+        (self.pool).read_with(&c.smgr, ix.loc, Fork::Main, BTREE_METAPAGE, |p| {
+            check_page(ix, BTREE_METAPAGE, &p[..])?;
+            read_meta(&p[..], &ix.name)
+        })?
     }
 
     /// `_bt_moveright`; `forupdate` finishes the incomplete splits met
@@ -1445,7 +1464,7 @@ impl Rel<'_> {
     /// then moved right from as need be); readers follow the right-links
     /// instead.
     pub fn search(&mut self, key: &ScanInsert, forupdate: bool) -> Result<Option<Descent>> {
-        let (_, m) = self.meta()?;
+        let m = self.meta()?;
         if m.root == P_NONE {
             return Ok(None);
         }
