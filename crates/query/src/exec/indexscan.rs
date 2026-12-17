@@ -273,6 +273,18 @@ enum KeyKind {
 pub struct IndexKeys {
     bt: BtIndex,
     quals: Vec<KeyQual>,
+    /// The key set's layout when it is the same at every probe (no array
+    /// keys, no row-typed arguments), from the first [`Self::key_sets`].
+    simple: std::cell::OnceCell<Simple>,
+}
+
+/// [`IndexKeys::key_sets`]' one key set when only its arguments change:
+/// per operator qual in order, the scan key its argument goes to (if
+/// any); the scan keys; the quals rechecked.
+struct Simple {
+    args: Vec<(usize, Option<usize>)>,
+    nkeys: usize,
+    recheck: Vec<usize>,
 }
 
 fn not_btree(cat: &CatalogSnapshot, opno: Oid, fam: Oid) -> errors::PgError {
@@ -394,7 +406,39 @@ impl IndexKeys {
                 call_op,
             });
         }
-        Ok(IndexKeys { bt, quals })
+        Ok(IndexKeys {
+            bt,
+            quals,
+            simple: Default::default(),
+        })
+    }
+
+    /// [`Self::key_sets`] of a probe once its layout is known ([`Simple`]):
+    /// the scan keys' arguments into `args` (`None`: an `IS NULL` key's),
+    /// the quals rechecked into `recheck`; `Some(false)` if an argument is
+    /// NULL (nothing matches); `None` before the layout is known. No key
+    /// built, no comparison cloned.
+    fn eval_args(
+        &self,
+        cx: &ExecCx,
+        args: &mut Vec<Option<Datum>>,
+        recheck: &mut Vec<usize>,
+    ) -> Result<Option<bool>> {
+        let Some(s) = self.simple.get() else {
+            return Ok(None);
+        };
+        args.clear();
+        args.resize(s.nkeys, None);
+        recheck.clone_from(&s.recheck);
+        for &(qi, key) in &s.args {
+            let Some(v) = self.quals[qi].arg.as_ref().unwrap().eval(&[], cx, None)? else {
+                return Ok(Some(false));
+            };
+            if let Some(k) = key {
+                args[k] = Some(v);
+            }
+        }
+        Ok(Some(true))
     }
 
     /// Whether `cmp` is column `col`'s own comparison (not cross-type).
@@ -412,6 +456,8 @@ impl IndexKeys {
         // (column, sorted elements, cmp, strategy, qual) of array keys
         let mut arrays: Vec<(usize, Vec<Datum>, types::Support, u16, usize)> = Vec::new();
         let mut rows = Vec::new();
+        // (the Simple layout)
+        let mut layout = Vec::new();
         let has = |keys: &[ScanKey], col: usize, s: u16| {
             keys.iter().any(|k| k.attno == col && k.strategy == s)
         };
@@ -434,8 +480,10 @@ impl IndexKeys {
                         if !recheck.contains(&qi) {
                             recheck.push(qi);
                         }
+                        layout.push((qi, None));
                         continue;
                     }
+                    layout.push((qi, Some(keys.len())));
                     keys.push(ScanKey {
                         attno: q.col,
                         strategy: *strategy,
@@ -523,6 +571,16 @@ impl IndexKeys {
                 keys.iter().any(|k| k.attno == c && k.strategy == BT_EQUAL)
                     || arrays.iter().any(|a| a.0 == c)
             };
+        if rows.is_empty()
+            && !(self.quals.iter()).any(|q| matches!(q.kind, KeyKind::Array { .. }))
+            && self.simple.get().is_none()
+        {
+            let _ = self.simple.set(Simple {
+                args: layout,
+                nkeys: keys.len(),
+                recheck: recheck.clone(),
+            });
+        }
         let mut prefix = 0;
         while prefix < self.bt.keys.len() && eq_col(prefix + 1, &keys, &arrays) {
             prefix += 1;
@@ -818,6 +876,8 @@ pub struct IndexScanNode {
     par_set: usize,
     /// The heap row returned last.
     last: Option<storage::Tid>,
+    /// A rescan's key arguments ([`IndexKeys::eval_args`]), reused.
+    args: Vec<Option<Datum>>,
 }
 
 impl<'a> IndexScanNode {
@@ -889,6 +949,7 @@ impl<'a> IndexScanNode {
             par_sets: Vec::new(),
             par_set: 0,
             last: None,
+            args: Vec::new(),
         })
     }
 
@@ -970,6 +1031,24 @@ impl<'a> IndexScanNode {
             }
         }
         let keys = self.keys.as_ref().unwrap();
+        if !self.started
+            && self.par.is_none()
+            && let Some(s) = self.cur.as_mut()
+            && let Some(any) = keys.eval_args(cx, &mut self.args, &mut self.recheck)?
+        {
+            // a rescan with new arguments: the scan's keys get them in place
+            self.started = true;
+            if any {
+                cx.instr(|i| i.searches += 1.0);
+                cx.stat(|s, _| s.count_scan(id, 1));
+                // (as below: start on the last leaf, except under EXPLAIN ANALYZE)
+                let near = s.leaf().filter(|_| cx.instr.is_none());
+                s.rescan_args(&self.args, near)?;
+                self.live = true;
+            } else {
+                cx.stat(|s, _| s.count_scan(id, 0));
+            }
+        }
         if !self.started {
             self.started = true;
             let (sets, re) = keys.key_sets(cx, self.backward)?;
