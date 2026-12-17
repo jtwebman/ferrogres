@@ -904,8 +904,8 @@ impl<'a> IndexScanNode {
         self.recheck.clear();
         self.live = false;
         self.last = None;
-        // (index_rescan: table_index_fetch_reset)
-        self.heap.done();
+        // (index_rescan's table_index_fetch_reset keeps the heap block
+        // pinned: the next probe often reads the same one)
         true
     }
 
@@ -997,8 +997,9 @@ impl<'a> IndexScanNode {
                         s.map(|s| self.par_sets[s].clone())
                     }
                 };
+                // (the heap block stays pinned, as table_index_fetch_reset
+                // keeps it: matches heapam_indexscan.c heapam_index_fetch_reset)
                 let Some(keys) = keys else {
-                    self.heap.done();
                     return Ok(None);
                 };
                 self.live = true;
