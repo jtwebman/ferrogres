@@ -91,6 +91,20 @@ pub fn tablespace_path(spc: Oid) -> String {
     }
 }
 
+/// Up to `buf.len()` bytes of `f` at `offset` (short at end of file).
+fn read_full(f: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read_at(&mut buf[n..], offset + n as u64) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
 /// Upstream `errcode_for_file_access()` plus the `%m` text.
 pub fn file_error(e: &io::Error) -> (errors::SqlState, String) {
     let code = match e.kind() {
@@ -145,6 +159,11 @@ const MAX_FILES: usize = 1000;
 struct Fds {
     /// File, last use (by `clock`), open flags.
     files: HashMap<String, (Arc<File>, AtomicU64, i32)>,
+    /// The paths of relation segments blocks were read from
+    /// ([`Smgr::block_file`]): formatted once per segment, not per block
+    /// read, and looked up with the file under one lock. A path never goes
+    /// stale, so nothing here is forgotten with its file.
+    paths: crate::FastMap<(RelFileLocator, Fork, u32), String>,
     clock: AtomicU64,
     /// At most this many kept open.
     max: usize,
@@ -190,10 +209,6 @@ pub struct Smgr {
     /// cleared whenever one is replaced or a directory is copied/removed.
     pub(crate) relmaps:
         Arc<std::sync::RwLock<std::collections::HashMap<String, Arc<crate::relmap::RelMap>>>>,
-    /// [`Smgr::seg_path`]s of the segments blocks were read from or
-    /// written to ([`Smgr::block_path`]): a path is formatted once per
-    /// segment, not per block (smgr's `SMgrRelation` keeps its open files).
-    paths: Arc<std::sync::RwLock<crate::FastMap<(RelFileLocator, Fork, u32), Arc<str>>>>,
 }
 
 impl Smgr {
@@ -208,7 +223,6 @@ impl Smgr {
             full_switch: Arc::default(),
             stopped: Arc::default(),
             relmaps: Arc::default(),
-            paths: Arc::default(),
         }
     }
 
@@ -323,6 +337,29 @@ impl Smgr {
         Ok(f)
     }
 
+    /// [`Smgr::file`] of the segment holding block `blkno`, for reading.
+    fn block_file(&self, rel: &RelFileLocator, fork: Fork, blkno: u32) -> io::Result<Arc<File>> {
+        let key = (*rel, fork, blkno / RELSEG_SIZE);
+        {
+            let fds = self.fds.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = fds.paths.get(&key)
+                && let Some((f, used, _)) = fds.files.get(p)
+            {
+                used.store(fds.clock.fetch_add(1, Relaxed) + 1, Relaxed);
+                return Ok(f.clone());
+            }
+        }
+        let path = Self::seg_path(rel, fork, key.2);
+        let f = self.file(&path, false)?;
+        let mut fds = self.fds();
+        // ponytail: dropped relations' paths pile up until this size
+        if fds.paths.len() >= 4096 {
+            fds.paths.clear();
+        }
+        fds.paths.insert(key, path);
+        Ok(f)
+    }
+
     /// The data folder.
     pub fn root(&self) -> &std::path::Path {
         &self.root
@@ -332,17 +369,7 @@ impl Smgr {
     /// `offset`; returns how many were read (short at end of file). Errors
     /// keep the OS error so callers can word their own message.
     pub fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let f = self.file(path, false)?;
-        let mut n = 0;
-        while n < buf.len() {
-            match f.read_at(&mut buf[n..], offset + n as u64) {
-                Ok(0) => break,
-                Ok(k) => n += k,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(n)
+        read_full(&*self.file(path, false)?, offset, buf)
     }
 
     /// The whole of a small file.
@@ -1022,10 +1049,9 @@ impl Smgr {
         blkno: u32,
         buf: &[u8; BLCKSZ],
     ) -> Result<()> {
-        let path = self.block_path(rel, fork, blkno);
-        let path = &*path;
+        let path = Self::seg_path(rel, fork, blkno / RELSEG_SIZE);
         let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
-        self.write_at(path, offset, buf).map_err(|e| {
+        self.write_at(&path, offset, buf).map_err(|e| {
             // only a block past the end needs new space (mdextend)
             if e.code == sqlstate::DISK_FULL {
                 extend_error(&path, &io::Error::from_raw_os_error(28))
@@ -1058,28 +1084,6 @@ impl Smgr {
             self.sync(&path)?;
         }
         Ok(())
-    }
-
-    /// The path of the segment holding block `blkno`, cached.
-    fn block_path(&self, rel: &RelFileLocator, fork: Fork, blkno: u32) -> Arc<str> {
-        let key = (*rel, fork, blkno / RELSEG_SIZE);
-        if let Some(p) = self
-            .paths
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-        {
-            return p.clone();
-        }
-        let p: Arc<str> = Self::seg_path(rel, fork, key.2).into();
-        let mut m = self.paths.write().unwrap_or_else(|e| e.into_inner());
-        // ponytail: dropped relations' paths stay until the map is cleared
-        // at this size; the paths never go stale, they only pile up.
-        if m.len() >= 4096 {
-            m.clear();
-        }
-        m.insert(key, p.clone());
-        p
     }
 
     fn seg_path(rel: &RelFileLocator, fork: Fork, segno: u32) -> String {
@@ -1129,11 +1133,10 @@ impl Smgr {
         blkno: u32,
         bufs: &mut [&mut [u8; BLCKSZ]],
     ) -> Result<usize> {
-        let path = self.block_path(rel, fork, blkno);
         let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
         let mut v: Vec<&mut [u8]> = bufs.iter_mut().map(|b| &mut b[..]).collect();
         let n = loop {
-            let r = self.file(&path, false);
+            let r = self.block_file(rel, fork, blkno);
             match r.and_then(|f| crate::fsync::preadv_file(&f, &mut v, offset)) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 r => break r.unwrap_or(0) / BLCKSZ,
@@ -1153,18 +1156,23 @@ impl Smgr {
         blkno: u32,
         buf: &mut [u8; BLCKSZ],
     ) -> Result<()> {
-        let path = self.block_path(rel, fork, blkno);
-        let path = &*path;
         let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
-        let n = self
-            .read_at(path, offset, buf)
+        let path = || Self::seg_path(rel, fork, blkno / RELSEG_SIZE);
+        let n = (self.block_file(rel, fork, blkno))
+            .and_then(|f| read_full(&f, offset, buf))
             .map_err(|e| match e.kind() {
-                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => open_error(&path, &e),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+                    open_error(&path(), &e)
+                }
                 _ => {
                     let (code, m) = file_error(&e);
                     error!(
                         code,
-                        "could not read blocks %u..%u in file \"%s\": %m", blkno, blkno, path, m
+                        "could not read blocks %u..%u in file \"%s\": %m",
+                        blkno,
+                        blkno,
+                        &path(),
+                        m
                     )
                 }
             })?;
@@ -1174,7 +1182,7 @@ impl Smgr {
                 "could not read blocks %u..%u in file \"%s\": read only %zu of %zu bytes",
                 blkno,
                 blkno,
-                path,
+                &path(),
                 n,
                 BLCKSZ
             ));
