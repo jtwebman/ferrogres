@@ -285,6 +285,34 @@ fn show_buffer_usage(out: &mut Out, u: (i64, i64), io_timing: bool) {
     }
 }
 
+/// `show_wal_usage` of [`Instr::wal`] (no WAL buffers, so none full).
+// matches src/backend/commands/explain.c show_wal_usage
+fn show_wal_usage(out: &mut Out, [records, fpi, bytes, fpi_bytes]: [i64; 4]) {
+    if out.format == Format::Text {
+        if records > 0 || fpi > 0 || bytes > 0 || fpi_bytes > 0 {
+            out.indent_text();
+            out.buf.push_str("WAL:");
+            for (n, v) in [
+                ("records", records),
+                ("fpi", fpi),
+                ("bytes", bytes),
+                ("fpi bytes", fpi_bytes),
+            ] {
+                if v > 0 {
+                    out.buf.push_str(&format!(" {n}={v}"));
+                }
+            }
+            out.buf.push('\n');
+        }
+        return;
+    }
+    out.integer("WAL Records", None, records);
+    out.integer("WAL FPI", None, fpi);
+    out.integer("WAL Bytes", None, bytes);
+    out.integer("WAL FPI Bytes", None, fpi_bytes);
+    out.integer("WAL Buffers Full", None, 0);
+}
+
 /// `show_scan_io_usage` / `print_io_usage`.
 // ponytail: there is no read stream; every block fetched counts as one
 // prefetch at distance 1 and each block read as a one-block I/O.
@@ -464,17 +492,21 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         let t = std::time::Instant::now();
         let mut cx = crate::exec_cx(&prepared, ctx);
         cx.ext_params = ext.clone();
-        cx.instr = Some(Instrumentation::new(opts.timing));
+        let mut ins = Instrumentation::new(opts.timing);
+        ins.wal = opts.wal;
+        cx.instr = Some(ins);
         cx.instrument_ctes()?;
         if ctas.is_some_and(|(i, _)| i.skip_data) {
             // WITH NO DATA: the plan is never run.
         } else if let Plan::ModifyTable { .. } = prepared.plan.plan {
+            let w0 = cx.wal_usage();
             let (_, rows) = crate::exec::modify::run(&cx, &prepared.plan.plan)?;
             let n = rows.len() as f64;
             let key = crate::exec::instr::key(&prepared.plan.plan);
             cx.instr.as_ref().unwrap().with(key, |i| {
                 i.nloops = 1.0;
                 i.ntuples = n;
+                cx.add_wal(w0, i);
             });
         } else {
             let mut node = crate::exec::init(&cx, &prepared.plan.plan)?;
@@ -3104,13 +3136,18 @@ impl<'a> Ex<'a> {
             }
         }
         self.show_details(&sh);
-        let blocks = self.stats_of(&sh).map_or((0, 0), |i| i.blocks);
+        let (blocks, wal) = self
+            .stats_of(&sh)
+            .map_or(((0, 0), [0; 4]), |i| (i.blocks, i.wal));
         if self.opts.io && matches!(p, Plan::SeqScan { .. } | Plan::BitmapHeapScan { .. }) {
             show_scan_io(&mut self.out, blocks);
         }
         if self.opts.buffers {
             let t = self.ctx.guc.guc().bool("track_io_timing");
             show_buffer_usage(&mut self.out, blocks, t);
+        }
+        if self.opts.wal {
+            show_wal_usage(&mut self.out, wal);
         }
         self.show_workers(&sh);
         // explain_per_node_hook

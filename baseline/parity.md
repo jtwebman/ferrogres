@@ -742,3 +742,45 @@ same malloc share P5-41 measured), none on TPC-H and none on fsync-bound tpcb. N
 is worse. Stock was not re-measured here; the gain is the cheapest 15-20% left on the front-end path. It does not cover the macOS planning-time share: `LD_PRELOAD`
 measurements were Linux only, and macOS needs the crate (or the zone allocator) to test. Caveat: the crate's build
 is a C compile, and RSS rises about 25%.
+
+## P5-15 data-page reads and eviction writes at tpcb c=1 (macOS)
+
+macOS (36 GB, load 8-16 from other work), 2026-12-16, pgbench tpcb scale 100, c=1, 25 s runs, stock and ours alternating,
+same `postgresql.conf` (initdb default, `wal_sync_method=open_datasync`, data checksums on, `shared_buffers=128MB`).
+`sample` of the session (ours) / backend (stock) for 18 s of each run; per-transaction counts from `pg_stat_io` and
+`pg_stat_wal`. "Warm" runs: `max_wal_size=16GB`, `checkpoint_timeout=30min`, a `CHECKPOINT` and a `cat` of both data
+folders right before each run, so no checkpoint falls in the window and the data files are in the OS cache.
+
+| warm run | stock 1 | ours 1 | stock 2 | ours 2 |
+|---|---|---|---|---|
+| tps | 3250 | 2366 | 3726 | 1055 (WAL flush 60% of the session) |
+| reads / xact | 1.672 | 1.747 | ~1.67 | 1.757 |
+| backend writes / xact (+ bgwriter) | 0.933 (+0.156) | 0.917 | ? (+0.133) | 0.645 |
+| extends / xact | 0.0105 | 0.0090 | | 0.0084 |
+| WAL bytes / FPI per xact | 8327 / 0.987 | 8399 / 0.993 | | 8959 / 1.061 |
+| `pread` per read (samples / reads in window) | 1.24 us | 1.40 us | 1.25 us | 2.1 us (70 samples) |
+| read path, share of session time | `pread` 0.9%, `StartReadBuffer` 5.5% (incl. victim writes) | `read_block` 0.9% | 1.0%, 6.2% | 0.6% |
+| eviction writes, share of session time | `FlushBuffer` 3.7% | `write_page` 3.2% | 4.0% | 0.7% |
+
+So the data-page read is no longer significant: one `pread` of 8 kB on a cached descriptor per block (no open per read,
+no seek, no readahead hint; stock has none on macOS either), about the same time per read as stock, and 4.5% more reads
+per transaction (not chased). P5-2's "slow reads" were the OS cache: in runs where the host had dropped the data files
+from its cache, both servers paid 0.1-0.4 ms per read (stock 661 tps with `pread` 62% of the backend, stock 1711 tps 38%,
+ours 574 tps 50%); a `cat` of the files brings them back to ~1.3 us.
+
+Extends: in runs with a checkpoint's sync phase in the window, ours spent 9.5% of the session in `Smgr::zero_extend`
+(about 1.4 ms per extend), against 0-0.4% without. APFS makes a write that extends a file wait while another thread or
+process fsyncs that file (Python microbenchmark on this Mac: extend mean 6 ms, p99 64 ms under a concurrent fsync loop;
+an overwrite or a read of the same file 14-16 us). Stock is exposed the same way (its checkpointer fsyncs each file once
+in the sync phase, as ours does: `sync files=10-44, longest=0.03-0.5 s` in both logs).
+
+Eviction writes and the bgwriter: stock's bgwriter takes 0.13-0.55 of 0.78-1.09 dirty-page writes per transaction at c=1,
+yet stock's backend still spends 3.7-4.0% in `FlushBuffer`; ours writes every dirty victim itself in 0.7-3.2% of the
+session. A bgwriter would move at most ~3% of c=1 session time to another thread: not worth it at c=1 (proposed task below
+for c>=8 on Linux, where it was not measured).
+
+Fixed here: `pg_stat_wal.wal_fpi`/`wal_fpi_bytes` were always 0 (the per-session `WalUsage` counted images, the cluster's
+`WalStats` did not; now counted at insert like xlog.c `XLogInsertRecord`), and EXPLAIN (ANALYZE, WAL) printed no WAL lines
+(now each node's records, fpi, bytes, fpi bytes as explain.c `show_wal_usage`; stock test `wal_stats`). Gaps:
+`wal_buffers_full` stays 0 (ours writes the WAL tail at a fixed 1 MB, not by `wal_buffers`); parallel workers' WAL is not
+added to their nodes' WAL lines.
