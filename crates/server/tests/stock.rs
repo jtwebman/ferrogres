@@ -30545,6 +30545,14 @@ fn hash_skew() {
     difftest_file("hash_skew.sql", include_str!("sql/hash_skew.sql"), 20);
 }
 
+/// `sql/hash_tlist.sql` (P5-50: a Hash keeps only the inner columns needed
+/// above the join: EXPLAIN ANALYZE Memory Usage and Batches, and rows, in
+/// memory, in batches, outer joins, Parallel Hash); both protocols.
+#[test]
+fn hash_tlist() {
+    difftest_file("hash_tlist.sql", include_str!("sql/hash_tlist.sql"), 10);
+}
+
 /// `sql/work_mem_spill_store.sql` (P2-57: tuplestores and hash aggregates
 /// past work_mem spill: Material, CTEs, windows, recursive CTEs, scroll
 /// cursors, hashed grouping; EXPLAIN ANALYZE storage and batch lines);

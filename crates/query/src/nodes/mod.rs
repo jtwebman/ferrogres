@@ -2819,6 +2819,10 @@ pub enum Plan {
         width: i32,
         workers: u32,
         skew: Option<(Oid, i16, bool)>,
+        /// The columns of `child`'s rows the table keeps, in stock's order
+        /// (its target list: what the join above reads, `build_path_tlist`
+        /// of the inner relation's reltarget); `None`: all of them.
+        cols: Option<Vec<(usize, i16)>>,
     },
     /// `child`'s rows, kept for rescans (nodeMaterial.c). A nested loop
     /// reads its inner side once anyway and a merge join keeps the rows
