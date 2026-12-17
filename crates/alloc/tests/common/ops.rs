@@ -76,7 +76,7 @@ impl Obj {
 pub fn run(data: &[u8]) {
     let mut live: Vec<Obj> = Vec::new();
     let mut away: Vec<Obj> = Vec::new();
-    for (k, c) in data.chunks_exact(4).enumerate() {
+    for (k, c) in data.as_chunks::<4>().0.iter().enumerate() {
         // 1 B .. 1 MiB, mostly small; alignment 8, or 1 B .. 1 MiB
         let size = 1 + (((c[1] as usize) << (c[2] % 21)) >> 8);
         let align = if c[3] & 0x80 != 0 {
