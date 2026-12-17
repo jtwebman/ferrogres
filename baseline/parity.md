@@ -683,3 +683,64 @@ same malloc share P5-41 measured), none on TPC-H and none on fsync-bound tpcb. N
 is worse. Stock was not re-measured here; the gain is the cheapest 15-20% left on the front-end path. It does not cover the macOS planning-time share: `LD_PRELOAD`
 measurements were Linux only, and macOS needs the crate (or the zone allocator) to test. Caveat: the crate's build
 is a C compile, and RSS rises about 25%.
+
+## P5-51 our own allocator (crates/alloc)
+
+`crates/alloc` (740 lines with comments plus a 120-line OS file), the server binary's `#[global_allocator]` behind
+the default-on `alloc` feature (`--no-default-features` builds, the embedded library and WASM keep the system
+allocator). After mimalloc: 4 MiB segments aligned to their size (block -> segment by masking), split into 64 KiB
+slices; pages of 1-16 slices hold one size class (8 B - 256 KiB, 4 classes per doubling); per-thread heaps with
+per-class page lists, so alloc/free of a thread's own block is a list pop/push with no atomics; other threads' frees
+go to the page's atomic remote list (plus a per-segment counter so the owner knows which segments to sweep); at
+thread exit (pthread key destructor) the segments are abandoned and adopted by the next thread that needs a page;
+larger blocks are their own mappings (`mremap` on Linux for realloc). Memory: empty pages return to their segment,
+and their memory to the OS (`MADV_DONTNEED`) once a heap holds more than 2 MiB of such slices; empty segments are
+unmapped except one spare per heap (purged).
+
+RSS fix during the task: the first version kept the freed pages resident and used 8-block pages for every class
+(a 256 KiB class page was 2 MiB); tpcb c=8 peak RSS was 400-430 MB (mimalloc 372-406). A per-heap heap dump showed
+the session heaps' segments fully resident but only ~16 MB of each in live blocks (the 8 KiB buffer pages); after
+purging free slices past 2 MiB per heap, 4-block pages above 8 KiB and keeping only 1-slice pages as a class's last
+page, 296-316 MB.
+
+Linux container (6 CPUs), `scripts/alloc-bench.sh` (now ours = default build, glibc = build without `alloc`,
+mimalloc = that build + `LD_PRELOAD`), 20 s runs, scale 100, server restarted per run. The host was shared with
+another agent's stock tests for most of the runs, so CPU per transaction varied 50-100% between rounds for every
+variant (e.g. glibc select-only c=1 53-87 us). Best of 6 (two passes of 3 rounds), RSS = range of `VmHWM`:
+
+| workload | ours | glibc | mimalloc |
+|---|---|---|---|
+| select-only c=1, tps | 13811 | 14571 | 14419 |
+| select-only c=1, CPU us/xact | 52 | 53 | 48 |
+| select-only c=8, tps | 126181 | 131934 | 122904 |
+| select-only c=8, CPU us/xact | 40 | 39 | 42 |
+| tpcb c=1, tps | 1772 | 2133 | 2305 |
+| tpcb c=1, CPU us/xact | 267 | 281 | 250 |
+| tpcb c=8, tps | 9469 | 7829 | 9406 |
+| tpcb c=8, CPU us/xact | 327 | 398 | 346 |
+| TPC-H SF1 serial, 22 queries, s (2 runs) | 17.9 (17.9-18.3) | 18.4 (18.4-18.4) | 17.3 (17.3-18.6) |
+| peak RSS MB select-only / tpcb / TPC-H | 265-316 / 296-312 / 322 | 233-256 / 238-243 / 276 | 293-385 / 360-406 / 343-351 |
+
+The end-to-end differences are inside the noise. Two measurements that are not:
+- perf, select-only c=1 (`linux-profile.sh`, same build both ways): allocator self time `__rust_alloc` +
+  `__rust_dealloc` 1.7% of server CPU, against glibc `malloc` + `free` + `free@plt` 3.1% (plus unnamed libc
+  internals). Malloc is a small share of this workload now (P5-47's -20% for mimalloc did not reproduce: glibc
+  itself measured 53 us here vs 61 then).
+- In-process planning, `plan_timing` (crates/query/tests/stock.rs, built twice with and without a temporary
+  `#[global_allocator]` in the test file; 40000 repetitions, best of 3 alternating runs), us per statement:
+
+| | Linux glibc | Linux mimalloc | Linux ours | macOS system | macOS ours |
+|---|---|---|---|---|---|
+| SELECT prepare / run | 7.48 / 11.02 | 7.47 / 10.99 | 7.19 / 10.60 | 7.81 / 11.05 | 6.53 / 9.46 |
+| UPDATE accounts prepare | 9.28 | 8.92 | 8.59 | 9.12 | 7.72 |
+| UPDATE branches prepare | 9.02 | 8.82 | 8.44 | 8.75 | 7.38 |
+| INSERT history prepare | 5.47 | 5.23 | 5.16 | 5.52 | 4.59 |
+
+Linux: ours 4-7% below glibc and 1-4% below mimalloc. macOS: 14-17% below the system allocator (its malloc is
+the slow one, P5-36c). Peak RSS sits between glibc and mimalloc. Safety: Miri (stacked borrows, data races; the OS
+layer swaps mmap for `System` under `cfg(miri)`) runs all the crate's tests clean, the stress tests (16 threads,
+cross-thread frees, threads exiting with live blocks, adoption: a test checks abandoned segments come back)
+and the fuzz target `alloc_ops` (shadow model, alignments to 1 MiB, frees from another thread and after a
+thread's exit; ~400k runs with coverage and overflow checks) found nothing; the whole stock binary passes with it.
+Not done: a quiet-host rerun of the pgbench table; purge is count-based (2 MiB per heap), not time-based like
+mimalloc's, so an idle session keeps up to 2 MiB of free pages plus its spare segment's header.
