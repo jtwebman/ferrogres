@@ -435,7 +435,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q6/Q10 serial and default before/after on Linux, Q6 <= 1.15x; md5 = stock; stock binary + isolation green.
 
 ### P5-62 columns read only by a scan filter don't travel up; lazy deform for join probes (Q13 1.65x, Q17)
-- status: todo
+- status: doing (p5-62 agent)
 - deps: none
 - owns: crates/query planner scan_cols / tlist, crates/query/src/exec hash join probe
 - do: from P5-58: Q13 carries o_comment (a heap allocation per row) through the join although only the scan's NOT LIKE reads it: scan_cols appends filter columns to the scan's output, so the executor can't drop them; stock's scan tlist holds only columns needed above (use_physical_tlist aside). Q17 deforms l_quantity/l_extendedprice for all 6M rows while stock deforms only l_partkey until a probe matches (slot_getattr lazily). Also Q13's hash agg: whole first row plus Vec<Group> per group, three pointer hops vs stock's two.
