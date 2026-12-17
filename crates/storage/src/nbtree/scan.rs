@@ -648,12 +648,14 @@ impl<'a> BtScan<'a> {
             if !is_leaf(p) || ignore(p) || first > page::max_offset(p) {
                 return Ok(None);
             }
-            if compare(&self.ix, key, p, first)? < cmpval
-                || !is_rightmost(p) && compare(&self.ix, key, p, P_HIKEY)? >= cmpval
-            {
+            if !is_rightmost(p) && compare(&self.ix, key, p, P_HIKEY)? >= cmpval {
                 return Ok(None);
             }
+            // (binsrch's low past the first item: `key` sorts after it)
             let off = binsrch(&self.ix, key, p)?;
+            if off + key.backward as u16 <= first {
+                return Ok(None);
+            }
             self.read_items(p, off, &mut buf).map(Some)
         });
         let read = read.ok().flatten();
