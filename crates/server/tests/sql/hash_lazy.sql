@@ -66,3 +66,21 @@ set min_parallel_table_scan_size = 0;
 select count(*), sum(hl_o.price), md5(string_agg(hl_o.note || hl_i.name, ',' order by hl_o.id))
   from hl_o join hl_i on hl_o.k = hl_i.k where hl_o.comment not like '%special%';
 select count(*), sum(hl_o.price) from hl_o left join hl_i on hl_o.k = hl_i.k + 700;
+reset max_parallel_workers_per_gather;
+-- the target scan of UPDATE / DELETE / MERGE / FOR UPDATE with filter-only
+-- columns: the rows keep them
+create table hl_u (a int, b int, c text, d numeric) with (autovacuum_enabled = off);
+insert into hl_u select g, g % 10, 'c' || g, g * 0.5 from generate_series(1, 200) g;
+update hl_u set a = -a where b = 3 and c like 'c%' and d > 10;
+delete from hl_u where c like '%5' and b > 2 returning *;
+select * from hl_u for update of hl_u limit 0;
+select a, b from hl_u where c like '%7' and d < 50 order by a for update;
+merge into hl_u u using (select g from generate_series(1, 20) g) s on u.a = s.g and u.c like '%1%'
+  when matched then update set d = d + 1;
+select count(*), sum(a), sum(b), sum(d), md5(string_agg(c, ',' order by a)) from hl_u;
+create table hl_up (a int, b int, c text) partition by range (a);
+create table hl_up1 partition of hl_up for values from (0) to (100);
+create table hl_up2 partition of hl_up for values from (100) to (300);
+insert into hl_up select g, g % 10, 'c' || g from generate_series(1, 200) g;
+update hl_up set a = a + 100 where c like '%9' and b = 9;
+select count(*), sum(a), md5(string_agg(c || b, ',' order by a, c)) from hl_up;
