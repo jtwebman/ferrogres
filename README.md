@@ -34,14 +34,20 @@ ported to Rust on our public extension API.
 
 ### Speed
 
-The target is 1.0x stock, judged on Linux. Where we are (ratios = our time / stock's,
-lower is better):
+The target is 1.0x stock, judged on Linux. Latest Linux baseline (2026-12-17); for time,
+lower is better, for throughput, higher is better:
 
-- **TPC-H SF1:** the slowest queries went from 3-4x stock to about 1.5-2x during
-  Phase 5. Plans now match stock's; the remaining gap is executor cost.
-- **pgbench:** writes (tpcb) 0.65-0.86x stock's throughput, select-only about 0.5x.
-  The select-only gap is mostly per-statement parse/plan CPU and memory allocation;
-  our own Rust allocator is in progress.
+| Benchmark | Ours vs stock | Two days earlier |
+|---|---|---|
+| TPC-H SF1, 22 queries, serial (time) | 1.37x | 2.37x |
+| TPC-H SF1, 22 queries, parallel (time) | 1.31x | 2.65x |
+| pgbench select-only, 1 client (throughput) | 0.69 | 0.54 |
+| pgbench select-only, prepared (throughput) | 0.79 | 0.70 |
+| pgbench tpcb (writes, throughput) | 0.61-0.85 | 0.65-0.86 |
+| COPY 6M rows (time) | 2.6x | not measured |
+
+All 22 TPC-H results are identical to stock's. The biggest remaining costs are CPU per
+statement (parse/plan) and per write transaction, COPY, and DDL; each has a task in BACKLOG.md.
 
 Measurements and write-ups: [baseline/parity.md](baseline/parity.md).
 

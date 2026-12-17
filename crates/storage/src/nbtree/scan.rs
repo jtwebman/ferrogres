@@ -36,6 +36,8 @@ struct Key {
     k: ScanKey,
     /// The strategy in index order (commuted for DESC columns).
     eff: u16,
+    /// `k.cmp` resolved.
+    fast: Fast,
     req_fwd: bool,
     req_bkwd: bool,
 }
@@ -109,6 +111,18 @@ pub struct BtScan<'a> {
     spare: std::cell::Cell<Option<Arc<[u8]>>>,
     /// [`Self::first`]'s insertion key columns, reused.
     ins_keys: Vec<Option<Datum>>,
+    /// The key columns' comparisons resolved ([`key_fast`]), for the
+    /// insertion keys.
+    fast: Vec<Fast>,
+    /// The highest column a key is on, and whether the columns up to it
+    /// are fixed-width ones every key compares in place
+    /// ([`Self::checkkeys`] reads them from the tuple's bytes).
+    maxatt: usize,
+    inline: bool,
+    /// The leading fixed-width columns' offsets ([`cache_offsets`]), and
+    /// the insertion key's inline columns, reused.
+    offs: Vec<usize>,
+    ins_inline: Vec<InlineKey>,
 }
 
 /// One participant's view of a parallel scan: the shared position, the
@@ -263,7 +277,14 @@ impl<'a> BtScan<'a> {
             hint: None,
             spare: Default::default(),
             ins_keys: Vec::new(),
+            fast: Vec::new(),
+            maxatt: 0,
+            inline: false,
+            offs: Vec::new(),
+            ins_inline: Vec::new(),
         };
+        s.fast = key_fast(&s.ix);
+        s.offs = cache_offsets(&s.ix.atts);
         s.set_keys(keys);
         s
     }
@@ -284,6 +305,26 @@ impl<'a> BtScan<'a> {
         killed
     }
 
+    /// [`Self::rescan`] with the keys it has, given new arguments: key `i`
+    /// gets `args[i]` where that is `Some` (an `IS NULL` key's stays
+    /// `None`). No new keys built, no comparison resolved again.
+    pub fn rescan_args(&mut self, args: &[Option<Datum>], near: Option<u32>) -> Result<()> {
+        debug_assert!(self.par.is_none());
+        let killed = self.killitems();
+        self.buf.clear();
+        self.killed.clear();
+        self.started = false;
+        self.done = false;
+        self.hint = near;
+        for (k, a) in self.keys.iter_mut().zip(args) {
+            if a.is_some() {
+                k.k.arg.clone_from(a);
+            }
+        }
+        self.set_inline();
+        killed
+    }
+
     /// `_bt_preprocess_keys`, the little of it there is.
     fn set_keys(&mut self, keys: Vec<ScanKey>) {
         let ix = &self.ix;
@@ -298,8 +339,14 @@ impl<'a> BtScan<'a> {
         while neq < ix.nkeyatts() && has_eq(neq + 1) {
             neq += 1;
         }
-        self.keys.clear();
-        self.keys.extend(keys.into_iter().map(|k| {
+        // (a rescan's keys mostly have the comparisons the last ones had)
+        let old = std::mem::take(&mut self.keys);
+        let fast_of = |j: usize, k: &ScanKey| match old.get(j) {
+            Some(o) if o.k.cmp.same(&k.cmp) => o.fast,
+            _ => Fast::of(&k.cmp),
+        };
+        self.keys.extend(keys.into_iter().enumerate().map(|(j, k)| {
+            let fast = fast_of(j, &k);
             let desc = ix.keys.get(k.attno - 1).is_some_and(|c| c.desc);
             let eff = if desc && k.strategy != BT_EQUAL {
                 commute(k.strategy)
@@ -316,10 +363,24 @@ impl<'a> BtScan<'a> {
             Key {
                 k,
                 eff,
+                fast,
                 req_fwd,
                 req_bkwd,
             }
         }));
+        self.set_inline();
+    }
+
+    /// [`Self::checkkeys`]' `maxatt` and `inline` for the keys.
+    fn set_inline(&mut self) {
+        let ix = &self.ix;
+        self.maxatt = self.keys.iter().map(|k| k.k.attno).max().unwrap_or(0);
+        self.inline = self.maxatt <= self.offs.len()
+            && self.keys.iter().all(|k| match &k.k.arg {
+                None => true,
+                Some(Datum::ByVal(_)) => k.fast.inline_for(&ix.atts[k.k.attno - 1]),
+                Some(_) => false,
+            });
     }
 
     /// Try starting on leaf `blk` (where an earlier scan of the index got
@@ -607,9 +668,14 @@ impl<'a> BtScan<'a> {
             backward: goback,
             allequalimage: false,
             anynullkeys: false,
+            fast: std::mem::take(&mut self.fast),
+            inline: std::mem::take(&mut self.ins_inline),
         };
+        key.prepare(&self.ix, &self.offs);
         let r = self.first_from(&mut key, positions);
         self.ins_keys = key.keys;
+        self.fast = key.fast;
+        self.ins_inline = key.inline;
         r
     }
 
@@ -702,18 +768,49 @@ impl<'a> BtScan<'a> {
     /// truncated high key, whose missing columns pass):
     /// `(matches, continue the scan)`.
     fn checkkeys(&self, t: &[u8], natts: usize) -> Result<(bool, bool)> {
-        let n = self.keys.iter().map(|k| k.k.attno).max().unwrap_or(0);
-        let vals = &mut *self.vals.borrow_mut();
-        self.ix.deform_into(t, n.min(natts), vals)?;
+        let n = self.maxatt.min(natts);
+        // the fixed-width columns' bytes (`index_getattr`), or the values
+        let mut raw: [Option<&[u8]>; INDEX_MAX_KEYS] = [None; INDEX_MAX_KEYS];
+        let mut vals = None;
+        if self.inline && !has_nulls(t) {
+            // (attcacheoff)
+            let tp = &t[ITUP_HDR.min(t.len())..];
+            for (i, a) in self.ix.atts[..n].iter().enumerate() {
+                let off = self.offs[i];
+                raw[i] = Some(
+                    tp.get(off..off + a.len as usize)
+                        .ok_or_else(|| corrupted(t))?,
+                );
+            }
+        } else if self.inline {
+            let mut cur = AttCursor::new(t)?;
+            for (i, a) in self.ix.atts[..n].iter().enumerate() {
+                raw[i] = cur.next_fixed(a)?;
+            }
+        } else {
+            let v = vals.insert(self.vals.borrow_mut());
+            self.ix.deform_into(t, n, v)?;
+        }
         for k in &self.keys {
             if k.k.attno > natts {
                 continue;
             }
-            let col = &self.ix.keys[k.k.attno - 1];
+            let i = k.k.attno - 1;
+            let col = &self.ix.keys[i];
             let req = if self.backward { k.req_bkwd } else { k.req_fwd };
-            let v = &vals[k.k.attno - 1];
-            let pass = match (&k.k.arg, v) {
-                (None, v) => v.is_none(),
+            // the column against the key's argument: None if it is NULL
+            let c = match (&vals, &k.k.arg) {
+                (None, None) => raw[i].map(|_| 0),
+                (None, Some(arg)) => raw[i].map(|b| k.fast.raw(b, arg.word())),
+                (Some(v), None) => v[i].as_ref().map(|_| 0),
+                // (call_cmp with the key's comparison)
+                (Some(v), Some(arg)) => match &v[i] {
+                    Some(d) => Some(k.fast.cmp(&k.k.cmp, d, arg)?),
+                    None => None,
+                },
+            };
+            let pass = match (&k.k.arg, c) {
+                (None, c) => c.is_none(),
                 (Some(_), None) => {
                     // NULLs sort at one end: past them nothing matches;
                     // before them, the scan goes on (it may have started
@@ -721,17 +818,13 @@ impl<'a> BtScan<'a> {
                     let stop = (k.req_fwd || k.req_bkwd) && (col.nulls_first == self.backward);
                     return Ok((false, !stop));
                 }
-                (Some(arg), Some(v)) => {
-                    // (call_cmp with the key's comparison)
-                    let c = support_cmp(&k.k.cmp, v, arg)?;
-                    match k.k.strategy {
-                        BT_LESS => c < 0,
-                        BT_LESS_EQUAL => c <= 0,
-                        BT_EQUAL => c == 0,
-                        BT_GREATER_EQUAL => c >= 0,
-                        _ => c > 0,
-                    }
-                }
+                (Some(_), Some(c)) => match k.k.strategy {
+                    BT_LESS => c < 0,
+                    BT_LESS_EQUAL => c <= 0,
+                    BT_EQUAL => c == 0,
+                    BT_GREATER_EQUAL => c >= 0,
+                    _ => c > 0,
+                },
             };
             if !pass {
                 return Ok((false, !req));

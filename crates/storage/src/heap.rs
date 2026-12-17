@@ -1707,6 +1707,30 @@ impl<'a> HeapScan<'a> {
         });
     }
 
+    /// `heap_rescan`: start over at the first block, the relation's length
+    /// read again (`initscan`). `false` (nothing done) for a parallel scan
+    /// or one with its own snapshot; not for one with a block range.
+    // matches src/backend/access/heap/heapam.c heap_rescan
+    pub fn rescan(&mut self) -> Result<bool> {
+        if self.parallel.is_some() || self.latest.is_some() {
+            return Ok(false);
+        }
+        self.release();
+        self.unpin();
+        self.unpin_ahead();
+        let c = &self.cluster;
+        self.nblocks = c.buffers.nblocks(&c.smgr, self.rel, Fork::Main)?;
+        self.strategy = match self.rel.backend {
+            None => c.buffers.scan_strategy(self.nblocks),
+            Some(_) => None,
+        };
+        (self.next_block, self.off, self.max_off, self.distance) = (0, 0, 0, 0);
+        self.done = false;
+        self.cur = None;
+        self.all_visible = false;
+        Ok(true)
+    }
+
     /// The relation scanned.
     pub fn rel(&self) -> RelFileLocator {
         self.rel

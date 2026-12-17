@@ -3,63 +3,86 @@
 Target: 1.0x stock, judged on Linux. Measured in the Linux arm64 container (`scripts/linux-check.sh bench`,
 Ubuntu 26.04, `--cpus 6` of the Docker VM's 8 CPUs / 16 GB, data dirs on the container filesystem), stock and
 ours side by side in the same container, stock initdb data dirs, default config, ours a release build
-(`cargo build --release`, no LTO). Source: main at 17d9b979 (P5-32a branch on top), 2026-12-15/16.
+(`cargo build --release`, no LTO). Source: slice a main at 17d9b979, 2026-12-15/16; slice b (the tables below) main at dcb21175 (P5-49, own allocator), 2026-12-17.
 **Load:** the Mac host was busy with another agent (load average 17-21 on 14 cores for all runs), and the VM
 shares it, so only the ratios mean anything. Runs alternate stock/ours.
 macOS column: the latest figure in BACKLOG done notes (busy machine, +-2x; older than the Linux column).
 
-## pgbench, scale 100, 30 s runs, best of 2 rounds (ours/stock tps, higher is better)
+## pgbench, scale 100, 30 s runs, best of 3 rounds (ours/stock tps, higher is better), 2026-12-17
 
-| mode | clients | stock tps | ours tps | Linux ratio | macOS ratio (task) |
-|---|---|---|---|---|---|
-| tpcb | 1 | 1631 | 1405 | 0.86 | 0.44 (P5-2) |
-| tpcb | 8 | 7244 | 4708 | 0.65 | 0.49 (P5-18) |
-| tpcb | 32 | 15064 | 9726 | 0.65 | 0.92 (P5-19) |
-| select-only | 1 | 25302 | 13603 | 0.54 | 0.49 (P5-22) |
-| select-only -M prepared | 1 | 32480 | 22823 | 0.70 | not measured |
-| select-only | 8 | 246056 | 127513 | 0.52 | 0.72 (P5-19) |
-| select-only | 32 | 232266 | 125167 | 0.54 | 0.51 (P5-22) |
+Stock and ours alternate order each round. Mac load average 17-24 during the runs (P5-55 on the host). "before" =
+slice a ratio (2026-12-15/16, best of 2). CPU = server CPU per transaction in us, minimum of 3 rounds: stock = the
+postmaster's exited children (backends), ours = all threads of the process (autovacuum on in both).
 
-select-only is CPU-bound per statement (ours at c=8 and c=32 is flat at about 125k tps on 6 CPUs, so no
-lock collapse any more); tpcb c=32 scales as well as stock.
+| mode | clients | stock tps | ours tps | ratio | before | stock cpu us/xact | ours cpu us/xact | cpu ratio |
+|---|---|---|---|---|---|---|---|---|
+| tpcb | 1 | 2778 | 2359 | 0.85 | 0.86 | 144 | 238 | 1.65 |
+| tpcb | 8 | 8644 | 5612 | 0.65 | 0.65 | 234 | 406 | 1.74 |
+| tpcb | 32 | 19613 | 11955 | 0.61 | 0.65 | 184 | 297 | 1.61 |
+| select-only | 1 | 21854 | 15020 | 0.69 | 0.54 | 28 | 48 | 1.71 |
+| select-only -M prepared | 1 | 25958 | 20404 | 0.79 | 0.70 | 21 | 31 | 1.48 |
+| select-only | 8 | 278811 | 140505 | 0.50 | 0.52 | 17 | 36 | 2.12 |
+| select-only | 32 | 231512 | 155464 | 0.67 | 0.54 | 23 | 35 | 1.52 |
 
-## TPC-H SF1, best of 3, `psql -A -t` output md5 compared with stock: all 22 queries identical, both modes
+(Stock tps here is higher than in slice a, 2778 vs 1631 at tpcb c=1, so the VM or its disk was faster this time; only
+the ratios compare.) select-only c=8 0.50 against c=32 0.67 is run noise on a loaded host (ours c=8 140k vs c=32 155k).
 
-Serial = `max_parallel_workers_per_gather=0`; default = 2 workers. Time ratio ours/stock, lower is better.
-Stock serial Q1 is slow here (2.35 s vs 0.82 s with workers). Loading SF1 (copy, keys, indexes, vacuum analyze):
-stock 18 s, ours 58 s. All 22 queries ran (no subset).
+## TPC-H SF1, best of 3, `psql -A -t` output md5 compared with stock: all 22 queries identical, both modes (2026-12-17)
 
-| query | serial stock s | serial ours s | serial ratio | default stock s | default ours s | default ratio | macOS ratio (default config) |
-|---|---|---|---|---|---|---|---|
-| Q1 | 2.353 | 3.837 | 1.63 | 0.820 | 1.321 | 1.61 | 2.0 (P5-11) |
-| Q2 | 0.160 | 0.137 | 0.86 | 0.132 | 0.105 | 0.80 | 0.75 (12-14) |
-| Q3 | 0.419 | 1.155 | 2.76 | 0.173 | 0.434 | 2.51 | 8 serial (12-14) |
-| Q4 | 0.204 | 0.542 | 2.66 | 0.095 | 0.342 | 3.60 | 4.7 (12-14) |
-| Q5 | 0.764 | 1.082 | 1.42 | 0.250 | 0.373 | 1.49 | 2.0 (12-14) |
-| Q6 | 0.289 | 0.855 | 2.96 | 0.126 | 0.250 | 1.98 | 1.78 (P5-17) |
-| Q7 | 0.806 | 1.870 | 2.32 | 0.302 | 1.716 | 5.68 | 7.5 (12-14) |
-| Q8 | 0.291 | 0.476 | 1.64 | 0.137 | 0.201 | 1.47 | 2.5 (12-14) |
-| Q9 | 1.272 | 3.550 | 2.79 | 0.479 | 1.599 | 3.34 | 6.8 serial (12-14) |
-| Q10 | 0.490 | 1.296 | 2.64 | 0.176 | 0.376 | 2.14 | 3.2 (12-14) |
-| Q11 | 0.053 | 0.080 | 1.51 | 0.041 | 0.068 | 1.66 | 2.2 (12-14) |
-| Q12 | 0.556 | 1.885 | 3.39 | 0.198 | 0.584 | 2.95 | 3.5 (P5-10) |
-| Q13 | 0.715 | 1.819 | 2.54 | 0.271 | 0.692 | 2.55 | 3.6 (12-14) |
-| Q14 | 0.289 | 0.764 | 2.64 | 0.133 | 0.262 | 1.97 | 1.76 (P5-17) |
-| Q15 | 0.602 | 1.427 | 2.37 | 0.263 | 0.498 | 1.89 | 6.8 (12-14) |
-| Q16 | 0.176 | 0.482 | 2.74 | 0.082 | 0.205 | 2.50 | 5.6 serial (12-14) |
-| Q17 | 0.376 | 1.174 | 3.12 | 0.343 | 1.106 | 3.22 | 4.4 (12-14) |
-| Q18 | 0.905 | 2.108 | 2.33 | 0.902 | 2.181 | 2.42 | 2.8 (P5-22) |
-| Q19 | 0.028 | 0.077 | 2.75 | 0.020 | 0.029 | 1.45 | 1.4 (12-14) |
-| Q20 | 0.171 | 0.240 | 1.40 | 0.155 | 0.225 | 1.45 | 2.3 (12-14) |
-| Q21 | 0.468 | 1.866 | 3.99 | 0.200 | 1.191 | 5.96 | 9.9 (12-14) |
-| Q22 | 0.058 | 0.442 | 7.62 | 0.027 | 0.355 | 13.15 | 13 serial (12-14) |
-| total | 11.445 | 27.164 | 2.37 | 5.325 | 14.113 | 2.65 | 5.1 (12-14) |
+Serial = `max_parallel_workers_per_gather=0`; default = 2 workers. Time ratio ours/stock, lower is better; "before" = slice a
+(2026-12-15/16). Stock and ours alternate per repetition in the same container; Mac load average 17-24 (P5-55 on the host).
 
-Worst default-mode ratios: Q22 13.2x, Q21 6.0x, Q7 5.7x, Q4 3.6x, Q9 3.3x, Q17 3.2x, Q12 3.0x.
+| query | serial stock s | serial ours s | serial ratio | serial before | default stock s | default ours s | default ratio | default before |
+|---|---|---|---|---|---|---|---|---|
+| Q1 | 2.186 | 2.703 | 1.24 | 1.63 | 0.850 | 0.959 | 1.13 | 1.61 |
+| Q2 | 0.158 | 0.178 | 1.13 | 0.86 | 0.152 | 0.202 | 1.33 | 0.80 |
+| Q3 | 0.424 | 0.607 | 1.43 | 2.76 | 0.196 | 0.247 | 1.26 | 2.51 |
+| Q4 | 0.219 | 0.255 | 1.16 | 2.66 | 0.118 | 0.126 | 1.07 | 3.60 |
+| Q5 | 0.824 | 0.923 | 1.12 | 1.42 | 0.341 | 0.405 | 1.19 | 1.49 |
+| Q6 | 0.281 | 0.528 | 1.88 | 2.96 | 0.128 | 0.151 | 1.18 | 1.98 |
+| Q7 | 0.796 | 0.993 | 1.25 | 2.32 | 0.356 | 0.482 | 1.35 | 5.68 |
+| Q8 | 0.289 | 0.369 | 1.28 | 1.64 | 0.152 | 0.238 | 1.57 | 1.47 |
+| Q9 | 1.350 | 1.877 | 1.39 | 2.79 | 0.900 | 0.663 | 0.74 | 3.34 |
+| Q10 | 0.538 | 0.816 | 1.52 | 2.64 | 0.218 | 0.324 | 1.49 | 2.14 |
+| Q11 | 0.053 | 0.061 | 1.15 | 1.51 | 0.051 | 0.068 | 1.33 | 1.66 |
+| Q12 | 0.585 | 0.757 | 1.29 | 3.39 | 0.206 | 0.269 | 1.31 | 2.95 |
+| Q13 | 0.684 | 1.146 | 1.68 | 2.54 | 0.336 | 0.666 | 1.98 | 2.55 |
+| Q14 | 0.284 | 0.389 | 1.37 | 2.64 | 0.138 | 0.183 | 1.33 | 1.97 |
+| Q15 | 0.589 | 0.848 | 1.44 | 2.37 | 0.278 | 0.390 | 1.40 | 1.89 |
+| Q16 | 0.180 | 0.260 | 1.44 | 2.74 | 0.090 | 0.117 | 1.30 | 2.50 |
+| Q17 | 0.342 | 0.653 | 1.91 | 3.12 | 0.356 | 0.678 | 1.90 | 3.22 |
+| Q18 | 0.832 | 1.178 | 1.42 | 2.33 | 0.974 | 1.438 | 1.48 | 2.42 |
+| Q19 | 0.031 | 0.039 | 1.26 | 2.75 | 0.026 | 0.030 | 1.15 | 1.45 |
+| Q20 | 0.179 | 0.221 | 1.23 | 1.40 | 0.170 | 0.214 | 1.26 | 1.45 |
+| Q21 | 0.507 | 0.778 | 1.53 | 3.99 | 0.235 | 0.351 | 1.49 | 5.96 |
+| Q22 | 0.057 | 0.068 | 1.19 | 7.62 | 0.034 | 0.034 | 1.00 | 13.15 |
+| total | 11.388 | 15.647 | 1.37 | 2.37 | 6.305 | 8.235 | 1.31 | 2.65 |
 
-## Not measured in this slice
+Worst default-mode ratios now: Q13 1.98x, Q17 1.90x, Q8 1.57x, Q10 1.49x, Q21 1.49x, Q18 1.48x. Serial: Q17 1.91x, Q6 1.88x,
+Q13 1.68x. Stock Q9 default is slower than ours here (0.90 vs 0.66 s; a noisy single best of 3, stock Q9 was 0.48 s in slice a).
+The old per-query macOS column is dropped (older than both Linux columns); see the per-task sections.
 
-create/drop table loop (macOS 2.9x after P5-1), COPY load (macOS 1.2x), x86_64 Linux.
+## Worst gaps now (2026-12-17, everything above 1.05x)
+
+- pgbench tpcb c=32 0.61x, c=8 0.65x, c=1 0.85x: 1.6-1.7x the server CPU per transaction, user time (P5-41, P5-38).
+- pgbench select-only c=8 0.50x, c=32 0.67x, c=1 0.69x, prepared 0.79x: per-statement CPU, planner and parse 38%,
+  malloc, atomics without LSE (see "Top costs", P5-36c); prepared is the closest, so planning is the main part.
+- create/drop table loop 2.93x and COPY lineitem 2.63x (cause not yet profiled; the macOS COPY figure was 1.2x).
+- TPC-H serial total 1.37x: Q17 1.91, Q6 1.88, Q13 1.68, Q21 1.53, Q10 1.52, Q15 1.44, Q16 1.44, Q3 1.43, Q18 1.42, Q9 1.39,
+  Q14 1.37 and the rest 1.12-1.29 (Q5 1.12, Q2 1.13, Q11 1.15, Q4 1.16, Q22 1.19). Cause not profiled this slice; Q6 is
+  a pure scan+filter, so per-tuple scan/expression cost.
+- TPC-H default total 1.31x: Q13 1.98, Q17 1.90, Q8 1.57, Q10 1.49, Q21 1.49, Q18 1.48, Q15 1.40, Q7 1.35, Q2 1.33,
+  Q11 1.33, Q14 1.33, Q12 1.31, Q16 1.30, Q3 1.26, Q20 1.26, Q5 1.19, Q6 1.18, Q19 1.15, Q1 1.13, Q4 1.07. Only
+  Q22 (1.00) and Q9 (0.74, stock noisy) are at parity. Q18 is the hash-join-spill case of P5-49.
+
+## Create/drop and COPY (2026-12-17, best of 3, `scripts/linux-bench.sh ddl`)
+
+| test | stock s | ours s | ours/stock |
+|---|---|---|---|
+| 100x `create table (int primary key, text)` + drop | 0.123 | 0.360 | 2.93 |
+| `\copy` SF1 lineitem (6M rows, csv) into a heap table with no indexes | 5.46 | 14.37 | 2.63 |
+
+(macOS before: create/drop 2.9x, COPY 1.2x; the COPY gap on Linux is new information.) Not measured: x86_64 Linux.
 
 ## Profiling on Linux
 
@@ -979,3 +1002,66 @@ Left:
    under the `min(ps_supplycost)` SubPlan read the heap page again per SubPlan run (6035 hits against stock's 4829).
 3. `IndexKeys::key_sets` evaluates the keys into new `Vec`s per probe and clones the `Support` (an `Arc` shared by
    all workers) per key: ~8% of the probe.
+
+## P5-55 btree key comparison, correlated SubPlan rescan (macOS)
+
+macOS, SF1, 2026-12-17, both servers on one stock-loaded data dir (copied), default `postgresql.conf`; each cell best
+of 5, best of four rounds alternating stock / before (main 7e3fcbc9) / after, ms (ours/stock). Load average 8-33
+(other agents). Output md5 identical to stock for all five queries in both modes, every run.
+
+| query | stock serial | before | after | stock default | before | after |
+|---|---|---|---|---|---|---|
+| Q22 | 58.4 | 60.2 (1.03) | 57.8 (0.99) | 29.0 | 25.3 (0.87) | 23.9 (0.82) |
+| Q21 | 575.1 | 710.7 (1.24) | 673.9 (1.17) | 246.7 | 266.2 (1.08) | 254.1 (1.03) |
+| Q2 | 163.8 | 160.3 (0.98) | 157.5 (0.96) | 144.6 | 153.2 (1.06) | 138.3 (0.96) |
+| Q17 | 401.5 | 579.5 (1.44) | 593.0 (1.48) | 405.3 | 597.6 (1.47) | 587.1 (1.45) |
+| Q20 | 125.2 | 165.2 (1.32) | 133.7 (1.07) | 135.1 | 167.0 (1.24) | 133.6 (0.99) |
+
+A probe-only query (nested loop of 79k index-only probes of `lineitem (l_partkey, l_suppkey)` from `partsupp`,
+serial): stock 61 ms, before 112, after 92.
+
+What changed:
+
+- Btree comparisons (`_bt_compare`, `_bt_checkkeys`): each key's comparison proc is resolved once (`Fast`, the
+  `ScanKey`'s `sk_func`): btint2/4/8cmp, date_cmp, btoidcmp, timestamp(tz)_cmp compare the stored bytes in place,
+  others call the `Support` as before. The insertion key keeps the leading integer columns with their offset in a
+  tuple without NULLs (`attcacheoff`) and their value as a word (`ScanInsert::inline`), so `compare` reads them
+  straight from the item: no `AttCursor`, no `Datum`, no lookup per call. `checkkeys` does the same when the
+  columns up to the last key are fixed-width (no `deform_into`). Fixed-width loads instead of a copy of a variable
+  length (was a `memmove` call per value, in `AttCursor::next` too). From `sample`: about 10 ns per compare, was ~22.
+- Rescans set only the key arguments (`IndexKeys::eval_args`, `BtScan::rescan_args`): when the key set's layout
+  can't change between probes (no array keys, no row-typed arguments: learned from the first `key_sets`), a probe
+  evaluates the arguments into a reused `Vec` and writes them into the scan's keys; no `Vec<Vec<ScanKey>>`, no
+  `Support` (`Arc`) clone per key, no `set_keys`.
+- Correlated SubPlans rescan their plan (nodeSubplan.c `ExecScanSubPlan`) instead of building it again per run:
+  one plan state per SubPlan in the `ExecCx` (`es_subplanstates`: the hash join evaluates Q2's SubPlan from its
+  hash key and from its hash clause, and stock runs one plan for both). `ExecReScan` for SeqScan (`heap_rescan`),
+  BitmapHeapScan, Result, SubqueryScan, plain/sorted Agg and NestLoop (an unparameterized inner side read again
+  into a new tuplestore; not under Memoize), besides the index scans P5-54 did; any other node in the tree (hash
+  join, sort, CTE scan, ...) and the plan is built again as before. A run that filled an uncorrelated SubPlan's
+  cache (an InitPlan inside the SubPlan) builds it again next time too: that answer may depend on the parameters
+  and stock would recompute it (`extParam`).
+
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) of Q2, serial, the `min(ps_supplycost)` SubPlan (shared hit+read):
+
+| | stock | before | after |
+|---|---|---|---|
+| Aggregate (1207 loops) | 25361 | 26656 | 25361 |
+| Index Scan partsupp_pkey (1207 loops) | 4841 | 4930 | 4841 |
+| Index Scan supplier_pkey (4828 loops) | 14484 | 14484 | 14484 |
+| Index Scan nation_pkey (4828 loops) | 4829 | 6035 | 4829 |
+
+Loops identical. The rest of Q2's plan matches stock's counts too, except the Hash's temp buffers (stock's 8
+batches spill; ours don't), the Sort's memory and 9 hits stock's Sort adds over its input. Q20's SubPlan (Aggregate over an index scan, 8508 loops) matches
+stock, before and after.
+
+Left:
+
+1. Q17 (1.45x) is its lineitem seq scan and hash join, not the SubPlan (17% of the profile). Its SubPlan's Bitmap
+   Heap Scan builds the bitmap with a new `BtScan` per run (`BitmapTree::Index`), and the Bitmap Index Scan has no
+   Buffers line (stock: `shared hit=18194 read=231`; the Bitmap Heap Scan total is 6249 short).
+2. Probes are still ~1.5x stock in the probe-only query: index-only scans check the visibility map through
+   `read_frame` per tuple (`VmBuffer::all_visible`, ~8%; stock keeps the VM buffer pinned), `IndexCols::row` deforms
+   with `dbenc::from_disk`'s per-column check, and the per-probe executor bookkeeping (`IndexScanNode::next`, stats).
+3. Nodes without a rescan (Hash Join, Sort, Limit, Material over a parameter-free side, CTE scans) still make a
+   correlated SubPlan build its whole plan per run.
