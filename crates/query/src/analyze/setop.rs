@@ -111,7 +111,7 @@ pub(super) fn transform_set_operation_stmt(
         alias: None,
         eref: Alias {
             aliasname: "unnamed_join".into(),
-            colnames: names.clone(),
+            colnames: names.clone().into(),
         },
         security_barrier: false,
         security_quals: Vec::new(),
@@ -124,7 +124,7 @@ pub(super) fn transform_set_operation_stmt(
             rtindex: jrti,
             names: Alias {
                 aliasname: "unnamed_join".into(),
-                colnames: names,
+                colnames: names.into(),
             }
             .into(),
             columns: std::rc::Rc::new(vars.into_iter().map(Some).collect()),
@@ -217,7 +217,8 @@ impl ParseState<'_> {
                 .iter()
                 .filter(|t| !t.resjunk)
                 .map(|t| t.resname.clone().unwrap_or_default())
-                .collect();
+                .collect::<Vec<_>>()
+                .into();
             self.add_rte(RangeTblEntry {
                 kind: RteKind::Subquery(Box::new(sub)),
                 alias: None,

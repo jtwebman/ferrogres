@@ -172,7 +172,8 @@ pub(super) fn expand_inherited_tables(
                         .unwrap_or(&a.attname)
                         .clone()
                 })
-                .collect();
+                .collect::<Vec<_>>()
+                .into();
             q.rtable.push(RangeTblEntry {
                 kind: RteKind::Relation {
                     relid: child,

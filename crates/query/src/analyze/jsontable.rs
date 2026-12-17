@@ -90,7 +90,7 @@ impl ParseState<'_> {
         tf.lateral = jt.lateral || tf.is_lateral();
         let alias = jt.alias.as_ref().map(|a| Alias {
             aliasname: a.aliasname.clone(),
-            colnames: a.colnames.clone(),
+            colnames: a.colnames.clone().into(),
         });
         let aliasname = alias
             .as_ref()
@@ -113,7 +113,7 @@ impl ParseState<'_> {
             .collect();
         let eref = Alias {
             aliasname,
-            colnames,
+            colnames: colnames.into(),
         };
         let rtindex = self.rtable.len() + 1;
         let columns = (0..tf.colnames.len())

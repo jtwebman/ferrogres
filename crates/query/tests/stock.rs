@@ -4,6 +4,10 @@
 //! a message) when the stock binaries aren't built: `scripts/build-upstream.sh`,
 //! or set `PG_BIN`.
 
+// the server binary's allocator, so plan_timing measures what it runs
+#[global_allocator]
+static GLOBAL: alloc::Alloc = alloc::Alloc;
+
 use catalog::CatalogSnapshot;
 use std::collections::HashMap;
 use std::io::{BufReader, Write};

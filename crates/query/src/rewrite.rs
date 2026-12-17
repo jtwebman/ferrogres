@@ -29,14 +29,14 @@ pub(crate) fn rewrite(
     q: &mut Query,
 ) -> Result<()> {
     let orig = std::mem::replace(q, crate::analyze::empty_query(CmdType::Select));
-    let (mut qs, tag) = query_rewrite(cat, sp, dt, rls, orig)?;
+    let (mut qs, tag) = query_rewrite(cat, sp, dt, rls, Box::new(orig))?;
     if qs.len() != 1 || tag != Some(0) {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "%s is not supported yet", "a statement that rules turn into other statements here"
         ));
     }
-    *q = qs.pop().unwrap();
+    *q = *qs.pop().unwrap();
     Ok(())
 }
 
@@ -44,13 +44,15 @@ pub(crate) fn rewrite(
 /// them sets the command tag (none: the tag is `q`'s command with no
 /// rows). `rls`: the user and `row_security` setting row-level security
 /// policies are applied for (`None`: none are).
+// (boxed: each query is moved on whole, 960 bytes a copy)
+#[allow(clippy::vec_box)]
 pub(crate) fn query_rewrite(
     cat: &CatalogSnapshot,
     sp: &SearchPath,
     dt: &types::DateTimeConfig,
     rls: Option<RlsEnv>,
-    q: Query,
-) -> Result<(Vec<Query>, Option<usize>)> {
+    q: Box<Query>,
+) -> Result<(Vec<Box<Query>>, Option<usize>)> {
     let orig_cmd = q.command_type;
     let list = rewrite_query(
         cat,
@@ -88,7 +90,15 @@ pub(crate) fn query_rewrite(
 
 /// BeginCopy's check of what `COPY (INSERT/UPDATE/DELETE ...)` rewrites to.
 pub(crate) fn copy_rule_check(cat: &CatalogSnapshot, sp: &SearchPath, q: Query) -> Result<()> {
-    let list = rewrite_query(cat, sp, q, Source::Original, &mut Vec::new(), false, false)?;
+    let list = rewrite_query(
+        cat,
+        sp,
+        Box::new(q),
+        Source::Original,
+        &mut Vec::new(),
+        false,
+        false,
+    )?;
     if list.is_empty() {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
@@ -218,12 +228,12 @@ fn match_locks(
 fn rewrite_query(
     cat: &CatalogSnapshot,
     sp: &SearchPath,
-    mut q: Query,
+    mut q: Box<Query>,
     src: Source,
     events: &mut Vec<(Oid, CmdType)>,
     replica: bool,
     restrict_view: bool,
-) -> Result<Vec<(Query, Source)>> {
+) -> Result<Vec<(Box<Query>, Source)>> {
     errors::check_stack_depth()?;
     // data-modifying WITH queries first
     for i in 0..q.cte_list.len() {
@@ -237,7 +247,7 @@ fn rewrite_query(
         let mut stuff = rewrite_query(
             cat,
             sp,
-            cq,
+            Box::new(cq),
             Source::Original,
             events,
             replica,
@@ -249,7 +259,7 @@ fn rewrite_query(
                 "DO INSTEAD NOTIFY rules are not supported for data-modifying statements in WITH"
             }
             1 => {
-                q.cte_list[i].query = stuff.pop().unwrap().0;
+                q.cte_list[i].query = *stuff.pop().unwrap().0;
                 continue;
             }
             0 => "DO INSTEAD NOTHING rules are not supported for data-modifying statements in WITH",
@@ -318,7 +328,7 @@ fn rewrite_query(
                 ));
             }
             rewrite_target_view(cat, sp, &mut q, rti, restrict_view)?;
-            let pt = std::mem::replace(&mut q, crate::analyze::empty_query(event));
+            let pt = std::mem::replace(&mut *q, crate::analyze::empty_query(event));
             if event == CmdType::Insert {
                 products.insert(0, (pt, src));
             } else {
@@ -337,7 +347,7 @@ fn rewrite_query(
             }
             events.push((relid, event));
             for (pt, s) in products {
-                let r = rewrite_query(cat, sp, pt, s, events, replica, restrict_view);
+                let r = rewrite_query(cat, sp, Box::new(pt), s, events, replica, restrict_view);
                 match r {
                     Ok(r) => rewritten.extend(r),
                     Err(e) => {
@@ -381,7 +391,7 @@ fn rewrite_query(
     // INSERT first, UPDATE and DELETE last (so the rule actions still
     // see the old rows)
     if !instead {
-        let q = qual_product.unwrap_or(q);
+        let q = qual_product.map(Box::new).unwrap_or(q);
         if q.command_type == CmdType::Insert {
             rewritten.insert(0, (q, src));
         } else {
@@ -1286,7 +1296,7 @@ pub(crate) fn complete_rel_expr(
         None,
         Alias {
             aliasname: rel.relname.clone(),
-            colnames: Vec::new(),
+            colnames: Default::default(),
         },
     ));
     let mut stack = vec![row_templates(cat, &q)];
@@ -1380,9 +1390,9 @@ fn complete_query(cx: &Cx, q: &mut Query) -> Result<()> {
         complete_query(cx, &mut c.query)?;
     }
     let mut res = Ok(());
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         complete_expr(cx, e, &mut res);
-    }
+    });
     res?;
     if let Some(mut op) = q.set_operations.take() {
         let r = setop_tlists(cx, &q.rtable, &mut op);
@@ -2315,9 +2325,9 @@ fn expand_whole_row_vars(
     mark: bool,
 ) {
     stack.push(row_templates(cat, q));
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         expand_expr(cat, e, stack, mark);
-    }
+    });
     for rte in &mut q.rtable {
         match &mut rte.kind {
             RteKind::Subquery(sq) => expand_whole_row_vars(cat, sq, stack, mark),
@@ -2332,7 +2342,8 @@ fn expand_whole_row_vars(
                         true => String::new(),
                         false => next.next().unwrap_or(&a.attname).clone(),
                     })
-                    .collect();
+                    .collect::<Vec<_>>()
+                    .into();
             }
             _ => {}
         }

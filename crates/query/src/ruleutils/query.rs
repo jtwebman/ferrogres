@@ -889,7 +889,12 @@ impl<'a, 'b> Dp<'a, 'b> {
         if q.target_list.len() != rte.eref.colnames.len() {
             return None;
         }
-        for (i, (tle, cname)) in q.target_list.iter().zip(&rte.eref.colnames).enumerate() {
+        for (i, (tle, cname)) in q
+            .target_list
+            .iter()
+            .zip(rte.eref.colnames.iter())
+            .enumerate()
+        {
             if tle.resjunk {
                 return None;
             }

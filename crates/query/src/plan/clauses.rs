@@ -175,9 +175,9 @@ pub(crate) fn expand_whole_row_null_tests(q: &mut Query, depth: u32, rti: usize)
             _ => {}
         }
     }
-    for e in q.exprs_mut() {
+    q.for_each_expr_mut(|e| {
         expr(e, depth, rti);
-    }
+    });
     for rte in &mut q.rtable {
         if let RteKind::Subquery(sq) = &mut rte.kind {
             expand_whole_row_null_tests(sq, depth + 1, rti);
@@ -530,9 +530,13 @@ impl Ece<'_, '_> {
             true => qual_slots(q).into_iter().map(Option::take).collect(),
             false => Vec::new(),
         };
-        for e in q.exprs_mut() {
-            self.fold_mut(e)?;
-        }
+        let mut res = Ok(());
+        q.for_each_expr_mut(|e| {
+            if res.is_ok() {
+                res = self.fold_mut(e);
+            }
+        });
+        res?;
         if split {
             qual_slots(q)
                 .into_iter()
@@ -646,7 +650,12 @@ impl Ece<'_, '_> {
 
     /// `evaluate_function`: `node` is a call of `funcid` with (simplified)
     /// `args`; a constant if it can be computed now.
-    fn eval_function(&self, funcid: Oid, args: &[Expr], node: Expr) -> Result<Expr> {
+    fn eval_function(&self, funcid: Oid, node: Expr) -> Result<Expr> {
+        let args: &[Expr] = match &node {
+            Expr::Func(f) => &f.args,
+            Expr::Op(o) => &o.args,
+            _ => &[],
+        };
         let Some(p) = self.cat().proc(funcid) else {
             return Ok(node);
         };
@@ -763,10 +772,10 @@ impl Ece<'_, '_> {
                     f.args = expand_function_arguments(self.cat(), &f)?;
                 }
                 f.args = self.fold_all(std::mem::take(&mut f.args))?;
-                let (id, args) = (f.funcid, f.args.clone());
-                let e = self.eval_function(id, &args, Expr::Func(f))?;
-                match (&e, self.simplify_support(id, &args)) {
-                    (Expr::Func(_), Some(s)) => s,
+                let id = f.funcid;
+                let e = self.eval_function(id, Expr::Func(f))?;
+                match &e {
+                    Expr::Func(f) => self.simplify_support(id, &f.args).unwrap_or(e),
                     _ => e,
                 }
             }
@@ -1176,10 +1185,10 @@ impl Ece<'_, '_> {
         if o.opretset {
             return Ok(Expr::Op(o));
         }
-        let (f, args) = (o.opfuncid, o.args.clone());
-        let e = self.eval_function(f, &args, Expr::Op(o))?;
+        let f = o.opfuncid;
+        let e = self.eval_function(f, Expr::Op(o))?;
         let Expr::Op(o) = e else { return Ok(e) };
-        if let Some(s) = self.simplify_support(f, &args) {
+        if let Some(s) = self.simplify_support(f, &o.args) {
             return Ok(s);
         }
         // simplify_boolean_equality: `x = true` is `x`, `x = false` is `NOT x`

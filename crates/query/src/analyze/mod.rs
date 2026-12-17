@@ -1527,7 +1527,7 @@ fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Qu
         alias: None,
         eref: Alias {
             aliasname: "*VALUES*".into(),
-            colnames: colnames.clone(),
+            colnames: colnames.clone().into(),
         },
         security_barrier: false,
         security_quals: Vec::new(),
@@ -1550,7 +1550,7 @@ fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Qu
         rtindex: rti,
         names: Alias {
             aliasname: "*VALUES*".into(),
-            colnames: colnames.clone(),
+            colnames: colnames.clone().into(),
         }
         .into(),
         columns: columns.clone().into(),
@@ -1665,7 +1665,10 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                     alias: None,
                     eref: Alias {
                         aliasname: "*VALUES*".into(),
-                        colnames: (1..=n).map(|i| format!("column{i}")).collect(),
+                        colnames: (1..=n)
+                            .map(|i| format!("column{i}"))
+                            .collect::<Vec<_>>()
+                            .into(),
                     },
                     security_barrier: false,
                     security_quals: Vec::new(),
@@ -1720,7 +1723,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                 alias: None,
                 eref: Alias {
                     aliasname: name.into(),
-                    colnames,
+                    colnames: colnames.into(),
                 },
                 security_barrier: false,
                 security_quals: Vec::new(),
