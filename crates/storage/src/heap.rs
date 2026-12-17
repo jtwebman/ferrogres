@@ -522,10 +522,16 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
             want: want.unwrap_or(&[]),
         };
         off = match (hasnull, want.is_some()) {
-            (false, true) => self.walk::<false, true>(&walk, lo..stop, off, starts, vals, detoast)?,
+            (false, true) => {
+                self.walk::<false, true>(&walk, lo..stop, off, starts, vals, detoast)?
+            }
             (true, true) => self.walk::<true, true>(&walk, lo..stop, off, starts, vals, detoast)?,
-            (false, false) => self.walk::<false, false>(&walk, lo..stop, off, starts, vals, detoast)?,
-            (true, false) => self.walk::<true, false>(&walk, lo..stop, off, starts, vals, detoast)?,
+            (false, false) => {
+                self.walk::<false, false>(&walk, lo..stop, off, starts, vals, detoast)?
+            }
+            (true, false) => {
+                self.walk::<true, false>(&walk, lo..stop, off, starts, vals, detoast)?
+            }
         };
         for i in stop..end {
             starts[i] = off as u32;

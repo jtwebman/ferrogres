@@ -78,45 +78,46 @@ impl Cmp {
     /// `f` if it is one of the comparisons [`Self::test`] knows (the
     /// same functions `types::builtin` registers under these names).
     fn of(f: &types::Support) -> Option<Cmp> {
-        static T: std::sync::LazyLock<Vec<(types::Support, Cmp)>> = std::sync::LazyLock::new(|| {
-            let ops = [
-                ("eq", 0b010),
-                ("ne", 0b101),
-                ("lt", 0b001),
-                ("le", 0b011),
-                ("gt", 0b100),
-                ("ge", 0b110),
-            ];
-            let kinds = [
-                ("int2", "", CmpKind::I16),
-                ("int4", "", CmpKind::I32),
-                ("date_", "", CmpKind::I32),
-                ("int8", "", CmpKind::I64),
-                ("timestamp_", "", CmpKind::I64),
-                ("oid", "", CmpKind::Oid),
-                ("date_", "_timestamp", CmpKind::DateTs),
-                ("timestamp_", "_date", CmpKind::TsDate),
-                ("numeric_", "", CmpKind::Numeric),
-            ];
-            let mut names: Vec<(String, Cmp)> = Vec::new();
-            for (pre, post, k) in kinds {
-                for (op, mask) in ops {
-                    names.push((format!("{pre}{op}{post}"), Cmp(k, mask)));
+        static T: std::sync::LazyLock<Vec<(types::Support, Cmp)>> =
+            std::sync::LazyLock::new(|| {
+                let ops = [
+                    ("eq", 0b010),
+                    ("ne", 0b101),
+                    ("lt", 0b001),
+                    ("le", 0b011),
+                    ("gt", 0b100),
+                    ("ge", 0b110),
+                ];
+                let kinds = [
+                    ("int2", "", CmpKind::I16),
+                    ("int4", "", CmpKind::I32),
+                    ("date_", "", CmpKind::I32),
+                    ("int8", "", CmpKind::I64),
+                    ("timestamp_", "", CmpKind::I64),
+                    ("oid", "", CmpKind::Oid),
+                    ("date_", "_timestamp", CmpKind::DateTs),
+                    ("timestamp_", "_date", CmpKind::TsDate),
+                    ("numeric_", "", CmpKind::Numeric),
+                ];
+                let mut names: Vec<(String, Cmp)> = Vec::new();
+                for (pre, post, k) in kinds {
+                    for (op, mask) in ops {
+                        names.push((format!("{pre}{op}{post}"), Cmp(k, mask)));
+                    }
                 }
-            }
-            for (op, mask) in ops {
-                let name = match op {
-                    "eq" | "ne" => format!("text{op}"),
-                    _ => format!("text_{op}"),
-                };
-                names.push((name, Cmp(CmpKind::Text, mask)));
-            }
-            names.push(("bpchareq".into(), Cmp(CmpKind::BpcharEq, 0b010)));
-            names.push(("bpcharne".into(), Cmp(CmpKind::BpcharEq, 0b101)));
-            (names.into_iter())
-                .filter_map(|(n, c)| Some((types::builtin(&n)?.into(), c)))
-                .collect()
-        });
+                for (op, mask) in ops {
+                    let name = match op {
+                        "eq" | "ne" => format!("text{op}"),
+                        _ => format!("text_{op}"),
+                    };
+                    names.push((name, Cmp(CmpKind::Text, mask)));
+                }
+                names.push(("bpchareq".into(), Cmp(CmpKind::BpcharEq, 0b010)));
+                names.push(("bpcharne".into(), Cmp(CmpKind::BpcharEq, 0b101)));
+                (names.into_iter())
+                    .filter_map(|(n, c)| Some((types::builtin(&n)?.into(), c)))
+                    .collect()
+            });
         T.iter().find(|(g, _)| g.same(f)).map(|(_, c)| *c)
     }
 }
