@@ -405,14 +405,14 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: COPY lineitem (with and without an index) ratio before/after recorded and closer to 1.0x; WAL record types like stock's; stock binary green.
 
 ### P5-58 TPC-H per-query gaps after the 2026-12-17 baseline (Q17, Q6, Q13, Q8, Q10)
-- status: todo
+- status: doing (p5-58 agent)
 - deps: none
 - owns: crates/query/src/exec/, crates/storage (scan paths)
 - do: from P5-32b (Linux): serial Q17 1.91, Q6 1.88, Q13 1.68, Q21 1.53, Q10 1.52; default Q13 1.98, Q17 1.90, Q8 1.57, Q10 1.49. Q6 is a pure scan + filter on lineitem (per-tuple scan/expression cost; P5-46 measured Q6 0.82x on macOS, so check Linux-specific costs: seq scan page copy `copy_pinned` ~4%, read path, atomics without LSE). Q17: lineitem seq scan + hash join outside its SubPlan. Q13: left join + count with NOT LIKE. Profile each on Linux (`FERRO_PROFILE=tpch:Q6:serial scripts/linux-check.sh profile`) and fix the top items; split into one task per query if they differ.
 - done when: those queries' Linux ratios before/after closer to 1.0x; md5 identical; stock binary green.
 
 ### P5-59 btree insert works on the held buffer in place (COPY with index 2.3x)
-- status: doing (p5-59 agent)
+- status: done (p5-59: design note in bufmgr.rs: a held page is the frame's own page moved out, so in place = change it directly; Pool::held_mut for callers logging their own record (no saved copy; a whole-page image is logged at release if no record covered the change); btree no-split insert on the held leaf with a tuple-only record (splits/dedup/cleanup still copy), metapage read in place or skipped on the fast path, unique check reuses the descent copy; heap put in place and multi-insert fills each page under one lock; Buffers::log drops the saved copy (no 8 kB compare at unlock); one-lookup hold; WAL data copied once; dedup without per-item allocs. Linux ours/stock: COPY with btree 2.16 -> 1.46, plain 1.19 -> 1.13; tpcb CPU/xact c=1 230 -> 213 us (1.53x both, noise), c=8 340 -> 325. WAL: record list identical to main; Heap/Heap2/Btree records match stock in count/size/FPI size. check.sh --regress --isolation green, crashtest 30/30. Left: splits/upper inserts/getstackbuf and descent copy pages (random-key inserts); heap update/delete/lock still copy-based (Pool::page) -> tpcb; btree insert ~42% of indexed COPY: WAL 7%, dedup 5%, leaf binary search 4-5%, index tuple build 5%, session evictions 4%)
 - deps: none
 - owns: crates/storage (nbtree insert, bufmgr page access, WAL record build)
 - do: from P5-57: COPY into a table with a btree is 2.26x stock; the btree insert is ~60% of the run: each insert copies the leaf page out of the buffer pool (13%), builds its WAL record (11%), lock/unlock through the pool (7.5% each). Stock modifies the page in the shared buffer under the exclusive content lock (_bt_insertonpg, PageAddItem in place, XLogRegisterBufData of just the tuple). Design note first (how page access in place interacts with our bufmgr frames and checksums/FPI), then implement. Also heap insert's buffer-map lookup per tuple (5.7%): keep the target buffer pinned across the batch like stock's BulkInsertState.
@@ -549,6 +549,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P5-59: btree/heap inserts change held pages in place (Linux COPY with index 2.16x -> 1.46x); check.sh --regress --isolation green (stock 570, regress 243/243, isolation 139/139, contrib 197/197), crashtest 30/30.
 - 2026-12-17 P5-36d: planner CPU slice 4, ~8-10% fewer instructions per statement (boxed Query, expr visitor, shared colnames); check.sh --regress --isolation green (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-57: COPY FROM Linux 2.55x -> ~1.25x stock (index 4.19x -> 2.26x), WAL = stock, btree insert fast path; check.sh --regress --isolation green (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-56: text builtins within ~1.15x stock (length 2.98x -> 1.07x macOS); check.sh --regress --isolation green (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
