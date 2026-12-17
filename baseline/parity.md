@@ -486,6 +486,59 @@ Left: the on-access prune still copies the page once (`Pool::get`) to re-test it
 because a hold counts as a pin there (0.1% of samples, not worth the reorder). Measuring a few % needs a quiet host or
 the Linux container.
 
+## P5-52 tpcb baseline after P5-59/P5-60, and backend eviction writes (Linux container)
+
+Linux container, 2026-12-17 (main 21e8c1c1), host load 1.5-12.5 (the lead's batch check on the Mac). pgbench tpcb
+scale 100, 20 s runs, a `CHECKPOINT` before each, stock / ours / stock with `bgwriter_lru_maxpages=0` alternating, 3
+rounds; stock with `track_io_timing=on` for its write times. CPU per transaction as linux-bench.sh (stock = its
+backends, ours = the whole server). Best tps and min CPU of 3:
+
+| | stock tps | ours tps | ours/stock | stock CPU us/xact | ours CPU us/xact | ours/stock | stock, no bgwriter: tps / CPU |
+|---|---|---|---|---|---|---|---|
+| c=1 | 1083 | 860 | 0.79 | 310 | 468 | 1.51 | 867 / 288 |
+| c=8 | 4158 | 3894 | 0.94 | 338 | 454 | 1.34 | 2618 / 314 |
+| c=32 | 10911 | 6120 | 0.56 | 249 | 466 | 1.87 | 11132 / 252 |
+
+Very noisy: the same server's tps swung 1.5-2x between rounds (stock c=32 6508-10911, ours c=32 3682-6120, stock
+c=8 2786-4158, stock without bgwriter c=8 1334-2618); the container's fsync latency sets tps. CPU per transaction
+is steadier (+-10%). The c=8 ratio is within that noise of P5-38's 0.81-0.83; c=32 is lower than its 0.69-0.72.
+
+Dirty-page writes per transaction (`pg_stat_io`, object relation, context normal), range over 3 rounds:
+
+| | c=1 | c=8 | c=32 |
+|---|---|---|---|
+| stock backends | 0.20-0.74 | 0.88-1.01 | 0.87-0.91 |
+| stock bgwriter (`buffers_clean`) | 0.28-0.35 | 0.09-0.15 | 0.04-0.08 |
+| stock backend write time, us/xact | 2.2-6.4 | 9-17 | 14-20 |
+| stock without bgwriter: backends | 0.48-0.76 | 0.71-1.06 | 0.92-0.94 |
+| ours backends (all evictions) | 0.56-0.86 | 1.05-1.26 | 0.89-0.97 |
+
+Evictions per transaction are the same (stock 1.67-1.69, ours 1.66-1.76); checkpointer writes are ~0.01 (the
+`CHECKPOINT` before each run). Stock's bgwriter takes 27-58% of the dirty writes at c=1 but only 4-15% at c=8/32:
+its LRU scan cleans up to `bgwriter_lru_multiplier` x the recent allocations ahead of the clock hand, and in tpcb
+the frames ahead of the hand are mostly re-dirtied hot pages with usage counts left (skipped), so backends still
+write ~0.9 per transaction themselves.
+
+Share of ours' session time writing dirty victims:
+
+| | c=8 | c=32 |
+|---|---|---|
+| wall: `DataFileWrite` samples of active sessions (`FERRO_PROFILE_MODE=waits`; ours wraps the whole `evict`, WAL flush included) | 0.55% (85 / 15498) | 0.66% (404 / 61404) |
+| stock, same (`smgrwrite` only) | 0.54% (77 / 14239) | 0.34% (214 / 62491) |
+| on-CPU: `Shared::evict` inclusive (`FERRO_PROFILE=tpcb:N`, cpu-clock) | 2.20% | 2.25% |
+| of which `write_page` (pwrite 8 kB, checksum 0.12-0.15%) | 1.99% | 2.16% |
+
+The WAL flush before a victim write doesn't show (the victims' LSNs are long flushed). So backend eviction writes
+are ~2.2% of session CPU and under 1% of session wall time at c=8 and c=32, and a stock-like bgwriter would move
+4-15% of them, i.e. ~0.1-0.3% of session CPU, to another thread. Stock with and without its bgwriter is the same
+within the noise (c=32 10911 vs 11132 tps, CPU 249 vs 252). Not built: task closed under the ~5% bar.
+
+Seen on the way, not chased: in the waits profile (the reused, older bench data dir of linux-profile.sh, port 54393)
+ours had `DataFileRead` in 19% of active samples at c=8 against stock's 4%; the fresh dirs of the bench above do
+the same evictions (reads) per transaction as stock, so this looks like the stale, bloated data dir (as in P5-38),
+worth a check on a fresh dir. At c=32 stock's sessions wait on `LWLock WALWrite` 67% / `WalSync` 3%, ours
+`WalSync` 45%: the flush pipeline as in P5-38.
+
 ## P5-49 Parallel Hash batch files (shared tuplestore)
 
 Linux container (6 CPUs), 2026-12-17, `FERRO_BENCH='tpch 5 9 21 18 13' scripts/linux-check.sh bench`, best of 5,
