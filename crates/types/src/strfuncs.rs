@@ -114,11 +114,7 @@ fn dotrim<'a>(s: &'a [u8], set: &[u8], left: bool, right: bool, bytes: bool) -> 
     }
     // no allocation: walk characters by their continuation bytes
     let clen = |s: &[u8], i: usize| {
-        if bytes {
-            1
-        } else {
-            char_len(s, i)
-        }
+        if bytes { 1 } else { char_len(s, i) }
     };
     let in_set = |c: &[u8]| {
         let mut i = 0;
@@ -305,7 +301,11 @@ pub(crate) fn substring(s: &[u8], start: i32, len: Option<i32>, utf8: bool) -> R
             from = Some(p);
         }
         let c = s[p];
-        let l = if c < 0x80 { 1 } else { crate::mb::utf8_lead_len(c) };
+        let l = if c < 0x80 {
+            1
+        } else {
+            crate::mb::utf8_lead_len(c)
+        };
         if p + l > s.len() {
             return Err(crate::mb::invalid_encoding("UTF8", &s[p..]));
         }
@@ -956,6 +956,27 @@ pub fn nameconcatoid(n: &[u8], oid: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multibyte_fast_paths() {
+        let s = "h\u{e9}llo \u{65e5}\u{672c}".as_bytes();
+        assert_eq!(crate::text::textlen(s).unwrap(), 8);
+        assert_eq!(crate::text::textlen(b"abcdefghijkl\0zz").unwrap(), 12);
+        assert!(crate::text::textlen(b"abcdefghi\xe6\x97").is_err());
+        assert_eq!(text_substr(s, 2, 3, false).unwrap(), "\u{e9}ll".as_bytes());
+        assert_eq!(
+            text_substr(s, 7, 9, false).unwrap(),
+            "\u{65e5}\u{672c}".as_bytes()
+        );
+        assert_eq!(text_substr_no_len(s, 9, false).unwrap(), b"");
+        assert_eq!(
+            btrim("\u{65e5}x\u{65e5}".as_bytes(), "\u{65e5}".as_bytes(), false),
+            b"x"
+        );
+        assert_eq!(textpos(s, "\u{672c}".as_bytes()), 8);
+        assert_eq!(textpos(b"aaab", b"ab"), 3);
+        assert!(crate::like::textlike(s, "%\u{65e5}_".as_bytes(), false).unwrap());
+    }
 
     #[test]
     fn basics() {

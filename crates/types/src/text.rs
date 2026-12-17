@@ -112,7 +112,11 @@ pub fn mbstrlen_with_len(t: &[u8], bytes: bool) -> Result<usize> {
         if c == 0 {
             break;
         }
-        let l = if c < 0x80 { 1 } else { crate::mb::utf8_lead_len(c) };
+        let l = if c < 0x80 {
+            1
+        } else {
+            crate::mb::utf8_lead_len(c)
+        };
         if p + l > t.len() {
             return Err(crate::mb::invalid_encoding("UTF8", &t[p..]));
         }
