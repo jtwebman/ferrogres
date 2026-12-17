@@ -2532,6 +2532,32 @@ impl Transaction {
         Ok(t)
     }
 
+    /// [`Self::fetch_hot`] made into `make(tuple)` and the tuple's tid.
+    /// Outside SSI the common case (the entry's tuple, hinted, no TOAST
+    /// pointers) is read in place under the pin, as
+    /// `heapam_index_fetch_tuple` stores the buffer's tuple in the slot
+    /// (`make` then runs under the frame's share lock: it must not touch
+    /// the buffer pool); otherwise the tuple is copied out first.
+    pub fn fetch_hot_with<R>(
+        &self,
+        f: &crate::heapam::IndexFetch,
+        tid: heap::Tid,
+        snapshot: &Snapshot,
+        mut make: impl FnMut(&heap::HeapTuple<&[u8]>) -> Result<R>,
+    ) -> Result<Option<(R, heap::Tid)>> {
+        if !self.is_serializable() {
+            let visible =
+                |t: &heap::HeapTuple<&[u8]>| heap::satisfies_mvcc_no_hints(t, snapshot, self);
+            if let Some(r) = f.hot_search_in_place(tid, visible, &mut make) {
+                return Ok(r?.map(|r| (r, tid)));
+            }
+        }
+        let Some(t) = self.fetch_hot(f, tid, snapshot)? else {
+            return Ok(None);
+        };
+        Ok(Some((make(&t.view())?, t.tid)))
+    }
+
     /// `heap_hot_search_buffer`'s `all_dead` for an index entry pointing
     /// at `tid` (none of whose HOT chain is visible): every member of the
     /// chain is dead to every transaction (`HeapTupleIsSurelyDead`), or

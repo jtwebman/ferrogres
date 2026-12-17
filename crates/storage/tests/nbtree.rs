@@ -388,6 +388,33 @@ fn builds_and_inserts_match_stock() {
         }
         assert_eq!(got, sorted);
     }
+    // Starting on a hinted leaf (BtScan::near) finds what a descent does,
+    // whichever block the hint names: the last scan's leaf, or any other.
+    use nbtree::scan::{BT_GREATER, BT_LESS};
+    use storage::Tid;
+    let nblocks = c.nblocks(ixs[0].bt.loc).unwrap();
+    let mut last = None;
+    for v in (0..3000).step_by(41) {
+        for (lo, hi) in [(BT_GREATER_EQUAL, BT_LESS_EQUAL), (BT_GREATER, BT_LESS)] {
+            for backward in [false, true] {
+                let keys = vec![key(1, lo, v), key(1, hi, v + 3)];
+                let scan = |hint| {
+                    let mut s = BtScan::new(&c, &ixs[0].bt, keys.clone(), backward).near(hint);
+                    let got: Vec<Tid> = s.by_ref().map(|r| r.unwrap().0).collect();
+                    (got, s.leaf())
+                };
+                let (want, leaf) = scan(None);
+                for hint in [last, Some(1), Some(v as u32 % nblocks), Some(nblocks - 1)] {
+                    assert_eq!(
+                        scan(hint).0,
+                        want,
+                        "v={v} backward={backward} hint={hint:?}"
+                    );
+                }
+                last = leaf;
+            }
+        }
+    }
     // A duplicate of a live row is refused.
     let x = Transaction::start(&c);
     let row = new_row(5);
