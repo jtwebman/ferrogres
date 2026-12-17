@@ -721,8 +721,8 @@ fn plan(
     let mut processed = vec![false; n];
     let mut htsv: Vec<Option<VacStatus>> = vec![None; n];
     let mut tuples: Vec<Option<HeapTuple<&[u8]>>> = vec![None; n];
-    let mut roots = Vec::new();
-    let mut heaponly = Vec::new();
+    let mut roots = Vec::with_capacity(n);
+    let mut heaponly = Vec::with_capacity(n);
     for off in (1..=maxoff).rev() {
         let lp = page::item_id(p, off);
         match lp.flags {
