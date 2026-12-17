@@ -12,7 +12,7 @@ use storage::{Cluster, HeapScan, Oid, Transaction};
 /// to a copy of itself, so that a snapshot whose rows were written
 /// rereads them at a merge (see `fill`).
 #[derive(Clone, Debug, Default)]
-pub struct Statistics(pub Arc<HashMap<(Oid, i16, bool), Arc<Tuple>>>);
+pub struct Statistics(pub Arc<HashMap<(Oid, i16, bool), Arc<Tuple>, crate::FastHash>>);
 
 impl PartialEq for Statistics {
     fn eq(&self, o: &Statistics) -> bool {
@@ -41,7 +41,7 @@ pub(crate) fn scan_statistics(
     scan: HeapScan,
 ) -> Result<Statistics> {
     let desc = s.tuple_desc(PG_STATISTIC_RELID);
-    let mut m = HashMap::new();
+    let mut m = HashMap::default();
     for t in scan {
         let v = t?.deform(c, s, &desc)?;
         m.insert(key(&v), Arc::new(v));
