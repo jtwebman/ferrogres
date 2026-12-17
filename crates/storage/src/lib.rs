@@ -834,6 +834,23 @@ impl Cluster {
         HeapScan::new(self, rel, heap::Vis::Latest)
     }
 
+    /// The tuples [`Self::scan`] would see among the HOT chains at `tids`
+    /// (an index's hits for a key).
+    pub fn fetch_latest(
+        &self,
+        rel: RelFileLocator,
+        tids: &[heap::Tid],
+    ) -> Result<Vec<heap::HeapTuple>> {
+        let (snap, owner) = self.scan_snapshot(rel.db);
+        let r = (tids.iter())
+            .filter_map(|&tid| {
+                heapam::hot_search(self, rel, tid, |t| heap::visible(t, &snap, self)).transpose()
+            })
+            .collect();
+        self.forget_scan_snapshot(owner);
+        r
+    }
+
     /// A scan of catalog rows as a change being decoded saw them.
     pub fn scan_historic(
         &self,

@@ -1177,6 +1177,20 @@ impl CatalogSnapshot {
                 }
                 return Ok(out);
             }
+            let oid_col = desc.iter().position(|a| a.name == "oid");
+            if let Some(ix) = oid_col.and_then(|i| s.index_on(R::RELID, &[i as i16 + 1])) {
+                let bt = s.btree(c, ix)?;
+                for &o in oids {
+                    let tids = ddl::index_tids(c, &bt, &[o])?;
+                    for t in c.fetch_latest(loc, &tids)? {
+                        let r: R = to_row(c, s, &t, &desc[..n], &idx, relname)?;
+                        if key(&r) == o && have.iter().any(|h| key(h) == o && *h != r) {
+                            out.push(r);
+                        }
+                    }
+                }
+                return Ok(out);
+            }
             for t in c.scan(loc)? {
                 let r: R = to_row(c, s, &t?, &desc[..n], &idx, relname)?;
                 if oids.contains(&key(&r)) && have.iter().any(|h| key(h) == key(&r) && *h != r) {

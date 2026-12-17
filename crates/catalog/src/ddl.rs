@@ -662,6 +662,26 @@ fn attribute_versions(
     Ok(v)
 }
 
+/// The heap tids index `bt` has for the OIDs `key` (its leading columns).
+pub(crate) fn index_tids(
+    c: &storage::Cluster,
+    bt: &storage::nbtree::BtIndex,
+    key: &[Oid],
+) -> Result<Vec<storage::Tid>> {
+    use storage::nbtree::scan::{BT_EQUAL, BtScan, ScanKey};
+    let sk = (key.iter().enumerate())
+        .map(|(i, &k)| ScanKey {
+            attno: i + 1,
+            strategy: BT_EQUAL,
+            arg: Some(Datum::from_oid(k)),
+            cmp: bt.keys[i].cmp.clone(),
+        })
+        .collect();
+    (BtScan::new(c, bt, sk, false).tids_only())
+        .map(|e| e.map(|(t, _)| t))
+        .collect()
+}
+
 impl CatalogSnapshot {
     /// `GetNewOidWithIndex`: a fresh OID not used in `catalog`.
     pub(crate) fn new_oid(&self, x: &Transaction, used: impl Fn(Oid) -> bool) -> Result<Oid> {
@@ -1509,18 +1529,8 @@ impl CatalogSnapshot {
     ) -> Result<Vec<(storage::Tid, Vec<Option<Datum>>)>> {
         let desc = self.tuple_desc(relid);
         let mut hits = Vec::new();
-        let ixs: Option<Vec<Oid>> = probes
-            .iter()
-            .map(|(cols, _)| {
-                self.indexes_of(relid)
-                    .find(|i| {
-                        i.indisvalid
-                            && i.indisready
-                            && !self.rows.pending_reindex.contains(&i.indexrelid)
-                            && i.indkey.starts_with(cols)
-                    })
-                    .map(|i| i.indexrelid)
-            })
+        let ixs: Option<Vec<Oid>> = (probes.iter())
+            .map(|(cols, _)| self.index_on(relid, cols))
             .collect();
         match ixs.filter(|v| !v.is_empty()) {
             None => {
@@ -1533,25 +1543,13 @@ impl CatalogSnapshot {
                 }
             }
             Some(ixs) => {
-                use storage::nbtree::scan::{BT_EQUAL, BtScan, ScanKey};
                 let fetch = heapam::IndexFetch::new(x.cluster().clone(), loc);
                 let mut seen = HashSet::new();
                 for ((cols, keys), ix) in probes.iter().zip(ixs) {
                     let bt = self.btree(x.cluster(), ix)?;
                     for key in keys {
                         debug_assert_eq!(key.len(), cols.len());
-                        let sk = key
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &k)| ScanKey {
-                                attno: i + 1,
-                                strategy: BT_EQUAL,
-                                arg: Some(Datum::from_oid(k)),
-                                cmp: bt.keys[i].cmp.clone(),
-                            })
-                            .collect();
-                        for e in BtScan::new(x.cluster(), &bt, sk, false).tids_only() {
-                            let (itid, _) = e?;
+                        for itid in index_tids(x.cluster(), &bt, key)? {
                             let Some(t) = x.fetch_hot(&fetch, itid, snap)? else {
                                 continue;
                             };
@@ -1568,6 +1566,18 @@ impl CatalogSnapshot {
             }
         }
         Ok(hits)
+    }
+
+    /// A valid, ready index of catalog `relid` leading with columns `cols`.
+    pub(crate) fn index_on(&self, relid: Oid, cols: &[i16]) -> Option<Oid> {
+        self.indexes_of(relid)
+            .find(|i| {
+                i.indisvalid
+                    && i.indisready
+                    && !self.rows.pending_reindex.contains(&i.indexrelid)
+                    && i.indkey.starts_with(cols)
+            })
+            .map(|i| i.indexrelid)
     }
 
     /// The tables that would go with `roots` (dependency.c
