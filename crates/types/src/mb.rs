@@ -395,6 +395,10 @@ pub(crate) fn invalid(enc: &str, s: &[u8]) -> errors::PgError {
     )
 }
 
+pub(crate) fn utf8_lead_len(c: u8) -> usize {
+    utf8_len(c)
+}
+
 fn utf8_len(c: u8) -> usize {
     match c {
         0xf0..=0xf7 => 4,
@@ -423,14 +427,13 @@ pub fn complete_prefix(enc: &str, s: &[u8]) -> usize {
 /// `pg_encoding_mblen`: the length the first byte of `s` announces (`s` may
 /// end inside the character; missing bytes read as NUL).
 pub fn encoding_mblen(enc: &str, s: &[u8]) -> usize {
+    if enc == "UTF8" {
+        return utf8_len(s.first().copied().unwrap_or(0));
+    }
     let mut b = [0u8; 4];
     let n = s.len().min(4);
     b[..n].copy_from_slice(&s[..n]);
-    if enc == "UTF8" {
-        utf8_len(b[0])
-    } else {
-        mblen(enc, &b)
-    }
+    mblen(enc, &b)
 }
 
 /// `report_invalid_encoding`: the error for the bad character at the start of `s`.

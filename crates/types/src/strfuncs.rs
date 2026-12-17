@@ -277,7 +277,11 @@ pub(crate) fn substring(s: &[u8], start: i32, len: Option<i32>, utf8: bool) -> R
         Some(e) => {
             let (mut p, mut n) = (0, 0);
             while p < s.len() && s[p] != 0 && n < e - 1 {
-                p += crate::text::mblen_with_len(&s[p..], false)?;
+                let l = crate::mb::utf8_lead_len(s[p]);
+                if p + l > s.len() {
+                    return Err(crate::mb::invalid_encoding("UTF8", &s[p..]));
+                }
+                p += l;
                 n += 1;
             }
             n
@@ -289,7 +293,7 @@ pub(crate) fn substring(s: &[u8], start: i32, len: Option<i32>, utf8: bool) -> R
     let e1 = end.map_or(1 + slice_strlen, |e| e.min(1 + slice_strlen));
     let skip = |mut p: usize, n: i64| {
         for _ in 0..n {
-            p = (p + crate::mb::encoding_mblen("UTF8", &s[p.min(s.len())..])).min(s.len());
+            p = (p + s.get(p).map_or(1, |&c| crate::mb::utf8_lead_len(c))).min(s.len());
         }
         p
     };
