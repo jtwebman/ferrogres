@@ -5,6 +5,10 @@
 //! Usage: `ferrogres -D datadir [-p port] [-k socketdir] [-h addresses]
 //! [-c name=value | --name=value]...`
 
+#[cfg(feature = "alloc")]
+#[global_allocator]
+static GLOBAL: alloc::Alloc = alloc::Alloc;
+
 mod auth;
 mod autovacuum;
 mod basebackup;
