@@ -190,6 +190,10 @@ pub struct Smgr {
     /// cleared whenever one is replaced or a directory is copied/removed.
     pub(crate) relmaps:
         Arc<std::sync::RwLock<std::collections::HashMap<String, Arc<crate::relmap::RelMap>>>>,
+    /// [`Smgr::seg_path`]s of the segments blocks were read from or
+    /// written to ([`Smgr::block_path`]): a path is formatted once per
+    /// segment, not per block (smgr's `SMgrRelation` keeps its open files).
+    paths: Arc<std::sync::RwLock<HashMap<(RelFileLocator, Fork, u32), Arc<str>>>>,
 }
 
 impl Smgr {
@@ -204,6 +208,7 @@ impl Smgr {
             full_switch: Arc::default(),
             stopped: Arc::default(),
             relmaps: Arc::default(),
+            paths: Arc::default(),
         }
     }
 
@@ -1017,9 +1022,10 @@ impl Smgr {
         blkno: u32,
         buf: &[u8; BLCKSZ],
     ) -> Result<()> {
-        let path = Self::seg_path(rel, fork, blkno / RELSEG_SIZE);
+        let path = self.block_path(rel, fork, blkno);
+        let path = &*path;
         let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
-        self.write_at(&path, offset, buf).map_err(|e| {
+        self.write_at(path, offset, buf).map_err(|e| {
             // only a block past the end needs new space (mdextend)
             if e.code == sqlstate::DISK_FULL {
                 extend_error(&path, &io::Error::from_raw_os_error(28))
@@ -1052,6 +1058,28 @@ impl Smgr {
             self.sync(&path)?;
         }
         Ok(())
+    }
+
+    /// The path of the segment holding block `blkno`, cached.
+    fn block_path(&self, rel: &RelFileLocator, fork: Fork, blkno: u32) -> Arc<str> {
+        let key = (*rel, fork, blkno / RELSEG_SIZE);
+        if let Some(p) = self
+            .paths
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return p.clone();
+        }
+        let p: Arc<str> = Self::seg_path(rel, fork, key.2).into();
+        let mut m = self.paths.write().unwrap_or_else(|e| e.into_inner());
+        // ponytail: dropped relations' paths stay until the map is cleared
+        // at this size; the paths never go stale, they only pile up.
+        if m.len() >= 4096 {
+            m.clear();
+        }
+        m.insert(key, p.clone());
+        p
     }
 
     fn seg_path(rel: &RelFileLocator, fork: Fork, segno: u32) -> String {
@@ -1101,7 +1129,7 @@ impl Smgr {
         blkno: u32,
         bufs: &mut [&mut [u8; BLCKSZ]],
     ) -> Result<usize> {
-        let path = Self::seg_path(rel, fork, blkno / RELSEG_SIZE);
+        let path = self.block_path(rel, fork, blkno);
         let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
         let mut v: Vec<&mut [u8]> = bufs.iter_mut().map(|b| &mut b[..]).collect();
         let n = loop {
@@ -1125,17 +1153,18 @@ impl Smgr {
         blkno: u32,
         buf: &mut [u8; BLCKSZ],
     ) -> Result<()> {
-        let path = Self::seg_path(rel, fork, blkno / RELSEG_SIZE);
+        let path = self.block_path(rel, fork, blkno);
+        let path = &*path;
         let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
         let n = self
-            .read_at(&path, offset, buf)
+            .read_at(path, offset, buf)
             .map_err(|e| match e.kind() {
                 io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => open_error(&path, &e),
                 _ => {
                     let (code, m) = file_error(&e);
                     error!(
                         code,
-                        "could not read blocks %u..%u in file \"%s\": %m", blkno, blkno, &path, m
+                        "could not read blocks %u..%u in file \"%s\": %m", blkno, blkno, path, m
                     )
                 }
             })?;
