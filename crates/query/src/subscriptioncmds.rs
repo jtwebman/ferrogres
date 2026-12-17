@@ -1782,7 +1782,13 @@ fn drop_subscription(
         .map(|r| (r.srrelid, r.srsubstate))
         .collect();
     for (relid, _) in &rstates {
-        crate::exec::originfuncs::drop_by_name(cat, x, &format!("pg_{}_{relid}", sub.oid), true, false)?;
+        crate::exec::originfuncs::drop_by_name(
+            cat,
+            x,
+            &format!("pg_{}_{relid}", sub.oid),
+            true,
+            false,
+        )?;
     }
     let plan = DropPlan {
         objects: vec![((PG_SUBSCRIPTION, sub.oid, 0), None, b'n')],
