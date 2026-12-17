@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use storage::Oid;
-use storage::buffile::{BufFile, SharedFile, TempFiles};
+use storage::buffile::{BufFile, SharedStore, TempFiles};
 use types::{Datum, Toasted};
 
 /// Where a sort or hash join spills: the session's temporary files and
@@ -129,14 +129,11 @@ impl Spill {
         self.space.create(self.spcs[n % self.spcs.len()])
     }
 
-    /// A temporary file a parallel query's participants share
-    /// (`BufFileCreateFileSet`), in the next temp tablespace.
-    pub(crate) fn shared_file(&self) -> Result<SharedFile> {
-        let n = self.next.get();
-        self.next.set(n + 1);
+    /// A shared tuplestore for a parallel query's participants
+    /// (`sts_initialize`); each writes its own files with [`Self::file`].
+    pub(crate) fn store(&self) -> SharedStore {
         let (report, log_kb) = (self.report.clone(), self.log_kb);
-        let spc = self.spcs[n % self.spcs.len()];
-        (self.space).create_shared(spc, Arc::new(move |p, size| report(p, size, log_kb)))
+        (self.space).create_store(Arc::new(move |p, size| report(p, size, log_kb)))
     }
 }
 
@@ -161,13 +158,6 @@ const SHORT: u8 = 11;
 /// Append `row` to `f`, after `prefix` (a hash value, say).
 pub(crate) fn write_row(f: &mut BufFile, prefix: &[u8], row: &[Option<Datum>]) -> Result<()> {
     f.append_with(|b| encode_into(b, prefix, row))
-}
-
-/// `row` after `prefix` as [`write_row`] writes it, length word first.
-pub(crate) fn encode_row(prefix: &[u8], row: &[Option<Datum>]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(64);
-    encode_into(&mut b, prefix, row);
-    b
 }
 
 /// Append the encoding of `row` (length word, `prefix`, column count,
@@ -238,7 +228,7 @@ pub(crate) fn read_record(f: &mut BufFile, b: &mut Vec<u8>) -> Result<bool> {
     Ok(true)
 }
 
-/// A row [`encode_row`] encoded, without its length word.
+/// A row [`encode_into`] encoded, without its length word.
 pub(crate) fn decode_row<const N: usize>(b: &[u8]) -> ([u8; N], Row) {
     let mut prefix = [0; N];
     prefix.copy_from_slice(&b[..N]);
@@ -248,7 +238,7 @@ pub(crate) fn decode_row<const N: usize>(b: &[u8]) -> ([u8; N], Row) {
     (prefix, row)
 }
 
-/// Append the columns of a row [`encode_row`] encoded (from its column
+/// Append the columns of a row [`encode_into`] encoded (from its column
 /// count on) to `row`.
 pub(crate) fn decode_into(b: &[u8], row: &mut Row) {
     let mut c = Cursor(b, 0);
@@ -319,7 +309,8 @@ mod tests {
             Some(Datum::from_slice(&long[..245])),
             Some(Datum::from_slice(&long)),
         ];
-        let b = encode_row(&[1, 2, 3], &row);
+        let mut b = Vec::new();
+        encode_into(&mut b, &[1, 2, 3], &row);
         assert_eq!(
             u32::from_le_bytes(b[..4].try_into().unwrap()) as usize,
             b.len() - 4

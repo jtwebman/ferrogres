@@ -11,7 +11,7 @@ that isn't in this file is done.
 - **Phase:** 5, speed (owner: functionality first, then perf to 1.0x stock judged on Linux, then the soak run P9-11).
 - **Last batch check** (P5-50 merge, 2026-12-16): stock 569/569, check ok, regress 243/243, isolation 139/139,
   contrib 197/197, modules 8/8, ecpg 66/66, qfuzz clean. TAP 25,277/25,485 (`tests/tap-passcount.txt`).
-- **Perf next, by impact:** P5-49 Parallel Hash spill (Q9 default, doing), P5-55 btree compare + SubPlan rescan, P5-36 rest (planner CPU per statement),
+- **Perf next, by impact:** P5-55 btree compare + SubPlan rescan (doing), P5-56 text builtins, P5-36 rest (planner CPU per statement),
   P5-53 Q9 LIKE estimate, P5-50 rest (join output columns), P5-52 bgwriter (measure first), P5-32 re-baseline
   every benchmark (baseline/parity.md's top tables predate the 2026-12-16 work).
 - **Machine rules:** at most 2 agents; only one while a batch check or whole-stock run is going (memory);
@@ -321,7 +321,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: 100x create/drop table loop at 1.0x stock (owner target; 2026-12-15: ~0.30 s vs ~0.13 s).
 
 ### P5-32 parity sweep: re-baseline every benchmark against stock, one task per gap
-- status: todo, slice a done (p5-32a: `FERRO_PROFILE=select-only:32 scripts/linux-check.sh profile` (perf, profiling cargo profile, frame pointers; VM has no HW counters, on-CPU only); `FERRO_BENCH=tpch scripts/linux-check.sh bench`; baseline/parity.md. Linux arm64 container, load 17-21: pgbench tpcb c=1 0.86, c=8 0.65, c=32 0.65; select-only c=1 0.54, prepared 0.70, c=8 0.52, c=32 0.54 (flat 125k tps c=8..32: CPU per statement). TPC-H SF1 22 queries identical results; serial total 2.37x (Q2 0.86x .. Q22 7.6x), default total 2.65x (Q22 13.2x, Q21 6.0, Q7 5.7, Q4 3.6, Q9 3.3, Q17 3.2). Tasks made: P5-33..P5-37. Left: create/drop + COPY on Linux; x86_64 via WSL2 when the owner's machine is free)
+- status: doing (p5-32b agent: Linux re-baseline), slice a done (p5-32a: `FERRO_PROFILE=select-only:32 scripts/linux-check.sh profile` (perf, profiling cargo profile, frame pointers; VM has no HW counters, on-CPU only); `FERRO_BENCH=tpch scripts/linux-check.sh bench`; baseline/parity.md. Linux arm64 container, load 17-21: pgbench tpcb c=1 0.86, c=8 0.65, c=32 0.65; select-only c=1 0.54, prepared 0.70, c=8 0.52, c=32 0.54 (flat 125k tps c=8..32: CPU per statement). TPC-H SF1 22 queries identical results; serial total 2.37x (Q2 0.86x .. Q22 7.6x), default total 2.65x (Q22 13.2x, Q21 6.0, Q7 5.7, Q4 3.6, Q9 3.3, Q17 3.2). Tasks made: P5-33..P5-37. Left: create/drop + COPY on Linux; x86_64 via WSL2 when the owner's machine is free)
 - deps: none (best on an idle machine, see P0-6)
 - owns: baseline/, BACKLOG.md
 - do: owner target is 1.0x stock, judged on Linux. In the Linux container (scripts/linux-check.sh, linux-bench.sh; extend linux-bench.sh for TPC-H and the DDL loop) re-run TPC-H all 22 queries at SF1 (serial and default), pgbench select-only and tpcb at c=1/8/32, the create/drop loop and COPY load, alternating with stock in the same container; write baseline/parity.md (Linux ratio per benchmark, macOS ratio alongside where known). Set up Linux profiling in the container (perf with the needed caps, or samply) and for each benchmark above 1.05x profile on Linux and add a P5 task with its top costs (or attach to an open one). Check Linux-specific gaps vs stock: stock's io_method (worker / io_uring if built with liburing) and read-ahead (posix_fadvise), huge pages, futex-based locks vs our mutexes, fdatasync/O_DSYNC WAL sync.
@@ -349,7 +349,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: TPC-H serial/default Linux totals improve and pgbench tpcb unchanged or better; design note in storage.
 
 ### P5-49 Parallel Hash spill: SharedFile lock per record, file reopened per flush
-- status: doing (p5-49 agent)
+- status: done (p5-49: buffile SharedStore (sharedtuplestore.c): one BufFile per participant per batch written without a lock (session buffering, fd limit, temp_file_limit apply), ~32kB chunks at record boundaries read under one lock per chunk, deleted when the last participant drops it; SharedFile kept for logical replication spool. phj.rs: shared lock only per 32kB chunk / batch preallocation, per-participant counters merged later, stock's grow phases (all participants repartition, last arriver reallocates/decides), late joiners help, records copied undecoded (size stored). Linux ours/stock serial (default): Q9 1.16 -> 1.11 (0.95 -> 0.77), Q21 1.69 -> 1.63 (1.66 -> 1.58), Q18 1.31 -> 1.28 (1.72 -> 1.45), Q13 1.71 -> 1.56 (1.93 -> 1.96); synthetic 16-batch PHJ 2 workers 3.1x -> 1.6x, 4 workers 3.5x -> 1.5x; Buckets/Batches/Memory match stock; md5 identical. Note: Q9 default was already 0.95x on Linux (the 3-4x was macOS). Left: Q9 plan has an extra 8-batch Parallel Hash over orders from the LIKE estimate (P5-53); a batch's hash table built by one participant while others wait (~0.8%); length(text) builtin slow (24% of the synthetic) -> P5-56)
 - deps: none
 - owns: crates/storage (buffile SharedFile), crates/query/src/exec/phj.rs (batch growth)
 - do: from P5-48: TPC-H Q9 default 3-4x stock: `SharedFile::append` takes one lock per record across all participants and reopens the OS file on every 8kB flush; batch growth repartitioned by one participant while others wait. ~45% of the join in that lock or open(2). Stock: per-participant SharedTuplestore write files (sharedtuplestore.c sts_puttuple, one file per participant per batch), parallel repartitioning (ExecParallelHashRepartitionFirst/Rest by all participants).
@@ -384,11 +384,18 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q22 serial and Q21/Q18 ratios before/after closer to 1.0x; EXPLAIN (ANALYZE, BUFFERS) shared hit counts match stock on Q22; stock binary + isolation green.
 
 ### P5-55 btree probe compare + correlated SubPlan rescan
-- status: todo
+- status: doing (p5-55 agent, macOS only)
 - deps: none
 - owns: crates/storage (nbtree compare, IndexKeys), crates/query/src/exec/ (SubPlan rescan)
 - do: from P5-54: (1) btree key comparison builds a Datum per column and looks up the comparison function per call: ~22 ns vs stock ~10, about half of each probe (probes ~1.4x stock); precompute per-key comparator + compare in place from the index tuple bytes (like _bt_compare with cached ScanKey sk_func, and the inlined comparators P5-43/P5-46 added). IndexKeys::key_sets builds Vecs per probe and clones an Arc comparator per key shared by all workers (~8%). (2) a correlated SubPlan rebuilds its plan nodes on every run instead of ExecReScan (Q2 nation_pkey probes re-read the heap page: 6035 vs stock 4829 hits).
 - done when: Q22/Q21/Q2 serial ratios before/after closer to 1.0x; Q2 SubPlan buffer counts match stock; stock binary + isolation green.
+
+### P5-56 length(text) and other hot text builtins 2-3x stock
+- status: todo
+- deps: none
+- owns: crates/types (text functions), crates/query/src/exec/funcs.rs (their wrappers)
+- do: from P5-48/P5-49: `length(text)` is ~0.3 s vs stock ~0.1 on 2M md5 strings (24% of a synthetic join); check the call path (Datum clone/detoast per call, char counting via chars() instead of pg_mbstrlen fast path for ASCII/UTF-8, encoding lookup per call). Also profile substring/position/upper/lower/concat on TPC-H-style data and fix the same patterns.
+- done when: length/substring/position/upper/lower within ~1.2x stock on a 2M-row microbenchmark (macOS or Linux), results identical.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -521,6 +528,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P5-49: Parallel Hash per-participant batch files + parallel repartition (spilling PHJ 3.3x -> 1.5x stock; Linux Q9 default 0.77x); check.sh --regress --isolation green on the merge (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-54: btree scans reused across rescans, buffer counts = stock on Q22/Q21, macOS Q22 default 0.98x, serial 1.26x; stock 570, isolation 139/139.
 - 2026-12-17 P5-51: own Rust global allocator on by default (macOS planning 14-17% faster, Linux allocator CPU halved, RSS below mimalloc); check.sh --regress --isolation green with it (stock 570, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-35: Gather evaluates InitPlans once in the leader (Q22 default 1.48x -> 1.17x macOS); check.sh --regress --isolation green on the merge (stock 570, regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66).

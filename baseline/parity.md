@@ -322,6 +322,58 @@ What is left is mostly in storage (not P5-40's paths), from the profiles after:
 4. `smgr::db_path` formats the relation path on every block read (`format_inner` ~1% of Q18/Q3).
 5. Hash join batches (Q2, 8 batches): spill encode/decode and freeing rows per batch (`Table::reset`) ~25% of Q2.
 
+## P5-49 Parallel Hash batch files (shared tuplestore)
+
+Linux container (6 CPUs), 2026-12-17, `FERRO_BENCH='tpch 5 9 21 18 13' scripts/linux-check.sh bench`, best of 5,
+before = main (56401259) and after = p5-49 in two runs; ours/stock (ours seconds). Output md5 identical to stock
+in every run. The host was busier in the after run (stock's own serial times rose 10-30%): read the ours seconds too.
+
+| query | serial before | serial after | default before | default after |
+|---|---|---|---|---|
+| Q9 | 1.16 (1.37) | 1.11 (1.54) | 0.95 (0.77) | 0.77 (0.69) |
+| Q21 | 1.69 (0.78) | 1.63 (0.83) | 1.66 (0.35) | 1.58 (0.37) |
+| Q18 | 1.31 (1.21) | 1.28 (1.27) | 1.72 (1.72) | 1.45 (1.43) |
+| Q13 | 1.71 (1.03) | 1.56 (1.23) | 1.93 (0.65) | 1.96 (0.67) |
+
+On Linux Q9 default was never 3-4x (that was macOS, P5-48): our default plan differs from stock's (the `p_name like
+'%green%'` estimate, P5-53) and puts a Parallel Hash of 8 batches (stock's plan has none) over orders; it moved
+0.77 -> 0.69 s. Synthetic: `hb_inner` (1M rows: id, `md5(id)`, `id % 100`) joined to `hb_outer` (2M rows),
+`parallel_workers = 4` on both, `select sum(length(i.t)), sum(o.x), sum(i.v) ...`, best of 5, seconds, same
+container, before and after back to back:
+
+| work_mem, workers | batches | stock | before | after |
+|---|---|---|---|---|
+| 4MB, 2 | 16 | 0.24 | 0.73 (3.1) | 0.35 (1.6) |
+| 4MB, 4 | 16 | 0.16 | 0.59 (3.5) | 0.24 (1.5) |
+| 64MB, 4 | 1 | 0.20-0.22 | 0.26 (1.3) | 0.24 (1.1) |
+
+Buckets/Batches/Memory Usage as stock's in every case (16 batches: 5984kB and 6016kB). The spilling join now costs
+ours about what the 1-batch one does; stock's gets faster with batches (cache). What's left in its profile is not
+the batch files (encode 1.4%, decode 2.5%, building a batch's table 0.8%): `length(text)` 24% (the builtin, P5-48),
+row clones and frees, the scans. Q9 off-CPU (20 s, `FERRO_PROFILE_MODE=offcpu`): no batch file lock left, `open(2)`
+only where a participant creates its file of a batch (8 ms); Parallel Hash waits are the barriers (~180 ms over
+~28 runs) and the state lock per 32kB chunk while loading
+a batch (119 ms).
+
+What landed:
+
+- `storage::buffile::SharedStore` (sharedtuplestore.c): each participant writes its own file per batch through a
+  `StoreWriter` (a `BufFile`, so the session's 64kB/8kB buffering, `MAX_OPEN` and `temp_file_limit` apply; no lock),
+  cut into ~32kB chunks at record ends (`STS_CHUNK_PAGES`); `finish` (`sts_end_write`) hands the file and its chunk
+  ends to the store. A `StoreReader` takes the next chunk under the store's lock and preads it (one lock per chunk,
+  `sts_parallel_scan_next`). The store deletes its files when the last participant drops it. `SharedFile` stays for
+  logical replication's spool only.
+- phj.rs: inserts take the state lock only for a new 32kB chunk or a later batch's preallocation, as stock's
+  `ExecParallelHashTupleAlloc`/`TuplePrealloc`; batch 0's rows collect per participant chunk; counters are kept per
+  participant and merged (`ExecParallelHashMergeCounters`). Growing the batches is a grow barrier for the
+  participants still hashing: each ends its writes and hands over its rows (ELECT), the last to arrive reallocates,
+  then all repartition together, batch 0's chunks from a shared queue and the old files by chunks, records copied
+  without decoding (inner records now carry their size) (REPARTITION), and the last decides (DECIDE). A
+  participant that joins mid-repartition helps. Loading a batch and reading outer rows go by chunks too.
+
+Left: a batch's table is built by the participant that ends its load, alone, while the others wait (stock
+inserts into the shared buckets as it loads; 0.8% here). macOS not re-measured (shared Mac, load ~21).
+
 ## P5-50 Hash target lists (columns needed above the join)
 
 Linux container, 2026-12-16, `FERRO_BENCH='tpch 5 1 2 9 12 21 3' scripts/linux-check.sh bench`, best of 5, before =
