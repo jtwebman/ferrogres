@@ -16,6 +16,8 @@ RUN curl -sSL https://github.com/unicode-org/icu/releases/download/release-79.1/
 ENV PKG_CONFIG_PATH=/opt/icu79/lib/pkgconfig LD_LIBRARY_PATH=/opt/icu79/lib LANG=en_US.UTF-8
 # perf for scripts/linux-profile.sh (linux-perf = the kernel-independent perf binary; needs --cap-add SYS_ADMIN/PERFMON at run time).
 RUN apt-get update && apt-get install -y --no-install-recommends linux-perf && rm -rf /var/lib/apt/lists/*
+# jemalloc and mimalloc for LD_PRELOAD allocator measurements (FERRO_ALLOC in scripts/ferro-server.sh).
+RUN apt-get update && apt-get install -y --no-install-recommends libjemalloc2 libmimalloc3 && rm -rf /var/lib/apt/lists/*
 # Postgres refuses to run as root.
 RUN userdel -r ubuntu 2>/dev/null; useradd -m -u 1000 -s /bin/bash dev && mkdir /work && chown dev /work
 USER dev

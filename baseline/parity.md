@@ -322,6 +322,38 @@ What is left is mostly in storage (not P5-40's paths), from the profiles after:
 4. `smgr::db_path` formats the relation path on every block read (`format_inner` ~1% of Q18/Q3).
 5. Hash join batches (Q2, 8 batches): spill encode/decode and freeing rows per batch (`Table::reset`) ~25% of Q2.
 
+## P5-45 hash join batches (macOS)
+
+macOS, shared Mac, 2026-12-16, SF1 loaded by `scripts/bench-tpch.sh`, stock and ours side by side, best of 5,
+seconds, output md5 identical to stock in every run. Before = main at P5-36c's merge, after = p5-45. Synthetic =
+`hb_inner` (1M rows: id, md5 text, int) hash-joined to `hb_outer` (2M rows, each matching one inner row),
+`work_mem = 4MB`, 16 batches, serial.
+
+| query | stock | before | after | ratio before / after |
+|---|---|---|---|---|
+| Q2 serial | 0.191 | 0.346 | 0.233-0.244 | 1.81 / 1.22-1.28 |
+| Q2 default | 0.182 | 0.333 | 0.217-0.230 | 1.83 / 1.19-1.26 |
+| synthetic, 16 batches | 0.61 | 1.73 | 1.33-1.40 | 2.8 / 2.2 |
+| synthetic, 1 batch (256MB) | 0.73 | 2.19 | 2.14-2.19 | 3.0 / 3.0 |
+
+Q2's profile before: 27% of the session in `write(2)` of batch files (macOS writes 8kB blocks ~6x slower than
+64kB ones), `encode_row` 6%, reading back 6%, `Table::reset` 2%. Q2 wrote 42 MB of temp files per run, stock 27 MB.
+What landed: a compact spill row format (by-value words without high zero bytes, short values without a length
+word: 32 MB now; all spill users share it); rows are encoded straight into the BufFile's buffer; an inner batch is
+read back into one arena as written (hash value and tuple size in the record) and a row is decoded only when first
+matched, so Q2's batches (747 probes against 159k rows) decode almost nothing and free the arena at once; BufFile
+writes and reads up to 64kB at a time while the session has few temp files (1 MB between them; a block each
+under `temp_file_limit`, which stock checks per block), with pread.
+
+Left: our Hash rows carry every column the scans read (15 in Q2), stock's only the Hash's target list (8): the rest
+of the 32 vs 27 MB and part of the memory accounting (Q2 Memory Usage 5547kB vs 4543kB). The in-memory table
+(`HashMap<u32, Vec<usize>>` chains, a `Vec` row per tuple) makes a 1-batch join of 1M rows slower than the same join
+in 16 batches (cache misses); stock's bucket array over dense chunks is the model.
+
+EXPLAIN ANALYZE: loops of a nested loop's unparameterized inner side (read once per run of the join and replayed)
+now scale by outer rows per run of that inner side, not by all outer rows: under Q2's SubPlan they were squared
+(1456849 = 1207^2); stock test `explain_subplan_loops`.
+
 ## P5-42 tuple deform (seq scan stages)
 
 Linux container, 2026-12-16, `FERRO_BENCH='tpch 5 12 21 3' scripts/linux-check.sh bench`, best of 5, before = main and
@@ -478,3 +510,42 @@ test run), run-to-run spread about +-8%, so differences under about 5% are noise
   thin LTO + codegen-units=1 for benchmarks and releases. Peak memory in the container stayed under 2 GB (no OOM).
 - Not measured: TPC-H Q1/Q6 (needs the SF1 data and dbgen kit, local only); fat LTO; x86_64 (confirmed only by config semantics).
 - Old arm64 cores without LSE (Cortex-A53/A72): build with `RUSTFLAGS="-C target-feature=-lse"`.
+
+## P5-47 allocator
+
+Linux container (6 CPUs, aarch64, Ubuntu 26.04 distro `libjemalloc2` 5.3 and `libmimalloc3`), 2026-12-16, host load 1.4-6
+inside the container. Ours only (stock unchanged), `scripts/alloc-bench.sh` (new): same release binary, `LD_PRELOAD` of
+the distro library for jemalloc/mimalloc, nothing for glibc. Server restarted per run (cold shared buffers), pgbench scale
+100, 20 s runs, 3 rounds with the variant order rotated each round; best of 3 shown (max tps, min CPU). CPU = whole
+server process utime+stime per transaction; RSS = `VmHWM` after the run. tpcb c=1 and c=8 are fsync/steal noisy
+(glibc tpcb CPU ranged 247-400 us across rounds, round 1 of every variant was the coldest), so for tpcb read the
+same-round pairs: round 2/3 glibc 260/247 us (c=1), 332/335 (c=8); mimalloc 230/237, 335/357; jemalloc 390/357, 437/447.
+
+| workload | glibc | jemalloc | mimalloc |
+|---|---|---|---|
+| select-only c=1, tps | 12509 | 13405 | 14504 |
+| select-only c=1, CPU us/xact | 61 | 52 | 49 |
+| select-only c=8, tps | 108451 | 107300 | 135189 |
+| select-only c=8, CPU us/xact | 45 | 46 | 38 |
+| tpcb c=1, tps | 1490 | 1600 | 2462 |
+| tpcb c=1, CPU us/xact | 247 | 357 | 230 |
+| tpcb c=8, tps | 9564 | 7072 | 9297 |
+| tpcb c=8, CPU us/xact | 332 | 437 | 335 |
+| TPC-H SF1 serial, 22 queries, s (3 runs) | 20.1 (20.1-21.1) | 19.6 (19.6-20.3) | 20.7 (20.7-21.0) |
+| peak RSS MB (select-only / tpcb c=8 / TPC-H) | 233-259 / 244 / 308 | 290-357 / 363 / 369 | 293-358 / 372 / 370 |
+
+mimalloc cuts select-only CPU per transaction 20% (c=1) and 16% (c=8), tps +16% / +25% by best-of-3 (c=8 glibc runs
+were 102-108k, mimalloc 130-135k in the warm rounds). Its tpcb c=1 tps is +60% in rounds 2 and 3 (2.4k vs 1.2-1.5k)
+but CPU per transaction is flat (230 vs 247-260 us), so that is fsync timing, not allocation; c=8 CPU is equal.
+jemalloc gains less on select-only (c=1 -15% CPU, c=8 nothing) and costs 30-40% more CPU on tpcb in every round
+(cause not investigated; likely its per-thread arenas/background purging against our thread-per-connection sessions).
+TPC-H serial is a wash (all within +-3%, run-to-run noise), so big scans and hash joins are not malloc bound.
+Memory: both add 20-50% peak RSS (+55-120 MB on a 235 MB server; the preloaded allocators keep freed memory).
+
+Recommendation: worth adding, mimalloc, as a `#[global_allocator]` in the server binary only (the `mimalloc` crate,
+which vendors the C source and builds it with `cc`, so no system library; it is the one small dependency, a few
+thousand lines of C). The win is on the short-statement, planning-heavy path (select-only: 16-20% less CPU, the
+same malloc share P5-41 measured), none on TPC-H and none on fsync-bound tpcb. Not jemalloc: no better, and tpcb CPU
+is worse. Stock was not re-measured here; the gain is the cheapest 15-20% left on the front-end path. It does not cover the macOS planning-time share: `LD_PRELOAD`
+measurements were Linux only, and macOS needs the crate (or the zone allocator) to test. Caveat: the crate's build
+is a C compile, and RSS rises about 25%.

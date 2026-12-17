@@ -3190,14 +3190,21 @@ impl<'a> Ex<'a> {
             self.out.open_group("Plans", Some("Plans"), false);
             let saved = self.mult;
             // An unparameterized nested loop runs its inner side once per
-            // outer row (ours reads it once and replays it); a Material
-            // above it absorbs the rescans.
+            // outer row (ours reads it once per run of the join and replays
+            // it): its loops scale by outer rows per run of the inner side,
+            // not by all outer rows (that squares them under a SubPlan that
+            // runs the join many times); a Material above it absorbs the
+            // rescans.
             let rescan = match p {
-                Plan::NestLoop { params, outer, .. } if params.is_empty() => self
-                    .stats
-                    .as_ref()
-                    .and_then(|s| s.get(outer))
-                    .map(|i| i.ntuples),
+                Plan::NestLoop {
+                    params,
+                    outer,
+                    inner,
+                    ..
+                } if params.is_empty() => self.stats.as_ref().and_then(|s| {
+                    let runs = s.get(inner).map_or(0.0, |i| i.nloops);
+                    Some(s.get(outer)?.ntuples / runs.max(1.0))
+                }),
                 _ => None,
             };
             for (c, l, rel, name, top, flags) in kids {
