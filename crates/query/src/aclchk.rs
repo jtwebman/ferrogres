@@ -494,9 +494,11 @@ fn mark_query(
     let prior = q.rtable.get(rr).and_then(|r| r.perm.as_deref());
     // UPDATE and DELETE target lists carry every column; the ones that
     // are plain copies of the old value aren't "selected" or "updated".
-    let mut skip: Vec<*const Expr> = Vec::new();
+    // (by target list position)
+    let mut skip: Vec<bool> = Vec::new();
     if matches!(q.command_type, CmdType::Update | CmdType::Delete) {
-        for t in &q.target_list {
+        skip.resize(q.target_list.len(), false);
+        for (ti, t) in q.target_list.iter().enumerate() {
             let trivial = matches!(&t.expr, Expr::Var(v)
                 if v.varno == q.result_relation && v.varlevelsup == 0
                     && (v.varattno == t.resno || t.resjunk));
@@ -507,7 +509,7 @@ fn mark_query(
             if set && let Some(Some(r)) = rels.get_mut(rr) {
                 r.updated.insert(t.resno);
             } else if trivial {
-                skip.push(&t.expr);
+                skip[ti] = true;
             }
         }
     }
@@ -548,12 +550,14 @@ fn mark_query(
             true
         });
     }
-    for e in q.exprs() {
-        if skip.contains(&(e as *const Expr)) {
-            continue;
+    // (the target list's expressions come first)
+    let mut i = 0;
+    q.for_each_expr(|e| {
+        if !skip.get(i).copied().unwrap_or(false) {
+            mark(q, &mut rels, e, 0);
         }
-        mark(q, &mut rels, e, 0);
-    }
+        i += 1;
+    });
     for (i, r) in rels.iter_mut().enumerate() {
         if let Some(r) = r
             && i + 1 == q.result_relation

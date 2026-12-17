@@ -146,18 +146,15 @@ pub(crate) fn reads_result(q: &Query) -> bool {
             && matches!(&t.expr, Expr::Var(v)
                 if v.varno == rr && v.varlevelsup == 0 && (v.varattno == t.resno || t.resjunk))
     };
-    let skip: Vec<*const Expr> = (q.target_list.iter())
-        .filter(|t| trivial(t))
-        .map(|t| &t.expr as *const Expr)
-        .collect();
     // ON CONFLICT ON CONSTRAINT reads the constraint's columns
     let mut found = q.on_conflict.as_ref().is_some_and(|oc| oc.constraint != 0);
-    for e in q.exprs() {
-        if found {
-            break;
-        }
-        if skip.contains(&(e as *const Expr)) {
-            continue;
+    // (the target list's expressions come first)
+    let mut i = 0;
+    q.for_each_expr(|e| {
+        let skip = q.target_list.get(i).is_some_and(trivial);
+        i += 1;
+        if found || skip {
+            return;
         }
         walk_expr(e, 0, &mut |e, d| {
             if let Expr::Var(v) = e
@@ -168,7 +165,7 @@ pub(crate) fn reads_result(q: &Query) -> bool {
             }
             !found
         });
-    }
+    });
     found
 }
 
