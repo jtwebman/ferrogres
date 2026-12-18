@@ -463,11 +463,25 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Disk: kB equal to stock for a few external sorts (int keys, text keys, wide rows, bounded/unbounded) on macOS; stock binary green.
 
 ### P5-66 sort/hash tuple size accounting uses real column type lengths (bool/int2)
-- status: doing (p5-66 agent, macOS)
+- status: done (p5-66: ColTy{typlen,typalign}/RowTy in sort.rs, mintuple_len_ty/datum_end like heap_compute_data_size; types from base scan columns (pg_attribute) and Result/Project tlists (plan_types), Tuplesort::set_types at Plan::Sort init, hash join table + phj::Part use inner projected types, AggNode.tys for group keys; HashAgg bump-context entry memory model (8 kB keeper, doubling blocks, large-chunk rule) + metacxt model used for the spill limit; HashAgg Disk via logtape model (preallocating mode). sort_disk was vacuous (g * 2000000011 overflowed int4 on both servers: empty table, every sort quicksort Memory) -> fixed with g::bigint, + bool/int2/char/float4 queries: all Sort Method lines = stock (e.g. i,b 3400 -> 2608 = stock). New stock test hash_mem: hash join Batches/Memory = stock in 7 cases; HashAgg no-spill Memory = stock. check.sh --regress --isolation green (stock 575). Left: HashAgg spilled passes: stock peak 169 kB vs ours 225 kB (a later batch pass takes ~1360 more groups), Disk 2/5 exact (3344 vs 2088 worst) -> P5-68; byref transition states not in the hash memory model; types only for scan columns + Result/Project (Agg outputs, SubqueryScan, FunctionScan, WindowAgg, tuplestore, IncSort, ordered-agg sorts still guess); multi-column GROUP BY estimates differ -> P5-67)
 - deps: none
 - owns: crates/query/src/exec (sort.rs mintuple_len/tuplen, hash join/agg size estimates), plan node type info
 - do: from P5-65: rows carry no type info, so a by-value column's size is guessed 4 or 8 bytes from the datum word; stock stores bool in 1 byte, int2 in 2, char in 1, with alignment padding per typalign. A table with a bool column sorts with Disk 31136 kB vs stock 30840 kB; the same guess feeds in-memory tuplen (when a sort spills, how many tuples fit in work_mem -> run counts) and hash join/agg memory estimates (batch counts, "Memory Usage", spill decisions). Pass each output column's typlen/typalign (from the plan's target list types) into Tuplesort and the hash nodes; compute stock's heap_compute_data_size + MINIMAL_TUPLE header exactly.
 - done when: sort_disk covers bool/int2/char columns equal to stock; hash join Batches/Memory Usage and HashAgg Memory/Disk lines equal to stock for a few cases incl. those types; stock binary + regress green.
+
+### P5-67 multi-column GROUP BY row estimates differ from stock
+- status: todo
+- deps: none
+- owns: crates/query/src/plan (estimate_num_groups, selfuncs)
+- do: from P5-66: `group by k, b` estimates rows=39930 on stock vs 20013 on ours; `group by k,b,q1..q5,c,s` 60000 vs 20055 (hash_mem.sql's hj_i-like tables). Compare with selfuncs.c estimate_num_groups: per-rel grouping of vars, product of ndistinct clamped to rel rows (clamp only when >1 var from the same rel), the reduction for restriction selectivity (estimate_num_groups' "reldistinct * (1 - pow(...))" adjustment), extended statistics (ndistinct), and expressions vs plain Vars. Different estimates change hash table sizing and plans.
+- done when: estimates = stock for those queries and a few more (one rel / several rels / with WHERE / with expressions); EXPLAIN = stock; stock binary + regress green.
+
+### P5-68 HashAggregate spill passes take more groups than stock (Memory 225 vs 169 kB, Disk off)
+- status: todo
+- deps: none
+- owns: crates/query/src/exec/agg.rs
+- do: from P5-66 (stock test hash_mem, work_mem 64kB, hj_i): Batches equal but peak Memory 225 kB vs stock 169 kB and Disk 2088 vs 3344 kB for `group by b,s,c,k`: ours lets a later batch pass grow to ~1360 more groups. Compare nodeAgg.c hash_agg_set_limits (ngroups_limit from mem_limit minus the tape buffers, HASHAGG_READ_BUFFER_SIZE/WRITE_BUFFER_SIZE, hash_mem_multiplier), hash_agg_check_limits (checks after each new group against meta + entry + tuple memory), hashagg_recompute_limits per batch with the batch's input estimate, and hash_choose_num_partitions. Then byref transition states in the memory model.
+- done when: hash_mem asserts Memory and Disk for the spilled cases and they equal stock.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -614,6 +628,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-18 P5-66: sort/hash sizes from real column types; Sort Disk and hash join Batches/Memory = stock; sort_disk test was vacuous, fixed; check.sh --regress --isolation green (stock 575, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-18 P5-61: heap scan per-page tuple parsing, qual stages reuse walks; Linux cached Q6 1.21x -> ~1.0x stock; check.sh --regress --isolation green (stock 574, regress 243/243, isolation 139/139, contrib 197/197), crashtest 20/20.
 - 2026-12-18 P5-65: external sort Disk: kB = stock (logtape accounting model); check.sh --regress --isolation green (stock 574, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-53: Q9 LIKE estimate gap is ANALYZE sampling variance, not a bug (identical stats sampled whole, same distribution over 100 runs); P5-65 sort spill size.
