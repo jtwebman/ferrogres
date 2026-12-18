@@ -247,10 +247,36 @@ pub struct Catalogs {
     committing: Mutex<()>,
 }
 
+/// A session's last [`Catalogs::get_cached`] and the generation it was
+/// read at.
+#[derive(Default)]
+pub struct CatalogCache(std::cell::RefCell<Option<(u64, Arc<CatalogSnapshot>)>>);
+
 impl Catalogs {
     /// The catalog snapshot of database `db`, loaded on first use.
     pub fn get(&self, db: Oid, name: &str) -> Result<Arc<CatalogSnapshot>, PgError> {
         self.get_or_load(Some(db), name)
+    }
+
+    /// [`Self::get`] as `cache` last saw it, while no catalog change was
+    /// published since: no shared lock (sessions ask per statement and
+    /// per relation lock, AcceptInvalidationMessages).
+    pub fn get_cached(
+        &self,
+        cache: &CatalogCache,
+        db: Oid,
+        name: &str,
+    ) -> Result<Arc<CatalogSnapshot>, PgError> {
+        // (each change bumps the generation first, under the map's lock)
+        let generation = self.generation.load(Ordering::Acquire);
+        if let Some((g, c)) = &*cache.0.borrow()
+            && *g == generation
+        {
+            return Ok(c.clone());
+        }
+        let c = self.get(db, name)?;
+        *cache.0.borrow_mut() = Some((generation, c.clone()));
+        Ok(c)
     }
 
     /// The shared catalogs (pg_authid, pg_database, pg_db_role_setting)
@@ -296,7 +322,7 @@ impl Catalogs {
     pub fn invalidate_all(&self) {
         let _one = self.committing.lock().unwrap();
         let mut m = self.map.write().unwrap();
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Release);
         m.clear();
     }
 
@@ -310,7 +336,7 @@ impl Catalogs {
     ) -> Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)> {
         let _one = self.committing.lock().unwrap();
         let mut m = self.map.write().unwrap();
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Release);
         let mut out = None;
         let mut failed = Vec::new();
         for (&d, cur) in m.iter_mut() {
@@ -406,7 +432,7 @@ impl Catalogs {
         }
         let c = &self.cluster;
         let mut m = self.map.write().unwrap();
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Release);
         end()?;
         // The rest (loaded or replaced meanwhile, failed, or this
         // database's after someone else's DDL) rereads now, as committed.
@@ -469,7 +495,7 @@ impl Catalogs {
         ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
     ) -> Result<(), PgError> {
         let mut m = self.map.write().unwrap();
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Release);
         commit()?;
         if let Some((base, ours)) = ddl {
             match m.get(&db) {
@@ -506,6 +532,8 @@ pub struct EndHook {
     pub catalogs: Arc<Catalogs>,
     pub db: Oid,
     pub dbname: String,
+    /// The last [`Self::committed`] ([`Catalogs::get_cached`]).
+    pub last: CatalogCache,
 }
 
 impl query::XactEnd for EndHook {
@@ -527,7 +555,7 @@ impl query::XactEnd for EndHook {
     }
 
     fn committed(&self) -> Result<Arc<CatalogSnapshot>, PgError> {
-        self.catalogs.get(self.db, &self.dbname)
+        self.catalogs.get_cached(&self.last, self.db, &self.dbname)
     }
 
     fn poll_timeout(&self) {

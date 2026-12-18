@@ -94,6 +94,8 @@ pub struct Storage {
     pub dbname: String,
     /// The backend's pid (named on its transactions' locks).
     pub pid: i32,
+    /// The committed catalogs as last read ([`Catalogs::get_cached`]).
+    pub last: crate::CatalogCache,
 }
 
 /// The session's transaction state (upstream's `CurrentTransactionState`).
@@ -374,7 +376,7 @@ impl Xact {
             return Ok(Some(ours.clone()));
         }
         match &self.storage {
-            Some(s) => s.catalogs.get(s.db, &s.dbname).map(Some),
+            Some(s) => (s.catalogs.get_cached(&s.last, s.db, &s.dbname)).map(Some),
             None => Ok(None),
         }
     }
@@ -515,7 +517,8 @@ impl Xact {
     /// caller then aborts as for any error.
     pub fn commit_command(&mut self, guc: &mut Guc) -> Result<(), PgError> {
         loop {
-            let saved = save_chars(guc);
+            // (SaveTransactionCharacteristics: only for AND CHAIN's next
+            // transaction, before the end resets them)
             match self.block() {
                 Default => unexpected("CommitTransactionCommand", Default),
                 Started => {
@@ -528,14 +531,17 @@ impl Xact {
                 }
                 Abort | SubAbort => {}
                 End => {
+                    let saved = save_chars(guc);
                     self.commit_transaction(guc)?;
                     self.end_chain(guc, saved);
                 }
                 AbortEnd => {
+                    let saved = save_chars(guc);
                     self.cleanup_transaction();
                     self.end_chain(guc, saved);
                 }
                 AbortPending => {
+                    let saved = save_chars(guc);
                     self.abort_transaction(guc);
                     self.cleanup_transaction();
                     self.end_chain(guc, saved);

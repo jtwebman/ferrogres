@@ -205,6 +205,7 @@ impl Session {
             catalogs: shared.catalogs(),
             db,
             dbname: dbname.into(),
+            last: Default::default(),
         }));
         let cluster = Arc::new(shared.cluster().session());
         let _ = flags.io.set(cluster.io.clone());
@@ -225,6 +226,7 @@ impl Session {
                 db,
                 dbname: dbname.into(),
                 pid,
+                last: Default::default(),
             })),
             xact_started: false,
             no_snapshot: false,

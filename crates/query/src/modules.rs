@@ -795,9 +795,7 @@ pub fn query_id_enabled(libs: &ext::Libraries, g: &Guc) -> bool {
     // (by value: SHOW's string would be made per statement)
     match g.enum_str("compute_query_id") {
         "off" => false,
-        "auto" => {
-            !g.loaded_libraries().is_empty() && loaded(libs, g).any(|(_, h)| h.query_id)
-        }
+        "auto" => !g.loaded_libraries().is_empty() && loaded(libs, g).any(|(_, h)| h.query_id),
         _ => true,
     }
 }

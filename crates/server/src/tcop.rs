@@ -1107,10 +1107,7 @@ impl Session {
                 && self.portals.is_empty()
                 && self.query.exported_snapshots.borrow().is_empty()
                 && !query::portalcmds::cursors_hold_snapshot(&self.query)
-                && matches!(
-                    self.guc.get("transaction_isolation").as_deref(),
-                    Some("read committed" | "read uncommitted")
-                )
+                && matches!(self.hot().isolation, "read committed" | "read uncommitted")
             {
                 tx.reset_xmin();
             }
