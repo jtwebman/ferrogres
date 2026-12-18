@@ -1041,7 +1041,7 @@ whole expressions where stock compares RestrictInfo pointers (identity first now
 path for PlaceHolderVar quals and statistics objects a table doesn't have, and searched for a single relation
 only extended statistics use. Also: `prepare_scans` counts column uses in one sorted list instead of six hash maps
 (18 -> 9 allocations), and the top planning level no longer reruns `null_whole_rows` that prepare ran before folding
-(`Env::rows_nulled`). Allocations per SELECT prepare 156 -> ~145 (counting allocator, not kept).
+(`Env::rows_nulled`). (A SELECT prepare made 156 allocations at the start, counted with a test-only wrapper.)
 
 Left (sample profile, SELECT prepare): `best_scan_and_partial` still ~20% but flat: `relation_info` 2.3% (seven
 small Vecs per index; a per-snapshot cache of the quals-independent part would remove most), index path / Rc drops
