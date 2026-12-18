@@ -512,7 +512,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: COPY with index before/after on Linux; WAL record list = stock; crashtest + stock binary green.
 
 ### P5-73 create/drop table loop (1.55x): catalog snapshot updates
-- status: todo
+- status: doing (p5-73 agent, macOS)
 - deps: none
 - owns: crates/catalog (CatalogSnapshot), crates/query DDL paths
 - do: from P5-32c profile: catalog snapshot cloning per DDL step, SipHash-keyed maps, CatalogSnapshot::proc scans. Make snapshot updates copy-on-write per catalog (Arc per table, clone only the changed one), FxHash for internal maps, procs by index; re-profile after.
