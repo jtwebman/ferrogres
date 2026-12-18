@@ -1137,13 +1137,14 @@ headers, not instructions.
 
 | statement | prepare us before / after | instr/iter before / after | cycles/iter before / after |
 |---|---|---|---|
-| select-only SELECT by aid | 5.41 / 5.45 | 211.7k / 210.5k (-0.6%) | 56.1k / 57.3k (noise) |
-| UPDATE pgbench_accounts | 6.34 / 6.45 | 119.7k / 118.5k (-1.0%) | 29.9k / 30.4k (noise) |
+| select-only SELECT by aid | 5.41 / 5.45 | 211.7k / 210.5k (-0.6%) | 56.1k / 54.5k (noise) |
+| UPDATE pgbench_accounts | 6.34 / 6.45 | 119.7k / 118.5k (-1.0%) | 29.3k / 29.5k (noise) |
 | UPDATE pgbench_tellers | 6.21 / 6.27 | 119.1k / 118.0k (-0.9%) | 29.4k / 29.5k |
 | UPDATE pgbench_branches | 6.17 / 6.18 | 116.2k / 115.0k (-1.0%) | 28.7k / 28.7k |
 | INSERT pgbench_history | 3.73 / 3.76 | 95.6k / 95.2k (-0.4%) | 21.1k / 21.6k (noise) |
 
-(us and cycles: best of 3 alternating rounds; the machine was shared, +-0.3 us.) Plans unchanged (nothing in plan
+(us and cycles: best of 3 alternating rounds, 6 for the first two cycle columns; the machine was shared, +-0.3 us,
+cycles +-3%.) Plans unchanged (nothing in plan
 choice touched). Conclusion: allocation is ~10% of a macOS prepare because a prepare makes ~140 allocations, not
 because each is slow; the allocator's fast path is at its floor. Left for later: the arena (needs a design for
 lifetimes), and thin LTO (`--profile dist`) inlines `__rust_alloc` into callers and drops std's per-allocation shim
