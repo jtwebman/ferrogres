@@ -519,7 +519,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: create/drop loop before/after (macOS and Linux); catalog rows/data dir files = stock; stock binary green.
 
 ### P5-74 select-only c=8: pread per block and per-block shared state in storage
-- status: doing (p5-74 agent, Linux)
+- status: done (p5-74 2026-12-18, Linux: premise wrong: shared_buffers 128MB vs 1.5 GB scale-100 working set, both servers read 1.67 blocks/statement from the OS at c=1 and c=8 (stock adds 2 lseek); hit path already = stock (partitioned lookup, pin CAS, share lock), bufmgr user CPU 4.3-4.9 vs stock 4.2-4.5 us. Landed: smgr LocalCache/FileCache (session's last 8 segment files, invalidated by the Fds generation bumped under its write lock; segments emptied before unlink like md.c), session-cached fork size cells, xmin + fast-path slots reused per session (taken slots skipped with a load, fast-path slot cache-line padded): ~1 us/statement at c=8, inside the noise for tps. -S ours/stock ~0.91 c=1, 0.65-0.72 c=8, 0.85-0.97 c=32. Real c=8 gap: user CPU outside storage 24 vs 12.5 us/statement (-> P5-75). Left: CatalogSnapshot::btree_shared 0.07 -> 0.31 us c=1 -> c=8 (relation_info, rel_derived the same), new_owner counter + forget_owner mutex per xact, lookup_pin hashes the key twice (~0.2 us). Scripts: build/scratch/p574/)
 - deps: none
 - owns: crates/storage (bufmgr read path, smgr)
 - do: from P5-69 (Linux, -S c=8): ~13% of time is kernel copy from pread of data pages on every block, where stock serves them from shared buffers; each block read also takes a shared lock, bumps a shared counter and a shared file-handle count (0.6% at c=8, grows with clients). First find why hits miss the pool (pool size vs shared_buffers, which pages are read, eviction, whether index/heap pages are kept after the read); count preads per statement ours vs stock at c=1 and c=8 (strace -c -f). Then make the hit path take no shared lock (bufmgr.c BufTableLookup partition locks + PinBuffer CAS).
@@ -529,7 +529,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - status: todo
 - deps: P5-73
 - owns: crates/catalog (relcache-like per-snapshot caches), crates/query (exec init, prepare)
-- do: from P5-70's per-xact split (c=1, us stock/ours): executor startup 8.1/15.8: the target relation's index info (ExecOpenIndices / BuildIndexInfo) is rebuilt every statement (2.2-2.7): cache it per catalog snapshot like rel_derived (P5-36f); index scan startup 5.4, target-list compile 2.3. Prepare work stock has no counterpart for: constant folding 2.9, permission marking 2.4 (fold into analyze/plan like stock's eval_const_expressions + setrefs). Simple-query rest 3.3/13.4: profile what is left after P5-69.
+- do: from P5-70's per-xact split (c=1, us stock/ours): executor startup 8.1/15.8: the target relation's index info (ExecOpenIndices / BuildIndexInfo) is rebuilt every statement (2.2-2.7): cache it per catalog snapshot like rel_derived (P5-36f); index scan startup 5.4, target-list compile 2.3. Prepare work stock has no counterpart for: constant folding 2.9, permission marking 2.4 (fold into analyze/plan like stock's eval_const_expressions + setrefs). Simple-query rest 3.3/13.4: profile what is left after P5-69. From P5-74 (-S c=8: user CPU outside storage 24 vs stock 12.5 us/statement): CatalogSnapshot::btree_shared, relation_info and rel_derived grow 0.07 -> 0.31 us from c=1 to c=8 (shared cache contention: make them per-session or lock-free reads).
 - done when: per-xact bucket table before/after on Linux (P5-70 method, build/scratch/p570/); stock binary green.
 
 ### P5-76 DROP's buffer pool scan: per-block lookups for small relations
@@ -685,6 +685,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-18 P5-74: select-only reads = stock's (the c=8 gap is CPU outside storage -> P5-75); session-local file handles, fork sizes and xact slots (~1 us/statement at c=8); batch check + crashtest 20/20 green.
 - 2026-12-18 P5-73: create/drop at parity on macOS (1.38-1.41x -> 0.96-1.03x): system/user split of the big catalogs, copy-on-write ACLs and SQL bodies, cached type I/O maps; VACUUM order from a pg_class scan; batch check green (stock 576, regress 243/243, isolation 139/139, contrib 197/197); new P5-76.
 - 2026-12-18 P5-70: tpcb commit path: no futex wake per commit without waiters, unlocked sync-rep check, lazy ModifyTable layouts; syscalls/xact = stock, CPU/xact ~1.05x (c=1) / ~1.16x (c=8) on a re-measure (the 1.4x was the swapping host); WAL records = stock; batch check + crashtest 20/20 green; new P5-75.
 - 2026-12-18 P5-69: simple-query path outside the planner: settings cached per change, one clock read per statement, lock-free committed-catalog reads; SELECT 1 c=8 287k -> 438k tps, CPU/statement -5-9% at c=1; syscalls already = stock; batch check green (stock 576, regress 243/243, isolation 139/139, contrib 197/197); new P5-74.
