@@ -456,11 +456,18 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: allocations per statement and instr/statement before/after (macOS and Linux); plans unchanged; stock binary + regress green.
 
 ### P5-65 external sort spill size differs from stock (EXPLAIN ANALYZE Disk: kB)
-- status: doing (p5-65 agent, macOS)
+- status: done (p5-65: Tapes.blocks was the max of our own temp-file lengths (own compact row encoding, no block-reuse model, no merge read buffers). Temp files keep their format; new exec/logtape.rs models stock's logtape accounting fed with stock's byte counts: disk_len = 4-byte len + minimal tuple body (len - 10) + trailing len under randomAccess; Datum sorts 8 by-value / 0 NULL / varlena size; 4-byte run end; 8176-byte block payload; lowest free block reused; file size = highest block written + 1; blocks freed as a tape's read buffer fills; rewind flushes the last block; free list dropped for the final on-the-fly merge; read buffer from tape_buffer_mem/merge_read_buffer_size. Stock test sort_disk (100k rows, work_mem 64kB, multi-pass): int/bigint/text keys, wide rows (30840 = 30840), numeric desc (30744 = 30744), LIMIT top-N, merge-join random access, array_agg/percentile_disc Datum sorts, 1M ints: all = stock. check.sh --regress --isolation green (stock 574). Left: by-value column sizes guessed 4/8 from the datum (bool/int2 stored 1/2 by stock): bool column table 31136 vs 30840 kB, also skews in-memory tuplen and hash join/agg size estimates -> P5-66; parallel-worker sorts and WITH SCROLL cursors not covered)
 - deps: none
 - owns: crates/query/src/exec sort (tuplesort/logtape equivalent)
 - do: from P5-53: TPC-H Q9 serial EXPLAIN ANALYZE final Sort prints `Sort Method: external merge  Disk: 19512kB` for us vs 20808kB for stock. Stock reports LogicalTapeSetBlocks * BLCKSZ / 1024 (tuplesort.c tuplesort_get_stats, logtape.c block accounting incl. freed/reused blocks and the merge's preread buffers). Compare our spill format (tuple header/length words per tuple like writetup_heap: unsigned int len + MinimalTuple) and the block accounting; regress can't see it (EXPLAIN ANALYZE numbers are filtered) but users and tools do.
 - done when: Disk: kB equal to stock for a few external sorts (int keys, text keys, wide rows, bounded/unbounded) on macOS; stock binary green.
+
+### P5-66 sort/hash tuple size accounting uses real column type lengths (bool/int2)
+- status: doing (p5-66 agent, macOS)
+- deps: none
+- owns: crates/query/src/exec (sort.rs mintuple_len/tuplen, hash join/agg size estimates), plan node type info
+- do: from P5-65: rows carry no type info, so a by-value column's size is guessed 4 or 8 bytes from the datum word; stock stores bool in 1 byte, int2 in 2, char in 1, with alignment padding per typalign. A table with a bool column sorts with Disk 31136 kB vs stock 30840 kB; the same guess feeds in-memory tuplen (when a sort spills, how many tuples fit in work_mem -> run counts) and hash join/agg memory estimates (batch counts, "Memory Usage", spill decisions). Pass each output column's typlen/typalign (from the plan's target list types) into Tuplesort and the hash nodes; compute stock's heap_compute_data_size + MINIMAL_TUPLE header exactly.
+- done when: sort_disk covers bool/int2/char columns equal to stock; hash join Batches/Memory Usage and HashAgg Memory/Disk lines equal to stock for a few cases incl. those types; stock binary + regress green.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -607,6 +614,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-18 P5-65: external sort Disk: kB = stock (logtape accounting model); check.sh --regress --isolation green (stock 574, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-53: Q9 LIKE estimate gap is ANALYZE sampling variance, not a bug (identical stats sampled whole, same distribution over 100 runs); P5-65 sort spill size.
 - 2026-12-17 P5-64: allocations per statement measured (flat, ~140 per prepare; allocator already ~2 ns), small cuts ~1%; arena would need a planner rewrite; check.sh --regress --isolation green (stock 573, regress 243/243, isolation 139/139).
 - 2026-12-17 P5-36f: per-snapshot relation planning-info cache, Relids bitmapset, Arc RelPerm; ~4% fewer instructions per statement; check.sh --regress --isolation green (stock 573, regress 243/243, isolation 139/139, contrib 197/197).
