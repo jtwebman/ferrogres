@@ -1088,6 +1088,68 @@ prepare; stock's planner pallocs from one memory context it frees at once); ~250
 remain, mostly in the join search (no gain for single-table statements); `Perms::rels` still copies each `RelPerm`
 (0.1%). No Linux numbers.
 
+## P5-64 allocation in parse/analyze/plan (macOS, in process)
+
+`plan_timing` as in P5-36f (`--profile profiling`, `PLAN_TIMING_N=100000`, server allocator, 2026-12-17, shared Mac,
+load 6-10); cycles per iteration = `/usr/bin/time -l` "cycles elapsed", same method as instructions.
+
+**Measured first.** Allocations per statement (`PLAN_TIMING_ALLOCS=1` build of the query stock test: a counting
+wrapper around the server allocator, call sites from backtraces; `ALLOC_DUMP=<text>` prints whole backtraces):
+parse 14 (SELECT) / 18 (UPDATE) / 20 (INSERT), prepare 123 / 147 / 82. Allocation counts are flat: no call site
+makes more than 2 for SELECT; for UPDATE the `Query` copy per planning level (`plan_level`, 11: the target list's
+`resname` strings, the range table), `plan_query`'s per-level stacks (7: `levels`, `cte_levels`, `level_ctes`,
+`level_dead`, `level_subs`, `plan_names`, `done_levels` each grow from empty), `whole_row_junk`'s column names (4),
+`aclchk::mark_query`'s column sets (4-5, `BTreeSet<i16>`), and 1-2 everywhere else. By phase (UPDATE): planner 99
+(index paths 27, `prepare_scans` 13), analysis 31, rest 17. In steady state every allocation is the fast path
+(counted: no `slow_alloc`, no page created or released per statement; 5-6 `local_free_slow` for a class's sole page).
+
+Cost per allocation: `__rust_alloc` is ~25 instructions (size class, `HEAP` thread-local, page list pop),
+`__rust_dealloc` ~30 (segment mask, page head, owner compare, push). On macOS each `HEAP` access is a call to dyld's
+`_tlv_get_addr` (8 instructions: descriptor key, `mrs tpidrro_el0`, slot load, offset add). Hot loop (new ignored
+test `cargo test --release -p alloc --test stress speed -- --ignored --nocapture`: batches of 128 mixed small
+blocks): 2.0-2.1 ns per alloc + free. In context (sample profile, UPDATE prepare): `__rust_alloc` + `__rust_dealloc`
++ `_tlv_get_addr` + std's `__rust_no_alloc_shim_is_unstable_v2` (an empty call std makes per allocation) = 11.5% of
+samples, ~4.5 ns per allocation and free; the rest of the gap to the hot loop is cache misses on blocks and page
+headers, not instructions.
+
+**Options, by measured gain:**
+- (a) Thread-local fast path, tried and not landed: the segment owner became the thread register (`tpidrro_el0` on
+  macOS, `tpidr_el0` on Linux; free needs no thread-local at all) and macOS allocation read the heap pointer from the
+  pthread key's TSD slot directly (Go's runtime and mimalloc do the same; checked against `pthread_getspecific` at
+  heap creation). Instructions -3% (SELECT 211.7k -> 205.4k, UPDATE 119.6k -> 116.3k: ~20 per alloc + free), but
+  cycles -2% (SELECT) / +-1% (UPDATE) over three alternating rounds, inside the noise, and the hot loop got slower
+  (2.05 -> 2.3 ns; free-only variant equal). Apple cores run the predicted `blr` to `_tlv_get_addr` nearly for free;
+  the cost is latency, which the change does not shorten. On Linux the thread-local is already local-exec after
+  linking (`mrs tpidr_el0` + offset; not measured here), so nothing to gain there either.
+- (b) Fewer allocations, landed where local: `same_level_children` (explain) and its mutable twin in fdw return
+  iterators instead of a `Vec` per plan node (the planner walks each level's plan three times: `live_levels`,
+  `mark_async_append`, `name_columns`), and a column reference's name parts stay on the stack. Prepare 123 -> 118
+  (SELECT), 147 -> 139 (UPDATE). The remaining sites each make 1-2; each allocation + free is ~0.07% of a prepare, so
+  even 20 more removed is ~1.5%. Not done: `resname` as `Arc<str>` (104 uses across crates; ~10 allocations per
+  UPDATE), `oper_by_key` building a `String` key per operator lookup (catalog crate; 2 per statement), the per-level
+  stacks in one `Vec` of a struct (45 uses, 4 allocations), `RelPerm`'s `BTreeSet`s (public, used by exec and fdw).
+- (c) A per-statement bump arena: skipped. The planner's data are owned trees (`Expr`, `Plan`, `Query`) that end
+  up in `Prepared` and cached plans, mixed with planner-internal ones (paths, equivalence classes, clause sets) that
+  point into them. An arena on stable Rust means `&'arena` lifetimes on every planner type (no custom allocator
+  for `Vec`/`Box` without the unstable `allocator_api`), and copying out everything that outlives the statement; an
+  allocator-level "statement mode" cannot know which blocks outlive it. It is the only option that removes the
+  ~10% (no frees, no drop walks), but it is a planner rewrite, not a slice.
+
+| statement | prepare us before / after | instr/iter before / after | cycles/iter before / after |
+|---|---|---|---|
+| select-only SELECT by aid | 5.41 / 5.45 | 211.7k / 210.5k (-0.6%) | 56.1k / 54.5k (noise) |
+| UPDATE pgbench_accounts | 6.34 / 6.45 | 119.7k / 118.5k (-1.0%) | 29.3k / 29.5k (noise) |
+| UPDATE pgbench_tellers | 6.21 / 6.27 | 119.1k / 118.0k (-0.9%) | 29.4k / 29.5k |
+| UPDATE pgbench_branches | 6.17 / 6.18 | 116.2k / 115.0k (-1.0%) | 28.7k / 28.7k |
+| INSERT pgbench_history | 3.73 / 3.76 | 95.6k / 95.2k (-0.4%) | 21.1k / 21.6k (noise) |
+
+(us and cycles: best of 3 alternating rounds, 6 for the first two cycle columns; the machine was shared, +-0.3 us,
+cycles +-3%.) Plans unchanged (nothing in plan
+choice touched). Conclusion: allocation is ~10% of a macOS prepare because a prepare makes ~140 allocations, not
+because each is slow; the allocator's fast path is at its floor. Left for later: the arena (needs a design for
+lifetimes), and thin LTO (`--profile dist`) inlines `__rust_alloc` into callers and drops std's per-allocation shim
+call (not measured here). No Linux numbers (the container was in use).
+
 ## Linux-specific checks against stock
 
 - `io_method`: stock 20 defaults to `worker` (async reads in IO worker processes, `io_combine_limit` 16 = 128 kB reads);
