@@ -14,7 +14,7 @@
 
 use super::expr::{ExprState, Layout, Row, compile};
 use super::logtape::{LogSet, LogTape};
-use super::sort::{ColTy, Hll, Tuplesort, hash_uint32, maxalign, mintuple_len_ty};
+use super::sort::{ColTy, Hll, Tuplesort, datum_end, hash_uint32, maxalign, mintuple_len_ty};
 use super::spill::{self, Spill};
 use super::tuplehash::{Keys, SimpleHash};
 use super::tuplestore::Tuplestore;
@@ -1495,6 +1495,85 @@ pub struct AggNode {
     pub(super) grouped: bool,
     /// The input rows' columns (for their stored sizes).
     pub(super) tys: super::sort::RowTy,
+    /// The shape of stock's spilled tuples, when it differs from ours.
+    pub(super) spill: Option<SpillShape>,
+}
+
+/// Stock's spilled tuple of an input row from a base relation scan with a
+/// physical target list (createplan.c use_physical_tlist: every column of
+/// the relation): `natts` columns, the ones the aggregation reads (our
+/// row's, with their types) in attnum order, the rest NULL
+/// (nodeAgg.c hashagg_spill_tuple, `!all_cols_needed`).
+pub(super) struct SpillShape {
+    natts: usize,
+    cols: Vec<(usize, Option<ColTy>)>,
+}
+
+/// [`SpillShape`] of an Agg over `child`, if stock's child returns a
+/// physical target list. ponytail: a plain base relation scan only (no
+/// dropped, missing or virtual columns, no system columns); other
+/// children's rows are taken to be stock's exact target list.
+pub(super) fn spill_shape(cat: &CatalogSnapshot, child: &crate::nodes::Plan) -> Option<SpillShape> {
+    use crate::nodes::{Expr, Plan};
+    // a projection of plain columns is the scan's own target list
+    let (scan, proj) = match child {
+        Plan::Result {
+            tlist,
+            qual,
+            child: Some(c),
+        } if qual.is_empty() => (&**c, Some(tlist)),
+        _ => (child, None),
+    };
+    let (relid, cols) = match scan {
+        Plan::SeqScan {
+            relid,
+            cols,
+            qual_only,
+            fdw: None,
+            ..
+        } => (*relid, &cols[..cols.len() - qual_only]),
+        Plan::IndexScan {
+            relid,
+            cols,
+            index_only: false,
+            ..
+        }
+        | Plan::BitmapHeapScan { relid, cols, .. }
+        | Plan::TidScan { relid, cols, .. } => (*relid, &cols[..]),
+        _ => return None,
+    };
+    let cols: Vec<i16> = match proj {
+        None => cols.to_vec(),
+        Some(tl) => (tl.iter())
+            .map(|e| match e {
+                Expr::Var(v) if v.varlevelsup == 0 => Some(v.varattno),
+                _ => None,
+            })
+            .collect::<Option<_>>()?,
+    };
+    let rel = cat.columns(relid);
+    if cols.iter().any(|&a| a <= 0)
+        || rel
+            .iter()
+            .any(|a| a.attisdropped || a.atthasmissing || a.attgenerated == b'v')
+    {
+        return None;
+    }
+    let mut order: Vec<(i16, usize)> = cols.iter().enumerate().map(|(i, &a)| (a, i)).collect();
+    order.sort_unstable();
+    order.dedup_by_key(|c| c.0);
+    let cols = (order.into_iter())
+        .map(|(a, i)| {
+            let ty = rel
+                .get(a as usize - 1)
+                .map(|a| ColTy::of(a.attlen, a.attalign));
+            (i, ty)
+        })
+        .collect();
+    Some(SpillShape {
+        natts: rel.len(),
+        cols,
+    })
 }
 
 impl<'a> AggNode {
@@ -1754,6 +1833,21 @@ impl<'a> AggNode {
         Ok(out)
     }
 
+    /// `t_len` of stock's spilled tuple of input row `r`.
+    // matches src/backend/access/common/heaptuple.c heap_form_minimal_tuple
+    fn spill_len(&self, r: &[Option<Datum>]) -> usize {
+        let Some(sh) = &self.spill else {
+            return mintuple_len_ty(r, &self.tys);
+        };
+        let nulls = sh.cols.len() < sh.natts || sh.cols.iter().any(|c| r[c.0].is_none());
+        let hoff = maxalign(23 + if nulls { sh.natts.div_ceil(8) } else { 0 });
+        hoff - 8
+            + sh.cols.iter().fold(0, |off, &(i, ty)| match &r[i] {
+                Some(d) => datum_end(off, d, ty),
+                None => off,
+            })
+    }
+
     /// The bytes stock charges a new group of `row`: its group key tuple
     /// (a bump context's MAXALIGNed minimal tuple) and its per-group
     /// states (`AggStatePerGroupData`).
@@ -1831,7 +1925,7 @@ impl<'a> AggNode {
             let mut groups: Vec<Vec<(Row, Vec<Group>, u64)>> =
                 hp.sets.iter().map(|_| Vec::new()).collect();
             // hash_tuplescxt
-            let mut bump = Bump::new();
+            let mut bump = Bump::new(work_block_size(spill::work_mem(cx)));
             let mut ngroups = 0;
             let mut spill_mode = false;
             let mut outs: Vec<Option<HashSpill>> = hp.sets.iter().map(|_| None).collect();
@@ -1848,7 +1942,7 @@ impl<'a> AggNode {
                     },
                     Some(b) => match spill::read_row::<4>(&mut b.file)? {
                         Some((h, r)) => {
-                            b.lt.read(&mut lset, 4 + mintuple_len_ty(&r, &self.tys));
+                            b.lt.read(&mut lset, 4 + self.spill_len(&r));
                             (Some(u32::from_le_bytes(h)), r)
                         }
                         None => {
@@ -1920,7 +2014,7 @@ impl<'a> AggNode {
                                     outs[set].insert(HashSpill::new(sp, np, bits, used_bits)?)
                                 }
                             };
-                            out.put(&mut lset, h, &r, &self.tys)?;
+                            out.put(&mut lset, h, &r, self.spill_len(&r))?;
                         }
                     }
                 }
@@ -2067,35 +2161,51 @@ const HASHKEY_MEM: f64 = 8192.0;
 
 /// `MemoryContextMemAllocated` of the bump context holding the hash
 /// entries (`hash_tuplescxt`, bump.c): a first 8kB block, then blocks
-/// doubling to 8MB, a chunk past `allocChunkLimit` in a block of its own.
+/// doubling to `max`, a chunk past `allocChunkLimit` in a block of its own.
 struct Bump {
     allocated: f64,
     free: usize,
     next: usize,
+    max: usize,
+    chunk_limit: usize,
+}
+
+/// `maxBlockSize` of hashed aggregation's contexts (nodeAgg.c
+/// hash_create_memory, execUtils.c CreateWorkExprContext): `work_mem`/16
+/// rounded down to a power of two, within 8kB..8MB.
+fn work_block_size(work_mem: usize) -> usize {
+    let w = (work_mem / 16).max(1);
+    (1usize << w.ilog2()).clamp(8192, 8 << 20)
 }
 
 impl Bump {
     // matches src/backend/utils/mmgr/bump.c BumpContextCreate: the keeper
     // block is 8192 less MAXALIGN(sizeof(BumpContext)) = 112, with a
-    // 32-byte block header
-    fn new() -> Bump {
+    // 32-byte block header; allocChunkLimit halved while a chunk could take
+    // over 1/8 of a block
+    fn new(max: usize) -> Bump {
+        let mut chunk_limit = max;
+        while chunk_limit > (max - 32) / 8 {
+            chunk_limit >>= 1;
+        }
         Bump {
             allocated: 8192.0,
             free: 8192 - 112 - 32,
             next: 8192,
+            max,
+            chunk_limit,
         }
     }
 
-    // matches src/backend/utils/mmgr/bump.c BumpAlloc
+    // matches src/backend/utils/mmgr/bump.c BumpAlloc, BumpAllocLarge,
+    // BumpAllocFromNewBlock
     fn alloc(&mut self, size: f64) {
         let chunk = maxalign(size as usize);
-        // allocChunkLimit: 8MB halved while a chunk could take over 1/8
-        // of a block
-        if chunk > 512 * 1024 {
+        if chunk > self.chunk_limit {
             self.allocated += (chunk + 32) as f64;
         } else if chunk > self.free {
             let blk = self.next.max((chunk + 32).next_power_of_two());
-            self.next = (self.next * 2).min(8 << 20);
+            self.next = (self.next * 2).min(self.max);
             self.allocated += blk as f64;
             self.free = blk - 32 - chunk;
         } else {
@@ -2236,7 +2346,7 @@ impl HashSpill {
         set: &mut LogSet,
         hash: u32,
         row: &[Option<Datum>],
-        tys: &[Option<ColTy>],
+        len: usize,
     ) -> Result<()> {
         let p = if self.shift < 32 {
             ((hash & self.mask) >> self.shift) as usize
@@ -2246,7 +2356,7 @@ impl HashSpill {
         self.ntuples[p] += 1;
         self.hll[p].add(hash_uint32(hash));
         // the hash, then the whole minimal tuple
-        self.lts[p].write(set, 4 + mintuple_len_ty(row, tys));
+        self.lts[p].write(set, 4 + len);
         spill::write_row(&mut self.parts[p], &hash.to_le_bytes(), row)
     }
 
