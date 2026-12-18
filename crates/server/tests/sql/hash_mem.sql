@@ -42,11 +42,28 @@ select hash_stats('select k, count(*) from hj_i group by 1');
 select hash_stats('select t, count(*) from hj_i group by 1');
 select hash_stats('select s, b, count(*) from hj_i group by 1, 2');
 select hash_stats('select k, b, s, c, f, count(*) from hj_i group by 1, 2, 3, 4, 5');
--- hash aggregate spilling: the number of batches
+-- hash aggregate spilling: Batches, peak Memory Usage and Disk Usage (P5-68:
+-- bump blocks capped at work_mem/16, spilled tuples in the scan's physical
+-- tlist shape)
 set work_mem = '64kB';
-select hash_stats('select k, q1, q2, q3, q4, q5, count(*) from hj_i group by 1, 2, 3, 4, 5, 6', ' +Memory Usage.*');
-select hash_stats('select b, s, c, count(*) from hj_i group by b, s, c, k', ' +Memory Usage.*');
-select hash_stats('select b, c, k, count(*), sum(s) from hj_i group by b, c, k', ' +Memory Usage.*');
-select hash_stats('select s, count(*) from hj_i group by s, k', ' +Memory Usage.*');
-select hash_stats('select k, count(*) from hj_i group by k', ' +Memory Usage.*');
-select hash_stats('select k, c, f, count(*) from hj_i group by k, c, f', ' +Memory Usage.*');
+select hash_stats('select k, q1, q2, q3, q4, q5, count(*) from hj_i group by 1, 2, 3, 4, 5, 6');
+select hash_stats('select b, s, c, count(*) from hj_i group by b, s, c, k');
+select hash_stats('select b, c, k, count(*), sum(s) from hj_i group by b, c, k');
+select hash_stats('select s, count(*) from hj_i group by s, k');
+select hash_stats('select k, count(*) from hj_i group by k');
+select hash_stats('select k, c, f, count(*) from hj_i group by k, c, f');
+select hash_stats('select distinct k, s from hj_i');
+-- by-reference transition states (the aggregate context's AllocSet)
+select hash_stats('select k, string_agg(t, '','') from hj_i group by k');
+select hash_stats('select k % 1000, string_agg(t, '',''), array_agg(t) from hj_i group by 1');
+select hash_stats('select k, array_agg(s) from hj_i group by k');
+select hash_stats('select k, sum(k::numeric) from hj_i group by k');
+select hash_stats('select s, sum(k::numeric * 10000 + 0.5) from hj_i group by s');
+select hash_stats('select k, var_samp(k::numeric) from hj_i group by k');
+select hash_stats('select k, avg(f), avg(s), sum(k::int8) from hj_i group by k');
+select hash_stats('select k, min(k::numeric), max(t) from hj_i group by k');
+-- bucket arrays growing in the table's AllocSet (1, 2 and 3 keys)
+set work_mem = '1GB';
+select hash_stats('select k, count(*) from hj_i where k % 7 = 0 and k % 3 = 0 group by k');
+select hash_stats('select k, b, count(*) from hj_i where k % 70 = 0 group by k, b');
+select hash_stats('select k, b, s, count(*) from hj_i where k % 7 = 0 and k % 3 = 0 group by k, b, s');
