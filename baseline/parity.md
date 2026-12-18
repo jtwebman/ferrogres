@@ -1659,6 +1659,42 @@ Floor for the scan itself: `count(x)` 0.14 s ours vs 0.10 s stock on this table,
 (not text functions). TPC-H Q13 (customer/orders only, SF1, serial): 0.56 s vs 0.35 s (1.6x); the NOT LIKE alone is
 now 0.254 s vs 0.234 s, so the rest is the outer join and the aggregate, not text.
 
+## P5-73: create/drop table loop, catalog snapshot updates (macOS, 2026-12-18)
+
+The P5-20d loop (100x `create table t (a int primary key, b text); drop table t`, one psql session, best of 5,
+stock and ours on their own ports and stock-initdb data dirs, `--profile profiling` builds), before = main at
+bb8019c8, after = p5-73, runs alternating; load average 17-21 throughout.
+
+| run | stock s | before s | ratio | stock s | after s | ratio |
+|---|---|---|---|---|---|---|
+| 1 | 0.145 | 0.200 | 1.38 | 0.152 | 0.146 | 0.96 |
+| 2 | 0.151 | 0.212 | 1.41 | 0.156 | 0.161 | 1.03 |
+
+Server CPU for 1000 iterations: before 1.68 s, after 1.29 s.
+
+Profile before (`sample`, session threads): `CatalogSnapshot::new` 7% (indexes rebuilt for pg_class, pg_type,
+pg_constraint, pg_index on every DDL step; the type I/O maps rebuilt with SipHash on every snapshot, ~3%), whole-catalog
+`Vec` copies 3.5% (`Arc::make_mut` on pg_class/pg_constraint/pg_type/pg_index), `Rows::clone` 1.4% (pg_proc's 55 SQL
+bodies, 136 kB, and the ACL map deep-copied per step), `CatalogSnapshot::proc` 1.6% (pgstat comparing all ~3400
+pg_proc rows of two snapshots at commit), dropping the copies ~1.5%. After: the snapshot work is below 1% together;
+what is left is file creation (`open` 28%, stock pays it too), the commit's WAL write, catalog btree inserts.
+
+- pg_class, pg_type, pg_constraint and pg_index are kept like pg_attribute already was (`Split`): the rows of
+  initdb's objects and the rest in two shared `Cat`s with their own indexes, so DDL on user objects copies and
+  reindexes only the user part. Iteration is system rows first; VACUUM/ANALYZE without a table list now takes
+  pg_class's heap order from a scan (`get_all_vacuum_rels`), as the snapshot never kept that order reliably.
+- `Cat::retain` leaves rows shared when nothing goes (DROP retained over a dozen catalogs, copying each).
+- The ACL map and the SQL bodies are shared until changed; the type I/O maps are cached with pg_type's user part
+  per pg_proc and system part, the built-in share keyed by the system part (no fingerprint); FxHash for them, the
+  native function maps and DROP's sets.
+- pgstat's end-of-transaction object comparison skips pg_proc when both snapshots share it.
+
+After the loop plus CHECKPOINT: pg_class/pg_attribute/pg_type/pg_depend/pg_constraint/pg_index counts equal stock's
+(421/3259/637/1770/194/163); the database directory has stock's files except `pg_internal.init` (300 vs 301, the same
+52 empty ones), none outside pg_class on either. No Linux figure (the container was in use by P5-69). Left: the
+buffer pool's `(RelFileLocator, Fork, u32)` map scan at DROP (`Pool::forget` -> `unmap_where`, ~1.4%; stock looks up
+each block of a small relation instead, `BUF_DROP_FULL_SCAN_THRESHOLD`), storage's crate.
+
 ## P5-20d: create/drop table loop (macOS, 2026-12-17)
 
 100x `create table t (a int primary key, b text); drop table t` in one psql session, best of 5, the machine loaded

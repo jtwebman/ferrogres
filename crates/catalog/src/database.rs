@@ -243,6 +243,14 @@ impl CatalogSnapshot {
     /// Every row of catalog `R` visible to a fresh snapshot of `x` (so
     /// including what other sessions committed after this catalog
     /// snapshot was taken), with its tid and leading values.
+    /// pg_class's relations in heap order, as a scan of it meets them
+    /// (`get_all_vacuum_rels`); the snapshot's rows keep no such order.
+    pub fn rels_in_heap_order(&self, x: &Transaction) -> Result<Vec<Oid>> {
+        Ok((self.scan_rows::<crate::PgClass>(x)?.into_iter())
+            .map(|(_, r, _)| r.oid)
+            .collect())
+    }
+
     pub(crate) fn scan_rows<R: Row>(&self, x: &Transaction) -> Result<Found<R>> {
         let relname = self.rel(R::RELID).map_or("", |r| r.relname.as_str());
         let desc = self.tuple_desc(R::RELID);

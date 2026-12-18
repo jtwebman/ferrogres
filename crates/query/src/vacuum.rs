@@ -537,7 +537,8 @@ fn exec_vacuum_inner(
         // vacuum(): only vac_update_datfrozenxid
     } else if stmt.rels.is_empty() {
         // get_all_vacuum_rels
-        for r in &cat.rows.class {
+        for oid in cat.rels_in_heap_order(ctx.xact)? {
+            let Some(r) = cat.rel(oid) else { continue };
             if !matches!(r.relkind, b'r' | b'm' | b'p') {
                 continue;
             }

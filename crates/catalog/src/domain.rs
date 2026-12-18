@@ -6,7 +6,7 @@
 use super::*;
 use crate::constraint::constraint_vals;
 use crate::ddl::text;
-use crate::opcmds::{owner_dep, record_deps, replace};
+use crate::opcmds::{owner_dep, record_deps};
 
 const DEFAULT_COLLATION_OID: Oid = 100;
 const PG_COLLATION: Oid = 3456;
@@ -136,7 +136,9 @@ impl CatalogSnapshot {
             ("typcollation", oid(d.collation)),
         ];
         let arow: PgType = self.update_catalog_row(x, PG_TYPE, array_oid, &extra)?;
-        replace(&mut rows.typ, |t| t.oid == array_oid, arow);
+        if let Some(r) = rows.typ.find_mut(array_oid) {
+            *r = arow;
+        }
         Ok((id, CatalogSnapshot::new(self.db, rows)))
     }
 
@@ -213,7 +215,9 @@ impl CatalogSnapshot {
         let w = Writer { snap: self, x };
         self.domain_deps(&w, &row, default_deps)?;
         let mut rows = self.rows.clone();
-        replace(&mut rows.typ, |t| t.oid == domain, row);
+        if let Some(r) = rows.typ.find_mut(domain) {
+            *r = row;
+        }
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
@@ -227,7 +231,9 @@ impl CatalogSnapshot {
         let vals: Vals = vec![("typnotnull", boolean(notnull))];
         let row: PgType = self.update_catalog_row(x, PG_TYPE, domain, &vals)?;
         let mut rows = self.rows.clone();
-        replace(&mut rows.typ, |t| t.oid == domain, row);
+        if let Some(r) = rows.typ.find_mut(domain) {
+            *r = row;
+        }
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
@@ -264,7 +270,9 @@ impl CatalogSnapshot {
         let row: PgType =
             cur.update_catalog_row(x, PG_TYPE, typ, &vec![("typname", name(newname))])?;
         let mut rows = cur.rows.clone();
-        replace(&mut rows.typ, |r| r.oid == typ, row);
+        if let Some(r) = rows.typ.find_mut(typ) {
+            *r = row;
+        }
         let mut cur = CatalogSnapshot::new(cur.db, rows);
         if t.typarray != 0 && Some(t.typarray) != old.map(|o| o.0) {
             x.command_counter_increment()?;
@@ -284,7 +292,9 @@ impl CatalogSnapshot {
         let row: crate::PgConstraint =
             self.update_catalog_row(x, PG_CONSTRAINT, con, &vec![("conname", name(newname))])?;
         let mut rows = self.rows.clone();
-        replace(&mut rows.constraint, |r| r.oid == con, row);
+        if let Some(r) = rows.constraint.find_mut(con) {
+            *r = row;
+        }
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 }

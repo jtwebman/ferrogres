@@ -189,7 +189,7 @@ impl CatalogSnapshot {
         edit: impl FnMut(&PgClass, &mut Ed),
     ) -> Result<()> {
         let new = self.update_with::<PgClass>(x, Some(relid), |r| r.oid == relid, edit, false)?;
-        swap_in(&mut rows.class, new, |r| r.oid);
+        rows.class.swap_in(new);
         Ok(())
     }
 
@@ -212,7 +212,7 @@ impl CatalogSnapshot {
         edit: impl FnMut(&PgClass, &mut Ed),
     ) -> Result<()> {
         let new = self.update_with::<PgClass>(x, Some(relid), |r| r.oid == relid, edit, true)?;
-        swap_in(&mut rows.class, new, |r| r.oid);
+        rows.class.swap_in(new);
         Ok(())
     }
 
@@ -437,7 +437,7 @@ impl CatalogSnapshot {
         edit: impl FnMut(&PgType, &mut Ed),
     ) -> Result<()> {
         let new = self.update::<PgType>(x, |t| types.contains(&t.oid), edit)?;
-        swap_in(&mut rows.typ, new, |r| r.oid);
+        rows.typ.swap_in(new);
         Ok(())
     }
 
@@ -537,7 +537,7 @@ impl CatalogSnapshot {
                 }
             },
         )?;
-        swap_in(&mut rows.constraint, new, |r| r.oid);
+        rows.constraint.swap_in(new);
         let seq = (rows.inherits.iter())
             .filter(|i| i.inhrelid == child)
             .map(|i| i.inhseqno)
@@ -618,7 +618,7 @@ impl CatalogSnapshot {
                 }
             },
         )?;
-        swap_in(&mut rows.constraint, new, |r| r.oid);
+        rows.constraint.swap_in(new);
         // drop_parent_dependency
         self.delete_where(x, PG_DEPEND, 7, |v| {
             o(v, 0) == PG_CLASS
@@ -1327,7 +1327,7 @@ impl CatalogSnapshot {
             |c| c.conrelid == relid && c.connamespace == old,
             |_, e| e.set("connamespace", oid(nsp)),
         )?;
-        swap_in(&mut rows.constraint, new, |c| c.oid);
+        rows.constraint.swap_in(new);
         // changeDependencyFor
         let w = Writer { snap: self, x };
         let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
@@ -1399,7 +1399,7 @@ impl CatalogSnapshot {
                 }
             },
         )?;
-        swap_in(&mut rows.class, new, |r| r.oid);
+        rows.class.swap_in(new);
         if let (Some(old), Some(new)) = (&old_acl, &new_acl) {
             let strip = |a: &[crate::AclItem], who: Oid| -> Vec<Oid> {
                 let mut m = CatalogSnapshot::aclmembers(a);
@@ -2191,7 +2191,7 @@ impl CatalogSnapshot {
                 |c| c.contypid == typ && c.connamespace == old,
                 |_, e| e.set("connamespace", oid(nsp)),
             )?;
-            swap_in(&mut rows.constraint, new, |c| c.oid);
+            rows.constraint.swap_in(new);
         }
         self.delete_where(x, PG_DEPEND, 5, |v| {
             (o(v, 0), o(v, 1)) == (PG_TYPE, typ) && (o(v, 3), o(v, 4)) == (PG_NAMESPACE, old)

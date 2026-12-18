@@ -1808,7 +1808,7 @@ impl CatalogSnapshot {
                 c
             ));
         }
-        let ids = |class: Oid| -> HashSet<Oid> {
+        let ids = |class: Oid| -> HashSet<Oid, crate::FastHash> {
             doomed
                 .iter()
                 .filter(|d| d.0 == class)

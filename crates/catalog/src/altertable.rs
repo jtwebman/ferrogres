@@ -71,7 +71,7 @@ impl CatalogSnapshot {
             |i| i.indrelid == relid && i.indisreplident != (i.indexrelid == index),
             |i, e| e.set("indisreplident", boolean(i.indexrelid == index)),
         )?;
-        swap_in(&mut rows.index, new, |r| r.indexrelid);
+        rows.index.swap_in(new);
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
@@ -89,7 +89,7 @@ impl CatalogSnapshot {
             |i| i.indrelid == relid && i.indisclustered != (i.indexrelid == index),
             |i, e| e.set("indisclustered", boolean(i.indexrelid == index)),
         )?;
-        swap_in(&mut rows.index, new, |r| r.indexrelid);
+        rows.index.swap_in(new);
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
@@ -118,7 +118,7 @@ impl CatalogSnapshot {
             },
         )?;
         let mut rows = self.rows.clone();
-        swap_in(&mut rows.constraint, new, |r| r.oid);
+        rows.constraint.swap_in(new);
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
@@ -270,7 +270,7 @@ impl CatalogSnapshot {
             |r| rels.contains(&r.oid),
             |_, e| e.set("relpersistence", ch(persistence)),
         )?;
-        swap_in(&mut rows.class, new, |r| r.oid);
+        rows.class.swap_in(new);
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 }
