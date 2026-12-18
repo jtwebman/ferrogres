@@ -131,6 +131,8 @@ struct Table {
     /// The chunks, the newest (`hashtable->chunks`) last.
     chunks: Vec<Chunk>,
     skew: Skew,
+    /// The columns of the rows kept (for their stored sizes).
+    tys: super::sort::RowTy,
 }
 
 /// Marks a row as one of [`Skew::rows`] (not [`NONE`]'s top bit).
@@ -649,13 +651,22 @@ impl<'a> HashJoin {
         }
         // ExecHashTableCreate
         let mut spill = Spill::new(cx)?;
+        let mut tys = super::sort::plan_types(cat, inner);
+        if let Some(at) = &inner_cols {
+            tys = at.iter().map(|&i| tys[i]).collect();
+        }
+        let tys: super::sort::RowTy = tys.into();
         let par = match cx.shared(hash_plan) {
             Some(super::parallel::Shared::Hash(h)) => Some(h),
             // a Parallel Hash the leader runs alone
             _ if size.0 => Some(Default::default()),
             _ => None,
         }
-        .map(|sh| phj::Part::new(sh, spill.take()));
+        .map(|sh| {
+            let mut p = phj::Part::new(sh, spill.take());
+            p.tys = tys.clone();
+            p
+        });
         let cp =
             (cx.io.env.as_ref()).map_or_else(Params::default, |e| Params::from_guc(&e.guc.guc()));
         let useskew = skew_col.is_some();
@@ -682,6 +693,7 @@ impl<'a> HashJoin {
                 allowed: space_allowed * 2 / 100,
                 ..Skew::default()
             },
+            tys: tys.clone(),
         };
         // (in a one-batch join there's no point in it)
         if let Some((relid, attno, inh)) = skew_col
@@ -769,7 +781,7 @@ impl<'a> HashJoin {
     /// (least common value first) while they take too much memory.
     // matches src/backend/executor/nodeHash.c ExecHashSkewTableInsert
     fn skew_insert(&mut self, row: Row, b: usize) -> Result<()> {
-        let size = hash_tuple_size(&row);
+        let size = hash_tuple_size(&row, &self.t.tys);
         let t = &mut self.t;
         let s = &mut t.skew;
         let head = std::mem::replace(&mut s.buckets[b].2, s.rows.len() | SKEW_ID);
@@ -900,7 +912,7 @@ impl<'a> HashJoin {
                     match self.t.skew.bucket(h) {
                         Some(b) => self.skew_insert(r, b)?,
                         None => {
-                            let at = self.t.encode(&r, h, hash_tuple_size(&r));
+                            let at = self.t.encode(&r, h, hash_tuple_size(&r, &self.t.tys));
                             self.insert(at)?
                         }
                     }
@@ -1307,8 +1319,8 @@ fn project(mut r: Row, cols: Option<&[usize]>) -> Row {
 }
 
 /// `HJTUPLE_OVERHEAD + t_len` of a minimal tuple of `r`.
-pub(super) fn hash_tuple_size(r: &[Option<types::Datum>]) -> usize {
-    16 + super::sort::mintuple_len(r)
+pub(super) fn hash_tuple_size(r: &[Option<types::Datum>], tys: &super::sort::RowTy) -> usize {
+    16 + super::sort::mintuple_len_ty(r, tys)
 }
 
 /// `ExecHashGetBucketAndBatch`'s batch number.

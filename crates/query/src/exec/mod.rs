@@ -1677,12 +1677,16 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let width = child.layout().len();
             Node::Sort {
                 child: Box::new(init(cx, child)?),
-                sort: Box::new(sort::Tuplesort::with_mem(
-                    &sort_fns(cat, keys)?,
-                    spill::work_mem(cx) as i64,
-                    spill::Spill::new(cx)?,
-                    width + exprs.len() == 1 && keys.len() == 1,
-                )),
+                sort: Box::new({
+                    let mut s = sort::Tuplesort::with_mem(
+                        &sort_fns(cat, keys)?,
+                        spill::work_mem(cx) as i64,
+                        spill::Spill::new(cx)?,
+                        width + exprs.len() == 1 && keys.len() == 1,
+                    );
+                    s.set_types(sort::sort_types(cat, child, exprs));
+                    s
+                }),
                 started: false,
                 exprs: quals(exprs, &layout_of(&child.layout()))?,
                 width,
@@ -1865,6 +1869,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 pending: None,
                 done: false,
                 grouped: *grouped,
+                tys: sort::plan_types(cat, child).into(),
             }))
         }
         Plan::WindowAgg {
