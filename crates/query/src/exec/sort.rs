@@ -31,6 +31,7 @@
 
 use super::compare;
 use super::expr::Row;
+use super::logtape::{LogSet, LogTape};
 use super::spill::{self, Spill};
 use crate::nodes::SortKey;
 use errors::Result;
@@ -557,6 +558,22 @@ fn datum_end(off: usize, d: &Datum) -> usize {
     }
 }
 
+/// Bytes stock's `writetup_heap` / `writetup_datum` put on a tape for
+/// `row`: a length word, the tuple without its header padding (10 bytes
+/// of `MinimalTupleData`), and a second length word for random access.
+fn disk_len(datum_sort: bool, random: bool, row: &[Option<Datum>]) -> usize {
+    let body = if datum_sort {
+        match row.first() {
+            Some(Some(Datum::ByVal(_))) => 8,
+            Some(Some(d)) => datum_end(0, d),
+            _ => 0,
+        }
+    } else {
+        mintuple_len(row) - 10
+    };
+    4 + body + if random { 4 } else { 0 }
+}
+
 /// Where a finished sort's rows come from.
 enum Out {
     /// Not sorted yet.
@@ -580,8 +597,10 @@ struct Tapes {
     n_input_runs: usize,
     current_run: usize,
     dest: usize,
-    /// The most blocks the tapes held at once (`LogicalTapeSetBlocks`).
-    blocks: u64,
+    /// Stock's block bookkeeping for the same tapes (`LogicalTapeSetBlocks`).
+    set: LogSet,
+    sout: Vec<LogTape>,
+    sin: Vec<LogTape>,
 }
 
 impl Tapes {
@@ -589,6 +608,7 @@ impl Tapes {
     fn select_new_tape(&mut self) -> Result<()> {
         if self.outputs.len() < self.max_tapes {
             self.outputs.push(self.spill.file()?);
+            self.sout.push(LogTape::default());
             self.dest = self.outputs.len() - 1;
         } else {
             self.dest = self.n_output_runs % self.outputs.len();
@@ -596,14 +616,13 @@ impl Tapes {
         self.n_output_runs += 1;
         Ok(())
     }
+}
 
-    /// The output tapes' blocks: stock's tapes reuse the blocks merged
-    /// inputs free, so a pass needs about one copy of the data.
-    fn note_blocks(&mut self) {
-        let b: u64 = (self.outputs.iter())
-            .map(|f| f.len().div_ceil(BLCKSZ as u64))
-            .sum();
-        self.blocks = self.blocks.max(b);
+impl Tapes {
+    /// Stock's read of the next tuple (or the run end) from input `i`.
+    fn sim_read(&mut self, i: usize, t: Option<&SortTuple>, ds: bool, ra: bool) {
+        let n = t.map_or(4, |t| disk_len(ds, ra, &t.row));
+        self.sin[i].read(&mut self.set, n);
     }
 }
 
@@ -666,6 +685,8 @@ pub struct Tuplesort {
     max_mem: i64,
     /// `TUPLESORT_RANDOMACCESS`.
     pub(crate) random_access: bool,
+    /// A datum sort of a by-value type (`!base.tuples`).
+    byval_datum: bool,
 }
 
 impl Tuplesort {
@@ -714,6 +735,7 @@ impl Tuplesort {
             out: Out::Pending,
             max_mem: 0,
             random_access: false,
+            byval_datum: false,
         }
     }
 
@@ -755,6 +777,9 @@ impl Tuplesort {
     /// `tuplesort_puttupleslot`.
     // matches src/backend/utils/sort/tuplesort.c tuplesort_puttuple_common
     pub(crate) fn put(&mut self, scx: Option<&dyn SupportCx>, row: Row) -> Result<()> {
+        if self.datum_sort && matches!(row.first(), Some(Some(Datum::ByVal(_)))) {
+            self.byval_datum = true;
+        }
         let tuplen = self.tuplen(&row);
         self.avail -= tuplen;
         self.tuple_mem += tuplen;
@@ -825,7 +850,9 @@ impl Tuplesort {
             n_input_runs: 0,
             current_run: 0,
             dest: 0,
-            blocks: 0,
+            set: LogSet::default(),
+            sout: Vec::new(),
+            sin: Vec::new(),
         };
         tapes.select_new_tape()?;
         self.tapes = Some(tapes);
@@ -873,10 +900,16 @@ impl Tuplesort {
         self.sort_memtuples(scx, &mut v)?;
         let tapes = self.tapes.as_mut().unwrap();
         let f = &mut tapes.outputs[tapes.dest];
+        let lt = &mut tapes.sout[tapes.dest];
         for t in &v {
             spill::write_row(f, &[], &t.row)?;
+            lt.write(
+                &mut tapes.set,
+                disk_len(self.datum_sort, self.random_access, &t.row),
+            );
         }
         spill::write_run_end(f)?;
+        lt.write(&mut tapes.set, 4);
         v.clear();
         self.tuples = v;
         self.avail += self.tuple_mem;
@@ -955,28 +988,50 @@ impl Tuplesort {
             self.abbrev = None;
         }
         let mut tapes = self.tapes.take().unwrap();
-        tapes.note_blocks();
+        // tape_buffer_mem: what is left once the heap and slab are paid
+        let tape_buffer_mem = self.avail + chunk_space(self.memtupsize * SORTTUPLE_SIZE)
+            - chunk_space(tapes.outputs.len() * SORTTUPLE_SIZE)
+            - if self.byval_datum {
+                0
+            } else {
+                (tapes.outputs.len() as i64 + 1) * 1024
+            };
         loop {
             if tapes.n_input_runs == 0 {
                 tapes.inputs = take(&mut tapes.outputs);
+                tapes.sin = take(&mut tapes.sout);
                 tapes.n_input_runs = tapes.n_output_runs;
                 tapes.n_output_runs = 0;
                 for f in &mut tapes.inputs {
                     f.rewind()?;
                 }
+                // merge_read_buffer_size
+                let (nin, nruns) = (tapes.inputs.len() as i64, tapes.n_input_runs as i64);
+                let nout = ((nruns + nin - 1) / nin).min(tapes.max_tapes as i64);
+                let bufsz = ((tape_buffer_mem - TAPE_BUFFER_OVERHEAD * nout) / nin).max(0);
+                let set = &mut tapes.set;
+                for t in &mut tapes.sin {
+                    t.rewind_for_read(set, bufsz as usize);
+                }
                 if tapes.n_input_runs <= tapes.inputs.len() && !self.random_access {
-                    let heap = self.begin_merge(scx, &mut tapes)?;
+                    tapes.set.forget_free_space();
+                    let heap = self.begin_merge(scx, &mut tapes, false)?;
                     self.out = Out::Merge(heap);
                     self.tapes = Some(tapes);
                     return Ok(());
                 }
             }
             tapes.select_new_tape()?;
-            let mut heap = self.begin_merge(scx, &mut tapes)?;
+            let mut heap = self.begin_merge(scx, &mut tapes, true)?;
+            let (ds, ra) = (self.datum_sort, self.random_access);
             while !heap.is_empty() {
                 let i = heap[0].src;
                 spill::write_row(&mut tapes.outputs[tapes.dest], &[], &heap[0].row)?;
-                match read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)? {
+                let n = disk_len(ds, ra, &heap[0].row);
+                tapes.sout[tapes.dest].write(&mut tapes.set, n);
+                let next = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)?;
+                tapes.sim_read(i, next.as_ref(), ds, ra);
+                match next {
                     Some(t) => self.cmp.heap_replace_top(scx, &mut heap, t)?,
                     None => {
                         self.cmp.heap_delete_top(scx, &mut heap)?;
@@ -985,13 +1040,16 @@ impl Tuplesort {
                 }
             }
             spill::write_run_end(&mut tapes.outputs[tapes.dest])?;
-            tapes.note_blocks();
+            tapes.sout[tapes.dest].write(&mut tapes.set, 4);
             if tapes.n_input_runs == 0 {
                 // the emptied inputs go (LogicalTapeClose)
                 tapes.inputs.clear();
+                tapes.sin.clear();
                 if self.random_access && tapes.n_output_runs <= 1 {
                     // the result is one run on one tape
                     tapes.inputs = take(&mut tapes.outputs);
+                    tapes.sin = take(&mut tapes.sout);
+                    tapes.sin[0].rewind_for_read(&mut tapes.set, BLCKSZ);
                     tapes.inputs[0].rewind()?;
                     self.out = Out::Tape;
                     self.tapes = Some(tapes);
@@ -1006,11 +1064,16 @@ impl Tuplesort {
         &self,
         scx: Option<&dyn SupportCx>,
         tapes: &mut Tapes,
+        sim: bool,
     ) -> Result<Vec<SortTuple>> {
         let active = tapes.inputs.len().min(tapes.n_input_runs);
         let mut heap = Vec::with_capacity(active);
         for i in 0..active {
-            if let Some(t) = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)? {
+            let t = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)?;
+            if sim {
+                tapes.sim_read(i, t.as_ref(), self.datum_sort, self.random_access);
+            }
+            if let Some(t) = t {
                 self.cmp.heap_insert(scx, &mut heap, t)?;
             }
         }
@@ -1063,7 +1126,7 @@ impl Tuplesort {
                     "external merge"
                 },
                 true,
-                t.blocks * (BLCKSZ as u64 / 1024),
+                t.set.blocks() * (BLCKSZ as u64 / 1024),
             ),
             None => (
                 if self.top_n {

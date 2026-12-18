@@ -30851,6 +30851,14 @@ fn explain_result_sort() {
     );
 }
 
+/// `sql/sort_disk.sql` (P5-65: `Sort Method: external merge  Disk: NkB`
+/// of EXPLAIN ANALYZE equals stock's: tuple sizes on tape, logtape block
+/// reuse, merge buffers; int/text/wide rows, random access, datum sorts).
+#[test]
+fn sort_disk() {
+    difftest_file("sort_disk.sql", include_str!("sql/sort_disk.sql"), 10);
+}
+
 /// `sql/agg_eager.sql` (P1-270: eager aggregation below inner, outer,
 /// semi and anti joins, parallel; results with it on and off).
 #[test]
