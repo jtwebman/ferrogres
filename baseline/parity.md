@@ -2040,3 +2040,88 @@ Left (outside server/storage): planner and analyzer CPU; prepare work outside th
 2.4 us/xact); executor startup per DML statement (index_info per statement -> cache it with the catalog
 snapshot; IndexKeys / target list compile); executor run (btree descent and heap fetch per statement: stock
 26.5 vs ours 37.2 us/xact at c=1); dropping plan/parse trees (P5-64 arena).
+
+## P5-74 select-only c=8: block reads and per-block shared state (Linux, 2026-12-18)
+
+pgbench `-S` (simple protocol), scale 100 (`pgbench_accounts` 1281 MB + pkey 214 MB), `shared_buffers` 128MB on
+both (default config, stock-initdb data dirs, `show shared_buffers` checked on each), Linux container. Scripts in
+the worktree's `build/scratch` (run.sh = linux-check's `cmd` on a private volume `ferro-p574`, reads.sh, prof.sh,
+bufcat.sh, grow.sh, bench.sh = P5-70's rotation with `-S`).
+
+**The premise was wrong: stock reads the same blocks.** P5-69 took the kernel copy in our c=8 profile for reads
+stock serves from shared buffers; stock's profile has it too (`__arch_copy_to_user` 12.1% of stock's samples, 5.6% of
+ours). Both pools hold 128MB of a 1.5GB working set, so both miss on 1.67 of the 4 blocks a statement touches
+(btree root + inner + leaf, heap) and read them from the page cache, at every client count:
+
+| per statement | stock c=1 | stock c=8 | ours before c=1 | ours before c=8 | ours after c=1 | ours after c=8 |
+|---|---|---|---|---|---|---|
+| blks_read (pg_stat_database) | 1.668 | 1.668 | 1.667 | 1.667 | 1.667 | 1.668 |
+| blks_hit | 2.34 | 2.33 | 2.33 | 2.33 | 2.33 | 2.33 |
+| pread64 (strace -f) | 1.677 | 1.668 | 1.666 | 1.668 | 1.666 | 1.667 |
+| lseek (strace -f) | 2.00 | 2.00 | - | - | - | - |
+
+Same pool size, same hit/miss split, same clock sweep result; our pool is shared (one per cluster, like stock's),
+pages stay in it after a read, and no miss path is taken where stock hits.
+
+**Where c=8 really differs** (perf cpu-clock 499 Hz on stock's backends / our server, 15 s; samples split by
+whether a buffer-manager frame is on the stack, us per statement; "buf" = ReadBuffer..smgr/md/pgaio for stock,
+`storage::bufmgr`/`smgr`/`pin_hit`/`IndexFetch::move_to` for ours; ours' buf user includes the btree key
+compares run inside `read_with`, ~0.5):
+
+| us/statement | stock c=1 | ours c=1 | stock c=8 | ours c=8 | stock c=32 | ours c=32 |
+|---|---|---|---|---|---|---|
+| total | 36.2 | 48.6 | 23.1 | 35.2 | 25.5 | 30.4 |
+| buffer manager, kernel (pread; stock + lseek) | 8.7 | 6.9 | 4.1 | 3.2 | 3.7 | 2.8 |
+| buffer manager, user | 4.5 | 4.4 | 4.3 | 4.9 | 4.2 | 4.5 |
+| rest, kernel (socket send/recv) | 5.4 | 5.7 | 2.2 | 3.0 | 2.3 | 2.3 |
+| rest, user (parse, plan, execute, protocol) | 17.6 | 31.5 | 12.5 | 24.2 | 15.4 | 20.8 |
+
+The buffer manager costs what stock's does (user) or less (kernel: no lseek). The whole c=8 gap is user CPU outside
+it: 24 vs 12.5 us per statement. That gap is ~1.8x at c=1 too, but c=1 also pays ~20 us of wakeup/idle kernel time
+per statement on both sides, which hides it (CPU ratio 1.34 at c=1, 1.52 at c=8).
+
+Shared state that grows with clients (self us/statement of ours at c=1 -> c=8 -> c=32, main): `Transam::claim`
+0 -> 0.29 -> 0.26 (every transaction CAS'd each taken xmin slot, an exclusive cache line per other session, under
+the slot list's lock), `LockTable::claim_fast` 0.04 -> 0.26 -> 0.22 (same for fast-path lock slots, which also
+shared cache lines), `bufmgr::Shared::lookup_pin` 0.19 -> 0.46 -> 0.43 (partition lock + pin CAS on the btree
+root's frame: stock's same design, `LWLockAcquire` grows 0.07 -> 0.15 there), `Shared::alloc` 0.13 -> 0.35 (miss
+path, two partition write locks: as stock's `BufferAlloc`), `Shared::nblocks` 0.07 -> 0.15 (the pool-wide size
+map's read lock, taken by the planner and by every index heap fetch), `Smgr::block_file` 0.40 -> 0.46 (fd cache
+RwLock + LRU clock `fetch_add` + `Arc<File>` clone per block read). Outside storage: `CatalogSnapshot::btree_shared`
+0.07 -> 0.31, `indxpath::Rel::relation_info` 0.07 -> 0.19, `rel_derived` 0.03 -> 0.13.
+
+Landed (storage only):
+
+- Block reads find their segment file in the session's own cache (`smgr::LocalCache`, 8 files; stock: each backend's
+  VFD cache) while the shared fd cache's generation holds (bumped under its write lock, i.e. whenever an entry may
+  go): no shared lock, clock or `Arc` count per read. A segment is emptied before it is removed (md.c
+  `do_truncate` in `mdunlinkfork`/`mdtruncate`), so an idle session's cached handle holds no disk space.
+- Fork sizes are a cell per fork; sessions keep the cells they read (16) while the size map's generation holds
+  (bumped when cells are dropped), so the planner's sizes and each index heap fetch read no shared lock.
+- A transaction takes its session's last xmin slot and fast-path lock slot first (a backend keeps its `PGPROC`);
+  scans pass taken slots with a load instead of a failed CAS; `FastSlot` padded to its own cache line.
+  `Transam::claim` 0.82% -> 0.12% of samples, `claim_fast` 0.75% -> 0.08%, `block_file` 1.30% -> 0 (`read_block_in`
+  0.20%), `nblocks` 0.41% -> 0.19% (`LocalCache::with`).
+
+Not changed: the hit path (`BufTableLookup` under the partition's shared lock, then the pin CAS and the frame's share
+lock) already matches stock's `BufferAlloc`/`PinBuffer`; its cost and growth equal stock's.
+
+CPU per statement and tps (bench.sh: stock / main / branch taking turns, 10 s, median of 5 rounds; stock = backends
++ live children, ours = whole process). The host was busy (load average 14-33, another agent), rounds spread
+20-40% (one c=1 round each of stock and branch fell to ~4k tps):
+
+| | stock | main | branch |
+|---|---|---|---|
+| c=1 us/statement (tps) | 45 (14.9k) | 53 (13.5k) | 52 (13.5k) |
+| c=8 | 26 (191k) | 39 (128k) | 39 (125k) |
+| c=32 | 29 (179k) | 34 (157k) | 35 (152k) |
+
+An earlier, quieter 3-round run (load 7) gave c=8 stock 22 (230k) / main 31 (166k) / branch 33 (157k), c=32 27
+(197k) / 28 (191k) / 28 (190k). The profiles put the change at ~1 us per statement at c=8 (35.2 -> 34.0); the
+rounds can't resolve that. Ours/stock tps: c=1 0.91, c=8 0.65-0.72, c=32 0.85-0.97.
+
+Left (outside storage): user CPU per statement in parse/analyze/plan/execute/protocol, 2x stock's at c=8 (the
+P5-67/P5-73/P5-75 line of work); catalog-side shared state per statement (`btree_shared`, `relation_info`,
+`rel_derived` grow 3-4x from c=1 to c=8: shared `Arc`/lock traffic in the catalog crate). In storage: per-xact
+`new_owner` (`fetch_add` on one counter) and `forget_owner` (sharded mutex) are left; `lookup_pin`'s hashing
+(`TagHasher` over the 6-field tag, twice: partition and map) ~0.2 us per statement.
