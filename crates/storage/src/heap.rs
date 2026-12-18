@@ -571,6 +571,29 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
         }
     }
 
+    /// Column `i`'s value (`None`: NULL, or past the tuple's natts: the
+    /// caller has the missing value) when earlier
+    /// [`Self::deform_some`] calls on this tuple with `pos` walked past it
+    /// (`i < pos.walked()`): no walk and no flags to look through, a
+    /// slot's `tts_values[i]` (a seq scan's later stages, a probe's fill).
+    #[inline]
+    pub fn walked_value(
+        &self,
+        c: &Cluster,
+        toast: &dyn crate::toast::ToastRels,
+        i: usize,
+        pos: &DeformPos,
+    ) -> Result<Option<Datum>> {
+        debug_assert!(i < pos.valid);
+        if i >= self.natts() || self.is_null(i) {
+            return Ok(None);
+        }
+        let tp = &self.data.as_ref()[self.hoff as usize..];
+        let detoast = &mut |ptr: &types::varlena::External| crate::toast::detoast(c, toast, ptr);
+        self.fetch(tp, pos.starts[i] as usize, pos.cols[i], detoast)
+            .map(Some)
+    }
+
     /// The staged deform's walk over present columns `range` from `off`:
     /// each one's start into `starts`, the wanted ones' values into
     /// `vals`; where the walk ends. Monomorphized on whether the tuple has
@@ -795,8 +818,16 @@ pub struct DeformPos {
 
 impl DeformPos {
     /// For the next tuple.
+    #[inline]
     pub fn reset(&mut self) {
         (self.valid, self.next) = (0, 0);
+    }
+
+    /// How many columns' starts earlier calls on this tuple know
+    /// ([`HeapTuple::walked_value`] reads those).
+    #[inline]
+    pub fn walked(&self) -> usize {
+        self.valid
     }
 }
 

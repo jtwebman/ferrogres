@@ -3097,6 +3097,20 @@ pub fn qual(q: &[ExprState], row: &[Option<Datum>], cx: &ExecCx) -> Result<bool>
     qual_n(q, row, cx, 1)
 }
 
+/// [`qual_n`] of one qual (a seq scan's stage), the usual comparison
+/// inline in the caller.
+#[inline]
+pub fn qual_one(e: &ExprState, row: &[Option<Datum>], cx: &ExecCx, which: u8) -> Result<bool> {
+    let ExprState::FuncLeaves(_, [a, b], Some(c)) = e else {
+        return qual_n(std::slice::from_ref(e), row, cx, which);
+    };
+    let pass = matches!((a.get(row), b.get(row)), (Some(x), Some(y)) if c.test(x, y));
+    if !pass && which > 0 {
+        cx.filtered(which);
+    }
+    Ok(pass)
+}
+
 /// [`qual`], counting a failure in the running node's `nfiltered1` or
 /// `nfiltered2` (`which`; 0 = not counted, as for hash clauses).
 pub fn qual_n(q: &[ExprState], row: &[Option<Datum>], cx: &ExecCx, which: u8) -> Result<bool> {

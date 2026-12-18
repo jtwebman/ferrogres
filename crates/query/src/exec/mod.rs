@@ -2575,7 +2575,16 @@ impl<'a> Node {
             let mut pass = true;
             pos.reset();
             for (k, (need, fill)) in stages.iter().enumerate() {
-                if !fill.is_empty() {
+                if *direct && k > 0 && !fill.is_empty() && need.len() <= pos.walked() {
+                    // (columns an earlier stage walked past: read where they start)
+                    for &j in fill.iter() {
+                        let i = cols[j] as usize - 1;
+                        vals[i] = match i >= natts {
+                            true => missing[i].clone(),
+                            false => t.walked_value(cx.cluster, cx.io.cat, i, pos)?,
+                        };
+                    }
+                } else if !fill.is_empty() {
                     let n = Some(&need[..]);
                     t.deform_some(cx.cluster, cx.io.cat, desc, n, *convert, vals, Some(pos))?;
                     if *direct {
@@ -2605,7 +2614,7 @@ impl<'a> Node {
                     }
                 }
                 let r = if *direct { &vals[..] } else { &row[..] };
-                if k < q.len() && !expr::qual_n(&q[k..=k], r, cx, 1)? {
+                if k < q.len() && !expr::qual_one(&q[k], r, cx, 1)? {
                     pass = false;
                     break;
                 }
