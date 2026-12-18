@@ -519,7 +519,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: create/drop loop before/after (macOS and Linux); catalog rows/data dir files = stock; stock binary green.
 
 ### P5-74 select-only c=8: pread per block and per-block shared state in storage
-- status: todo
+- status: doing (p5-74 agent, Linux)
 - deps: none
 - owns: crates/storage (bufmgr read path, smgr)
 - do: from P5-69 (Linux, -S c=8): ~13% of time is kernel copy from pread of data pages on every block, where stock serves them from shared buffers; each block read also takes a shared lock, bumps a shared counter and a shared file-handle count (0.6% at c=8, grows with clients). First find why hits miss the pool (pool size vs shared_buffers, which pages are read, eviction, whether index/heap pages are kept after the read); count preads per statement ours vs stock at c=1 and c=8 (strace -c -f). Then make the hit path take no shared lock (bufmgr.c BufTableLookup partition locks + PinBuffer CAS).
