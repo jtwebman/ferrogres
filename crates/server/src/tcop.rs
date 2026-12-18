@@ -1048,10 +1048,13 @@ impl Session {
         self.hot().stmt
     }
 
-    /// `SetCurrentStatementStartTimestamp` (once per protocol message),
-    /// then `start_xact_command`.
+    /// `SetCurrentStatementStartTimestamp` (once per protocol message;
+    /// Query and Execute set it at their dispatch, `report_active`), then
+    /// `start_xact_command`.
     pub(crate) fn start_xact_command(&mut self) {
-        self.xact.stmt_start = types::datetime::current_timestamp();
+        if !std::mem::take(&mut self.stmt_start_set) {
+            self.xact.stmt_start = types::datetime::current_timestamp();
+        }
         self.start_xact_command_same_ts();
     }
 
@@ -2980,8 +2983,6 @@ impl Session {
             ));
         };
         let Some(raw) = portal.stmt.stmt.clone() else {
-            // (the statement start a logged duration is timed from)
-            self.xact.stmt_start = types::datetime::current_timestamp();
             B::EmptyQueryResponse.encode(out);
             return Ok(());
         };

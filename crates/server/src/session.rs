@@ -43,6 +43,10 @@ pub struct Session {
     pub xact: Xact,
     /// `xact_started` in postgres.c: a transaction command is open.
     pub xact_started: bool,
+    /// The running message's dispatch set the statement start
+    /// ([`crate::xact::Xact::stmt_start`]): its first
+    /// `start_xact_command` keeps it.
+    pub stmt_start_set: bool,
     /// The running utility statement takes no snapshot
     /// (`PlannedStmtRequiresSnapshot` false).
     pub no_snapshot: bool,
@@ -229,6 +233,7 @@ impl Session {
                 last: Default::default(),
             })),
             xact_started: false,
+            stmt_start_set: false,
             no_snapshot: false,
             kept_snapshot: None,
             lock_wait_for: None,
@@ -1556,9 +1561,13 @@ fn idle_timeout(sess: &Session, status: wire::TransactionStatus) -> Option<(Inst
 }
 
 /// `PostgresMain`'s loop.
-/// `pgstat_report_activity(STATE_RUNNING, query)`.
-fn report_active(sess: &Session, q: &str) {
+/// `SetCurrentStatementStartTimestamp` at the message's dispatch, then
+/// `pgstat_report_activity(STATE_RUNNING, query)`: `query_start` is the
+/// statement's start (`statement_timestamp()`), a new transaction's too.
+fn report_active(sess: &mut Session, q: &str) {
     let now = types::datetime::current_timestamp();
+    sess.xact.stmt_start = now;
+    sess.stmt_start_set = true;
     let idle = sess.xact.status() == wire::TransactionStatus::Idle;
     let hot = sess.hot();
     let app = hot.application_name.as_str();
@@ -1702,6 +1711,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             send_ready = false;
         }
         c.log.with(|x| x.query = None);
+        sess.stmt_start_set = false;
         if let Some(e) = wait_for_message(c, sess, idle.take())? {
             return c.report(&e);
         }
