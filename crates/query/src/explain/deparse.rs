@@ -51,40 +51,50 @@ enum Def<'a> {
     Grouping(&'a [(usize, Option<Expr>)], &'a Plan, usize),
 }
 
-/// The plan's children at the same query level.
-pub(crate) fn same_level_children(p: &Plan) -> Vec<&Plan> {
-    match p {
+/// The plan's children at the same query level (an iterator: no allocation
+/// per node walked).
+pub(crate) fn same_level_children(p: &Plan) -> impl Iterator<Item = &Plan> {
+    let (one, two, many): (Option<&Plan>, Option<&Plan>, &[Plan]) = match p {
         Plan::Result { child, .. }
         | Plan::ProjectSet { child, .. }
         | Plan::FunctionScan { child, .. }
-        | Plan::TableFuncScan { child, .. } => child.iter().map(|c| &**c).collect(),
-        Plan::Project { child, .. } => vec![child],
-        Plan::NestLoop { outer, inner, .. }
-        | Plan::HashJoin { outer, inner, .. }
-        | Plan::MergeJoin { outer, inner, .. } => vec![outer, inner],
-        Plan::Hash { child, .. }
+        | Plan::TableFuncScan { child, .. }
+        | Plan::ForeignRel { outer: child, .. } => (child.as_deref(), None, &[]),
+        Plan::Project { child, .. }
+        | Plan::Hash { child, .. }
         | Plan::Material { child, .. }
         | Plan::Memoize { child, .. }
-        | Plan::Gather { child, .. } => vec![child],
-        Plan::Unique { child, .. }
+        | Plan::Gather { child, .. }
+        | Plan::Unique { child, .. }
         | Plan::Sort { child, .. }
         | Plan::Limit { child, .. }
         | Plan::LockRows { child, .. }
         | Plan::Agg { child, .. }
         | Plan::WindowAgg { child, .. }
-        | Plan::ModifyTable { child, .. } => vec![child],
-        Plan::SubqueryScan {
+        | Plan::ModifyTable { child, .. }
+        | Plan::SubqueryScan {
             child, level: None, ..
-        } => vec![child],
+        }
+        | Plan::BitmapHeapScan { bitmap: child, .. } => (Some(&**child), None, &[]),
+        Plan::NestLoop { outer, inner, .. }
+        | Plan::HashJoin { outer, inner, .. }
+        | Plan::MergeJoin { outer, inner, .. }
+        | Plan::SetOp {
+            left: outer,
+            right: inner,
+            ..
+        }
+        | Plan::RecursiveUnion {
+            nonrec: outer,
+            rec: inner,
+            ..
+        } => (Some(&**outer), Some(&**inner), &[]),
         Plan::Append { children, .. }
         | Plan::BitmapAnd { children, .. }
-        | Plan::BitmapOr { children, .. } => children.iter().collect(),
-        Plan::BitmapHeapScan { bitmap, .. } => vec![bitmap],
-        Plan::SetOp { left, right, .. } => vec![left, right],
-        Plan::RecursiveUnion { nonrec, rec, .. } => vec![nonrec, rec],
-        Plan::ForeignRel { outer, .. } => outer.iter().map(|c| &**c).collect(),
-        _ => Vec::new(),
-    }
+        | Plan::BitmapOr { children, .. } => (None, None, children),
+        _ => (None, None, &[]),
+    };
+    one.into_iter().chain(two).chain(many)
 }
 
 /// The first node in `p`'s subtree (this level) that `f` accepts.
@@ -92,7 +102,7 @@ fn find<'a>(p: &'a Plan, f: &dyn Fn(&Plan) -> bool) -> Option<&'a Plan> {
     if f(p) {
         return Some(p);
     }
-    same_level_children(p).into_iter().find_map(|c| find(c, f))
+    same_level_children(p).find_map(|c| find(c, f))
 }
 
 /// The range table entry of the first scan under `p` (an Append member's

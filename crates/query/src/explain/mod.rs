@@ -768,7 +768,7 @@ fn shown_root(p: &Plan) -> &Plan {
 pub(crate) fn plan_children(p: &Plan) -> Vec<&Plan> {
     match p {
         Plan::SubqueryScan { child, .. } => vec![child],
-        _ => same_level_children(p),
+        _ => same_level_children(p).collect(),
     }
 }
 
@@ -2039,9 +2039,7 @@ impl<'a> Ex<'a> {
                         .unwrap_or_else(|| vec![true; children.len()]);
                     fn scans(p: &Plan, lvl: usize, out: &mut HashSet<(usize, usize)>) {
                         out.extend(deparse::scanrelid(p).map(|r| (lvl, r)));
-                        same_level_children(p)
-                            .into_iter()
-                            .for_each(|c| scans(c, lvl, out));
+                        same_level_children(p).for_each(|c| scans(c, lvl, out));
                     }
                     for (c, _) in children.iter().zip(&mask).filter(|(_, k)| !**k) {
                         scans(c, lvl, &mut self.pruned_rtis);
@@ -5322,10 +5320,7 @@ impl<'a> Estimator<'a> {
             Plan::SubqueryScan { child, level, .. } => {
                 vec![(child, level.unwrap_or(lvl), "Subquery")]
             }
-            _ => same_level_children(p)
-                .into_iter()
-                .map(|c| (c, lvl, "Outer"))
-                .collect(),
+            _ => same_level_children(p).map(|c| (c, lvl, "Outer")).collect(),
         }
     }
 
@@ -5734,9 +5729,7 @@ impl<'a> Estimator<'a> {
                 | Plan::TidScan { scanrelid, .. }
                 | Plan::IndexScan { scanrelid, .. }
                 | Plan::BitmapHeapScan { scanrelid, .. } => out.push(*scanrelid),
-                _ => same_level_children(p)
-                    .into_iter()
-                    .for_each(|c| scans(c, out)),
+                _ => same_level_children(p).for_each(|c| scans(c, out)),
             }
         }
         let Some(members) = self.members_at(lvl) else {

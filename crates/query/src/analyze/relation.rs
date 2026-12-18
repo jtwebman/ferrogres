@@ -721,14 +721,24 @@ impl ParseState<'_> {
                 loc,
             ));
         }
-        let strs: Vec<Option<&str>> = cref
-            .fields
-            .iter()
-            .map(|f| match f {
+        fn field(f: &ast::ColumnField) -> Option<&str> {
+            match f {
                 ast::ColumnField::String(s) => Some(s.as_str()),
                 ast::ColumnField::AStar => None,
-            })
-            .collect();
+            }
+        }
+        // (up to 4 names on the stack: one allocation less per column)
+        let mut few = [None; 4];
+        let many: Vec<Option<&str>>;
+        let strs: &[Option<&str>] = if cref.fields.len() <= 4 {
+            for (s, f) in few.iter_mut().zip(&cref.fields) {
+                *s = field(f);
+            }
+            &few[..cref.fields.len()]
+        } else {
+            many = cref.fields.iter().map(field).collect();
+            &many
+        };
         let whole_row = |up: u32, n: usize| self.whole_row_expr(up, n, loc);
         let qualified = |schema: Option<&str>, rel: &str, col: Option<&str>| -> Result<Expr> {
             let Some((up, n)) = self.refname_nsitem(schema, rel, loc)? else {
@@ -766,7 +776,7 @@ impl ParseState<'_> {
                 }
             }
         };
-        match strs.as_slice() {
+        match strs {
             [Some(col)] => match self.col_name_to_var(col, false, loc)? {
                 Some(e) => Ok(e),
                 None => {
@@ -789,7 +799,7 @@ impl ParseState<'_> {
                         error!(
                             sqlstate::FEATURE_NOT_SUPPORTED,
                             "cross-database references are not implemented: %s",
-                            name_list(&strs)
+                            name_list(strs)
                         ),
                         loc,
                     ));
@@ -800,7 +810,7 @@ impl ParseState<'_> {
                 error!(
                     sqlstate::SYNTAX_ERROR,
                     "improper qualified name (too many dotted names): %s",
-                    name_list(&strs)
+                    name_list(strs)
                 ),
                 loc,
             )),

@@ -406,12 +406,12 @@ pub(crate) fn name_columns(rtable: &[crate::nodes::RangeTblEntry], p: &mut Plan)
 }
 
 /// [`crate::explain::same_level_children`], mutably.
-fn same_level_children_mut(p: &mut Plan) -> Vec<&mut Plan> {
-    match p {
+fn same_level_children_mut(p: &mut Plan) -> impl Iterator<Item = &mut Plan> {
+    let (one, two, many): (Option<&mut Plan>, Option<&mut Plan>, &mut [Plan]) = match p {
         Plan::Result { child, .. }
         | Plan::ProjectSet { child, .. }
         | Plan::FunctionScan { child, .. }
-        | Plan::TableFuncScan { child, .. } => child.iter_mut().map(|c| &mut **c).collect(),
+        | Plan::TableFuncScan { child, .. } => (child.as_deref_mut(), None, &mut []),
         Plan::Project { child, .. }
         | Plan::Hash { child, .. }
         | Plan::Material { child, .. }
@@ -426,18 +426,27 @@ fn same_level_children_mut(p: &mut Plan) -> Vec<&mut Plan> {
         | Plan::ModifyTable { child, .. }
         | Plan::SubqueryScan {
             child, level: None, ..
-        } => vec![&mut **child],
+        }
+        | Plan::BitmapHeapScan { bitmap: child, .. } => (Some(&mut **child), None, &mut []),
         Plan::NestLoop { outer, inner, .. }
         | Plan::HashJoin { outer, inner, .. }
-        | Plan::MergeJoin { outer, inner, .. } => vec![&mut **outer, &mut **inner],
+        | Plan::MergeJoin { outer, inner, .. }
+        | Plan::SetOp {
+            left: outer,
+            right: inner,
+            ..
+        }
+        | Plan::RecursiveUnion {
+            nonrec: outer,
+            rec: inner,
+            ..
+        } => (Some(&mut **outer), Some(&mut **inner), &mut []),
         Plan::Append { children, .. }
         | Plan::BitmapAnd { children, .. }
-        | Plan::BitmapOr { children, .. } => children.iter_mut().collect(),
-        Plan::BitmapHeapScan { bitmap, .. } => vec![&mut **bitmap],
-        Plan::SetOp { left, right, .. } => vec![&mut **left, &mut **right],
-        Plan::RecursiveUnion { nonrec, rec, .. } => vec![&mut **nonrec, &mut **rec],
-        _ => Vec::new(),
-    }
+        | Plan::BitmapOr { children, .. } => (None, None, children),
+        _ => (None, None, &mut []),
+    };
+    one.into_iter().chain(two).chain(many)
 }
 
 /// [`FdwRoutine::param_paths`] of foreign table `relid` (false: not one).
