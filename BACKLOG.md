@@ -477,7 +477,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: estimates = stock for those queries and a few more (one rel / several rels / with WHERE / with expressions); EXPLAIN = stock; stock binary + regress green.
 
 ### P5-68 HashAggregate spill passes take more groups than stock (Memory 225 vs 169 kB, Disk off)
-- status: todo
+- status: doing (p5-68 agent, macOS)
 - deps: none
 - owns: crates/query/src/exec/agg.rs
 - do: from P5-66 (stock test hash_mem, work_mem 64kB, hj_i): Batches equal but peak Memory 225 kB vs stock 169 kB and Disk 2088 vs 3344 kB for `group by b,s,c,k`: ours lets a later batch pass grow to ~1360 more groups. Compare nodeAgg.c hash_agg_set_limits (ngroups_limit from mem_limit minus the tape buffers, HASHAGG_READ_BUFFER_SIZE/WRITE_BUFFER_SIZE, hash_mem_multiplier), hash_agg_check_limits (checks after each new group against meta + entry + tuple memory), hashagg_recompute_limits per batch with the batch's input estimate, and hash_choose_num_partitions. Then byref transition states in the memory model.
