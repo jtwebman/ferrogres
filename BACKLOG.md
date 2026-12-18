@@ -583,7 +583,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: 10/10 runs pass; TAP recovery suite no worse.
 
 ### P9-58 TAP subscription/100_bugs: injection point logical-replication-relation-received
-- status: todo
+- status: doing (p9-58 agent, macOS)
 - deps: none
 - owns: crates/server logical apply worker (logicalrep_relation open), ext injection points
 - do: 100_bugs times out after #20 on main: it attaches injection point 'logical-replication-relation-received' with callback logicalrep_relation_redirect (test_decoding? see upstream src/test/subscription/t/100_bugs.pl and the injection_points module) and waits for 'cannot use relation "pg_catalog.pg_class" as logical replication target'. We don't have that injection point. Add it at the matching place (upstream logical/relation.c) and the check that refuses a catalog relation as target.
