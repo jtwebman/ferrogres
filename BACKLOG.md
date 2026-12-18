@@ -470,7 +470,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: sort_disk covers bool/int2/char columns equal to stock; hash join Batches/Memory Usage and HashAgg Memory/Disk lines equal to stock for a few cases incl. those types; stock binary + regress green.
 
 ### P5-67 multi-column GROUP BY row estimates differ from stock
-- status: todo
+- status: doing (p5-67 agent, macOS)
 - deps: none
 - owns: crates/query/src/plan (estimate_num_groups, selfuncs)
 - do: from P5-66: `group by k, b` estimates rows=39930 on stock vs 20013 on ours; `group by k,b,q1..q5,c,s` 60000 vs 20055 (hash_mem.sql's hj_i-like tables). Compare with selfuncs.c estimate_num_groups: per-rel grouping of vars, product of ndistinct clamped to rel rows (clamp only when >1 var from the same rel), the reduction for restriction selectivity (estimate_num_groups' "reldistinct * (1 - pow(...))" adjustment), extended statistics (ndistinct), and expressions vs plain Vars. Different estimates change hash table sizing and plans.
