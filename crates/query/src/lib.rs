@@ -1670,9 +1670,11 @@ fn run_datums(
 /// sending the row description, as `ExecutorStart` does).
 pub fn check_permissions(p: &Prepared, ctx: &QueryCtx) -> Result<()> {
     // ExecOpenScanRelation: RelationIsScannable
-    if let Some(m) = view::find_relation(ctx.catalog, &p.query, &|r| {
-        r.relkind == b'm' && !r.relispopulated
-    }) {
+    if ctx.catalog.has_unpopulated_matview()
+        && let Some(m) = view::find_relation(ctx.catalog, &p.query, &|r| {
+            r.relkind == b'm' && !r.relispopulated
+        })
+    {
         return Err(matview::not_populated(ctx.catalog, m));
     }
     aclchk::check(ctx, &p.perms)

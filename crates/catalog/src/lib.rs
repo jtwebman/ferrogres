@@ -362,6 +362,8 @@ pub struct CatalogSnapshot {
     /// snapshot (spccache.c); a commit that changed pg_tablespace
     /// rereads the shared catalogs into a new snapshot.
     pub(crate) spc_costs: std::sync::OnceLock<Vec<SpcCosts>>,
+    /// [`CatalogSnapshot::has_unpopulated_matview`], scanned once.
+    unpopulated: std::sync::OnceLock<bool>,
     /// Some transaction wrote pg_tablespace through this snapshot: its
     /// uncommitted rows are not in the cache, so scan every time.
     pub(crate) spc_dirty: std::sync::atomic::AtomicBool,
@@ -1627,6 +1629,7 @@ impl CatalogSnapshot {
         let mut snap = CatalogSnapshot {
             db,
             spc_costs: std::sync::OnceLock::new(),
+            unpopulated: std::sync::OnceLock::new(),
             spc_dirty: false.into(),
             btrees: Default::default(),
             derived: Default::default(),
@@ -2007,6 +2010,14 @@ impl CatalogSnapshot {
     /// `RelationGetIndexList`: a table's indexes, by OID.
     pub fn indexes_of(&self, relid: Oid) -> impl Iterator<Item = &PgIndex> {
         list_split(&self.rows.index, &self.ind_rel, relid)
+    }
+
+    /// Whether some materialized view is not populated (`WITH NO DATA`):
+    /// else no statement needs looking for one.
+    pub fn has_unpopulated_matview(&self) -> bool {
+        *(self.unpopulated).get_or_init(|| {
+            (self.rows.class.iter()).any(|r| r.relkind == b'm' && !r.relispopulated)
+        })
     }
 
     /// What `build` derives from this snapshot's rows for relation `relid`,
