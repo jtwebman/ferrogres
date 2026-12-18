@@ -389,6 +389,8 @@ struct Counts {
 pub(crate) struct Part {
     sh: Arc<SharedHash>,
     spill: Option<Spill>,
+    /// The inner rows' columns.
+    pub(crate) tys: super::sort::RowTy,
     /// The generation of the batches the fields below are of, the room
     /// left in this participant's chunk, and per batch whether it took a
     /// chunk, the bytes it has preallocated, its counters and its file.
@@ -420,6 +422,7 @@ impl Part {
         Part {
             sh,
             spill,
+            tys: super::sort::RowTy::from(Vec::new()),
             generation: u64::MAX,
             free: 0,
             one_chunk: Vec::new(),
@@ -467,9 +470,10 @@ impl Part {
         if phase == BUILD_HASH_INNER {
             drop(st);
             let mut next = next;
+            let tys = self.tys.clone();
             self.hash_inner(&tick, || {
                 Ok(next()?.map(|(r, h)| {
-                    let size = hash_tuple_size(&r);
+                    let size = hash_tuple_size(&r, &tys);
                     (r, h, size)
                 }))
             })?;

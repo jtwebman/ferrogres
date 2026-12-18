@@ -13,7 +13,7 @@
 //! Finished groups go through a tuplestore, grouping sets' input too.
 
 use super::expr::{ExprState, Layout, Row, compile};
-use super::sort::{Hll, Tuplesort, hash_uint32, maxalign, mintuple_len};
+use super::sort::{Hll, Tuplesort, hash_uint32, maxalign, mintuple_len_ty};
 use super::spill::{self, Spill};
 use super::tuplehash::{Keys, SimpleHash};
 use super::tuplestore::Tuplestore;
@@ -1492,6 +1492,8 @@ pub struct AggNode {
     pub(super) done: bool,
     /// `AGG_SORTED` with no keys: no row for no input.
     pub(super) grouped: bool,
+    /// The input rows' columns (for their stored sizes).
+    pub(super) tys: super::sort::RowTy,
 }
 
 impl<'a> AggNode {
@@ -1756,8 +1758,11 @@ impl<'a> AggNode {
     /// states (`AggStatePerGroupData`).
     fn entry_bytes(&self, keys: &Keys, row: &[Option<Datum>]) -> f64 {
         let key: Row = keys.0.iter().map(|k| row[k.0].clone()).collect();
+        let tys: Vec<_> = (keys.0.iter())
+            .map(|k| self.tys.get(k.0).copied().flatten())
+            .collect();
         let ntrans = self.share.iter().filter(|s| s.is_none()).count();
-        (maxalign(mintuple_len(&key)) + 16 * ntrans) as f64
+        (maxalign(mintuple_len_ty(&key, &tys)) + 16 * ntrans) as f64
     }
 
     /// Every group of the hashed sets over `input`'s rows to `emit`, with
