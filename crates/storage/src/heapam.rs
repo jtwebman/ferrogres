@@ -125,7 +125,7 @@ fn tuple_on(p: &[u8], tid: Tid) -> Result<HeapTuple> {
 
 /// The tuple at `tid` whatever its visibility, `None` if there is none.
 pub fn read_tuple(c: &Cluster, rel: RelFileLocator, tid: Tid) -> Result<Option<HeapTuple>> {
-    if tid.0 >= c.buffers.nblocks(&c.smgr, rel, Fork::Main)? {
+    if tid.0 >= c.buffers.nblocks_in(&c.io, &c.smgr, rel, Fork::Main)? {
         return Ok(None);
     }
     let mut buf = Box::new([0u8; BLCKSZ]);
@@ -148,7 +148,7 @@ pub fn hot_search(
     (blk, off): Tid,
     visible: impl FnMut(&HeapTuple) -> Result<bool>,
 ) -> Result<Option<HeapTuple>> {
-    if blk >= c.buffers.nblocks(&c.smgr, rel, Fork::Main)? {
+    if blk >= c.buffers.nblocks_in(&c.io, &c.smgr, rel, Fork::Main)? {
         return Ok(None);
     }
     // Copy out only the chain's tuples, not the page.
@@ -184,7 +184,7 @@ impl IndexFetch {
         prune: &crate::vacuumlazy::PruneOpt,
     ) -> Result<(bool, Option<u64>)> {
         self.release();
-        if blk >= self.c.buffers.nblocks(&self.c.smgr, self.rel, Fork::Main)? {
+        if blk >= (self.c.buffers).nblocks_in(&self.c.io, &self.c.smgr, self.rel, Fork::Main)? {
             return Ok((false, None));
         }
         // (a temporary relation's block: whether in its local buffers)

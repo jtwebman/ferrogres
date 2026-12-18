@@ -197,30 +197,84 @@ impl Fds {
     }
 }
 
-/// Bumped each time [`Fds`] is write-locked (whenever an entry may go), on
-/// a cache line of its own: a [`FileCache`] is good while it holds still.
+/// A shared table's generation, on a cache line of its own: bumped (under
+/// the table's write lock) whenever an entry may go, so a [`LocalCache`]
+/// of the table's entries is good while it holds still.
 #[repr(align(128))]
 #[derive(Debug, Default)]
-struct FdsGen(AtomicU64);
+pub(crate) struct Gen(AtomicU64);
 
-/// How many segment files a [`FileCache`] keeps.
-const SESSION_FILES: usize = 8;
-
-/// A session's own handles to the segments it last read blocks from (each
-/// backend's VFD cache in stock, fd.c): a block read finds its file here
-/// without the shared [`Fds`] lock, clock or `Arc` count, which every
-/// session would otherwise bounce between CPUs. Emptied when [`Fds`] has
-/// changed since (its generation moved) or for another [`Smgr`].
-#[derive(Debug, Default)]
-pub struct FileCache(Mutex<SessionFiles>);
-
-#[derive(Debug, Default)]
-struct SessionFiles {
-    /// The [`Smgr`]'s `fds` and its generation the entries are good for.
-    owner: usize,
-    epoch: u64,
-    files: Vec<((RelFileLocator, Fork, u32), Arc<File>)>,
+impl Gen {
+    pub(crate) fn bump(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
+
+/// A session's copy of the few entries of a shared table it uses (each
+/// backend's own VFD cache and relation sizes in stock): found without the
+/// table's lock or bumping any count other sessions share, so hot entries
+/// don't bounce between CPUs. Emptied when the table's [`Gen`] has moved;
+/// holds `N` entries at most. A cache in use by another thread of the
+/// session (a parallel scan's) is skipped, not waited for.
+#[derive(Debug)]
+pub(crate) struct LocalCache<K, V, const N: usize>(Mutex<Option<Local<K, V>>>);
+
+impl<K, V, const N: usize> Default for LocalCache<K, V, N> {
+    fn default() -> Self {
+        LocalCache(Mutex::new(None))
+    }
+}
+
+#[derive(Debug)]
+struct Local<K, V> {
+    /// The table's generation the entries are good for, and its value then.
+    table: Arc<Gen>,
+    epoch: u64,
+    entries: Vec<(K, Arc<V>)>,
+}
+
+impl<K: PartialEq, V, const N: usize> LocalCache<K, V, N> {
+    /// `f` on `key`'s value: the cached one while `table` holds, else
+    /// `load`'s (from the shared table, kept if `table` didn't move
+    /// meanwhile). `None`: the cache is busy, use the table.
+    pub(crate) fn with<R, E>(
+        &self,
+        table: &Arc<Gen>,
+        key: K,
+        load: impl FnOnce() -> std::result::Result<Arc<V>, E>,
+        f: impl FnOnce(&V) -> R,
+    ) -> Option<std::result::Result<R, E>> {
+        let mut c = self.0.try_lock().ok()?;
+        let epoch = table.0.load(Ordering::SeqCst);
+        // (the Arc held, not an address: a dropped table's can't come back)
+        let c = match &mut *c {
+            Some(l) if Arc::ptr_eq(&l.table, table) && l.epoch == epoch => l,
+            c => c.insert(Local {
+                table: table.clone(),
+                epoch,
+                entries: Vec::new(),
+            }),
+        };
+        if let Some((_, v)) = c.entries.iter().find(|(k, _)| *k == key) {
+            return Some(Ok(f(v)));
+        }
+        let v = match load() {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if table.0.load(Ordering::SeqCst) == epoch {
+            if c.entries.len() >= N {
+                c.entries.remove(0);
+            }
+            c.entries.push((key, v.clone()));
+        }
+        Some(Ok(f(&v)))
+    }
+}
+
+/// A session's segment files ([`Smgr::read_block_in`]): (relation, fork,
+/// segment number) -> file.
+pub(crate) type FileCache = LocalCache<(RelFileLocator, Fork, u32), File, 8>;
 
 /// File access rooted at a data folder. Clones share the open files.
 #[derive(Clone, Debug)]
@@ -229,7 +283,7 @@ pub struct Smgr {
     /// Read-locked for a hit (most reads), write-locked to change.
     fds: Arc<std::sync::RwLock<Fds>>,
     /// `fds`' generation ([`FileCache`]).
-    fds_gen: Arc<FdsGen>,
+    fds_gen: Arc<Gen>,
     /// Tests' fault injection ([`Smgr::fail_once`]).
     fault: Arc<Mutex<Option<(String, bool)>>>,
     /// Tests' disk full ([`Smgr::disk_full_while`]).
@@ -331,7 +385,7 @@ impl Smgr {
         // (under the lock, before any entry goes: a session that still
         // sees the old value may use a file as it is let go, as one that
         // took its `Arc` just before could)
-        self.fds_gen.0.fetch_add(1, Ordering::SeqCst);
+        self.fds_gen.bump();
         g
     }
 
@@ -412,10 +466,8 @@ impl Smgr {
         Ok(f)
     }
 
-    /// `f` on the segment file holding block `blkno`, from the session's
-    /// `cache` when it has it ([`FileCache`]), else from [`Self::block_file`]
-    /// (then kept there). A cache in use by another thread of the session
-    /// (a parallel scan's) is skipped, not waited for.
+    /// `f` on the segment file holding block `blkno`, through the session's
+    /// `cache` if given ([`FileCache`]) else from [`Self::block_file`].
     fn with_block_file<R>(
         &self,
         cache: Option<&FileCache>,
@@ -424,28 +476,14 @@ impl Smgr {
         blkno: u32,
         f: impl FnOnce(&File) -> io::Result<R>,
     ) -> io::Result<R> {
-        let Some(mut c) = cache.and_then(|c| c.0.try_lock().ok()) else {
-            return f(&*self.block_file(rel, fork, blkno)?);
-        };
-        let epoch = self.fds_gen.0.load(Ordering::SeqCst);
-        let owner = Arc::as_ptr(&self.fds) as usize;
-        if c.epoch != epoch || c.owner != owner {
-            c.files.clear();
-            (c.epoch, c.owner) = (epoch, owner);
-        }
         let key = (*rel, fork, blkno / RELSEG_SIZE);
-        if let Some((_, file)) = c.files.iter().find(|(k, _)| *k == key) {
-            return f(file);
+        let load = || self.block_file(rel, fork, blkno);
+        let mut f = Some(f);
+        let mut call = |file: &File| f.take().expect("called once")(file);
+        match cache.and_then(|c| c.with(&self.fds_gen, key, load, &mut call)) {
+            Some(r) => r?,
+            None => call(&*self.block_file(rel, fork, blkno)?),
         }
-        let file = self.block_file(rel, fork, blkno)?;
-        // (only if nothing was let go since the generation read above)
-        if self.fds_gen.0.load(Ordering::SeqCst) == epoch {
-            if c.files.len() >= SESSION_FILES {
-                c.files.remove(0);
-            }
-            c.files.push((key, file.clone()));
-        }
-        f(&file)
     }
 
     /// The data folder.
@@ -1475,6 +1513,42 @@ mod tests {
 
     /// Cached files never outlive their path: a file removed or replaced
     /// and made again reads as the new one, through any clone.
+    #[test]
+    fn local_cache_follows_generation() {
+        let c: LocalCache<u32, u32, 2> = Default::default();
+        let g = Arc::new(Gen::default());
+        let get = |g: &Arc<Gen>, k, v: u32| {
+            (c.with(g, k, || Ok::<_, ()>(Arc::new(v)), |x| *x)).map(|r| r.unwrap())
+        };
+        assert_eq!(get(&g, 1, 10), Some(10));
+        assert_eq!(get(&g, 1, 11), Some(10));
+        g.bump();
+        assert_eq!(get(&g, 1, 12), Some(12));
+        // at most N: the oldest goes
+        get(&g, 2, 20);
+        get(&g, 3, 30);
+        assert_eq!(get(&g, 1, 13), Some(13));
+        // another table's entries aren't taken for this one's
+        let g2 = Arc::new(Gen::default());
+        assert_eq!(get(&g2, 1, 99), Some(99));
+        assert_eq!(get(&g, 1, 14), Some(14));
+        // a bump while loading: used once, not kept
+        let r = c.with(
+            &g,
+            5,
+            || {
+                g.bump();
+                Ok::<_, ()>(Arc::new(50))
+            },
+            |x| *x,
+        );
+        assert_eq!(r, Some(Ok(50)));
+        assert_eq!(get(&g, 5, 51), Some(51));
+        // busy (another thread of the session): use the table
+        let _busy = c.0.lock().unwrap();
+        assert_eq!(get(&g, 5, 52), None);
+    }
+
     #[test]
     fn fd_cache_follows_files() {
         let dir = std::env::temp_dir().join(format!("smgr-fds-{}", std::process::id()));
