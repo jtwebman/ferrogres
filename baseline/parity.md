@@ -1885,3 +1885,66 @@ The estimate is histogram_selectivity's matches among the 99 inner bounds of p_n
 
 Stock seeds ANALYZE from pg_global_prng_state (random per backend), so a fixed-seed match isn't possible; compare
 Q9 plans after pinning the estimate (re-ANALYZE part until both agree), not across one random draw.
+
+## P5-69 per-statement work outside the planner (Linux, 2026-12-18)
+
+pgbench select-only (`-S`, simple protocol), `-S -M prepared` (P) and `SELECT 1` (one), scale 100, in the Linux
+container. CPU per statement = server CPU (stock: postmaster cutime+cstime of exited backends; ours: process
+utime+stime) / transactions; 10 s runs, stock / main (base) / this branch taking turns in rotating order, base and
+ours on one data dir. The host was busy (other agent, VM swapping), so S rounds spread 40-90 us; read medians.
+
+Syscalls per statement (strace -f, c=1, N=20000; busiest thread), same before and after:
+
+| | stock S | ours S | stock one | ours one |
+|---|---|---|---|---|
+| recvfrom | 1.00 | 1.00 | 1.00 | 1.00 |
+| sendto | 1.00 | 1.00 | 1.00 | 1.00 |
+| pread64 | 1.76 | 1.77 | - | - |
+| lseek | 2.00 | - | - | - |
+| epoll_pwait | 0.00 | 1.00 | 0.00 | 1.00 |
+| total | 5.77 | 4.78 | 2.01 | 3.00 |
+
+Ours waits in epoll before each read; stock under strace never sees EAGAIN, but without strace it reads, gets
+EAGAIN, then waits, so ours is no worse when idle. No clock_gettime, sigprocmask, setitimer, futex or kill on
+either side per statement (clocks are vDSO).
+
+What was per-statement work and is gone:
+
+- GUC reads: 42 by-name lookups and 52 `Guc::memo` calls per simple statement -> about 4 and 0. `Guc::changes()`
+  is now a values id new on every change, and the session keeps the settings the protocol loop, logging, timeouts,
+  and the query context read (`tcop::Hot`) and rebuilds them only when the id moves. The same for
+  `DateTimeConfig` (built when a setting changes, lent to the query context instead of cloned 3x per statement).
+- Clock reads: 5 per simple statement -> 3 (stock 4). Query/Execute read the clock once at dispatch and use it as
+  statement_timestamp() and pg_stat_activity.query_start/xact_start, as stock does; log_duration is
+  now - statement start (postgres.c check_log_duration).
+- Shared counters bumped by every session: the committed catalogs are read without the shared RwLock while the
+  catalog generation holds; the catalog and cluster `Arc`s are borrowed or set only when changed.
+- One query context (and one snapshot) for a simple query's prepare and its permission check (stock takes 2
+  snapshots per simple SELECT; so do we now).
+- SaveTransactionCharacteristics only for AND CHAIN; command tags and compute_query_id without allocating;
+  FxHash for smgr's open-file map and the shared catalog map.
+
+CPU per statement, us (median of 5 rounds at c=1, of 3 at c=8; tps in brackets):
+
+| | stock | base (main) | this branch |
+|---|---|---|---|
+| one c=1 | 15.1 (29.3k) | 25.0 (22.7k) | 23.4 (23.9k) |
+| S c=1 | 52.7 | 66.1 | 63.5 |
+| P c=1 | 27.4 | 35.6 | 32.3 |
+| one c=8 | 4.7 (863k) | 17.5 (287k) | 10.9 (438k) |
+| S c=8 | 47.9 | 45.7 | 47.0 (best 40.5 vs base 44.8) |
+
+An earlier run of the same kind (before the last commit) gave one c=1 base 25.0 / ours 20.3. At c=8 the
+shared-`Arc` and shared-lock removals matter most: `SELECT 1` +53% tps.
+
+Left, by profile share of select-only (c=1 and c=8, perf --no-inline):
+
+- prepare ~30% (planner 17%, analyze 5%): P5-67.
+- executor startup ~7% (`exec::init`: index keys, expression compile, catalog lookups through SipHash maps and a
+  proc scan): catalog crate, P5-73.
+- dropping plan trees ~2%: P5-64 (arena).
+- commit/start of the implicit transaction ~5%: P5-70.
+- smgr `block_file` takes a shared RwLock, a shared clock `fetch_add` and a shared `Arc<File>` count per block
+  read (0.6% at c=8, and contention grows with clients): storage, not done here.
+- the lock-wait context (`LockWait`) is still rebuilt per transaction (its catalog-accepted state resets).
+- c=8 kernel time: `copy_to_user` 6.7% and spinlock 6% from pread of data pages (stock reads from shared buffers).
