@@ -1716,16 +1716,18 @@ pub(crate) fn selectivity_with_index_exprs(
             statlists.push((v.varno, stats));
         }
     }
-    // find_single_rel_for_clauses
-    let mut rels = es
-        .iter()
-        .flat_map(|e| e.vars())
-        .filter(|v| v.varlevelsup == 0);
-    let single = rels
-        .next()
-        .map(|v| v.varno)
-        .filter(|&r| rels.all(|v| v.varno == r));
+    // find_single_rel_for_clauses (only for statistics objects)
+    let single = (!statlists.is_empty()).then(|| {
+        let mut rels = es
+            .iter()
+            .flat_map(|e| e.vars())
+            .filter(|v| v.varlevelsup == 0);
+        rels.next()
+            .map(|v| v.varno)
+            .filter(|&r| rels.all(|v| v.varno == r))
+    });
     let ext = single
+        .flatten()
         .and_then(|r| statlists.into_iter().find(|s| s.0 == r))
         .map(|(varno, stats)| super::extstats::ExtRel {
             varno,
