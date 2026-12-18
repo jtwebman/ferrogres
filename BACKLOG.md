@@ -372,7 +372,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: numbers in baseline/parity.md; bgwriter built and measured, or the task closed with the reason.
 
 ### P5-53 Q9 LIKE '%green%' row estimate 2.7x stock's
-- status: todo
+- status: doing (p5-53 agent, macOS)
 - deps: none
 - owns: crates/query/src/plan/ (LIKE selectivity), crates/types (pattern selectivity)
 - do: from P5-50: `p_name like '%green%'` estimated 16162 rows on Linux (12121 macOS) vs stock 6061 (8081): Q9's part Hash sized for 8 batches from the start and the default-mode plan differs; Buckets line `16384` vs stock `16384 (originally 8192)`. Compare with selfuncs.c patternsel/like_selectivity (fixed-prefix-less pattern: histogram scan via histogram_selectivity when the histogram has >= 100 entries, else the heuristic) and the ANALYZE sample of p_name.
