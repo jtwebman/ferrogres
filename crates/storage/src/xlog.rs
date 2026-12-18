@@ -606,11 +606,11 @@ pub struct WalStats {
 
 /// `WALWriteLock` and `LogwrtResult` (xlog.c `XLogCtlData`): WAL is
 /// written and fsynced under `lock`, while inserts go on under the WAL's
-/// own lock. Order: the WAL lock may be held when taking `lock` (rare
-/// paths: checkpoints, segment switch, a full tail); the commit path
-/// copies the unwritten tail under the WAL lock ([`Wal::take_chunk`]),
-/// lets go of it, then only tries `lock` and on contention waits for it
-/// to be free and looks again (`LWLockAcquireOrWait`): see
+/// own lock. The write lock is only ever taken holding the WAL lock
+/// (checkpoints, segment switch, a full tail wait for it there; the
+/// commit path only takes it if free, see [`Wal::chunk_unless_flushed`]),
+/// so its holder has the WAL up to the insert position as of then, and
+/// writes and fsyncs it after letting go of the WAL lock: see
 /// [`flush_upto`].
 #[derive(Debug, Default)]
 pub(crate) struct WalIo {
@@ -632,12 +632,12 @@ pub(crate) struct WalIo {
 }
 
 /// [`WalIo`]'s write lock held; let go (and the waiters woken) on drop.
-pub(crate) struct WriteLock<'a> {
-    io: &'a WalIo,
+pub(crate) struct WriteLock {
+    io: Arc<WalIo>,
     w: Writer,
 }
 
-impl Drop for WriteLock<'_> {
+impl Drop for WriteLock {
     fn drop(&mut self) {
         let mut g = self.io.state();
         g.1 = std::mem::take(&mut self.w);
@@ -648,14 +648,14 @@ impl Drop for WriteLock<'_> {
     }
 }
 
-impl std::ops::Deref for WriteLock<'_> {
+impl std::ops::Deref for WriteLock {
     type Target = Writer;
     fn deref(&self) -> &Writer {
         &self.w
     }
 }
 
-impl std::ops::DerefMut for WriteLock<'_> {
+impl std::ops::DerefMut for WriteLock {
     fn deref_mut(&mut self) -> &mut Writer {
         &mut self.w
     }
@@ -667,6 +667,10 @@ pub(crate) struct Writer {
     /// Segments written since the last fsync, and the one last made full size.
     unsynced: Vec<String>,
     ready_seg: Option<u64>,
+    /// [`Chunk::data`]'s buffer between writes: a fresh one each time
+    /// would be mapped and unmapped when large (every thread's TLB
+    /// flushed).
+    buf: Vec<u8>,
 }
 
 /// WAL inserted but not yet written, copied out under the WAL lock
@@ -686,40 +690,53 @@ pub(crate) struct Chunk {
     archive_mode: u8,
     /// A segment finished from this one on calls for a checkpoint.
     ckpt_seg: u64,
-    /// What the caller needs flushed (at most `end`).
-    want: u64,
     wakeup: std::sync::Arc<crate::slot::WalSndWakeup>,
 }
 
-/// `XLogFlush`'s loop: `take` copies out what is unflushed up to some
-/// LSN (`None`: nothing is) under the WAL lock; the write and fsync
-/// happen without it, under [`WalIo`]'s lock, which is only tried: if
-/// busy, wait for it to be free, then look again (`LWLockAcquireOrWait`),
-/// as the writer most likely flushed ours too (group commit).
+/// What [`Wal::chunk_unless_flushed`] found.
+pub(crate) enum Take {
+    /// Durable up to the LSN already (or no WAL).
+    Done,
+    /// The write lock is held by another flush, let go `released` times
+    /// so far: wait for the next release, then look again unless durable
+    /// up to `lsn` by then.
+    Busy {
+        io: Arc<WalIo>,
+        released: u64,
+        lsn: Lsn,
+    },
+    /// The write lock, and the WAL inserted so far to write under it.
+    Mine(WriteLock, Chunk),
+}
+
+/// `XLogFlush`'s loop: `take` looks under the WAL lock whether WAL is
+/// durable up to some LSN; if not, it takes the write lock if free, with
+/// a copy of everything inserted so far (stock writes up to `insertpos`),
+/// which is written and fsynced without the WAL lock. If another flush
+/// holds the write lock, wait until it lets go and look again
+/// (`LWLockAcquireOrWait`): that flush most likely covered ours too (group
+/// commit). Only the holder copies the WAL, so waiters cost nothing more
+/// as more sessions commit at once.
 // matches src/backend/access/transam/xlog.c XLogFlush
-pub(crate) fn flush_upto(
-    smgr: &Smgr,
-    mut take: impl FnMut() -> Result<Option<Chunk>>,
-) -> Result<()> {
+pub(crate) fn flush_upto(smgr: &Smgr, mut take: impl FnMut() -> Result<Take>) -> Result<()> {
     loop {
-        let Some(c) = take()? else {
-            return Ok(());
-        };
-        let io = &c.io;
-        let Some(mut st) = io.lock_or_wait() else {
-            if io.flushed() >= c.want {
+        match take()? {
+            Take::Done => return Ok(()),
+            Take::Busy { io, released, lsn } => {
+                io.wait_release(released);
+                if io.flushed() >= lsn {
+                    return Ok(());
+                }
+            }
+            Take::Mine(mut st, mut c) => {
+                let io = c.io.clone();
+                io.write(&mut st, smgr, &mut c)?;
+                io.sync(&mut st, smgr, c.sync_method, &c.wakeup)?;
+                drop(st);
+                c.wakeup.wake();
                 return Ok(());
             }
-            continue;
-        };
-        if io.flushed() >= c.want {
-            return Ok(());
         }
-        io.write(&mut st, smgr, &c)?;
-        io.sync(&mut st, smgr, c.sync_method, &c.wakeup)?;
-        drop(st);
-        c.wakeup.wake();
-        return Ok(());
     }
 }
 
@@ -737,33 +754,43 @@ impl WalIo {
     }
 
     /// Take the write lock, waiting for it if held.
-    fn lock(&self) -> WriteLock<'_> {
+    fn lock(self: &Arc<Self>) -> WriteLock {
         let mut g = self.state();
         while g.0 {
             g = self.free.wait(g).unwrap_or_else(|e| e.into_inner());
         }
         g.0 = true;
         let w = std::mem::take(&mut g.1);
-        WriteLock { io: self, w }
+        WriteLock {
+            io: self.clone(),
+            w,
+        }
     }
 
-    /// `LWLockAcquireOrWait`: the write lock if free, else wait until it
-    /// is let go and return `None` (the writer may have done our work).
-    /// Not until it is free: under load the next writer has it again
-    /// before a woken waiter looks, and a waiter whose WAL that release
-    /// made durable would sit through one more flush.
-    fn lock_or_wait(&self) -> Option<WriteLock<'_>> {
+    /// The write lock if free, else how many times it was let go so far.
+    fn try_lock(self: &Arc<Self>) -> std::result::Result<WriteLock, u64> {
         let mut g = self.state();
-        if !g.0 {
-            g.0 = true;
-            let w = std::mem::take(&mut g.1);
-            return Some(WriteLock { io: self, w });
+        if g.0 {
+            return Err(g.2);
         }
-        let released = g.2;
+        g.0 = true;
+        let w = std::mem::take(&mut g.1);
+        Ok(WriteLock {
+            io: self.clone(),
+            w,
+        })
+    }
+
+    /// `LWLockAcquireOrWait`'s wait: until the write lock is let go for
+    /// the time after `released`. Not until it is free: under load the
+    /// next writer has it again before a woken waiter looks, and a waiter
+    /// whose WAL that release made durable would sit through one more
+    /// flush.
+    fn wait_release(&self, released: u64) {
+        let mut g = self.state();
         while g.0 && g.2 == released {
             g = self.free.wait(g).unwrap_or_else(|e| e.into_inner());
         }
-        None
     }
 
     fn flushed(&self) -> Lsn {
@@ -777,9 +804,9 @@ impl WalIo {
     /// `XLogWrite`'s write part: `c` to its segments unless WAL past it
     /// was written already (a newer chunk got the lock first); pages
     /// before the one `written` is in are skipped, they are on disk.
-    fn write(&self, st: &mut Writer, smgr: &Smgr, c: &Chunk) -> Result<()> {
-        self.check()?;
-        let r = self.write_inner(st, smgr, c);
+    fn write(&self, st: &mut Writer, smgr: &Smgr, c: &mut Chunk) -> Result<()> {
+        let r = self.check().and_then(|()| self.write_inner(st, smgr, c));
+        st.buf = std::mem::take(&mut c.data);
         if let Err(e) = &r {
             let _ = self.failed.set(e.clone());
         }
@@ -1152,8 +1179,8 @@ impl Wal {
             // holding its insertion lock too)
             let io = self.io.clone();
             let mut st = io.lock();
-            let c = self.take_chunk(false)?;
-            io.write(&mut st, smgr, &c)?;
+            let mut c = self.take_chunk(false, &mut st)?;
+            io.write(&mut st, smgr, &mut c)?;
         }
         Ok(end)
     }
@@ -1192,7 +1219,7 @@ impl Wal {
     /// The unwritten tail, copied out for [`WalIo::write`]: up to the
     /// insert position (the last page zero-padded) with `partial`, else
     /// complete pages only. Pages written already are dropped first.
-    pub(crate) fn take_chunk(&mut self, partial: bool) -> Result<Chunk> {
+    pub(crate) fn take_chunk(&mut self, partial: bool, st: &mut Writer) -> Result<Chunk> {
         self.io.check()?;
         let written = self.io.written.load(Ordering::Acquire);
         let floor = written - written % XLOG_BLCKSZ;
@@ -1207,7 +1234,9 @@ impl Wal {
             end - end % XLOG_BLCKSZ
         };
         let n = upto.saturating_sub(self.tail_start) as usize;
-        let mut data = self.tail[..n].to_vec();
+        let mut data = std::mem::take(&mut st.buf);
+        data.clear();
+        data.extend_from_slice(&self.tail[..n]);
         data.resize(n.next_multiple_of(XLOG_BLCKSZ as usize), 0);
         Ok(Chunk {
             io: self.io.clone(),
@@ -1219,21 +1248,30 @@ impl Wal {
             sync_method: self.settings.sync_method,
             archive_mode: self.settings.archive_mode,
             ckpt_seg: self.redo / self.seg_size + self.checkpoint_segments(),
-            want: upto,
             wakeup: self.wakeup.clone(),
         })
     }
 
-    /// [`flush_upto`]'s copy of the WAL to write to make it durable up to
-    /// `lsn` (all of it if that's past the end: an unlogged page's fake
-    /// LSN); `None` if it is already.
-    pub(crate) fn chunk_unless_flushed(&mut self, lsn: Lsn) -> Result<Option<Chunk>> {
+    /// [`flush_upto`]'s look: durable up to `lsn` already, or the write
+    /// lock (only if free: no waiting under the WAL lock) with a copy of
+    /// all WAL inserted so far (past `lsn` too, and all of it if `lsn` is
+    /// past the end: an unlogged page's fake LSN).
+    pub(crate) fn chunk_unless_flushed(&mut self, lsn: Lsn) -> Result<Take> {
         if !self.failed() && self.flushed() >= lsn {
-            return Ok(None);
+            return Ok(Take::Done);
         }
-        let mut c = self.take_chunk(true)?;
-        c.want = c.want.min(lsn);
-        Ok(Some(c))
+        let st = match self.io.try_lock() {
+            Ok(st) => st,
+            Err(released) => {
+                // (`Lsn::MAX`, everything: what was inserted by now)
+                let lsn = lsn.min(self.insert_pos());
+                let io = self.io.clone();
+                return Ok(Take::Busy { io, released, lsn });
+            }
+        };
+        let mut st = st;
+        let c = self.take_chunk(true, &mut st)?;
+        Ok(Take::Mine(st, c))
     }
 
     /// `XLogFlush`: make everything inserted so far durable, holding the
@@ -1246,8 +1284,8 @@ impl Wal {
         }
         let io = self.io.clone();
         let mut st = io.lock();
-        let c = self.take_chunk(true)?;
-        io.write(&mut st, smgr, &c)?;
+        let mut c = self.take_chunk(true, &mut st)?;
+        io.write(&mut st, smgr, &mut c)?;
         io.sync(&mut st, smgr, c.sync_method, &self.wakeup)?;
         drop(st);
         self.wakeup.wake();

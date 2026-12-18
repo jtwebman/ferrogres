@@ -539,6 +539,60 @@ the same evictions (reads) per transaction as stock, so this looks like the stal
 worth a check on a fresh dir. At c=32 stock's sessions wait on `LWLock WALWrite` 67% / `WalSync` 3%, ours
 `WalSync` 45%: the flush pipeline as in P5-38.
 
+## P5-63 tpcb CPU per transaction as clients grow (Linux container)
+
+Linux container, 2026-12-17, pgbench tpcb scale 100, 20 s runs. Host load 25-50 (other containers and agents),
+and in the last runs the Docker VM was swapping (2.6 of 3 GB swap used, I/O pressure 50%), so tps swung 2-4x and
+CPU per transaction 30-100% between rounds of the same server: the benchmarks below can't show a 10% change. The
+profiles (shares of one run) are the evidence.
+
+What grew from c=1 to c=32 (`FERRO_PROFILE=tpcb:N`, cpu-clock, inclusive share; and `FERRO_PROFILE_MODE=offcpu`):
+
+| c=32, main | on-CPU | off-CPU (of all server threads' time) | c=1 |
+|---|---|---|---|
+| WAL flush waiters copying the unwritten WAL (`take_chunk` 3.6%, its `realloc` 3.2%, under the WAL lock) | ~7% | WAL lock waits 5.5% (flush 1.9%, inserts 3.6%), `munmap` of the copies | <1% |
+| kernel softirq / IRQ (wakeups, scheduler) | 6.9% | | <1% |
+| futex: every xact end woke every row-lock waiter; every page put-back woke every page waiter (one mutex) | 2.2% | page-wait mutex 1.5% | <1% |
+| backend eviction writes (`evict`; P5-52: same count as stock, depends on the dirty pool, not on clients) | 4.2% | | <1% |
+
+Every commit copied everything inserted but not yet written (`Wal::take_chunk`) under the WAL insert lock before
+it even tried the write lock, and again after each wake while another flush held it. At c=32 about 17 sessions
+wait per flush, each copying tens of kB two or three times; copies over 256 kB were mapped and unmapped by the
+allocator. Stock's waiters copy nothing (`LWLockAcquireOrWait`, then the holder writes up to `insertpos`).
+Not growing with clients: snapshot building (`snapshot_for` 0.5-0.8% self), `ProcArrayLock` waits (<0.2% of
+off-CPU), the lock manager (fast path, not in the profiles), buffer mapping partitions (not in the profiles).
+
+Landed:
+
+- WAL flush (xlog.c XLogFlush shape): the write lock is taken under the WAL lock only if free, and only its
+  holder copies the WAL, everything inserted so far; a busy lock means wait for its next release, then check the
+  flushed LSN without any lock (`Take::Busy`). The copy goes into a buffer kept with the write lock (no
+  map/unmap per flush). WAL-before-data and flush-before-ack unchanged: a commit returns only once `flushed`
+  covers its record.
+- `XactLockTableWait`: 16 condvars by xid, each with a waiter count; an end wakes only the shards of its xids and
+  skips shards nobody waits on (stock waits on the xid's own lock).
+- bufmgr page waits (`WaitIO`, cleanup-lock pins, frameless blocks): 16 mutex/condvar shards by frame, so a
+  put-back takes no global mutex and wakes only its shard's waiters.
+
+After, c=32: `take_chunk`/`realloc` gone from the profile, `flush_upto` 7.7% -> 4.3% (now the leaders' write and
+fdatasync), softirq 6.9% -> 1.7%, `do_futex` 2.2% -> 1.7%; off-CPU: WAL lock waits 5.5% -> 0.2%, page-wait mutex
+1.5% -> 0. Off-CPU at c=32 is now 45% commit flush wait, 28% client, 7% row lock (stock in P5-38: 51/26/11).
+
+CPU us per transaction (stock = its backends, ours = the whole server), min of 3-4 rounds:
+
+| run | stock c=1 / c=8 / c=32 | ours c=1 / c=8 / c=32 | ratio c=1 / c=8 / c=32 |
+|---|---|---|---|
+| main, linux-bench | 287 / 367 / 325 | 466 / 678 / 536 | 1.62 / 1.85 / 1.65 |
+| branch, linux-bench, 30 min later | 199 / 265 / 227 | 280 / 558 / 325 | 1.41 / 2.11 / 1.43 |
+| branch, linux-bench, Mac tests running | 306 / 352 / 273 | 494 / 533 / 456 | 1.61 / 1.51 / 1.67 |
+| main, linux-bench, right after | 484 / 373 / 242 | 825 / 543 / 347 | 1.70 / 1.46 / 1.43 |
+| one container, stock / main / branch rotating, VM swapping | 450 / 442 / 399 | main 942 / 636 / 557, branch 736 / 668 / 541 | branch 1.64 / 1.51 / 1.36 |
+
+So within the noise; the ratio no longer rises from c=8 to c=32 in most runs, but that needs a quiet Linux box to
+confirm. Left: the c=1 gap itself (front end, P5-36/P5-41), WAL inserts still under one mutex (stock: 8 insertion
+locks; its waits are now 0.2% of off-CPU, so not urgent), on-access prune recomputes the horizon from every slot on
+each check (`horizon` 0.5% self at c=32; stock's GlobalVisState keeps bounds per snapshot).
+
 ## P5-49 Parallel Hash batch files (shared tuplestore)
 
 Linux container (6 CPUs), 2026-12-17, `FERRO_BENCH='tpch 5 9 21 18 13' scripts/linux-check.sh bench`, best of 5,

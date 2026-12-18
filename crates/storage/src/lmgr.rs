@@ -125,6 +125,8 @@ impl Transaction {
         let lw = self.lock_wait.borrow().clone();
         let me = c.locks.pid_of(self.lock_owner);
         let what = (SHARE, LockTag::Xid(xid));
+        let shard = crate::xact::XidWaits::of(&c.transam, xid);
+        let _counted = Counted::new(&shard.waiters);
         loop {
             if !c.xid_in_progress(xid) {
                 wl.report(&lw, me, WaitEvent::Acquired, what, Default::default);
@@ -176,16 +178,30 @@ impl Transaction {
             // now and then to look at it. Looked at again under the lock
             // [`Transam::notify_ended`] takes, so an end between the look
             // above and the wait isn't missed (a 10 ms stall).
-            let st = c
-                .transam
-                .ended_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let st = shard.lock.lock().unwrap_or_else(|e| e.into_inner());
             if !c.xid_in_progress(xid) {
                 continue;
             }
-            let _ = c.transam.ended.wait_timeout(st, Duration::from_millis(10));
+            let _ = shard.cv.wait_timeout(st, Duration::from_millis(10));
         }
+    }
+}
+
+/// Counts a waiter in [`crate::xact::XidWaits::waiters`] until dropped.
+struct Counted<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn new(n: &'a std::sync::atomic::AtomicUsize) -> Counted<'a> {
+        n.fetch_add(1, Ordering::SeqCst);
+        // pairs with the fence in Transam::notify_ended
+        std::sync::atomic::fence(Ordering::SeqCst);
+        Counted(n)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
