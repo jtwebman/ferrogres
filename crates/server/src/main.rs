@@ -237,7 +237,7 @@ pub struct Catalogs {
     cluster: Arc<Cluster>,
     /// The extension libraries every snapshot gets ([`Shared::libraries`]).
     libraries: Arc<ext::Libraries>,
-    map: RwLock<HashMap<Oid, Arc<CatalogSnapshot>>>,
+    map: RwLock<storage::FastMap<Oid, Arc<CatalogSnapshot>>>,
     /// Bumped, under `map`'s lock, by every change of the catalogs on
     /// disk that `map` takes up: a snapshot loaded without the lock is
     /// published only if this didn't move meanwhile.
@@ -266,7 +266,7 @@ impl Catalogs {
     // ponytail: one retry under the lock; per-database generations if
     // first connections during heavy DDL ever stall.
     fn get_or_load(&self, key: Option<Oid>, name: &str) -> Result<Arc<CatalogSnapshot>, PgError> {
-        let pick = |m: &HashMap<Oid, Arc<CatalogSnapshot>>| match key {
+        let pick = |m: &storage::FastMap<Oid, Arc<CatalogSnapshot>>| match key {
             Some(k) => m.get(&k).cloned(),
             None => m.values().next().cloned(),
         };
@@ -1268,7 +1268,7 @@ fn startup(
     Ok(Arc::new(Catalogs {
         cluster,
         libraries: libraries.clone(),
-        map: RwLock::new(HashMap::from([(template1.db.oid, template1)])),
+        map: RwLock::new(storage::FastMap::from_iter([(template1.db.oid, template1)])),
         generation: AtomicU64::new(0),
         committing: Mutex::new(()),
     }))

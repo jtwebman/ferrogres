@@ -24,3 +24,7 @@ USER dev
 ENV PATH=/home/dev/.cargo/bin:$PATH
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.99.1 --profile minimal -c clippy -c rustfmt
 WORKDIR /work/ferrogres
+# strace for per-statement syscall counts (P5-69; the VM has no tracefs, so perf trace is out). Needs --cap-add SYS_PTRACE.
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends strace && rm -rf /var/lib/apt/lists/*
+USER dev

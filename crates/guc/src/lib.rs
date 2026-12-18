@@ -352,18 +352,29 @@ pub struct Guc {
     memo: Memo,
 }
 
-/// [`Guc::memo`]'s cache; a clone starts empty. Also counts the value
-/// changes ([`Guc::changes`]).
-#[derive(Default)]
+/// [`Guc::memo`]'s cache; a clone starts empty. Also names the values
+/// ([`Guc::changes`]): an id no other values of any `Guc` get (a clone
+/// shares it until one of them changes).
 struct Memo(
     std::sync::Mutex<Vec<(std::any::TypeId, Box<dyn std::any::Any + Send>)>>,
     u64,
 );
 
+fn next_values_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Default for Memo {
+    fn default() -> Memo {
+        Memo(Default::default(), next_values_id())
+    }
+}
+
 impl Memo {
     fn clear(&mut self) {
         self.0.get_mut().unwrap().clear();
-        self.1 += 1;
+        self.1 = next_values_id();
     }
 }
 
@@ -1641,9 +1652,11 @@ impl Guc {
         &self.var(self.lookup(name).expect("unknown GUC")).val
     }
 
-    /// How many times a value changed so far: code that keeps settings
-    /// derived from values (the date/time config procedural code runs
-    /// with) rereads them when this moves (upstream's GUC assign hooks).
+    /// An id of the current values, new whenever a value changes (and
+    /// never seen on another `Guc` with other values): code that keeps
+    /// settings derived from values (the date/time config procedural code
+    /// runs with, the session's per-statement settings) rereads them when
+    /// this moves (upstream's GUC assign hooks).
     pub fn changes(&self) -> u64 {
         self.memo.1
     }

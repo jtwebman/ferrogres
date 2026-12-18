@@ -44,6 +44,86 @@ fn unknown(p: &Prepared) -> bool {
 }
 
 /// A portal: a bound statement, run by Execute.
+/// The settings read on every statement ([`Session::hot`]), read by name
+/// again only after a value changed ([`guc::Guc::changes`]): what upstream
+/// keeps in C variables that the GUC assign hooks set.
+pub(crate) struct Hot {
+    changes: u64,
+    pub conv: Conv,
+    pub min_messages: Severity,
+    pub lang: Option<Arc<errors::Catalog>>,
+    pub stmt: StmtSettings,
+    pub role: String,
+    pub session_authorization: String,
+    pub is_superuser: bool,
+    pub search_path: String,
+    pub isolation: &'static str,
+    pub read_only: bool,
+    pub deferrable: bool,
+    pub temp_buffers: i32,
+    pub application_name: String,
+    pub track_counts: bool,
+    pub idle_in_transaction_timeout: i32,
+    pub idle_session_timeout: i32,
+    pub log_statement: &'static str,
+    pub log_duration: bool,
+    pub log_min_duration_statement: i32,
+    pub log_min_duration_sample: i32,
+    pub output: types::OutputConfig,
+    pub vacuum_cost_delay: f64,
+}
+
+impl Hot {
+    fn read(g: &guc::Guc) -> Hot {
+        let own = g.str("client_lc_messages");
+        Hot {
+            changes: g.changes(),
+            conv: Conv::new(g.str("client_encoding"), g.str("server_encoding")),
+            min_messages: Session::read_min_messages(g),
+            lang: errors::catalog_for(if own.is_empty() {
+                g.str("lc_messages")
+            } else {
+                own
+            }),
+            stmt: StmtSettings {
+                statement_timeout: g.int("statement_timeout"),
+                transaction_timeout: g.int("transaction_timeout"),
+                conn_check_interval: g.int("client_connection_check_interval"),
+                keepalives: crate::sockopt::NAMES.map(|n| g.int(n)),
+                zero_damaged_pages: g.bool("zero_damaged_pages"),
+                ignore_checksum_failure: g.bool("ignore_checksum_failure"),
+                log_statement_stats: g.bool("log_statement_stats"),
+            },
+            role: g.str("role").to_string(),
+            session_authorization: g.str("session_authorization").to_string(),
+            is_superuser: g.bool("is_superuser"),
+            search_path: g.str("search_path").to_string(),
+            isolation: g.enum_str("transaction_isolation"),
+            read_only: g.bool("transaction_read_only"),
+            deferrable: g.bool("transaction_deferrable"),
+            temp_buffers: g.int("temp_buffers"),
+            application_name: g.str("application_name").to_string(),
+            track_counts: g.bool("track_counts"),
+            idle_in_transaction_timeout: g.int("idle_in_transaction_session_timeout"),
+            idle_session_timeout: g.int("idle_session_timeout"),
+            log_statement: g.enum_str("log_statement"),
+            log_duration: g.bool("log_duration"),
+            log_min_duration_statement: g.int("log_min_duration_statement"),
+            log_min_duration_sample: g.int("log_min_duration_sample"),
+            output: query::output_config(g),
+            vacuum_cost_delay: g.real("vacuum_cost_delay"),
+        }
+    }
+
+    /// The current user's name (`role`, else `session_authorization`).
+    pub fn current_user(&self) -> &str {
+        match self.role.as_str() {
+            "" | "none" => &self.session_authorization,
+            r => r,
+        }
+    }
+}
+
 /// [`Session::stmt_settings`].
 #[derive(Clone, Copy)]
 pub(crate) struct StmtSettings {
@@ -501,24 +581,29 @@ impl Session {
     /// (ferrogres-only, any user), else `lc_messages`; `None` is English.
     /// The client encoding conversion in effect.
     pub fn conv(&self) -> Conv {
-        self.guc
-            .memo(|g| Conv::new(g.str("client_encoding"), g.str("server_encoding")))
+        self.hot().conv
     }
 
     pub fn client_catalog(&self) -> Option<Arc<errors::Catalog>> {
-        self.guc.memo(|g| {
-            let own = g.str("client_lc_messages");
-            errors::catalog_for(if own.is_empty() {
-                g.str("lc_messages")
-            } else {
-                own
-            })
-        })
+        self.hot().lang.clone()
     }
 
     /// `client_min_messages` as a severity.
     fn min_messages(&self) -> Severity {
-        self.guc.memo(Self::read_min_messages)
+        self.hot().min_messages
+    }
+
+    /// [`Hot`] for the current values.
+    pub(crate) fn hot(&self) -> Rc<Hot> {
+        let changes = self.guc.changes();
+        if let Some(h) = &*self.hot.borrow()
+            && h.changes == changes
+        {
+            return h.clone();
+        }
+        let h = Rc::new(Hot::read(&self.guc));
+        *self.hot.borrow_mut() = Some(h.clone());
+        h
     }
 
     fn read_min_messages(g: &guc::Guc) -> Severity {
@@ -676,9 +761,6 @@ impl Session {
         for e in self.xact.take_log() {
             self.log.log(&e);
         }
-        let min = self.min_messages();
-        let cat = self.client_catalog();
-        let conv = self.conv();
         let mut all = std::mem::take(&mut self.notices);
         // (storage's: pages read damaged)
         if let Some(io) = self.flags.io.get() {
@@ -696,6 +778,11 @@ impl Session {
             all.extend(t.take_notices());
         }
         all.append(&mut self.guc.take_messages());
+        if all.is_empty() {
+            return Ok(());
+        }
+        let hot = self.hot();
+        let (min, cat, conv) = (hot.min_messages, hot.lang.clone(), hot.conv);
         for n in all {
             // an autovacuum worker has no client: its WARNINGs and LOGs
             // (log_min_messages' default) go to the server log
@@ -958,15 +1045,7 @@ impl Session {
 
     /// The settings each statement's start reads, kept until one changes.
     pub(crate) fn stmt_settings(&self) -> StmtSettings {
-        self.guc.memo(|g| StmtSettings {
-            statement_timeout: g.int("statement_timeout"),
-            transaction_timeout: g.int("transaction_timeout"),
-            conn_check_interval: g.int("client_connection_check_interval"),
-            keepalives: crate::sockopt::NAMES.map(|n| g.int(n)),
-            zero_damaged_pages: g.bool("zero_damaged_pages"),
-            ignore_checksum_failure: g.bool("ignore_checksum_failure"),
-            log_statement_stats: g.bool("log_statement_stats"),
-        })
+        self.hot().stmt
     }
 
     /// `SetCurrentStatementStartTimestamp` (once per protocol message),
@@ -1408,8 +1487,8 @@ impl Session {
         // Temp tables may have been read since: learn whether the local
         // buffers are made.
         self.sync_local_buffers(temp.is_some() && self.guc.nloc_buffer == 0);
-        let setting = self.guc.str("search_path");
-        let user = self.current_user();
+        let hot = self.hot();
+        let (setting, user) = (hot.search_path.as_str(), hot.current_user());
         let role = self.catalog.authid_by_name(user).map_or(0, |a| a.oid);
         if !matches!(&self.search_path, Some((s, u, p)) if s == setting && u == user && p.temp == temp)
         {
@@ -1417,16 +1496,9 @@ impl Session {
             sp.backend = Some(self.query.proc_number);
             self.search_path = Some((setting.into(), user.into(), sp));
         }
-        let iso = self.guc.enum_str("transaction_isolation");
+        let iso = hot.isolation;
         let xact_snapshot = matches!(iso, "repeatable read" | "serializable");
-        let serializable = (iso == "serializable").then(|| {
-            (
-                self.guc.bool("transaction_read_only"),
-                self.guc.bool("transaction_deferrable"),
-            )
-        });
-        let io = self.xact.tx()?.cluster().io.clone();
-        let flags = self.flags.clone();
+        let serializable = (iso == "serializable").then_some((hot.read_only, hot.deferrable));
         #[derive(Clone, Copy)]
         struct Waits {
             lock_timeout: u32,
@@ -1435,30 +1507,29 @@ impl Session {
             cost_delay: f64,
             cost: [u32; 4],
         }
-        let w = self.guc.memo(|g| Waits {
-            lock_timeout: g.int("lock_timeout").max(0) as u32,
-            deadlock_timeout: g.int("deadlock_timeout").max(0) as u32,
-            log_lock_waits: g.bool("log_lock_waits"),
-            cost_delay: g.real("vacuum_cost_delay"),
-            cost: [
-                g.int("vacuum_cost_limit").max(1) as u32,
-                g.int("vacuum_cost_page_hit").max(0) as u32,
-                g.int("vacuum_cost_page_miss").max(0) as u32,
-                g.int("vacuum_cost_page_dirty").max(0) as u32,
-            ],
-        });
         // Made again only for a new transaction, other catalogs or changed
         // settings (what the closures capture), or with a vacuum cost
         // delay (its balance starts over).
-        #[derive(Clone)]
-        struct Settings(Arc<()>);
-        let settings = self.guc.memo(|_| Settings(Arc::new(()))).0;
-        let same = w.cost_delay <= 0.0
+        let same = hot.vacuum_cost_delay <= 0.0
             && self.lock_wait_for.as_ref().is_some_and(|(n, c, g)| {
-                *n == self.xact.serial && Arc::ptr_eq(c, &self.catalog) && Arc::ptr_eq(g, &settings)
+                *n == self.xact.serial && Arc::ptr_eq(c, &self.catalog) && *g == hot.changes
             });
-        self.lock_wait_for = Some((self.xact.serial, self.catalog.clone(), settings));
+        self.lock_wait_for = Some((self.xact.serial, self.catalog.clone(), hot.changes));
         if !same {
+            let io = self.xact.tx()?.cluster().io.clone();
+            let flags = self.flags.clone();
+            let w = self.guc.memo(|g| Waits {
+                lock_timeout: g.int("lock_timeout").max(0) as u32,
+                deadlock_timeout: g.int("deadlock_timeout").max(0) as u32,
+                log_lock_waits: g.bool("log_lock_waits"),
+                cost_delay: g.real("vacuum_cost_delay"),
+                cost: [
+                    g.int("vacuum_cost_limit").max(1) as u32,
+                    g.int("vacuum_cost_page_hit").max(0) as u32,
+                    g.int("vacuum_cost_page_miss").max(0) as u32,
+                    g.int("vacuum_cost_page_dirty").max(0) as u32,
+                ],
+            });
             self.xact.tx()?.set_lock_wait(storage::lmgr::LockWait {
                 cancel: Some(Rc::new(move || {
                     flags.cancel.load(Ordering::Relaxed) || flags.terminate.load(Ordering::Relaxed)
@@ -1557,8 +1628,7 @@ impl Session {
         };
         // a DETACH CONCURRENTLY the snapshot sees: the partition is gone
         let catalog = (self.catalog).for_snapshot(self.xact.tx()?.cluster(), &snapshot);
-        let read_only = self.guc.bool("transaction_read_only");
-        let output = query::output_config(&self.guc);
+        let (read_only, output) = (hot.read_only, hot.output);
         let dt = self.datetime_config();
         let guc = std::cell::RefCell::new(&mut self.guc);
         let ctx = query::QueryCtx {
@@ -2344,7 +2414,7 @@ impl Session {
     /// on first use) when it changed, or `force`, and learn whether they
     /// are made yet (`NLocBuffer`, for the GUC's check hook).
     fn sync_local_buffers(&mut self, force: bool) {
-        let n = self.guc.int("temp_buffers");
+        let n = self.hot().temp_buffers;
         if force || n != self.temp_buffers {
             let c = &self.shared.cluster();
             self.guc.nloc_buffer = c.local_buffers(self.query.proc_number, n);
@@ -2470,23 +2540,25 @@ impl Session {
     /// `role` and `session_authorization` are as [`Self::mark_role_synced`]
     /// saw them (and, if `catalogs`, so are the catalogs).
     pub(crate) fn role_in_sync(&self, catalogs: bool) -> bool {
+        let hot = self.hot();
         self.role_synced.as_ref().is_some_and(|(r, a, c)| {
             (!catalogs || Arc::ptr_eq(c, &self.catalog))
-                && r == self.guc.str("role")
-                && a == self.guc.str("session_authorization")
+                && *r == hot.role
+                && *a == hot.session_authorization
         })
     }
 
     pub(crate) fn mark_role_synced(&mut self) {
+        let hot = self.hot();
         self.role_synced = Some((
-            self.guc.str("role").to_string(),
-            self.guc.str("session_authorization").to_string(),
+            hot.role.clone(),
+            hot.session_authorization.clone(),
             self.catalog.clone(),
         ));
     }
 
     pub(crate) fn sync_is_superuser(&mut self) {
-        if self.guc.bool("is_superuser") != self.superuser {
+        if self.hot().is_superuser != self.superuser {
             let _ = self.guc.set(
                 "is_superuser",
                 Some(if self.superuser { "on" } else { "off" }),
@@ -2905,6 +2977,8 @@ impl Session {
             ));
         };
         let Some(raw) = portal.stmt.stmt.clone() else {
+            // (the statement start a logged duration is timed from)
+            self.xact.stmt_start = types::datetime::current_timestamp();
             B::EmptyQueryResponse.encode(out);
             return Ok(());
         };
