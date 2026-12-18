@@ -224,10 +224,13 @@ pub struct Rows {
 
 /// [`Rows::acls`]: shared between snapshots until changed, like [`Cat`].
 #[derive(Clone, Debug, Default)]
-pub struct Acls(std::sync::Arc<HashMap<(Oid, Oid, i16), Vec<AclItem>, FastHash>>);
+pub struct Acls(std::sync::Arc<AclMap>);
+
+/// The non-NULL ACL columns, by `(classid, objid, objsubid)`.
+pub type AclMap = HashMap<(Oid, Oid, i16), Vec<AclItem>, FastHash>;
 
 impl std::ops::Deref for Acls {
-    type Target = HashMap<(Oid, Oid, i16), Vec<AclItem>, FastHash>;
+    type Target = AclMap;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -239,8 +242,8 @@ impl std::ops::DerefMut for Acls {
     }
 }
 
-impl From<HashMap<(Oid, Oid, i16), Vec<AclItem>, FastHash>> for Acls {
-    fn from(m: HashMap<(Oid, Oid, i16), Vec<AclItem>, FastHash>) -> Self {
+impl From<AclMap> for Acls {
+    fn from(m: AclMap) -> Self {
         Acls(m.into())
     }
 }
