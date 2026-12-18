@@ -1558,6 +1558,17 @@ struct Group {
 
 type SortKeys = Vec<(SortKey, Support)>;
 
+/// A hashed set's groups, by number: first rows, a lone int4 key's value
+/// (compared without reading the row), the aggregates' states one group
+/// after another (no allocation per group; a group's states and key are
+/// found from its number, not through its row).
+#[derive(Default)]
+struct Groups {
+    first: Vec<Row>,
+    int4: Vec<u64>,
+    states: Vec<Group>,
+}
+
 /// One hashed grouping set (`AggStatePerHash`): its keys, initial table
 /// size, the planner's group estimate and its key columns.
 pub(super) struct Hashed {
@@ -1840,7 +1851,7 @@ impl<'a> AggNode {
         &self,
         cx: &ExecCx<'a>,
         mut out: Row,
-        groups: Vec<Group>,
+        groups: impl IntoIterator<Item = Group>,
         set: &[usize],
     ) -> Result<Row> {
         let ngroup = self.sets.as_ref().map_or(0, |s| s.ngroup);
@@ -1858,7 +1869,12 @@ impl<'a> AggNode {
     }
 
     /// `finalize_aggregates` without grouping sets.
-    fn finish_all(&self, cx: &ExecCx<'a>, out: Row, groups: Vec<Group>) -> Result<Row> {
+    fn finish_all(
+        &self,
+        cx: &ExecCx<'a>,
+        out: Row,
+        groups: impl IntoIterator<Item = Group>,
+    ) -> Result<Row> {
         let mut out = self.finish(cx, out, groups)?;
         out.extend(self.grouping.iter().map(|_| Some(Datum::from_i32(0))));
         Ok(out)
@@ -1887,6 +1903,7 @@ impl<'a> AggNode {
                 },
                 &mut st,
                 &mut |set, first, states| {
+                    let states = states.iter_mut().map(std::mem::take);
                     hashed_out.put(self.finish_set(cx, first, states, &s.hashed.sets[set].cols)?)
                 },
             )?;
@@ -1958,7 +1975,12 @@ impl<'a> AggNode {
 
     /// `finalize_aggregates`: `out` (the group's first row) and then the
     /// aggregates' results.
-    fn finish(&self, cx: &ExecCx<'a>, mut out: Row, groups: Vec<Group>) -> Result<Row> {
+    fn finish(
+        &self,
+        cx: &ExecCx<'a>,
+        mut out: Row,
+        groups: impl IntoIterator<Item = Group>,
+    ) -> Result<Row> {
         // the advanced states others share
         let shared = self.share.iter().any(Option::is_some);
         let mut kept: Vec<Option<State>> = match shared {
@@ -2051,7 +2073,7 @@ impl<'a> AggNode {
         // (gets the previous input row back, done with)
         input: &mut dyn FnMut(Option<Row>) -> Result<Option<Row>>,
         st: &mut HashStats,
-        emit: &mut dyn FnMut(usize, Row, Vec<Group>) -> Result<()>,
+        emit: &mut dyn FnMut(usize, Row, &mut [Group]) -> Result<()>,
     ) -> Result<()> {
         let cp =
             (cx.io.env.as_ref()).map_or_else(Params::default, |e| Params::from_guc(&e.guc.guc()));
@@ -2096,10 +2118,9 @@ impl<'a> AggNode {
                 Some(b) => vec![b.set],
             };
             tables.iter_mut().for_each(SimpleHash::reset);
-            // each set's groups (first row, states, a lone int4 key's
-            // value: compared without reading the row) by number
-            let mut groups: Vec<Vec<(Row, Vec<Group>, u64)>> =
-                hp.sets.iter().map(|_| Vec::new()).collect();
+            // each set's groups by number
+            let mut groups: Vec<Groups> = hp.sets.iter().map(|_| Groups::default()).collect();
+            let naggs = self.aggs.len();
             // hash_tuplescxt
             let block = work_block_size(spill::work_mem(cx));
             let mut bump = Bump::new(block);
@@ -2140,21 +2161,20 @@ impl<'a> AggNode {
                     };
                     let gs = &mut groups[set];
                     let int4 = keys.int4_key(&r);
-                    let eq = |gs: &[(Row, Vec<Group>, u64)], g: usize| match int4 {
-                        Some(k) => Ok(gs[g].2 == k),
-                        None => keys.equal(&gs[g].0, &r),
+                    let eq = |gs: &Groups, g: usize| match int4 {
+                        Some(k) => Ok(gs.int4[g] == k),
+                        None => keys.equal(&gs.first[g], &r),
                     };
                     let g = if spill_mode {
                         tables[set].lookup(h, |g| eq(gs, g))?
                     } else {
                         let size = tables[set].buckets();
-                        let (g, found) = tables[set].insert(h, gs.len(), |g| eq(gs, g))?;
+                        let (g, found) = tables[set].insert(h, gs.first.len(), |g| eq(gs, g))?;
                         if tables[set].buckets() != size {
                             meta.grow(set, tables[set].buckets());
                         }
                         if !found {
                             bump.alloc(self.entry_bytes(keys, &r));
-                            let mut states = self.new_groups();
                             ngroups += 1;
                             // hash_agg_check_limits
                             let meta = meta.allocated();
@@ -2171,15 +2191,24 @@ impl<'a> AggNode {
                                 inject(cx, "hash-aggregate-enter-spill-mode")?;
                             }
                             // initialize_aggregate: initial values copied in
-                            for (a, g) in self.aggs.iter().zip(&mut states) {
+                            for a in &self.aggs {
+                                let mut g = Group {
+                                    state: Some(a.new_state()),
+                                    ..Default::default()
+                                };
                                 a.track_init(&mut aset, &mut g.mem);
+                                gs.states.push(g);
                             }
-                            gs.push((r.clone(), states, int4.unwrap_or(0)));
+                            gs.first.push(r.clone());
+                            gs.int4.push(int4.unwrap_or(0));
                         }
                         Some(g)
                     };
                     match g {
-                        Some(g) => self.advance(&mut groups[set][g].1, &r, cx, Some(&mut aset))?,
+                        Some(g) => {
+                            let states = &mut groups[set].states[g * naggs..(g + 1) * naggs];
+                            self.advance(states, &r, cx, Some(&mut aset))?
+                        }
                         None => {
                             let out = match &mut outs[set] {
                                 Some(o) => o,
@@ -2232,9 +2261,10 @@ impl<'a> AggNode {
             }
             // agg_retrieve_hash_table_in_memory
             for &set in &active {
+                let gs = &mut groups[set];
                 for g in tables[set].order() {
-                    let (first, states, _) = std::mem::take(&mut groups[set][g]);
-                    emit(set, first, states)?;
+                    let first = std::mem::take(&mut gs.first[g]);
+                    emit(set, first, &mut gs.states[g * naggs..(g + 1) * naggs])?;
                 }
             }
             let Some(b) = batches.pop() else {
@@ -2269,7 +2299,9 @@ impl<'a> AggNode {
                 child.next(cx)
             },
             &mut st,
-            &mut |_, first, states| out.put(self.finish_all(cx, first, states)?),
+            &mut |_, first, states| {
+                out.put(self.finish_all(cx, first, states.iter_mut().map(std::mem::take))?)
+            },
         );
         self.child = child;
         r?;
