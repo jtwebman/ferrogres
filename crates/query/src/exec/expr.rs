@@ -645,6 +645,7 @@ pub fn returns_rows(cat: &CatalogSnapshot, f: &FuncExpr) -> Result<bool> {
 }
 
 /// How a function runs.
+#[derive(Clone)]
 pub enum Impl {
     Builtin(Builtin),
     Cx(BuiltinCx),
@@ -748,8 +749,28 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
 }
 
 /// [`implementation`]; `ctx` false: only plain [`Builtin`]s for the
-/// comparisons that otherwise need the catalog (see [`function`]).
+/// comparisons that otherwise need the catalog (see [`function`]). Kept
+/// per catalog snapshot (fmgr_info's lookup by `prosrc` is per call in
+/// stock too, but a hash probe of the builtin table, not this chain).
 fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(Impl, bool)> {
+    struct Found<const CX: bool>(Impl, bool);
+    Ok(match ctx {
+        true => {
+            let f = cat.rel_derived(funcid, || {
+                implementation_find(cat, funcid, true).map(|(f, s)| Found::<true>(f, s))
+            })?;
+            (f.0.clone(), f.1)
+        }
+        false => {
+            let f = cat.rel_derived(funcid, || {
+                implementation_find(cat, funcid, false).map(|(f, s)| Found::<false>(f, s))
+            })?;
+            (f.0.clone(), f.1)
+        }
+    })
+}
+
+fn implementation_find(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(Impl, bool)> {
     let p = cat.proc(funcid).ok_or_else(|| {
         error!(
             sqlstate::INTERNAL_ERROR,

@@ -1460,8 +1460,8 @@ pub(crate) fn prepare_full(
         plan::null_whole_rows(ctx.catalog, folded);
         plan::prune_subquery_outputs(ctx.catalog, folded);
         let folded_ok = match bound {
-            Some(b) => plan::clauses::fold_query_bound(&copy::bare_cx(ctx), folded, b),
-            None => plan::clauses::fold_query(&copy::bare_cx(ctx), folded),
+            Some(b) => plan::clauses::fold_query_bound(&fold_cx, folded, b),
+            None => plan::clauses::fold_query(&fold_cx, folded),
         };
         // (the unfolded query of a deferred error wasn't nulled)
         let nulled = folded_ok.is_ok();
