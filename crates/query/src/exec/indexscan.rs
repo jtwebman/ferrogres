@@ -271,7 +271,7 @@ enum KeyKind {
 
 /// An index's conditions, compiled.
 pub struct IndexKeys {
-    bt: BtIndex,
+    bt: std::sync::Arc<BtIndex>,
     quals: Vec<KeyQual>,
     /// The key set's layout when it is the same at every probe (no array
     /// keys, no row-typed arguments), from the first [`Self::key_sets`].
@@ -298,7 +298,7 @@ fn not_btree(cat: &CatalogSnapshot, opno: Oid, fam: Oid) -> errors::PgError {
 impl IndexKeys {
     pub fn new(cx: &ExecCx, spec: &IndexScanSpec, heap: &Layout) -> Result<IndexKeys> {
         let cat = cx.io.cat;
-        let bt = crate::partsupport::btree(cat, cx.cluster, spec.indexid)?;
+        let bt = crate::partsupport::btree_shared(cat, cx.cluster, spec.indexid)?;
         let ind = cat.index(spec.indexid).ok_or_else(|| {
             error!(
                 sqlstate::INTERNAL_ERROR,

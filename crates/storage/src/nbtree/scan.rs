@@ -9,7 +9,6 @@
 //! keys (`= ANY`), skip scans, or cross-type redundancy checks.
 
 use super::*;
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -71,7 +70,7 @@ type Match = (Tid, u16, u16, u16);
 /// tuple (for index-only scans: [`deform`] it with [`BtIndex::atts`]).
 pub struct BtScan<'a> {
     c: crate::ClusterRef<'a>,
-    ix: Cow<'a, BtIndex>,
+    ix: IxRef<'a>,
     keys: Vec<Key>,
     backward: bool,
     /// Matches of the current page (`so->currPos.items`).
@@ -232,7 +231,7 @@ impl<'a> BtScan<'a> {
     pub fn new(c: &'a Cluster, ix: &'a BtIndex, keys: Vec<ScanKey>, backward: bool) -> BtScan<'a> {
         Self::with(
             crate::ClusterRef::Borrowed(c),
-            Cow::Borrowed(ix),
+            IxRef::Borrowed(ix),
             keys,
             backward,
         )
@@ -242,7 +241,7 @@ impl<'a> BtScan<'a> {
     pub fn owned(c: &'a Cluster, ix: BtIndex, keys: Vec<ScanKey>, backward: bool) -> BtScan<'a> {
         Self::with(
             crate::ClusterRef::Borrowed(c),
-            Cow::Owned(ix),
+            IxRef::Owned(Box::new(ix)),
             keys,
             backward,
         )
@@ -250,7 +249,7 @@ impl<'a> BtScan<'a> {
 
     fn with(
         c: crate::ClusterRef<'a>,
-        ix: Cow<'a, BtIndex>,
+        ix: IxRef<'a>,
         keys: Vec<ScanKey>,
         backward: bool,
     ) -> BtScan<'a> {
@@ -1166,10 +1165,34 @@ impl Drop for BtScan<'_> {
 }
 
 impl BtScan<'static> {
-    /// [`BtScan::owned`] holding a share of the cluster, so the scan can
-    /// live across calls (a portal's executor).
-    pub fn shared(c: Arc<Cluster>, ix: BtIndex, keys: Vec<ScanKey>, backward: bool) -> Self {
-        Self::with(crate::ClusterRef::Shared(c), Cow::Owned(ix), keys, backward)
+    /// [`BtScan::owned`] holding a share of the cluster and of the index
+    /// descriptor (no copy per scan), so the scan can live across calls
+    /// (a portal's executor).
+    pub fn shared(c: Arc<Cluster>, ix: Arc<BtIndex>, keys: Vec<ScanKey>, backward: bool) -> Self {
+        Self::with(
+            crate::ClusterRef::Shared(c),
+            IxRef::Shared(ix),
+            keys,
+            backward,
+        )
+    }
+}
+
+/// The index descriptor a [`BtScan`] reads.
+enum IxRef<'a> {
+    Borrowed(&'a BtIndex),
+    Owned(Box<BtIndex>),
+    Shared(Arc<BtIndex>),
+}
+
+impl std::ops::Deref for IxRef<'_> {
+    type Target = BtIndex;
+    fn deref(&self) -> &BtIndex {
+        match self {
+            IxRef::Borrowed(b) => b,
+            IxRef::Owned(b) => b,
+            IxRef::Shared(b) => b,
+        }
     }
 }
 
