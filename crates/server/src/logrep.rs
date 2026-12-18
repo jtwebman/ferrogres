@@ -2937,7 +2937,25 @@ impl Apply<'_> {
             }
             b'R' => {
                 let relid = m.u32();
-                let (nsp, name) = (m.cstr(), m.cstr());
+                let (mut nsp, mut name) = (m.cstr(), m.cstr());
+                // INJECTION_POINT("logical-replication-relation-received"):
+                // the module's logicalrep_relation_redirect renames the relation
+                let c = self.shared.cluster();
+                if let Some((f, d)) = c
+                    .injection_points()
+                    .callback("logical-replication-relation-received", 0)
+                    && f == "logicalrep_relation_redirect"
+                {
+                    let t = String::from_utf8_lossy(&d).into_owned();
+                    let Some((n, r)) = t.split_once('.') else {
+                        return Err(errors::error!(
+                            sqlstate::INTERNAL_ERROR,
+                            "malformed target relation \"%s\"",
+                            t
+                        ));
+                    };
+                    (nsp, name) = (n.to_string(), r.to_string());
+                }
                 let replident = m.u8();
                 let natts = m.u16();
                 let cols = (0..natts)
@@ -3050,6 +3068,7 @@ impl Apply<'_> {
                 r.name.as_str()
             ));
         };
+        check_target_rel(&*self.catalog()?, local, &r.nsp, &r.name)?;
         if self.skip != 0 || !self.should_apply(local)? {
             return Ok(None);
         }
@@ -3977,6 +3996,34 @@ fn local_target(cat: &CatalogSnapshot, nsp: &str, name: &str) -> Option<(Oid, u8
     let n = cat.namespace_by_name(nsp)?;
     let r = cat.rel_by_name(name, n.oid)?;
     Some((r.oid, r.relkind))
+}
+
+// matches src/backend/executor/execReplication.c CheckSubscriptionTargetRel
+// (the relkind match with the remote one is checked elsewhere)
+fn check_target_rel(cat: &CatalogSnapshot, relid: Oid, nsp: &str, name: &str) -> R<()> {
+    let Some(rel) = cat.rel(relid) else {
+        return Ok(());
+    };
+    let detail = match rel.relkind {
+        b'r' | b'p' | b'S' if relid >= 12000 && rel.relpersistence != b't' => return Ok(()),
+        b'r' | b'p' | b'S' if relid < 12000 => "This operation is not supported for system tables.",
+        b'r' | b'p' | b'S' => "This operation is not supported for temporary tables.",
+        b'i' => "This operation is not supported for indexes.",
+        b't' => "This operation is not supported for TOAST tables.",
+        b'v' => "This operation is not supported for views.",
+        b'm' => "This operation is not supported for materialized views.",
+        b'c' => "This operation is not supported for composite types.",
+        b'f' => "This operation is not supported for foreign tables.",
+        b'I' => "This operation is not supported for partitioned indexes.",
+        _ => "This operation is not supported for this relation kind.",
+    };
+    Err(errors::error!(
+        sqlstate::WRONG_OBJECT_TYPE,
+        "cannot use relation \"%s.%s\" as logical replication target",
+        nsp,
+        name
+    )
+    .detail(detail, vec![]))
 }
 
 /// The local columns' types (0 where there is none).

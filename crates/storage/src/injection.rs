@@ -47,6 +47,7 @@ struct Point {
     name: String,
     library: String,
     function: String,
+    data: Vec<u8>,
     /// `INJ_CONDITION_PID`: runs only in this backend, detached when it
     /// exits (0: everywhere).
     pid: i32,
@@ -83,7 +84,7 @@ impl Points {
         name: &str,
         library: &str,
         function: &str,
-        data: usize,
+        data: &[u8],
         pid: i32,
     ) -> Result<()> {
         if !cfg!(feature = "injection-points") {
@@ -116,7 +117,7 @@ impl Points {
                 FUNC_MAXLEN,
             ));
         }
-        if data > PRIVATE_MAXLEN {
+        if data.len() > PRIVATE_MAXLEN {
             return Err(internal(
                 "injection point data too long (maximum of %u bytes)",
                 vec![(PRIVATE_MAXLEN as u32).into()],
@@ -136,6 +137,7 @@ impl Points {
             name: name.into(),
             library: library.into(),
             function: function.into(),
+            data: data.to_vec(),
             pid,
         });
         Ok(())
@@ -187,6 +189,15 @@ impl Points {
         w.1 = w.1.wrapping_add(1);
         self.cv.notify_all();
         Ok(())
+    }
+
+    /// The function and private data of attached point `name` that runs in
+    /// backend `pid`, for callbacks that change the caller's argument.
+    pub fn callback(&self, name: &str, pid: i32) -> Option<(String, Vec<u8>)> {
+        let s = self.state.lock().unwrap();
+        (s.points.iter())
+            .find(|p| p.name == name && (p.pid == 0 || p.pid == pid))
+            .map(|p| (p.function.clone(), p.data.clone()))
     }
 
     /// `INJECTION_POINT(name, arg)` in backend `pid` (0: none):
@@ -295,7 +306,7 @@ impl Cluster {
             "kill" => "kill".to_string(),
             a => format!("injection_{a}"),
         };
-        let _ = (self.injection).attach(name, "injection_points", &f, 0, 0);
+        let _ = (self.injection).attach(name, "injection_points", &f, &[], 0);
     }
 
     /// A point outside any backend's transaction: notices go to the log.
@@ -337,7 +348,7 @@ mod tests {
     #[test]
     fn attach_run_wait() {
         let p = Arc::new(Points::default());
-        let r = p.attach("e", "injection_points", "injection_error", 0, 0);
+        let r = p.attach("e", "injection_points", "injection_error", &[], 0);
         if !cfg!(feature = "injection-points") {
             assert!(r.is_err());
             return;
@@ -345,9 +356,9 @@ mod tests {
         let none = |_: PgError| panic!("no notice");
         let ok = || Ok(());
         assert!(p.run("e", None, 1, &none, &ok).is_err());
-        assert!(p.attach("e", "x", "y", 0, 0).is_err(), "already defined");
+        assert!(p.attach("e", "x", "y", &[], 0).is_err(), "already defined");
         // a local point runs only in its backend and goes with it
-        p.attach("l", "injection_points", "injection_error", 0, 7)
+        p.attach("l", "injection_points", "injection_error", &[], 7)
             .unwrap();
         assert!(p.run("l", None, 1, &none, &ok).is_ok());
         assert!(p.run("l", None, 7, &none, &ok).is_err());
@@ -355,7 +366,7 @@ mod tests {
         assert!(!p.attached("l") && p.detach("e") && !p.detach("e"));
         // a wait shows until woken; a wakeup with no waiter fails
         assert!(p.wakeup("w").is_err());
-        p.attach("w", "injection_points", "injection_wait", 0, 0)
+        p.attach("w", "injection_points", "injection_wait", &[], 0)
             .unwrap();
         let q = p.clone();
         let t = std::thread::spawn(move || q.run("w", None, 3, &|_| {}, &|| Ok(())));

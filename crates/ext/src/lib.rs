@@ -1405,7 +1405,7 @@ pub trait Cx {
         _name: &str,
         _library: &str,
         _function: &str,
-        _data: usize,
+        _data: &[u8],
         _local: bool,
     ) -> Result<()> {
         Err(needs_session())
