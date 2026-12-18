@@ -576,7 +576,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: upstream subscription and pg_combinebackup TAP tests for these pass (P9-1 runner).
 
 ### P9-57 TAP recovery/038_save_logical_slots_shutdown flaky (slot confirmed_flush vs shutdown checkpoint)
-- status: doing (p9-57 agent, macOS)
+- status: done (p9-57: the logical walsender marked itself stopping as soon as shutdown began, so WalSndWaitStopping finished while it still streamed and the shutdown checkpoint saved whatever confirmed_flush had arrived (timing); stock's logical walsender never stops while streaming: flushes all inserted WAL, sends, WalSndDone once caught up (got_SIGUSR2 = WalSndCaughtUp && got_STOPPING), then the checkpoint saves the slot. Also the decoding-start log printed max(confirmed_flush, start LSN) where logical.c prints confirmed_flush. walsender.rs only. 038 10/10; check.sh --regress --isolation green (stock 572); TAP recovery 640/658 + subscription 615/615, nothing lost by description vs passlist (only path/pid-named lines and 100_bugs -> P9-58). Left: a failover slot waiting on synchronized_standby_slots reports caught up and may finish at shutdown without waiting (stock waits); a client that stops reading still marks the walsender stopping)
 - deps: none
 - owns: crates/storage (checkpointer shutdown, logical slot save), crates/server walsender shutdown
 - do: fails ~3 of 4 runs on main (2026-12-17): "not ok 2 - Check that the slot's confirmed_flush LSN is the same as the latest_checkpoint location". Stock's shutdown waits for walsenders to send all WAL up to the shutdown checkpoint and the subscriber to confirm it, then CheckPointReplicationSlots(is_shutdown=true) saves slots whose confirmed_flush moved (slot.c last_saved_confirmed_flush). Find which step we skip or order differently.
@@ -593,6 +593,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P9-57: logical walsender shutdown order like stock (TAP recovery/038 10/10); check.sh --regress --isolation green (stock 572), TAP recovery 640/658, subscription 615/615.
 - 2026-12-17 P5-63: WAL group-commit shape like stock, partitioned lock/page waits; c=32 WAL copy (~7% CPU) gone; stock 571/572 (connection_flood load flake), regress 243/243, isolation 139/139, contrib 197/197, crashtest 20/20.
 - 2026-12-17 P9-55 + P5-62 (one batch): two flaky tests were real bugs (standby conflict double count, origin drop race); Q17 Linux 2.09x -> 1.65x stock; check.sh --regress --isolation green (stock 572, regress 243/243, isolation 139/139, contrib 197/197), TAP subscription 615/615.
 - 2026-12-17 P5-52: bgwriter not needed (eviction writes ~2% at tpcb c=8/32 Linux); new Linux tpcb baseline 0.79/0.94/0.56 tps, CPU/xact 1.51x/1.34x/1.87x -> P5-63.
