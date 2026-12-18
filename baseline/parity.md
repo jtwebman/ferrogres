@@ -1018,6 +1018,38 @@ second `inline_query` in `plan_one` repeats the rewriter's), `Query::clone` per 
 classes 3.4% (no single hot spot: `candidate`, `level0`), the planner's `Planner`/`Estimator` drops ~1.5%, memmove of
 `Prepared` (1.6 kB) and `Planner` (2 kB) moves ~1%. No Linux numbers (the container was in use).
 
+## P5-36e planner CPU per statement (macOS, in process)
+
+`plan_timing` as in P5-36d (`--profile profiling`, `PLAN_TIMING_N=100000`, server allocator, 2026-12-17, shared Mac,
+load 8-10). Before = main at the start (67e5ab35), after = p5-36e, run alternately; us best of 5 rounds (+-0.3),
+instructions per iteration as before (the SELECT row includes `query::run`, a second prepare).
+
+| statement | prepare us before / after | instr/iter before / after |
+|---|---|---|
+| select-only SELECT by aid | 5.96 / 5.85 | 229.3k / 220.1k (-4.0%) |
+| UPDATE pgbench_accounts | 6.90 / 6.63 | 129.3k / 124.1k (-4.0%) |
+| UPDATE pgbench_tellers | 6.87 / 6.52 | 128.6k / 123.6k (-3.9%) |
+| UPDATE pgbench_branches | 6.73 / 6.41 | 125.3k / 120.4k (-3.9%) |
+| INSERT pgbench_history | 3.83 / 3.78 | 97.7k / 97.1k (noise) |
+
+Per step against stock (create_index_paths / cost_index / add_path): ours makes the same paths (seq scan, the index
+scan, the bitmap heap scan stock also builds from the index path, no partial paths for a table under
+`min_parallel_table_scan_size`), computes the clause's selectivity once (memo, like stock's cached `norm_selec`), and
+`btcostestimate` takes the unique-key shortcut like stock. What it did on top: copied the clause sets per index and
+per path direction, cloned each matched clause twice (`IClauseData` keeps the clause once now, `quals()`), compared
+whole expressions where stock compares RestrictInfo pointers (identity first now), allocated in the selectivity
+path for PlaceHolderVar quals and statistics objects a table doesn't have, and searched for a single relation
+only extended statistics use. Also: `prepare_scans` counts column uses in one sorted list instead of six hash maps
+(18 -> 9 allocations), and the top planning level no longer reruns `null_whole_rows` that prepare ran before folding
+(`Env::rows_nulled`). Allocations per SELECT prepare 156 -> ~145 (counting allocator, not kept).
+
+Left (sample profile, SELECT prepare): `best_scan_and_partial` still ~20% but flat: `relation_info` 2.3% (seven
+small Vecs per index; a per-snapshot cache of the quals-independent part would remove most), index path / Rc drops
+~1%, `spec`/`create_plan` copies ~1%, `bt_correlation`'s stats array decode 0.6% (stock decodes too). Outside it:
+`fold_query` 3.7%, equivalence classes 3-4% (a `BTreeSet` of relids per member: one allocation each), the `Query`
+copy per planning level + its drop ~3% (`RelPerm` boxes with BTreeSets per RTE; an `Arc<RelPerm>` would share them,
+outside plan/), `collect_needed` 2.5%, `lock_query`'s `lock_rel_indexes` catalog lookups 0.5%. No Linux numbers.
+
 ## Linux-specific checks against stock
 
 - `io_method`: stock 20 defaults to `worker` (async reads in IO worker processes, `io_combine_limit` 16 = 128 kB reads);
