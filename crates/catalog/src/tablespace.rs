@@ -9,7 +9,6 @@
 //!
 
 use crate::ddl::{Writer, ch, int4, name, oid};
-
 use crate::{CatalogSnapshot, PgTablespace};
 use errors::{Result, error, sqlstate};
 use storage::{Oid, Transaction};
