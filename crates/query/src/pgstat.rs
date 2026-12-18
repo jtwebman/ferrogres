@@ -1488,6 +1488,8 @@ impl Local {
         let db = self.db;
         let mut s = hub.store();
         let mut dropped = hub.dropped.lock().unwrap();
+        // shared rows: nothing created or dropped (pg_proc has ~3400)
+        let procs = !ours.rows.proc.same(&base.rows.proc);
         for c in &ours.rows.class {
             if base.rel(c.oid).is_none() {
                 s.tabs.remove(&(db, c.oid));
@@ -1496,7 +1498,7 @@ impl Local {
                 }
             }
         }
-        for p in &ours.rows.proc {
+        for p in ours.rows.proc.iter().filter(|_| procs) {
             if base.proc(p.oid).is_none() {
                 s.funcs.remove(&(db, p.oid));
                 if !commit {
@@ -1514,7 +1516,7 @@ impl Local {
                 dropped.insert((stat_db(db, c.oid), c.oid, false));
             }
         }
-        for p in &base.rows.proc {
+        for p in base.rows.proc.iter().filter(|_| procs) {
             if ours.proc(p.oid).is_none() {
                 s.funcs.remove(&(db, p.oid));
                 self.funcs.remove(&p.oid);

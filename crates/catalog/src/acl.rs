@@ -889,8 +889,8 @@ pub(crate) fn read_acls(
     src: &crate::Source,
     s: &CatalogSnapshot,
     only: Option<&[Oid]>,
-) -> Result<std::collections::HashMap<(Oid, Oid, i16), Acl>> {
-    let mut out = std::collections::HashMap::new();
+) -> Result<std::collections::HashMap<(Oid, Oid, i16), Acl, crate::FastHash>> {
+    let mut out = std::collections::HashMap::default();
     for &(relid, key, sub, col) in ACL_CATALOGS {
         if only.is_some_and(|o| !o.contains(&relid)) {
             continue;

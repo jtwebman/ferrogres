@@ -86,6 +86,22 @@ impl<R> Cat<R> {
         Arc::ptr_eq(&self.0, &o.0)
     }
 
+    /// `Vec::retain`, but rows nothing is removed from stay shared (and
+    /// keep their indexes): DROP retains over every catalog it might touch.
+    pub fn retain(&mut self, mut keep: impl FnMut(&R) -> bool)
+    where
+        R: Clone,
+    {
+        if let Some(i) = self.0.rows.iter().position(|r| !keep(r)) {
+            let rows: &mut Vec<R> = self;
+            let mut n = 0;
+            rows.retain(|r| {
+                n += 1;
+                n <= i || (n > i + 1 && keep(r))
+            });
+        }
+    }
+
     /// Whether [`Self::indexed`] ran since the last change.
     pub(crate) fn has_index(&self) -> bool {
         self.0.ix.get().is_some()
@@ -206,6 +222,15 @@ mod tests {
         assert_eq!(a.indexed(|_| 0usize), 2);
         let mut c = b.clone();
         c.retain(|_| true);
-        assert!(c == b && !c.same(&b));
+        assert!(c.same(&b));
+        c.retain(|&r| r != 2);
+        assert!(!c.same(&b) && *c == [1, 3] && *b == [1, 2, 3]);
+        let mut d: Cat<i32> = vec![5, 6, 5, 7].into();
+        let mut seen = vec![];
+        d.retain(|&r| {
+            seen.push(r);
+            r != 5
+        });
+        assert_eq!((&*d, seen), (&vec![6, 7], vec![5, 6, 5, 7]));
     }
 }

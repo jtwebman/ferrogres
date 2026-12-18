@@ -144,7 +144,7 @@ pub struct Rows {
     pub authid: Cat<PgAuthid>,
     pub auth_members: Cat<PgAuthMembers>,
     /// The non-NULL ACL columns, by `(classid, objid, objsubid)`.
-    pub acls: HashMap<(Oid, Oid, i16), Vec<AclItem>>,
+    pub acls: Acls,
     pub namespace: Cat<PgNamespace>,
     pub class: Cat<PgClass>,
     pub attribute: cat::Attrs,
@@ -220,6 +220,44 @@ pub struct Rows {
     /// Keeps the files `class` names after a rewrite removes them, while
     /// these rows live ([`storage::CatalogPin`]).
     pub class_pin: storage::CatalogPin,
+}
+
+/// [`Rows::acls`]: shared between snapshots until changed, like [`Cat`].
+#[derive(Clone, Debug, Default)]
+pub struct Acls(std::sync::Arc<HashMap<(Oid, Oid, i16), Vec<AclItem>, FastHash>>);
+
+impl std::ops::Deref for Acls {
+    type Target = HashMap<(Oid, Oid, i16), Vec<AclItem>, FastHash>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Acls {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<HashMap<(Oid, Oid, i16), Vec<AclItem>, FastHash>> for Acls {
+    fn from(m: HashMap<(Oid, Oid, i16), Vec<AclItem>, FastHash>) -> Self {
+        Acls(m.into())
+    }
+}
+
+impl PartialEq for Acls {
+    fn eq(&self, o: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &o.0) || self.0 == o.0
+    }
+}
+
+impl Acls {
+    /// `HashMap::retain`, copying the map only if something goes.
+    pub fn retain(&mut self, mut keep: impl FnMut(&(Oid, Oid, i16), &Vec<AclItem>) -> bool) {
+        if self.0.iter().any(|(k, v)| !keep(k, v)) {
+            std::sync::Arc::make_mut(&mut self.0).retain(|k, v| keep(k, v));
+        }
+    }
 }
 
 type Ix<K> = std::sync::Arc<HashMap<K, usize, FastHash>>;
@@ -343,13 +381,13 @@ pub struct CatalogSnapshot {
     amop_strategy: Ix<(Oid, Oid, Oid, i16)>,
     amop_opr: Multi<Oid>,
     amproc_num: Ix<(Oid, Oid, Oid, i16)>,
-    builtins: std::sync::Arc<HashMap<Oid, Builtin>>,
+    builtins: std::sync::Arc<HashMap<Oid, Builtin, FastHash>>,
     /// Strict functions on the extension API (not plain [`Builtin`]s).
-    ext_strict: std::sync::Arc<HashMap<Oid, Support>>,
+    ext_strict: std::sync::Arc<HashMap<Oid, Support, FastHash>>,
     /// Index access method handlers on the extension API, by function OID.
-    ext_am: std::sync::Arc<HashMap<Oid, &'static dyn ext::indexam::IndexAm>>,
-    type_io: std::sync::Arc<HashMap<Oid, TypeIo>>,
-    io_procs: std::sync::Arc<HashMap<Oid, Oid>>,
+    ext_am: std::sync::Arc<HashMap<Oid, &'static dyn ext::indexam::IndexAm, FastHash>>,
+    type_io: std::sync::Arc<HashMap<Oid, TypeIo, FastHash>>,
+    io_procs: std::sync::Arc<HashMap<Oid, Oid, FastHash>>,
     /// Text search dictionaries and configurations, built on first use.
     ts: std::sync::OnceLock<types::tsearch::config::TsCache>,
     /// What comparing records needs without the catalog, built on first use.
@@ -401,9 +439,9 @@ impl<K, V: Clone> Memo<K, V> {
 }
 
 type Natives = (
-    std::sync::Arc<HashMap<Oid, Builtin>>,
-    std::sync::Arc<HashMap<Oid, Support>>,
-    std::sync::Arc<HashMap<Oid, &'static dyn ext::indexam::IndexAm>>,
+    std::sync::Arc<HashMap<Oid, Builtin, FastHash>>,
+    std::sync::Arc<HashMap<Oid, Support, FastHash>>,
+    std::sync::Arc<HashMap<Oid, &'static dyn ext::indexam::IndexAm, FastHash>>,
 );
 
 /// The functions of `procs` the server runs natively: built-ins, and the
@@ -414,9 +452,9 @@ fn natives_of(
     sql_ascii: bool,
     libraries: &ext::Libraries,
 ) -> Natives {
-    let mut builtins: HashMap<Oid, Builtin> = HashMap::new();
-    let mut ext_strict: HashMap<Oid, Support> = HashMap::new();
-    let mut ext_am: HashMap<Oid, &'static dyn ext::indexam::IndexAm> = HashMap::new();
+    let mut builtins: HashMap<Oid, Builtin, FastHash> = HashMap::default();
+    let mut ext_strict: HashMap<Oid, Support, FastHash> = HashMap::default();
+    let mut ext_am: HashMap<Oid, &'static dyn ext::indexam::IndexAm, FastHash> = HashMap::default();
     for p in procs {
         let f = if p.prolang == INTERNAL_LANGUAGE_ID {
             (types::builtin_sql_ascii(&p.prosrc).filter(|_| sql_ascii))
@@ -447,8 +485,8 @@ fn natives_of(
 }
 
 type TypeIos = (
-    std::sync::Arc<HashMap<Oid, TypeIo>>,
-    std::sync::Arc<HashMap<Oid, Oid>>,
+    std::sync::Arc<HashMap<Oid, TypeIo, FastHash>>,
+    std::sync::Arc<HashMap<Oid, Oid, FastHash>>,
 );
 
 /// The part of [`type_ios_of`] that depends on the built-in types only.
@@ -456,7 +494,9 @@ struct BuiltinIos {
     by_funcs: HashMap<IoKey, TypeIo>,
     by_src: HashMap<(String, String, String, String), TypeIo>,
     by_text_io: HashMap<(String, String), TypeIo>,
-    type_io: HashMap<Oid, TypeIo>,
+    type_io: HashMap<Oid, TypeIo, FastHash>,
+    /// `type_io`'s I/O functions, to their types.
+    io_procs: HashMap<Oid, Oid, FastHash>,
 }
 
 type IoKey = (Oid, Oid, Oid, Oid);
@@ -520,21 +560,24 @@ fn type_ios_of(
                 .iter()
                 .map(|(k, io)| ((k.0.clone(), k.1.clone()), *io))
                 .collect();
-            let type_io = typs
+            let type_io: HashMap<Oid, TypeIo, FastHash> = typs
                 .iter()
                 .filter(builtin)
                 .filter_map(|t| Some((t.oid, *by_funcs.get(&io_key(t))?)))
                 .collect();
+            let io_procs = io_procs_of(typs.iter().filter(builtin), &type_io);
             std::sync::Arc::new(BuiltinIos {
                 by_funcs,
                 by_src,
                 by_text_io,
                 type_io,
+                io_procs,
             })
         },
     );
     let mut type_io = b.type_io.clone();
-    for t in typs.iter().filter(|t| !builtin(t)) {
+    let user = || typs.iter().filter(|t| !builtin(t));
+    for t in user() {
         let io = b.by_funcs.get(&io_key(t)).or_else(|| {
             (t.typtype == b'b')
                 .then(|| {
@@ -551,13 +594,23 @@ fn type_ios_of(
             type_io.insert(t.oid, *io);
         }
     }
-    let mut io_procs = HashMap::new();
-    for t in typs.iter().filter(|t| type_io.contains_key(&t.oid)) {
+    let mut io_procs = b.io_procs.clone();
+    io_procs.extend(io_procs_of(user(), &type_io));
+    (type_io.into(), io_procs.into())
+}
+
+/// The I/O functions of those of `typs` in `type_io`, to their types.
+fn io_procs_of<'a>(
+    typs: impl Iterator<Item = &'a PgType>,
+    type_io: &HashMap<Oid, TypeIo, FastHash>,
+) -> HashMap<Oid, Oid, FastHash> {
+    let mut io_procs = HashMap::default();
+    for t in typs.filter(|t| type_io.contains_key(&t.oid)) {
         for f in [t.typinput, t.typoutput, t.typreceive, t.typsend] {
             io_procs.insert(f, t.oid);
         }
     }
-    (type_io.into(), io_procs.into())
+    io_procs
 }
 
 /// Where `R`'s columns are in `desc`, and how many leading columns to
@@ -849,7 +902,7 @@ fn fill_from(
         index,
     );
     if changed!(acls) {
-        rows.acls = acl::read_acls(c, src, &s, None)?;
+        rows.acls = acl::read_acls(c, src, &s, None)?.into();
     }
     if changed!(subscription) {
         rows.subscription = read_all(c, src, &s)?.into();
@@ -1397,14 +1450,19 @@ impl CatalogSnapshot {
             (ext_db, sql_ascii, r.libraries.clone()),
             || natives_of(&r.proc, ext_db, sql_ascii, &r.libraries),
         );
-        let (type_oid, type_name_nsp) = r.typ.indexed(|v| {
+        let (type_oid, type_name_nsp, ios) = r.typ.indexed(|v| {
             (
                 ix(v, |t| t.oid),
                 ix(v, |t| name_key(&t.typname, t.typnamespace)),
+                std::sync::Arc::new(Memo::default()),
             )
         });
         // type I/O depends on pg_proc too
-        let (type_io, io_procs) = type_ios_of(&r.typ, &r.proc, &proc_oid, &builtin_ios, &r.proc);
+        let (type_io, io_procs) = ios.get(
+            |k: &Cat<PgProc>| k.same(&r.proc),
+            r.proc.clone(),
+            || type_ios_of(&r.typ, &r.proc, &proc_oid, &builtin_ios, &r.proc),
+        );
         let (database_oid, database_name) =
             (r.database).indexed(|v| (ix(v, |d| d.oid), ix(v, |d| d.datname.clone())));
         let (auth_oid, auth_name) =
