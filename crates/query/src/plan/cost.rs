@@ -2618,9 +2618,15 @@ enum GroupItem<'e> {
 pub fn num_groups(cat: &CatalogSnapshot, exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
     // (item, its relation, ndistinct)
     let mut vars: Vec<(GroupItem, GroupRel, f64)> = Vec::new();
+    // boolean items: 2 groups each, not looked into (selfuncs.c
+    // estimate_num_groups' short-circuit)
+    let mut n = 1.0f64;
     for &e in exprs {
+        if e.typ() == typoid::BOOL {
+            n *= 2.0;
+            continue;
+        }
         // a variable-free volatile item: each row its own group
-        // (selfuncs.c estimate_num_groups)
         if !e.has_vars() && func_volatility(cat, e, b'v') {
             return input_rows;
         }
@@ -2642,7 +2648,7 @@ pub fn num_groups(cat: &CatalogSnapshot, exprs: &[&Expr], input_rows: f64, rel: 
         }
     }
     if vars.is_empty() {
-        return 1.0;
+        return n.ceil().min(input_rows).max(1.0);
     }
     // group by relation, in order of appearance
     let mut rels: Vec<Vec<usize>> = Vec::new();
@@ -2653,7 +2659,6 @@ pub fn num_groups(cat: &CatalogSnapshot, exprs: &[&Expr], input_rows: f64, rel: 
             None => rels.push(vec![i]),
         }
     }
-    let mut n = 1.0;
     for members in rels {
         let info = vars[members[0]].1;
         let (mut d, mut max, mut cnt) = (1.0f64, 1.0f64, 0);
