@@ -1191,9 +1191,15 @@ impl Session {
             let done = if query::handles(&raw.stmt) {
                 let (sent, queued) = (out.len(), self.notices.len());
                 loop {
-                    let p = self.with_query_ctx_retry(|ctx| query::prepare(sql, raw, ctx))?;
+                    // (one query context for both: setting one up is
+                    // per-statement work)
+                    let (p, perm) = self.with_query_ctx_retry(|ctx| {
+                        let p = query::prepare(sql, raw, ctx)?;
+                        let perm = query::check_permissions(&p, ctx);
+                        Ok((p, perm))
+                    })?;
                     self.notices.extend(p.take_notices());
-                    self.with_query_ctx(|ctx| query::check_permissions(&p, ctx))?;
+                    perm?;
                     self.send_notices(out)?;
                     if let Some(cols) = p.columns()
                         && !p.modifies()
