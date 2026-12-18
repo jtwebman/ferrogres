@@ -449,7 +449,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: the growing items named with numbers; top ones fixed; tpcb c=8/c=32 CPU/xact and tps before/after on Linux; check.sh --regress --isolation + crashtest green.
 
 ### P5-64 per-statement arena for parse/analyze/plan allocations (allocation ~12% of prepare)
-- status: todo
+- status: doing (p5-64 agent, macOS)
 - deps: none
 - owns: crates/alloc, crates/query (parse/analysis/plan allocation sites), crates/parser
 - do: from P5-36f: after six planner slices the profile is flat; malloc/free plus the allocator's thread-local lookups are ~12% of a macOS prepare (156 allocations per select-only prepare counted before P5-36e). Stock's parser/planner allocate from a MemoryContext freed in one go at statement end. Options to compare (design note first): (a) a fast thread-local path in crates/alloc for the small size classes these hit (measure what the TLS lookup costs on macOS vs Linux first: on Linux it may already be cheap); (b) a bump arena per statement for planner-internal data (bumpalo-style; Rust lifetimes make it invasive: nodes outliving the statement (cached plans) must not live in it); (c) cut allocation counts at the top sites (count per site with a counting allocator in the plan_timing test). Pick by measured gain per invasiveness.
