@@ -692,7 +692,10 @@ fn refresh(
     conn: &mut pgclient::Conn,
 ) -> Result<CatalogSnapshot> {
     let mut keep = Vec::new();
-    for (nsp, rel, kind) in crate::walrcv::fetch_relation_list(conn, pubs)? {
+    let pubrels = crate::walrcv::fetch_relation_list(conn, pubs)?;
+    // Allow a test to drop a subscribed relation before the origin check.
+    storage::injection_point!(x, "subscription-refresh-before-origin-check")?;
+    for (nsp, rel, kind) in pubrels {
         let relid = target_rel(&snap, &nsp, &rel, kind)?;
         keep.push(relid);
         let have =
