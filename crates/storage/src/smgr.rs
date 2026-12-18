@@ -807,6 +807,9 @@ impl Smgr {
             for segno in first.. {
                 let path = Self::seg_path(rel, fork, segno);
                 fds.forget(&path);
+                if rel.backend.is_none() && !Self::release_space(&self.root.join(&path)) {
+                    break;
+                }
                 match std::fs::remove_file(self.root.join(&path)) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => break,
@@ -818,6 +821,20 @@ impl Smgr {
             }
         }
         Ok(())
+    }
+
+    /// md.c `do_truncate` before a segment is removed: empty it, so the
+    /// space comes back now even while sessions still hold it open (their
+    /// [`FileCache`]s until their next block read). `false`: it's gone.
+    fn release_space(full: &std::path::Path) -> bool {
+        match OpenOptions::new().write(true).open(full) {
+            Ok(f) => {
+                let _ = f.set_len(0);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => {}
+        }
+        true
     }
 
     /// `SyncPreCheckpoint`: tombstones made from now on wait for the next
@@ -897,6 +914,7 @@ impl Smgr {
             let keep = nblocks.saturating_sub(first).min(RELSEG_SIZE) as u64 * BLCKSZ as u64;
             let r = if keep == 0 && segno > 0 {
                 fds.forget(&path);
+                Self::release_space(&full);
                 std::fs::remove_file(&full)
             } else {
                 OpenOptions::new()
