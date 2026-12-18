@@ -170,6 +170,9 @@ pub struct Env<'a> {
     /// all rows; a cursor's (`CURSOR_OPT_FAST_PLAN`) is set with
     /// [`Env::fast_plan`].
     pub tuple_fraction: f64,
+    /// The query given to `plan_with` went through `null_whole_rows`
+    /// already (prepare does it before folding): its level skips it.
+    pub rows_nulled: std::cell::Cell<bool>,
 }
 
 /// The scan strategies planner hooks leave a table (`pgs_mask`'s scan
@@ -213,6 +216,7 @@ impl<'a> Env<'a> {
             planner_hooks: Default::default(),
             fdw: None,
             tuple_fraction: 0.0,
+            rows_nulled: Default::default(),
         }
     }
 
@@ -455,10 +459,26 @@ struct IClauseData {
     rinfo: Expr,
     /// The clause matched (identity, like stock's RestrictInfo pointers).
     id: *const Expr,
-    quals: Vec<Expr>,
+    /// (empty: the clause itself, [`IClauseData::quals`])
+    conds: Vec<Expr>,
     col: usize,
     /// The quals find more rows than the clause: it stays a filter.
     lossy: bool,
+}
+
+impl IClauseData {
+    /// The clause is `q` (by identity first: `q` is one of the
+    /// relation's quals, alive while the clause is).
+    fn quals(&self) -> &[Expr] {
+        match self.conds.is_empty() {
+            true => std::slice::from_ref(&self.rinfo),
+            false => &self.conds,
+        }
+    }
+
+    fn is(&self, q: &Expr) -> bool {
+        std::ptr::eq(self.id, q) || self.rinfo == *q
+    }
 }
 
 /// (shared: index paths copy their clause lists)
@@ -1293,6 +1313,14 @@ impl<'a> Rel<'a, '_> {
 
     fn selectivity_uncached(&self, quals: &[&Expr]) -> f64 {
         let (rti, rel) = (self.r.rti, (self.r.relid, self.tuples, !self.expr_stats));
+        if self.r.phv_quals.is_empty() {
+            return cost::selectivity_with_index_exprs(
+                self.cat,
+                quals,
+                &|varno| (varno == rti).then_some(rel),
+                &|v| self.col_stat(v),
+            );
+        }
         // a qual computing a lateral PlaceHolderVar (its outer Vars nested
         // loop parameters by now) reads the PlaceHolderVar, a variable of
         // this relation without statistics (examine_variable)
@@ -1883,7 +1911,7 @@ impl<'a> Rel<'a, '_> {
                         Expr::Bool(a) if a.boolop == BoolExprType::And => {
                             self.tid_quals_from(&a.args.iter().collect::<Vec<_>>())
                         }
-                        _ if self.promotable(arm) && self.tid_equal_or_any(arm) => {
+                        _ if self.tid_equal_or_any(arm) && self.promotable(arm) => {
                             vec![arm.clone()]
                         }
                         _ => Vec::new(),
@@ -1897,7 +1925,7 @@ impl<'a> Rel<'a, '_> {
                 if !rlst.is_empty() && (orlist.is_empty() || rlst.len() < orlist.len()) {
                     orlist = rlst;
                 }
-            } else if self.promotable(q) && self.tid_equal_or_any(q) && tidclause.is_none() {
+            } else if tidclause.is_none() && self.tid_equal_or_any(q) && self.promotable(q) {
                 tidclause = Some(q);
             }
         }
@@ -2122,11 +2150,11 @@ impl<'a> Rel<'a, '_> {
         if ix.hash && !matches!(clause, Expr::Op(_) | Expr::ScalarArrayOp(_) | Expr::Func(_)) {
             return None;
         }
-        let one = |q: Expr| {
+        let one = |q: Option<Expr>| {
             Some(Rc::new(IClauseData {
                 rinfo: clause.clone(),
                 id: clause,
-                quals: vec![q],
+                conds: q.into_iter().collect(),
                 col,
                 lossy: false,
             }))
@@ -2141,10 +2169,14 @@ impl<'a> Rel<'a, '_> {
                 fam,
                 ix.collation[col],
             )?;
+            // (get_index_clause_from_support: no conditions, no clause)
+            if quals.is_empty() {
+                return None;
+            }
             Some(Rc::new(IClauseData {
                 rinfo: clause.clone(),
                 id: clause,
-                quals,
+                conds: quals,
                 col,
                 lossy,
             }))
@@ -2154,7 +2186,7 @@ impl<'a> Rel<'a, '_> {
                 let (l, r) = (&o.args[0], &o.args[1]);
                 if self.matches_col(ix, col, l) && self.other_ok(r) {
                     if Self::coll_ok(ix, col, o.inputcollid) && self.op_in_family(o.opno, fam) {
-                        return one(clause.clone());
+                        return one(None);
                     }
                     return support(o.opfuncid, 0);
                 }
@@ -2168,7 +2200,7 @@ impl<'a> Rel<'a, '_> {
                         c.opno = com;
                         c.opfuncid = self.cat.oper(com).map_or(0, |op| op.oprcode);
                         c.args = vec![r.clone(), l.clone()];
-                        return one(Expr::Op(c));
+                        return one(Some(Expr::Op(c)));
                     }
                     return support(o.opfuncid, 1);
                 }
@@ -2186,16 +2218,14 @@ impl<'a> Rel<'a, '_> {
                     && Self::coll_ok(ix, col, s.inputcollid)
                     && self.op_in_family(s.opno, fam)
                 {
-                    return one(clause.clone());
+                    return one(None);
                 }
                 None
             }
-            Expr::NullTest(n) if !n.argisrow && self.matches_col(ix, col, &n.arg) => {
-                one(clause.clone())
-            }
-            Expr::Bool(b) if b.boolop == BoolExprType::Or => {
-                self.match_orclause(ix, col, &b.args).and_then(one)
-            }
+            Expr::NullTest(n) if !n.argisrow && self.matches_col(ix, col, &n.arg) => one(None),
+            Expr::Bool(b) if b.boolop == BoolExprType::Or => self
+                .match_orclause(ix, col, &b.args)
+                .and_then(|q| one(Some(q))),
             Expr::RowCompare(rc) if !gin && !ix.gist && ix.brin.is_none() && !ix.hash => {
                 self.match_rowcompare(ix, col, clause, rc)
             }
@@ -2310,7 +2340,7 @@ impl<'a> Rel<'a, '_> {
         Some(Rc::new(IClauseData {
             rinfo: clause.clone(),
             id: clause,
-            quals: vec![qual],
+            conds: vec![qual],
             col,
             lossy,
         }))
@@ -2415,7 +2445,7 @@ impl<'a> Rel<'a, '_> {
         Some(Rc::new(IClauseData {
             rinfo: clause.clone(),
             id: clause,
-            quals: vec![eq],
+            conds: vec![eq],
             col,
             lossy: false,
         }))
@@ -2540,7 +2570,7 @@ impl<'a> Rel<'a, '_> {
         bitmap: bool,
     ) -> Vec<IndexPath> {
         let ix = &self.indexes[ixno];
-        let clauses: Vec<IClause> = set.iter().flatten().cloned().collect();
+        let mut clauses: Vec<IClause> = set.iter().flatten().cloned().collect();
         // !amoptionalkey
         if ix.hash && clauses.is_empty() {
             return Vec::new();
@@ -2569,14 +2599,19 @@ impl<'a> Rel<'a, '_> {
             }
             out.push(ip);
         };
+        let back = match useful_possible && !ix.gist {
+            true => self.useful_pathkeys(self.index_pathkeys(ix, true)),
+            false => Vec::new(),
+        };
         if !clauses.is_empty() || !fwd_keys.is_empty() || useful_predicate || only {
-            add(self.cost_index(ixno, clauses.clone(), fwd_keys, orderbys, false, only));
+            let cs = match back.is_empty() {
+                true => std::mem::take(&mut clauses),
+                false => clauses.clone(),
+            };
+            add(self.cost_index(ixno, cs, fwd_keys, orderbys, false, only));
         }
-        if useful_possible && !ix.gist {
-            let back = self.useful_pathkeys(self.index_pathkeys(ix, true));
-            if !back.is_empty() {
-                add(self.cost_index(ixno, clauses, back, Vec::new(), true, only));
-            }
+        if !back.is_empty() {
+            add(self.cost_index(ixno, clauses, back, Vec::new(), true, only));
         }
         out
     }
@@ -2626,7 +2661,7 @@ impl<'a> Rel<'a, '_> {
                 }
                 s
             } else {
-                set.clone()
+                set
             };
             if self.nppi > 0 {
                 // get_join_index_paths: a column's join clauses before its
@@ -2752,6 +2787,9 @@ impl<'a> Rel<'a, '_> {
 
     /// `generate_bitmap_or_paths`.
     fn bitmap_or_paths(&self, clauses: &[&Expr], other: &[&Expr]) -> Vec<Bitmap> {
+        if !clauses.iter().any(|c| is_or(c).is_some()) {
+            return Vec::new();
+        }
         let all: Vec<&Expr> = clauses.iter().chain(other).copied().collect();
         let mut out = Vec::new();
         for &c in clauses {
@@ -3000,8 +3038,7 @@ impl<'a> Rel<'a, '_> {
         let max_io = max_io + corr * corr * (min_io - max_io);
         let qpquals: Vec<&Expr> = (self.restrict(ix).iter())
             .filter(|q| {
-                !clauses.iter().any(|c| !c.lossy && c.rinfo == **q)
-                    && !self.redundant_with(q, &clauses)
+                !clauses.iter().any(|c| !c.lossy && c.is(q)) && !self.redundant_with(q, &clauses)
             })
             .collect();
         let qc = self.qual_cost(qpquals);
@@ -3117,7 +3154,7 @@ impl<'a> Rel<'a, '_> {
                     break;
                 }
             }
-            for q in &ic.quals {
+            for q in ic.quals() {
                 let op = match q {
                     Expr::Op(o) => o.opno,
                     // only the first column, as rowcomparesel does
@@ -3172,7 +3209,7 @@ impl<'a> Rel<'a, '_> {
             (n / num_sa_scans).round_ties_even()
         };
         // genericcostestimate
-        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
+        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| c.quals()).collect();
         let mut sel_quals = self.pred_extra(ix, &quals);
         sel_quals.extend(quals.iter().copied());
         let isel = self.selectivity(&sel_quals);
@@ -3240,7 +3277,7 @@ impl<'a> Rel<'a, '_> {
         orderbys: &[(usize, Expr)],
     ) -> (f64, f64, f64) {
         let cp = &self.cp;
-        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
+        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| c.quals()).collect();
         let mut sel_quals = self.pred_extra(ix, &quals);
         sel_quals.extend(quals.iter().copied());
         let isel = self.selectivity(&sel_quals);
@@ -3322,7 +3359,7 @@ impl<'a> Rel<'a, '_> {
         (ppr, revmap_pages): (f64, f64),
     ) -> (f64, f64, f64) {
         let cp = &self.cp;
-        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
+        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| c.quals()).collect();
         let index_ranges = (self.pages / ppr).ceil().max(1.0);
         let correlation = (clauses.iter())
             .filter_map(|c| ix.keys.get(c.col).filter(|&&k| k > 0))
@@ -3354,7 +3391,7 @@ impl<'a> Rel<'a, '_> {
     /// one non-leaf page.
     fn hashcostestimate(&self, ix: &IndexOpt, clauses: &[IClause]) -> (f64, f64, f64) {
         let cp = &self.cp;
-        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
+        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| c.quals()).collect();
         let mut sel_quals = self.pred_extra(ix, &quals);
         sel_quals.extend(quals.iter().copied());
         let isel = self.selectivity(&sel_quals);
@@ -3410,7 +3447,7 @@ impl<'a> Rel<'a, '_> {
     /// extension's `amcostestimate`.
     fn genericcostestimate(&self, ix: &IndexOpt, clauses: &[IClause], nit: f64) -> (f64, f64, f64) {
         let cp = &self.cp;
-        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
+        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| c.quals()).collect();
         let mut sel_quals = self.pred_extra(ix, &quals);
         sel_quals.extend(quals.iter().copied());
         let isel = self.selectivity(&sel_quals);
@@ -3535,7 +3572,7 @@ impl<'a> Rel<'a, '_> {
         if num_entries < 1.0 {
             num_entries = 1.0;
         }
-        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
+        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| c.quals()).collect();
         let mut sel_quals = self.pred_extra(ix, &quals);
         sel_quals.extend(quals.iter().copied());
         let isel = self.selectivity(&sel_quals);
@@ -3544,7 +3581,7 @@ impl<'a> Rel<'a, '_> {
         let (mut full, mut normal) = (vec![false; n], vec![false; n]);
         let (mut partial, mut exact, mut search) = (0.0f64, 0.0f64, 0.0f64);
         for c in clauses {
-            for q in &c.quals {
+            for q in c.quals() {
                 let Expr::Op(o) = q else { continue };
                 let operand = strip(&o.args[1]);
                 let Expr::Const(k) = operand else {
@@ -4077,14 +4114,14 @@ impl<'a> Rel<'a, '_> {
                 let stripped = || {
                     stripped.get_or_init(|| {
                         (ip.clauses.iter())
-                            .flat_map(|c| c.quals.clone())
+                            .flat_map(|c| c.quals().to_vec())
                             .collect::<Vec<Expr>>()
                     })
                 };
                 // create_indexscan_plan's qpqual
                 let qual = (self.restrict(ix).iter())
                     .filter(|q| {
-                        !ip.clauses.iter().any(|c| !c.lossy && c.rinfo == **q)
+                        !ip.clauses.iter().any(|c| !c.lossy && c.is(q))
                             && !self.redundant_with(q, &ip.clauses)
                             && (cost::func_volatility(self.cat, q, b's')
                                 || !implied_by(self.cat, q, stripped()))
@@ -4182,7 +4219,7 @@ impl<'a> Rel<'a, '_> {
             quals: ip
                 .clauses
                 .iter()
-                .flat_map(|c| c.quals.iter().map(|q| (c.col + 1, q.clone())))
+                .flat_map(|c| c.quals().iter().map(|q| (c.col + 1, q.clone())))
                 .collect(),
             orderbys: ip
                 .orderbys
@@ -4282,7 +4319,7 @@ impl<'a> Rel<'a, '_> {
                 };
                 let mut quals: Vec<Expr> = ip.clauses.iter().map(|c| c.rinfo.clone()).collect();
                 let mut iquals: Vec<Expr> =
-                    ip.clauses.iter().flat_map(|c| c.quals.clone()).collect();
+                    ip.clauses.iter().flat_map(|c| c.quals().to_vec()).collect();
                 for p in &self.indexes[ip.index].pred {
                     if !implied_by(self.cat, p, &quals) {
                         quals.push(p.clone());
