@@ -38,9 +38,15 @@ pub struct Session {
     /// computed for; recomputed when either changes.
     pub search_path: Option<(String, String, SearchPath)>,
     pub guc: Guc,
+    /// The settings each statement reads, as of `guc`'s values ([`Session::hot`]).
+    pub(crate) hot: RefCell<Option<Rc<tcop::Hot>>>,
     pub xact: Xact,
     /// `xact_started` in postgres.c: a transaction command is open.
     pub xact_started: bool,
+    /// The running message's dispatch set the statement start
+    /// ([`crate::xact::Xact::stmt_start`]): its first
+    /// `start_xact_command` keeps it.
+    pub stmt_start_set: bool,
     /// The running utility statement takes no snapshot
     /// (`PlannedStmtRequiresSnapshot` false).
     pub no_snapshot: bool,
@@ -48,8 +54,8 @@ pub struct Session {
     /// (`Some(None)`: none taken yet).
     pub kept_snapshot: Option<Option<storage::Snapshot>>,
     /// What the transaction's lock wait settings were made for: its
-    /// [`crate::xact::Xact::serial`], the catalogs, the settings' memo.
-    pub lock_wait_for: Option<(u64, Arc<catalog::CatalogSnapshot>, Arc<()>)>,
+    /// [`crate::xact::Xact::serial`], the catalogs, the settings ([`guc::Guc::changes`]).
+    pub lock_wait_for: Option<(u64, Arc<catalog::CatalogSnapshot>, u64)>,
     /// Prepared statements by name (the unnamed one under `b""`).
     pub prepared: storage::FastMap<Vec<u8>, tcop::Prepared>,
     pub portals: storage::FastMap<Vec<u8>, tcop::Portal>,
@@ -79,6 +85,9 @@ pub struct Session {
     /// ([`crate::xact::Xact::live`]), its timer (`None`: not armed or
     /// disabled by an error), and the setting as last seen.
     pub xact_timer: (Option<u64>, Rc<Cell<Option<crate::timer::Key>>>, i32),
+    /// The date/time settings statements run with, and the settings
+    /// ([`guc::Guc::changes`]) they were read for.
+    pub(crate) dt: Option<(u64, types::DateTimeConfig)>,
     /// The loaded `timezone_abbreviations` set and its name.
     pub abbrevs: Option<(String, Arc<types::datetime::AbbrevTable>)>,
     /// The `lc_monetary`, `lc_numeric`, `lc_time` values the cached locale data was read for.
@@ -203,6 +212,7 @@ impl Session {
             catalogs: shared.catalogs(),
             db,
             dbname: dbname.into(),
+            last: Default::default(),
         }));
         let cluster = Arc::new(shared.cluster().session());
         let _ = flags.io.set(cluster.io.clone());
@@ -216,14 +226,17 @@ impl Session {
             catalog,
             search_path: None,
             guc,
+            hot: Default::default(),
             xact: Xact::new(Some(crate::xact::Storage {
                 cluster,
                 catalogs: shared.catalogs(),
                 db,
                 dbname: dbname.into(),
                 pid,
+                last: Default::default(),
             })),
             xact_started: false,
+            stmt_start_set: false,
             no_snapshot: false,
             kept_snapshot: None,
             lock_wait_for: None,
@@ -240,6 +253,7 @@ impl Session {
             conn_fd: -1,
             conn_check: None,
             xact_timer: (None, xact_key, 0),
+            dt: None,
             abbrevs: None,
             locale: None,
             temp_buffers: 0,
@@ -1525,11 +1539,12 @@ fn xact_timeout() -> PgError {
 /// The idle timeout PostgresMain arms before ReadyForQuery: its
 /// deadline and the FATAL it ends the session with.
 fn idle_timeout(sess: &Session, status: wire::TransactionStatus) -> Option<(Instant, PgError)> {
-    let tt = sess.guc.int("transaction_timeout");
+    let hot = sess.hot();
+    let tt = hot.stmt.transaction_timeout;
     let in_xact = status != wire::TransactionStatus::Idle;
     let ms = match in_xact {
-        true => sess.guc.int("idle_in_transaction_session_timeout"),
-        false => sess.guc.int("idle_session_timeout"),
+        true => hot.idle_in_transaction_timeout,
+        false => hot.idle_session_timeout,
     };
     if ms <= 0 || (in_xact && tt > 0 && ms >= tt) {
         return None;
@@ -1550,12 +1565,17 @@ fn idle_timeout(sess: &Session, status: wire::TransactionStatus) -> Option<(Inst
 }
 
 /// `PostgresMain`'s loop.
-/// `pgstat_report_activity(STATE_RUNNING, query)`.
-fn report_active(sess: &Session, q: &str) {
+/// `SetCurrentStatementStartTimestamp` at the message's dispatch, then
+/// `pgstat_report_activity(STATE_RUNNING, query)`: `query_start` is the
+/// statement's start (`statement_timestamp()`), a new transaction's too.
+fn report_active(sess: &mut Session, q: &str) {
     let now = types::datetime::current_timestamp();
+    sess.xact.stmt_start = now;
+    sess.stmt_start_set = true;
     let idle = sess.xact.status() == wire::TransactionStatus::Idle;
-    let app = sess.guc.str("application_name");
-    sess.query.stats.borrow_mut().no_track = !sess.guc.bool("track_counts");
+    let hot = sess.hot();
+    let app = hot.application_name.as_str();
+    sess.query.stats.borrow_mut().no_track = !hot.track_counts;
     sess.set_backend(|b| {
         b.state = "active";
         b.query.clear();
@@ -1670,7 +1690,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 }
                 sess.sync_role();
                 sess.mark_role_synced();
-            } else if sess.guc.bool("is_superuser") != sess.superuser {
+            } else if sess.hot().is_superuser != sess.superuser {
                 sess.sync_is_superuser();
             }
             let conv = sess.conv();
@@ -1695,6 +1715,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             send_ready = false;
         }
         c.log.with(|x| x.query = None);
+        sess.stmt_start_set = false;
         if let Some(e) = wait_for_message(c, sess, idle.take())? {
             return c.report(&e);
         }
@@ -1805,12 +1826,11 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     sess.flags.cancel.store(false, Ordering::SeqCst);
                     sess.flags.timeout.store(false, Ordering::SeqCst);
                     send_ready = true;
-                    let t0 = Instant::now();
                     let logged = crate::stmtlog::statement(sess, &sql);
                     let u = stats_start(sess);
                     let r = sess.simple_query(out, &mut c.r, &q);
                     if r.is_ok() {
-                        crate::stmtlog::duration(sess, t0, logged, Kind::Statement(&sql));
+                        crate::stmtlog::duration(sess, logged, Kind::Statement(&sql));
                         stats_show(sess, u, "QUERY STATISTICS");
                     }
                     r
@@ -1829,13 +1849,13 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     query,
                     param_types,
                 } => {
-                    let (t0, sql) = (Instant::now(), String::from_utf8_lossy(&query).into_owned());
+                    let sql = String::from_utf8_lossy(&query).into_owned();
                     set_log_query(&sess.log, &sql);
                     let stmt = String::from_utf8_lossy(&name).into_owned();
                     let u = stats_start(sess);
                     let r = sess.parse_message(out, name, &query, param_types);
                     if r.is_ok() {
-                        crate::stmtlog::duration(sess, t0, false, Kind::Parse(&stmt, &sql));
+                        crate::stmtlog::duration(sess, false, Kind::Parse(&stmt, &sql));
                         stats_show(sess, u, "PARSE MESSAGE STATISTICS");
                     }
                     r
@@ -1847,7 +1867,6 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     params,
                     result_formats,
                 } => {
-                    let t0 = Instant::now();
                     let (pn, sn) = (
                         String::from_utf8_lossy(&portal).into_owned(),
                         String::from_utf8_lossy(&statement).into_owned(),
@@ -1870,7 +1889,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                             max,
                         };
                         sess.log.set_portal(&pn, &sn, b);
-                        crate::stmtlog::duration(sess, t0, false, Kind::Bind(&sn, &pn, sql));
+                        crate::stmtlog::duration(sess, false, Kind::Bind(&sn, &pn, sql));
                     }
                     if r.is_ok() {
                         stats_show(sess, u, "BIND MESSAGE STATISTICS");
@@ -1882,14 +1901,13 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     let q = sess.portal_query(&portal);
                     report_active(sess, &q);
                     set_log_query(&sess.log, &q);
-                    let t0 = Instant::now();
                     let pn = String::from_utf8_lossy(&portal).into_owned();
                     let sn = sess.log.portal_stmt(&pn).unwrap_or_default();
                     let logged = crate::stmtlog::execute(sess, &sn, &pn, &q);
                     let u = stats_start(sess);
                     let r = sess.execute_message(out, &mut c.r, &portal, max_rows);
                     if r.is_ok() {
-                        crate::stmtlog::duration(sess, t0, logged, Kind::Execute(&sn, &pn, &q));
+                        crate::stmtlog::duration(sess, logged, Kind::Execute(&sn, &pn, &q));
                         stats_show(sess, u, "EXECUTE MESSAGE STATISTICS");
                     }
                     r

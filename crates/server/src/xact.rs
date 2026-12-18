@@ -94,6 +94,8 @@ pub struct Storage {
     pub dbname: String,
     /// The backend's pid (named on its transactions' locks).
     pub pid: i32,
+    /// The committed catalogs as last read ([`Catalogs::get_cached`]).
+    pub last: crate::CatalogCache,
 }
 
 /// The session's transaction state (upstream's `CurrentTransactionState`).
@@ -294,6 +296,11 @@ impl Xact {
         std::mem::take(&mut self.to_log.borrow_mut())
     }
 
+    /// The session's handle on the cluster (none in bootstrap).
+    pub fn cluster(&self) -> Option<&Arc<Cluster>> {
+        self.storage.as_ref().map(|s| &s.cluster)
+    }
+
     /// The open storage transaction.
     pub fn tx(&self) -> Result<&Transaction, PgError> {
         self.tx.as_ref().ok_or_else(no_tx)
@@ -374,7 +381,7 @@ impl Xact {
             return Ok(Some(ours.clone()));
         }
         match &self.storage {
-            Some(s) => s.catalogs.get(s.db, &s.dbname).map(Some),
+            Some(s) => (s.catalogs.get_cached(&s.last, s.db, &s.dbname)).map(Some),
             None => Ok(None),
         }
     }
@@ -382,9 +389,30 @@ impl Xact {
     /// The committed catalogs this transaction's own started from
     /// (`current` if it did no DDL yet).
     pub fn catalog_base(&self, current: &Arc<CatalogSnapshot>) -> Arc<CatalogSnapshot> {
-        self.ddl
-            .as_ref()
-            .map_or(current.clone(), |(b, _)| b.clone())
+        self.catalog_base_ref(current).clone()
+    }
+
+    pub fn catalog_base_ref<'a>(
+        &'a self,
+        current: &'a Arc<CatalogSnapshot>,
+    ) -> &'a Arc<CatalogSnapshot> {
+        self.ddl.as_ref().map_or(current, |(b, _)| b)
+    }
+
+    /// [`Self::catalog`] if it isn't `current` (no clone otherwise).
+    pub fn catalog_if_changed(
+        &self,
+        current: &Arc<CatalogSnapshot>,
+    ) -> Result<Option<Arc<CatalogSnapshot>>, PgError> {
+        if let Some((_, ours)) = &self.ddl {
+            return Ok((!Arc::ptr_eq(ours, current)).then(|| ours.clone()));
+        }
+        match &self.storage {
+            Some(s) => s
+                .catalogs
+                .get_cached_if_changed(&s.last, s.db, &s.dbname, current),
+            None => Ok(None),
+        }
     }
 
     /// Procedural code ended `n` transactions and started new ones
@@ -515,7 +543,8 @@ impl Xact {
     /// caller then aborts as for any error.
     pub fn commit_command(&mut self, guc: &mut Guc) -> Result<(), PgError> {
         loop {
-            let saved = save_chars(guc);
+            // (SaveTransactionCharacteristics: only for AND CHAIN's next
+            // transaction, before the end resets them)
             match self.block() {
                 Default => unexpected("CommitTransactionCommand", Default),
                 Started => {
@@ -528,14 +557,17 @@ impl Xact {
                 }
                 Abort | SubAbort => {}
                 End => {
+                    let saved = save_chars(guc);
                     self.commit_transaction(guc)?;
                     self.end_chain(guc, saved);
                 }
                 AbortEnd => {
+                    let saved = save_chars(guc);
                     self.cleanup_transaction();
                     self.end_chain(guc, saved);
                 }
                 AbortPending => {
+                    let saved = save_chars(guc);
                     self.abort_transaction(guc);
                     self.cleanup_transaction();
                     self.end_chain(guc, saved);
