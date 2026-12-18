@@ -583,7 +583,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: 10/10 runs pass; TAP recovery suite no worse.
 
 ### P9-58 TAP subscription/100_bugs: injection point logical-replication-relation-received
-- status: doing (p9-58 agent, macOS)
+- status: doing (p9-58b: 100_bugs now dies after #23 at line 826 waiting for wait event 'subscription-refresh-before-origin-check' (another injection point, in ALTER SUBSCRIPTION REFRESH). p9-58a merged: injection point logical-replication-relation-received in apply_handle_relation (private data stored as bytes, Points::callback, ext API passes &[u8]), check_target_rel like CheckSubscriptionTargetRel (relkind, oid < 12000 catalog, temp) with stock's message/detail; 100_bugs 20 -> 23; check.sh --regress --isolation green, TAP subscription 618/618 tests, nothing lost)
 - deps: none
 - owns: crates/server logical apply worker (logicalrep_relation open), ext injection points
 - do: 100_bugs times out after #20 on main: it attaches injection point 'logical-replication-relation-received' with callback logicalrep_relation_redirect (test_decoding? see upstream src/test/subscription/t/100_bugs.pl and the injection_points module) and waits for 'cannot use relation "pg_catalog.pg_class" as logical replication target'. We don't have that injection point. Add it at the matching place (upstream logical/relation.c) and the check that refuses a catalog relation as target.
@@ -593,6 +593,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P9-58a: injection point logical-replication-relation-received + replication target relkind/catalog check; TAP 100_bugs 20 -> 23; check.sh --regress --isolation green (stock 572).
 - 2026-12-17 P9-57: logical walsender shutdown order like stock (TAP recovery/038 10/10); check.sh --regress --isolation green (stock 572), TAP recovery 640/658, subscription 615/615.
 - 2026-12-17 P5-63: WAL group-commit shape like stock, partitioned lock/page waits; c=32 WAL copy (~7% CPU) gone; stock 571/572 (connection_flood load flake), regress 243/243, isolation 139/139, contrib 197/197, crashtest 20/20.
 - 2026-12-17 P9-55 + P5-62 (one batch): two flaky tests were real bugs (standby conflict double count, origin drop race); Q17 Linux 2.09x -> 1.65x stock; check.sh --regress --isolation green (stock 572, regress 243/243, isolation 139/139, contrib 197/197), TAP subscription 615/615.
