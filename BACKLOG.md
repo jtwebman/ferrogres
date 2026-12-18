@@ -428,7 +428,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: tpcb c=1 and c=8 CPU/xact before/after recorded (macOS, and Linux when the container is free) and closer to stock; WAL record list unchanged (pg_waldump diff vs main and stock); check.sh --regress --isolation + crashtest green.
 
 ### P5-61 seq scan per-row cost on Linux (Q6 1.4x, Q10, Q17's scan)
-- status: todo
+- status: doing (p5-61 agent, Linux)
 - deps: none
 - owns: crates/storage heap scan page access, crates/query/src/exec seq scan
 - do: from P5-58: with every page in shared_buffers Q6 is still 1.25-1.28x on Linux (1.03x macOS); per row our deform and scan bookkeeping take 2-3x stock's, no single hot spot. (1) The scan copies each page out of the buffer (memcpy ~3%); stock reads tuples in place under a pin (heapgettup_pagemode + page-at-a-time visibility). Needs the bufmgr guarantee that a pinned page is not rewritten under a reader (see the bufmgr.rs design note from P5-59: held pages are moved out of the frame). (2) Fuse advance/current/seq_next per-row checks into one loop per page. (3) Compare aarch64 codegen (LSE atomics, bounds checks in deform) on Linux.
