@@ -413,6 +413,7 @@ impl Default for StrongCounts {
 /// A transaction's fast-path relation locks (`PGPROC.fpRelId`,
 /// `fpLockBits`): (tag, held modes' bits).
 #[derive(Debug, Default)]
+#[repr(align(128))] // a cache line each, like XminSlot
 pub(crate) struct FastSlot {
     /// The lock owner using the slot (0: free).
     owner: AtomicU64,
@@ -558,27 +559,37 @@ impl LockTable {
         }
     }
 
-    /// `owner`'s slot, claimed if it has none yet.
-    fn claim_fast(&self, owner: u64) -> std::sync::Arc<FastSlot> {
-        let free = |s: &&std::sync::Arc<FastSlot>| {
-            (s.owner
-                .compare_exchange(0, owner, Ordering::SeqCst, Ordering::Relaxed))
-            .is_ok()
+    /// A free slot for `owner`: the session's last one (`hint`) if free,
+    /// else the first free one (see [`crate::xact::Transam::claim`]).
+    fn claim_fast(
+        &self,
+        owner: u64,
+        hint: &crate::xact::SlotHint<FastSlot>,
+    ) -> std::sync::Arc<FastSlot> {
+        let free = |s: &FastSlot| {
+            s.owner.load(Ordering::SeqCst) == 0
+                && (s.owner)
+                    .compare_exchange(0, owner, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
         };
-        if let Some(s) = self
-            .fast
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(free)
-        {
+        let mut h = hint.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(s) = h.as_ref().filter(|s| free(s)) {
             return s.clone();
         }
-        let s = std::sync::Arc::new(FastSlot {
-            owner: AtomicU64::new(owner),
-            locks: Default::default(),
-        });
-        (self.fast.write().unwrap_or_else(PoisonError::into_inner)).push(s.clone());
+        let fast = self.fast.read().unwrap_or_else(PoisonError::into_inner);
+        let s = match fast.iter().find(|s| free(s)) {
+            Some(s) => s.clone(),
+            None => {
+                drop(fast);
+                let s = std::sync::Arc::new(FastSlot {
+                    owner: AtomicU64::new(owner),
+                    locks: Default::default(),
+                });
+                (self.fast.write().unwrap_or_else(PoisonError::into_inner)).push(s.clone());
+                s
+            }
+        };
+        *h = Some(s.clone());
         s
     }
 
@@ -1451,7 +1462,8 @@ impl Transaction {
         // lock.c LockAcquireExtended: the fast path, unless a strong lock
         // in the relation's partition is held or under way
         if owner == self.lock_owner && is_rel(tag) && weak(mode) {
-            let slot = self.fast_slot.get_or_init(|| lt.claim_fast(owner));
+            let slot =
+                (self.fast_slot).get_or_init(|| lt.claim_fast(owner, &self.cluster().io.fast_hint));
             let mut l = slot.locks();
             if lt.strong_count(tag).load(Ordering::SeqCst) == 0 {
                 match l.iter_mut().find(|e| e.0 == tag) {

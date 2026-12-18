@@ -137,6 +137,10 @@ impl XidWaits {
     }
 }
 
+/// A session's last slot of a kind ([`Transam::claim`], the lock table's
+/// fast-path slots), tried first next time.
+pub(crate) type SlotHint<T> = std::sync::Mutex<Option<Arc<T>>>;
+
 /// A snapshot holder's `PGPROC.xmin`, with its serial, `databaseId`,
 /// `OldestVisibleMXactId` and `PROC_IN_VACUUM` flags. Only its owner
 /// stores into it (see [`Transam`] for the locking).
@@ -412,18 +416,32 @@ impl Transam {
         }
     }
 
-    /// A free xmin slot for lock owner `owner`.
-    pub(crate) fn claim(&self, owner: u64) -> Arc<XminSlot> {
-        let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
-        let free =
-            |s: &&Arc<XminSlot>| (s.owner).compare_exchange(0, owner, SeqCst, SeqCst).is_ok();
-        if let Some(s) = slots.iter().find(free) {
+    /// A free xmin slot for lock owner `owner`: the session's last one
+    /// (`hint`) if it is still free, as a backend keeps its `PGPROC`, so
+    /// no other session's slot or the slot list's lock is touched; else
+    /// the first free one, which becomes the hint. (Taken slots are passed
+    /// over with a load: a failed CAS would still take their cache lines.)
+    pub(crate) fn claim(&self, owner: u64, hint: &SlotHint<XminSlot>) -> Arc<XminSlot> {
+        let free = |s: &XminSlot| {
+            s.owner.load(SeqCst) == 0
+                && (s.owner).compare_exchange(0, owner, SeqCst, SeqCst).is_ok()
+        };
+        let mut h = hint.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = h.as_ref().filter(|s| free(s)) {
             return s.clone();
         }
-        drop(slots);
-        let s = Arc::new(XminSlot::default());
-        s.owner.store(owner, SeqCst);
-        (self.slots.write().unwrap_or_else(|e| e.into_inner())).push(s.clone());
+        let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
+        let s = match slots.iter().find(|s| free(s)) {
+            Some(s) => s.clone(),
+            None => {
+                drop(slots);
+                let s = Arc::new(XminSlot::default());
+                s.owner.store(owner, SeqCst);
+                (self.slots.write().unwrap_or_else(|e| e.into_inner())).push(s.clone());
+                s
+            }
+        };
+        *h = Some(s.clone());
         s
     }
 
@@ -1013,7 +1031,7 @@ impl Cluster {
     // matches src/backend/utils/time/snapmgr.c GetCatalogSnapshot
     pub(crate) fn scan_snapshot(&self, db: Oid) -> (Snapshot, u64) {
         let owner = self.locks.new_owner();
-        let slot = self.transam.claim(owner);
+        let slot = self.transam.claim(owner, &self.io.xmin_hint);
         (self.snapshot_for(None, Some((&slot, db))), owner)
     }
 
@@ -2401,7 +2419,9 @@ impl Transaction {
 
     /// Our xmin slot (claimed on first use, freed when dropped).
     fn xmin_slot(&self) -> &XminSlot {
-        (self.xmin_slot).get_or_init(|| self.cluster.transam.claim(self.lock_owner))
+        (self.xmin_slot).get_or_init(|| {
+            (self.cluster.transam).claim(self.lock_owner, &self.cluster.io.xmin_hint)
+        })
     }
 
     /// vacuum.c `vacuum_rel`'s `PROC_IN_VACUUM` (and, `wraparound`,

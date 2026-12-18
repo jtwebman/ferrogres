@@ -899,7 +899,7 @@ impl Cluster {
 
     /// `smgrnblocks` of any fork (0 if it doesn't exist).
     pub fn fork_nblocks(&self, rel: RelFileLocator, fork: Fork) -> Result<u32> {
-        self.buffers.nblocks(&self.smgr, rel, fork)
+        self.buffers.nblocks_in(&self.io, &self.smgr, rel, fork)
     }
 }
 

@@ -12,7 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// `GLOBALTABLESPACE_OID` (pg_global) and `DEFAULTTABLESPACE_OID` (pg_default).
@@ -197,12 +197,93 @@ impl Fds {
     }
 }
 
+/// A shared table's generation, on a cache line of its own: bumped (under
+/// the table's write lock) whenever an entry may go, so a [`LocalCache`]
+/// of the table's entries is good while it holds still.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+pub(crate) struct Gen(AtomicU64);
+
+impl Gen {
+    pub(crate) fn bump(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A session's copy of the few entries of a shared table it uses (each
+/// backend's own VFD cache and relation sizes in stock): found without the
+/// table's lock or bumping any count other sessions share, so hot entries
+/// don't bounce between CPUs. Emptied when the table's [`Gen`] has moved;
+/// holds `N` entries at most. A cache in use by another thread of the
+/// session (a parallel scan's) is skipped, not waited for.
+#[derive(Debug)]
+pub(crate) struct LocalCache<K, V, const N: usize>(Mutex<Option<Local<K, V>>>);
+
+impl<K, V, const N: usize> Default for LocalCache<K, V, N> {
+    fn default() -> Self {
+        LocalCache(Mutex::new(None))
+    }
+}
+
+#[derive(Debug)]
+struct Local<K, V> {
+    /// The table's generation the entries are good for, and its value then.
+    table: Arc<Gen>,
+    epoch: u64,
+    entries: Vec<(K, Arc<V>)>,
+}
+
+impl<K: PartialEq, V, const N: usize> LocalCache<K, V, N> {
+    /// `f` on `key`'s value: the cached one while `table` holds, else
+    /// `load`'s (from the shared table, kept if `table` didn't move
+    /// meanwhile). `None`: the cache is busy, use the table.
+    pub(crate) fn with<R, E>(
+        &self,
+        table: &Arc<Gen>,
+        key: K,
+        load: impl FnOnce() -> std::result::Result<Arc<V>, E>,
+        f: impl FnOnce(&V) -> R,
+    ) -> Option<std::result::Result<R, E>> {
+        let mut c = self.0.try_lock().ok()?;
+        let epoch = table.0.load(Ordering::SeqCst);
+        // (the Arc held, not an address: a dropped table's can't come back)
+        let c = match &mut *c {
+            Some(l) if Arc::ptr_eq(&l.table, table) && l.epoch == epoch => l,
+            c => c.insert(Local {
+                table: table.clone(),
+                epoch,
+                entries: Vec::new(),
+            }),
+        };
+        if let Some((_, v)) = c.entries.iter().find(|(k, _)| *k == key) {
+            return Some(Ok(f(v)));
+        }
+        let v = match load() {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if table.0.load(Ordering::SeqCst) == epoch {
+            if c.entries.len() >= N {
+                c.entries.remove(0);
+            }
+            c.entries.push((key, v.clone()));
+        }
+        Some(Ok(f(&v)))
+    }
+}
+
+/// A session's segment files ([`Smgr::read_block_in`]): (relation, fork,
+/// segment number) -> file.
+pub(crate) type FileCache = LocalCache<(RelFileLocator, Fork, u32), File, 8>;
+
 /// File access rooted at a data folder. Clones share the open files.
 #[derive(Clone, Debug)]
 pub struct Smgr {
     root: PathBuf,
     /// Read-locked for a hit (most reads), write-locked to change.
     fds: Arc<std::sync::RwLock<Fds>>,
+    /// `fds`' generation ([`FileCache`]).
+    fds_gen: Arc<Gen>,
     /// Tests' fault injection ([`Smgr::fail_once`]).
     fault: Arc<Mutex<Option<(String, bool)>>>,
     /// Tests' disk full ([`Smgr::disk_full_while`]).
@@ -237,6 +318,7 @@ impl Smgr {
                 max: MAX_FILES,
                 ..Default::default()
             })),
+            fds_gen: Arc::default(),
             fault: Arc::default(),
             full_switch: Arc::default(),
             stopped: Arc::default(),
@@ -299,7 +381,12 @@ impl Smgr {
     }
 
     fn fds(&self) -> std::sync::RwLockWriteGuard<'_, Fds> {
-        self.fds.write().unwrap_or_else(|e| e.into_inner())
+        let g = self.fds.write().unwrap_or_else(|e| e.into_inner());
+        // (under the lock, before any entry goes: a session that still
+        // sees the old value may use a file as it is let go, as one that
+        // took its `Arc` just before could)
+        self.fds_gen.bump();
+        g
     }
 
     /// `path` opened read-write (created if `create`), from the cache if
@@ -377,6 +464,26 @@ impl Smgr {
         }
         fds.paths.insert(key, path);
         Ok(f)
+    }
+
+    /// `f` on the segment file holding block `blkno`, through the session's
+    /// `cache` if given ([`FileCache`]) else from [`Self::block_file`].
+    fn with_block_file<R>(
+        &self,
+        cache: Option<&FileCache>,
+        rel: &RelFileLocator,
+        fork: Fork,
+        blkno: u32,
+        f: impl FnOnce(&File) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let key = (*rel, fork, blkno / RELSEG_SIZE);
+        let load = || self.block_file(rel, fork, blkno);
+        let mut f = Some(f);
+        let mut call = |file: &File| f.take().expect("called once")(file);
+        match cache.and_then(|c| c.with(&self.fds_gen, key, load, &mut call)) {
+            Some(r) => r?,
+            None => call(&*self.block_file(rel, fork, blkno)?),
+        }
     }
 
     /// The data folder.
@@ -700,6 +807,9 @@ impl Smgr {
             for segno in first.. {
                 let path = Self::seg_path(rel, fork, segno);
                 fds.forget(&path);
+                if rel.backend.is_none() && !Self::release_space(&self.root.join(&path)) {
+                    break;
+                }
                 match std::fs::remove_file(self.root.join(&path)) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => break,
@@ -711,6 +821,20 @@ impl Smgr {
             }
         }
         Ok(())
+    }
+
+    /// md.c `do_truncate` before a segment is removed: empty it, so the
+    /// space comes back now even while sessions still hold it open (their
+    /// [`FileCache`]s until their next block read). `false`: it's gone.
+    fn release_space(full: &std::path::Path) -> bool {
+        match OpenOptions::new().write(true).open(full) {
+            Ok(f) => {
+                let _ = f.set_len(0);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => {}
+        }
+        true
     }
 
     /// `SyncPreCheckpoint`: tombstones made from now on wait for the next
@@ -790,6 +914,7 @@ impl Smgr {
             let keep = nblocks.saturating_sub(first).min(RELSEG_SIZE) as u64 * BLCKSZ as u64;
             let r = if keep == 0 && segno > 0 {
                 fds.forget(&path);
+                Self::release_space(&full);
                 std::fs::remove_file(&full)
             } else {
                 OpenOptions::new()
@@ -1286,17 +1411,31 @@ impl Smgr {
         blkno: u32,
         bufs: &mut [&mut [u8; BLCKSZ]],
     ) -> Result<usize> {
+        self.read_blocks_in(None, rel, fork, blkno, bufs)
+    }
+
+    /// [`Self::read_blocks`] through a session's [`FileCache`].
+    pub(crate) fn read_blocks_in(
+        &self,
+        cache: Option<&FileCache>,
+        rel: &RelFileLocator,
+        fork: Fork,
+        blkno: u32,
+        bufs: &mut [&mut [u8; BLCKSZ]],
+    ) -> Result<usize> {
         let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
         let mut v: Vec<&mut [u8]> = bufs.iter_mut().map(|b| &mut b[..]).collect();
         let n = loop {
-            let r = self.block_file(rel, fork, blkno);
-            match r.and_then(|f| crate::fsync::preadv_file(&f, &mut v, offset)) {
+            let r = self.with_block_file(cache, rel, fork, blkno, |f| {
+                crate::fsync::preadv_file(f, &mut v, offset)
+            });
+            match r {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 r => break r.unwrap_or(0) / BLCKSZ,
             }
         };
         if n == 0 {
-            self.read_block(rel, fork, blkno, bufs[0])?;
+            self.read_block_in(cache, rel, fork, blkno, bufs[0])?;
             return Ok(1);
         }
         Ok(n)
@@ -1309,10 +1448,21 @@ impl Smgr {
         blkno: u32,
         buf: &mut [u8; BLCKSZ],
     ) -> Result<()> {
+        self.read_block_in(None, rel, fork, blkno, buf)
+    }
+
+    /// [`Self::read_block`] through a session's [`FileCache`].
+    pub(crate) fn read_block_in(
+        &self,
+        cache: Option<&FileCache>,
+        rel: &RelFileLocator,
+        fork: Fork,
+        blkno: u32,
+        buf: &mut [u8; BLCKSZ],
+    ) -> Result<()> {
         let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
         let path = || Self::seg_path(rel, fork, blkno / RELSEG_SIZE);
-        let n = (self.block_file(rel, fork, blkno))
-            .and_then(|f| read_full(&f, offset, buf))
+        let n = (self.with_block_file(cache, rel, fork, blkno, |f| read_full(f, offset, buf)))
             .map_err(|e| match e.kind() {
                 io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
                     open_error(&path(), &e)
@@ -1382,6 +1532,42 @@ mod tests {
     /// Cached files never outlive their path: a file removed or replaced
     /// and made again reads as the new one, through any clone.
     #[test]
+    fn local_cache_follows_generation() {
+        let c: LocalCache<u32, u32, 2> = Default::default();
+        let g = Arc::new(Gen::default());
+        let get = |g: &Arc<Gen>, k, v: u32| {
+            (c.with(g, k, || Ok::<_, ()>(Arc::new(v)), |x| *x)).map(|r| r.unwrap())
+        };
+        assert_eq!(get(&g, 1, 10), Some(10));
+        assert_eq!(get(&g, 1, 11), Some(10));
+        g.bump();
+        assert_eq!(get(&g, 1, 12), Some(12));
+        // at most N: the oldest goes
+        get(&g, 2, 20);
+        get(&g, 3, 30);
+        assert_eq!(get(&g, 1, 13), Some(13));
+        // another table's entries aren't taken for this one's
+        let g2 = Arc::new(Gen::default());
+        assert_eq!(get(&g2, 1, 99), Some(99));
+        assert_eq!(get(&g, 1, 14), Some(14));
+        // a bump while loading: used once, not kept
+        let r = c.with(
+            &g,
+            5,
+            || {
+                g.bump();
+                Ok::<_, ()>(Arc::new(50))
+            },
+            |x| *x,
+        );
+        assert_eq!(r, Some(Ok(50)));
+        assert_eq!(get(&g, 5, 51), Some(51));
+        // busy (another thread of the session): use the table
+        let _busy = c.0.lock().unwrap();
+        assert_eq!(get(&g, 5, 52), None);
+    }
+
+    #[test]
     fn fd_cache_follows_files() {
         let dir = std::env::temp_dir().join(format!("smgr-fds-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("base/5")).unwrap();
@@ -1394,9 +1580,13 @@ mod tests {
             backend: None,
         };
         let page = |b: u8| [b; BLCKSZ];
+        // (each through a session file cache of its own, as the pool reads)
+        let caches = [FileCache::default(), FileCache::default()];
         let read = |s: &Smgr, blk| {
             let mut p = [0; BLCKSZ];
-            s.read_block(&r, Fork::Main, blk, &mut p).map(|_| p[0])
+            let c = &caches[std::ptr::eq(s, &other) as usize];
+            s.read_block_in(Some(c), &r, Fork::Main, blk, &mut p)
+                .map(|_| p[0])
         };
         s.create(&r, Fork::Main).unwrap();
         s.write_block(&r, Fork::Main, 0, &page(1)).unwrap();

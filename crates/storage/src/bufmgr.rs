@@ -348,8 +348,12 @@ struct Shared {
     /// `frameless`'s size, so a miss skips its lock when it's empty
     /// (changed for a tag under the tag's partition lock, then read there).
     frameless_n: AtomicUsize,
-    /// Each fork's size, counting blocks not yet written.
-    nblocks: RwLock<TagMap<(RelFileLocator, Fork), u32>>,
+    /// Each fork's size, counting blocks not yet written: a cell per fork
+    /// that sessions also read from their own caches ([`SessionIo`]'s
+    /// `sizes`), so a hot relation's size is read without this lock.
+    nblocks: RwLock<TagMap<(RelFileLocator, Fork), Arc<AtomicU32>>>,
+    /// Bumped under `nblocks`' write lock whenever cells go.
+    nblocks_gen: Arc<crate::smgr::Gen>,
     /// `RelationNeedsWAL` by relation: not temp, no init fork (unlogged).
     logged: RwLock<TagMap<RelFileLocator, bool>>,
     /// Fork files written since the last checkpoint, which fsyncs them
@@ -511,6 +515,13 @@ pub struct SessionIo {
     pub ignore_checksum_failure: AtomicBool,
     /// What reading damaged pages raised ([`Self::take_damaged`]).
     damaged: Mutex<Damaged>,
+    /// The segment files this session reads blocks from.
+    files: crate::smgr::FileCache,
+    /// The size cells of the forks it reads ([`Shared::nblocks`]).
+    sizes: crate::smgr::LocalCache<(RelFileLocator, Fork), AtomicU32, 16>,
+    /// The xmin and fast-path lock slots its last transaction had.
+    pub(crate) xmin_hint: crate::xact::SlotHint<crate::xact::XminSlot>,
+    pub(crate) fast_hint: crate::xact::SlotHint<crate::lmgr::FastSlot>,
 }
 
 /// Messages for the session to send (or log), and checksum failures per
@@ -753,6 +764,7 @@ impl Shared {
             frameless: Mutex::default(),
             frameless_n: AtomicUsize::new(0),
             nblocks: RwLock::default(),
+            nblocks_gen: Arc::default(),
             logged: RwLock::default(),
             unsynced: Mutex::default(),
             counters: Mutex::default(),
@@ -1332,7 +1344,7 @@ impl Shared {
         io.count_usage(|u| u.reads += 1);
         let (rel, fork, blk) = tag;
         let w = io.wait.start(crate::wait_event::DATA_FILE_READ);
-        let r = smgr.read_block(&rel, fork, blk, &mut page);
+        let r = smgr.read_block_in(Some(&io.files), &rel, fork, blk, &mut page);
         drop(w);
         if let Err(e) = r {
             match idx {
@@ -1387,7 +1399,7 @@ impl Shared {
         let w = io.wait.start(crate::wait_event::DATA_FILE_READ);
         let r = {
             let mut bufs: Vec<&mut [u8; BLCKSZ]> = run.iter_mut().map(|(_, p)| &mut **p).collect();
-            smgr.read_blocks(&rel, fork, blk, &mut bufs)
+            smgr.read_blocks_in(Some(&io.files), &rel, fork, blk, &mut bufs)
         };
         drop(w);
         let got = match r {
@@ -1513,28 +1525,62 @@ impl Shared {
         }
     }
 
-    /// `RelationGetNumberOfBlocks`, counting extensions not yet on disk.
-    fn nblocks(&self, smgr: &Smgr, rel: RelFileLocator, fork: Fork) -> Result<u32> {
-        if let Some(&n) = rd(&self.nblocks).get(&(rel, fork)) {
-            return Ok(n);
+    /// `RelationGetNumberOfBlocks`, counting extensions not yet on disk;
+    /// through `io`'s cache of size cells if given.
+    fn nblocks(
+        &self,
+        io: Option<&SessionIo>,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+    ) -> Result<u32> {
+        let load = || self.nblocks_cell(smgr, rel, fork);
+        let get = |n: &AtomicU32| n.load(Ordering::SeqCst);
+        if let Some(r) = io.and_then(|io| io.sizes.with(&self.nblocks_gen, (rel, fork), load, get))
+        {
+            return r;
+        }
+        if let Some(n) = rd(&self.nblocks).get(&(rel, fork)) {
+            return Ok(get(n));
+        }
+        let n = self.nblocks_cell(smgr, rel, fork)?;
+        Ok(get(&n))
+    }
+
+    /// The cell of a fork's size, made from the file's if there is none.
+    fn nblocks_cell(&self, smgr: &Smgr, rel: RelFileLocator, fork: Fork) -> Result<Arc<AtomicU32>> {
+        if let Some(n) = rd(&self.nblocks).get(&(rel, fork)) {
+            return Ok(n.clone());
         }
         // Looked up and stored under one lock, so a checkpoint forgetting
         // the sizes can't leave one read before its writes behind.
         let mut m = wr(&self.nblocks);
-        if let Some(&n) = m.get(&(rel, fork)) {
-            return Ok(n);
+        if let Some(n) = m.get(&(rel, fork)) {
+            return Ok(n.clone());
         }
         let n = if fork != Fork::Main && !smgr.exists(&rel, fork) {
             0
         } else {
             smgr.nblocks(&rel, fork)?
         };
-        m.insert((rel, fork), n);
+        let n = Arc::new(AtomicU32::new(n));
+        m.insert((rel, fork), n.clone());
         Ok(n)
     }
 
     fn set_nblocks(&self, rel: RelFileLocator, fork: Fork, n: u32) {
-        wr(&self.nblocks).insert((rel, fork), n);
+        let mut m = wr(&self.nblocks);
+        match m.get(&(rel, fork)) {
+            Some(c) => c.store(n, Ordering::SeqCst),
+            None => drop(m.insert((rel, fork), Arc::new(AtomicU32::new(n)))),
+        }
+    }
+
+    /// Drop the size cells `drop` picks.
+    fn forget_nblocks(&self, drop: impl Fn(&(RelFileLocator, Fork)) -> bool) {
+        let mut m = wr(&self.nblocks);
+        self.nblocks_gen.bump();
+        m.retain(|t, _| !drop(t));
     }
 
     /// `RelationNeedsWAL` for a relation's files: not temporary, and not
@@ -1620,10 +1666,7 @@ impl Shared {
         *self.next_victim.get_mut() = 0;
         *self.counters.get_mut().unwrap_or_else(|e| e.into_inner()) = IoCounters::default();
         self.sweep_evictions = Default::default();
-        self.nblocks
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.forget_nblocks(|_| true);
         self.logged
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
@@ -2105,7 +2148,7 @@ impl Pool {
 
     /// `RelationGetNumberOfBlocks`, counting extensions not yet on disk.
     pub fn nblocks(&mut self, smgr: &Smgr, rel: RelFileLocator, fork: Fork) -> Result<u32> {
-        self.sh.nblocks(smgr, rel, fork)
+        self.sh.nblocks(Some(&self.io), smgr, rel, fork)
     }
 
     /// A page to modify (`ReadBuffer` + exclusive lock + `MarkBufferDirty`).
@@ -2432,7 +2475,7 @@ impl Pool {
             self.local_mut(b).0.drop_rel(rel, None);
         }
         self.drop_where(|t| t.0 == rel);
-        wr(&self.sh.nblocks).retain(|t, _| t.0 != rel);
+        self.sh.forget_nblocks(|t| t.0 == rel);
         lk(&self.sh.unsynced).retain(|t| t.0 != rel);
         wr(&self.sh.logged).remove(&rel);
     }
@@ -2609,7 +2652,7 @@ impl Pool {
     pub fn forget_db(&mut self, db: crate::Db) {
         let ours = |r: &RelFileLocator| r.db == db.oid && r.spc == db.tablespace;
         self.drop_where(|t| ours(&t.0));
-        wr(&self.sh.nblocks).retain(|t, _| !ours(&t.0));
+        self.sh.forget_nblocks(|t| ours(&t.0));
         lk(&self.sh.unsynced).retain(|t| !ours(&t.0));
         wr(&self.sh.logged).retain(|r, _| !ours(r));
         if let Some((_, l)) = self.local.get_mut() {
@@ -3085,7 +3128,19 @@ impl Buffers {
 
     /// [`Pool::nblocks`], without a guard.
     pub fn nblocks(&self, smgr: &Smgr, rel: RelFileLocator, fork: Fork) -> Result<u32> {
-        self.shared().nblocks(smgr, rel, fork)
+        self.shared().nblocks(None, smgr, rel, fork)
+    }
+
+    /// [`Self::nblocks`] through session `io`'s cache: no shared lock
+    /// for a fork it read the size of before.
+    pub fn nblocks_in(
+        &self,
+        io: &SessionIo,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+    ) -> Result<u32> {
+        self.shared().nblocks(Some(io), smgr, rel, fork)
     }
 
     /// [`Pool::is_cached`], without a guard.
