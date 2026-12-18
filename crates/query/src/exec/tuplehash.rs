@@ -24,9 +24,7 @@ fn is_builtin(f: &Support, name: &str) -> bool {
 #[inline]
 pub fn hash_datum(f: &Support, int4: bool, v: &Datum) -> Result<u32> {
     if int4 {
-        return Ok(types::hashfn::hash_bytes(
-            &(v.as_i32() as u32).to_le_bytes(),
-        ));
+        return Ok(types::hashfn::hash_uint32(v.as_i32() as u32));
     }
     Ok(f.call(std::slice::from_ref(v))?.as_i32() as u32)
 }

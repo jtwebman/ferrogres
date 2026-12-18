@@ -58,13 +58,19 @@ fn match_literals(mut t: &[u8], p: &[u8]) -> Option<bool> {
     let Some(last) = lits.next_back() else {
         return Some(t == p);
     };
-    let Some(rest) = t.strip_prefix(first) else {
-        return Some(false);
-    };
-    t = match rest.strip_suffix(last) {
-        Some(r) => r,
-        None => return Some(false),
-    };
+    // (an empty literal: no compare, it is a memcmp call)
+    if !first.is_empty() {
+        let Some(rest) = t.strip_prefix(first) else {
+            return Some(false);
+        };
+        t = rest;
+    }
+    if !last.is_empty() {
+        let Some(rest) = t.strip_suffix(last) else {
+            return Some(false);
+        };
+        t = rest;
+    }
     for lit in lits.filter(|l| !l.is_empty()) {
         match find(t, lit) {
             Some(i) => t = &t[i + lit.len()..],
