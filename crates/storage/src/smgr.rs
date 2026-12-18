@@ -162,7 +162,7 @@ const MAX_FILES: usize = 1000;
 #[derive(Debug, Default)]
 struct Fds {
     /// File, last use (by `clock`), open flags.
-    files: HashMap<String, (Arc<File>, AtomicU64, i32)>,
+    files: crate::FastMap<String, (Arc<File>, AtomicU64, i32)>,
     /// The paths of relation segments blocks were read from
     /// ([`Smgr::block_file`]): formatted once per segment, not per block
     /// read, and looked up with the file under one lock. A path never goes

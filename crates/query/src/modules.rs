@@ -792,11 +792,10 @@ pub fn server_hooks(libs: &ext::Libraries, g: &Guc) -> Vec<&'static dyn eh::Serv
 /// `IsQueryIdEnabled`: `compute_query_id` is on or regress, or auto and a
 /// loaded library asked for query identifiers (`EnableQueryId`).
 pub fn query_id_enabled(libs: &ext::Libraries, g: &Guc) -> bool {
-    match g.show_opt("compute_query_id").as_deref() {
-        Some("off") => false,
-        Some("auto") | None => {
-            !g.loaded_libraries().is_empty() && loaded(libs, g).any(|(_, h)| h.query_id)
-        }
+    // (by value: SHOW's string would be made per statement)
+    match g.enum_str("compute_query_id") {
+        "off" => false,
+        "auto" => !g.loaded_libraries().is_empty() && loaded(libs, g).any(|(_, h)| h.query_id),
         _ => true,
     }
 }

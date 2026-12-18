@@ -1921,3 +1921,158 @@ The estimate is histogram_selectivity's matches among the 99 inner bounds of p_n
 
 Stock seeds ANALYZE from pg_global_prng_state (random per backend), so a fixed-seed match isn't possible; compare
 Q9 plans after pinning the estimate (re-ANALYZE part until both agree), not across one random draw.
+
+## P5-69 per-statement work outside the planner (Linux, 2026-12-18)
+
+pgbench select-only (`-S`, simple protocol), `-S -M prepared` (P) and `SELECT 1` (one), scale 100, in the Linux
+container. CPU per statement = server CPU (stock: postmaster cutime+cstime of exited backends; ours: process
+utime+stime) / transactions; 10 s runs, stock / main (base) / this branch taking turns in rotating order, base and
+ours on one data dir. The host was busy (other agent, VM swapping), so S rounds spread 40-90 us; read medians.
+
+Syscalls per statement (strace -f, c=1, N=20000; busiest thread), same before and after:
+
+| | stock S | ours S | stock one | ours one |
+|---|---|---|---|---|
+| recvfrom | 1.00 | 1.00 | 1.00 | 1.00 |
+| sendto | 1.00 | 1.00 | 1.00 | 1.00 |
+| pread64 | 1.76 | 1.77 | - | - |
+| lseek | 2.00 | - | - | - |
+| epoll_pwait | 0.00 | 1.00 | 0.00 | 1.00 |
+| total | 5.77 | 4.78 | 2.01 | 3.00 |
+
+Ours waits in epoll before each read; stock under strace never sees EAGAIN, but without strace it reads, gets
+EAGAIN, then waits, so ours is no worse when idle. No clock_gettime, sigprocmask, setitimer, futex or kill on
+either side per statement (clocks are vDSO).
+
+What was per-statement work and is gone:
+
+- GUC reads: 42 by-name lookups and 52 `Guc::memo` calls per simple statement -> about 4 and 0. `Guc::changes()`
+  is now a values id new on every change, and the session keeps the settings the protocol loop, logging, timeouts,
+  and the query context read (`tcop::Hot`) and rebuilds them only when the id moves. The same for
+  `DateTimeConfig` (built when a setting changes, lent to the query context instead of cloned 3x per statement).
+- Clock reads: 5 per simple statement -> 3 (stock 4). Query/Execute read the clock once at dispatch and use it as
+  statement_timestamp() and pg_stat_activity.query_start/xact_start, as stock does; log_duration is
+  now - statement start (postgres.c check_log_duration).
+- Shared counters bumped by every session: the committed catalogs are read without the shared RwLock while the
+  catalog generation holds; the catalog and cluster `Arc`s are borrowed or set only when changed.
+- One query context (and one snapshot) for a simple query's prepare and its permission check (stock takes 2
+  snapshots per simple SELECT; so do we now).
+- SaveTransactionCharacteristics only for AND CHAIN; command tags and compute_query_id without allocating;
+  FxHash for smgr's open-file map and the shared catalog map.
+
+CPU per statement, us (median of 5 rounds at c=1, of 3 at c=8; tps in brackets):
+
+| | stock | base (main) | this branch |
+|---|---|---|---|
+| one c=1 | 15.1 (29.3k) | 25.0 (22.7k) | 23.4 (23.9k) |
+| S c=1 | 52.7 | 66.1 | 63.5 |
+| P c=1 | 27.4 | 35.6 | 32.3 |
+| one c=8 | 4.7 (863k) | 17.5 (287k) | 10.9 (438k) |
+| S c=8 | 47.9 | 45.7 | 47.0 (best 40.5 vs base 44.8) |
+
+An earlier run of the same kind (before the last commit) gave one c=1 base 25.0 / ours 20.3. At c=8 the
+shared-`Arc` and shared-lock removals matter most: `SELECT 1` +53% tps.
+
+Left, by profile share of select-only (c=1 and c=8, perf --no-inline):
+
+- prepare ~30% (planner 17%, analyze 5%): P5-67.
+- executor startup ~7% (`exec::init`: index keys, expression compile, catalog lookups through SipHash maps and a
+  proc scan): catalog crate, P5-73.
+- dropping plan trees ~2%: P5-64 (arena).
+- commit/start of the implicit transaction ~5%: P5-70.
+- smgr `block_file` takes a shared RwLock, a shared clock `fetch_add` and a shared `Arc<File>` count per block
+  read (0.6% at c=8, and contention grows with clients): storage, not done here.
+- the lock-wait context (`LockWait`) is still rebuilt per transaction (its catalog-accepted state resets).
+- c=8 kernel time: `copy_to_user` 6.7% and spinlock 6% from pread of data pages (stock reads from shared buffers).
+
+## P5-70 tpcb syscalls and commit path per transaction (Linux, 2026-12-18)
+
+pgbench tpcb (simple protocol, `BEGIN; 5 statements; END;`), scale 100, the Linux container. Scripts kept in the
+worktree's `build/scratch` (strace.sh, bench.sh, profstock.sh, buckets.sh, sub.sh, walstats.sh).
+
+Syscalls per transaction (`strace -f -c` on every server process/thread, c=1, 4000 transactions after a warm-up):
+
+| | stock | ours before | ours after |
+|---|---|---|---|
+| recvfrom | 7.01 | 7.00 | 7.00 |
+| sendto | 7.00 | 7.00 | 7.00 |
+| epoll_pwait | 0.02 | 7.00 | 7.00 |
+| lseek | 8.02 | - | - |
+| pread64 | 1.86 | 1.85 | 1.86 |
+| pwrite64 (WAL, one per commit, 16-24 kB) | 1.01 | 1.01 | 1.01 |
+| fdatasync | 1.00 | 1.00 | 1.00 |
+| futex | 0.00 | 1.03 | 0.04 |
+| total | 26.01 | 25.97 | 24.98 |
+
+No kill, setitimer, sigprocmask or clock syscalls per transaction on either side (clocks are vDSO); the WAL goes
+out in one pwrite per commit on both. The one extra was a futex wake after every flush: releasing the WAL write
+lock always called `notify_all` (Rust's condvar does the syscall even with no waiter). Stock's epoll_pwait is
+missing only under strace (the slowed server never finds the socket empty); without strace it reads, gets
+EAGAIN and then waits, so our epoll-then-read is one syscall fewer per statement.
+
+Where the CPU goes (`perf record -F 499 --call-graph fp` on our server and on stock's backends; each sample put
+in the deepest bucket on its stack; us per transaction = samples / 499 / transactions in the window):
+
+| bucket | stock c=1 | ours c=1 | stock c=8 | ours c=8 |
+|---|---|---|---|---|
+| total | 198 | 244 | 259 | 322 |
+| plan | 25.6 | 36.8 | 34.2 | 40.2 |
+| analyze (+ lock_query) | 9.6 | 16.1 | 18.7 | 24.9 |
+| parse | 7.0 | 9.9 | 15.3 | 13.9 |
+| rewrite | 1.5 | 3.4 | 1.7 | 5.3 |
+| prepare, outside those (fold_query, aclchk::mark, walks) | - | 10.8 | - | 13.2 |
+| executor startup (stock: + ExecutorEnd) | 8.1 | 15.8 | 10.0 | 20.1 |
+| executor run (heap/btree/WAL insert, no I/O) | 26.5 | 37.2 | 28.6 | 45.7 |
+| data page pread | 26.2 | 22.0 | 12.9 | 15.1 |
+| eviction writes | 14.6 | 9.4 | 10.7 | 10.6 |
+| commit WAL write + fdatasync | 21.1 | 20.1 | 28.7 | 24.1 |
+| commit, the rest | 3.3 | 3.2 | 5.4 | 4.9 |
+| start transaction command | 0.4 | 1.5 | 1.3 | 2.3 |
+| send (kernel wakeup of the client) | 26.4 | 25.5 | 47.9 | 46.0 |
+| recv / wait | 13.8 | 12.3 | 28.7 | 22.7 |
+| tcop simple query, outside the above | 3.3 | 13.4 | 6.8 | 18.6 |
+| protocol loop / other | 10.8 | 6.2 | 7.7 | 14.1 |
+
+So the syscalls and the commit path cost what stock's do (kernel time is a smaller share of ours only because
+our user time is larger). The gap is user time in front-end and executor work: plan +6-11, prepare outside
+parse/analyze/plan +11-13, executor startup +8-10, executor run +11-17, analyze +6, tcop's own +10-12 (dropping
+the plan and parse trees ~3.2, unnamed statement/portal map ~1.3, utility hooks for BEGIN/END ~1.4, statement
+snapshot ~1.2, datetime config ~0.9, per-statement clock reads). Executor startup per DML statement: index scan
+init 5.4 (IndexKeys compile 1.8, btree_cached 0.7), `open_indexes` 2.2-2.7 (index_info rebuilt per statement:
+quoted column names, constraint scan), target-list compile 2.3. Our growth from c=1 to c=8 (+32%) matches
+stock's (+30%): nothing contended shows. The lock-wait context rebuild is 0.1 us per transaction
+(`set_lock_wait`), left as is.
+
+WAL: record types per transaction = stock (HOT_UPDATE x3, INSERT, COMMIT, with FPI_FOR_HINT / PRUNE_ON_ACCESS
+where a page needs it), for 3 transactions at c=1 and 8000 at c=8 (`pg_waldump --stats=record`: the same record
+types; counts of FPI_FOR_HINT / PRUNE_ON_ACCESS depend on each data dir's history and checkpoint timing).
+
+Landed:
+
+- WAL write lock (`WalIo`): waiters counted under its mutex; the release wakes only if someone waits (no futex
+  per commit at c=1). Flush order unchanged.
+- `SyncRepWaitForLSN`: no synchronous standbys defined -> return before taking the sync-rep mutex and cloning
+  the interrupt closures (syncrep.c reads `sync_standbys_status` unlocked the same way); was a global mutex per
+  commit with the default `max_wal_senders`.
+- END / COMMIT save the transaction characteristics only for AND CHAIN (3 GUC reads + 3 Strings per commit).
+- ModifyTable startup: the RLS check layout only with RLS checks, RETURNING's OLD/NEW layout only with
+  RETURNING, the stored-generated layout only with stored generated columns; the per-statement "rows changed by
+  me" set uses the fast hasher (no RandomState / SipHash per row).
+
+CPU per transaction, us (bench.sh: stock / main / branch taking turns, 10 s runs, median of 5 rounds; stock =
+its backends + live background processes, ours = the whole process; tps medians in brackets):
+
+| | stock | main | branch |
+|---|---|---|---|
+| c=1 | 219 (1146) | 231 (2375) | 229 (2329) |
+| c=8 | 294 (4900) | 351 (7509) | 342 (6486) |
+
+The host was busy (load 1.3-4.9, other agent); rounds spread 10-30%, so the branch's 1-3% is within the noise.
+Ours/stock CPU per transaction was 1.05 (c=1) and 1.16-1.19 (c=8) in these runs, 1.23-1.24 by the profiles;
+the 1.4x of P5-32c no longer shows. (Stock's tps is lower at c=1 in these runs: time spent waiting, not on
+CPU, not looked into.)
+
+Left (outside server/storage): planner and analyzer CPU; prepare work outside them (fold_query 2.9, aclchk::mark
+2.4 us/xact); executor startup per DML statement (index_info per statement -> cache it with the catalog
+snapshot; IndexKeys / target list compile); executor run (btree descent and heap fetch per statement: stock
+26.5 vs ours 37.2 us/xact at c=1); dropping plan/parse trees (P5-64 arena).

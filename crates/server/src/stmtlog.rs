@@ -7,7 +7,6 @@
 use crate::session::Session;
 use errors::{PgError, args, report, sqlstate};
 use parser::ast::Stmt;
-use std::time::Instant;
 
 /// `LOGSTMT_DDL`, `LOGSTMT_MOD`, `LOGSTMT_ALL`.
 const DDL: u8 = 1;
@@ -67,7 +66,7 @@ fn level(s: &Stmt) -> u8 {
 
 /// `check_log_statement`.
 fn check(sess: &mut Session, sql: &str) -> bool {
-    let setting = match sess.guc.enum_str("log_statement") {
+    let setting = match sess.hot().log_statement {
         "none" => return false,
         "ddl" => DDL,
         "mod" => MOD,
@@ -203,21 +202,24 @@ fn params_detail(sess: &Session, portal: &str) -> Option<String> {
     (!p.is_empty()).then(|| format!("Parameters: {p}"))
 }
 
-/// `check_log_duration` and the "duration: ..." lines. `t0` is when the
-/// message arrived (the statement start).
-pub fn duration(sess: &mut Session, t0: Instant, was_logged: bool, kind: Kind) {
-    let g = &sess.guc;
+/// `check_log_duration` and the "duration: ..." lines, timed from the
+/// statement start (`GetCurrentStatementStartTimestamp`): no clock read
+/// unless a duration may be logged.
+pub fn duration(sess: &mut Session, was_logged: bool, kind: Kind) {
+    let hot = sess.hot();
     let (log_duration, min, min_sample) = (
-        g.bool("log_duration"),
-        g.int("log_min_duration_statement"),
-        g.int("log_min_duration_sample"),
+        hot.log_duration,
+        hot.log_min_duration_statement,
+        hot.log_min_duration_sample,
     );
+    let g = &sess.guc;
     let sampled = sess.log.xact_sampled();
     if !(log_duration || min >= 0 || min_sample >= 0 || sampled) {
         return;
     }
-    let el = t0.elapsed();
-    let (secs, usecs) = (el.as_secs() as i64, i64::from(el.subsec_micros()));
+    // matches src/backend/utils/adt/timestamp.c TimestampDifference
+    let el = (types::datetime::current_timestamp() - sess.xact.stmt_start).max(0);
+    let (secs, usecs) = (el / 1_000_000, el % 1_000_000);
     let msecs = usecs / 1000;
     let exceeded = |m: i32| {
         m == 0 || (m > 0 && (secs > i64::from(m) / 1000 || secs * 1000 + msecs >= i64::from(m)))

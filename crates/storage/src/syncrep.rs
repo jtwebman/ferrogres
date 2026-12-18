@@ -51,6 +51,9 @@ struct State {
 pub struct SyncRep {
     st: Mutex<State>,
     cv: Condvar,
+    /// `config.is_some()`, read without the lock (`sync_standbys_status`'s
+    /// `SYNC_STANDBY_DEFINED`).
+    defined: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for SyncRep {
@@ -78,8 +81,16 @@ impl SyncRep {
     /// (`SyncRepUpdateSyncStandbysDefined`): with none left, every waiter
     /// goes.
     pub fn set_config(&self, config: Option<Config>) {
-        self.lock().config = config;
+        let mut st = self.lock();
+        (self.defined).store(config.is_some(), std::sync::atomic::Ordering::Release);
+        st.config = config;
+        drop(st);
         self.cv.notify_all();
+    }
+
+    /// Synchronous standbys are defined: a commit waits for them.
+    pub fn defined(&self) -> bool {
+        self.defined.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn config(&self) -> Option<Config> {

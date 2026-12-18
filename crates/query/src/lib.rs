@@ -1888,13 +1888,16 @@ fn execute_params_ex(
             sink(output_row(&io, cols, r)?, Vec::new())?;
         }
     }
-    let tag = match p.query.command_type {
-        CmdType::Select => format!("SELECT {count}"),
-        CmdType::Insert => format!("INSERT 0 {count}"),
-        CmdType::Update => format!("UPDATE {count}"),
-        CmdType::Delete => format!("DELETE {count}"),
-        CmdType::Merge => format!("MERGE {count}"),
-    };
+    // (no format!: its machinery costs more than the rest of a tag)
+    let mut tag = match p.query.command_type {
+        CmdType::Select => "SELECT ",
+        CmdType::Insert => "INSERT 0 ",
+        CmdType::Update => "UPDATE ",
+        CmdType::Delete => "DELETE ",
+        CmdType::Merge => "MERGE ",
+    }
+    .to_string();
+    tag += &count.to_string();
     let mut n = p.notices.take();
     n.append(&mut pending);
     Ok((tag, n))

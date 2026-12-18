@@ -484,14 +484,14 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: hash_mem asserts Memory and Disk for the spilled cases and they equal stock.
 
 ### P5-69 simple-query path CPU (select-only 0.6-0.76x, CPU/statement 1.3-1.9x)
-- status: doing (p5-69 agent, Linux)
+- status: done (p5-69 2026-12-18, Linux: syscalls/statement already = stock (recv/send 1/1, pread 1.77; our 1 epoll_pwait vs stock's EAGAIN read is a wash). Session::hot caches per-statement settings + DateTimeConfig per GUC change (42 lookups + 52 cache calls -> ~4 + 0); one clock read at Query/Execute dispatch = statement_timestamp = query_start; Catalogs::get_cached (lock-free while the generation holds; generation bumped under the map write lock before each change); catalog/cluster borrowed, not Arc-counted per statement; one query context for prepare + permission check; save_chars only for AND CHAIN; FxHash smgr open-file map + shared catalog map; strace in docker image. CPU/statement us (stock/base/branch): SELECT 1 c=1 15.1/25.0/23.4, -S c=1 52.7/66.1/63.5, -S prepared 27.4/35.6/32.3, SELECT 1 c=8 863k/287k/438k tps, -S c=8 flat. Left: prepare ~30% (planner), executor startup ~7% (P5-73), implicit xact start/commit ~5% (P5-70), per-block storage lock/counter + pread at c=8 (P5-74), lock-wait context rebuilt per xact)
 - deps: none
 - owns: crates/server (tcop simple query, session), crates/guc, crates/query entry points
 - do: from P5-32c (Linux, re-profile with the +lse fix first): parse+plan 31% of server CPU, execute 31%, syscalls 20%, malloc/free ~5% for `SELECT abalance FROM pgbench_accounts WHERE aid = $1`. Planner trims are exhausted (P5-36 slices 1-6, P5-64). Look outside the planner: per-statement GUC resolution (resolve on SET, not per statement), clock_gettime calls per statement vs stock's (statement_timestamp once; skip timing when track_* off), syscalls per statement vs stock (strace -c both servers: recv/send batching, sigprocmask, getrusage), executor startup/shutdown per statement, result row encoding. Compare per-statement syscall counts and the non-planner parts of the profile with stock's postgres -s / perf.
 - done when: syscalls and CPU per select-only statement before/after on Linux, closer to stock; stock binary green.
 
 ### P5-70 tpcb syscalls and commit path per transaction (CPU/xact ~1.4x)
-- status: todo
+- status: done (p5-70 2026-12-18, Linux: the 1.4x was the swapping P5-32c host; re-measured CPU/xact us stock/main/branch c=1 219/231/229, c=8 294/351/342 (busy host, gain within noise). WAL write lock counts waiters (no futex wake per commit: futex/xact 1.03 -> 0.04), SyncRep::defined read unlocked (syncrep.c), END saves characteristics only for AND CHAIN, ModifyTable RLS/RETURNING/generated layouts only when used. Syscalls/xact 25 vs stock 26 (we skip stock's 8 lseek, add 7 epoll_pwait). WAL record types/xact = stock (pg_waldump). Per-xact c=1 split stock/ours us: plan 25.6/36.8, prepare extras (const fold 2.9, permission marking 2.4) 0/10.8, executor startup 8.1/15.8 (target index info rebuilt per statement 2.2-2.7 -> P5-75, index scan startup 5.4), run 26.5/37.2 (btree descent + heap fetch), analyze 9.6/16.1, simple-query rest 3.3/13.4, commit 3.3/3.2. Scripts: build/scratch/p570/ (bench.sh = stock/main/branch rotation, reads build/ferro-base in ferro-linux-work))
 - deps: none
 - owns: crates/server session/tcop, crates/storage (xact commit, WAL write/flush calls)
 - do: from P5-32c: 31% of tpcb CPU is in syscalls, planner 24% over 7 statements. strace -c -f on each server for N transactions: syscalls per xact by type (pwrite/fdatasync/futex/clock_gettime/recvfrom/sendto/epoll/kill); remove ours beyond stock's (e.g. per-statement clock reads where stock uses the cached statement start, extra futex wakes, WAL writes split in pieces, per-statement setitimer for statement_timeout). Then re-measure CPU/xact.
@@ -512,11 +512,25 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: COPY with index before/after on Linux; WAL record list = stock; crashtest + stock binary green.
 
 ### P5-73 create/drop table loop (1.55x): catalog snapshot updates
-- status: todo
+- status: doing (p5-73 agent, macOS)
 - deps: none
 - owns: crates/catalog (CatalogSnapshot), crates/query DDL paths
 - do: from P5-32c profile: catalog snapshot cloning per DDL step, SipHash-keyed maps, CatalogSnapshot::proc scans. Make snapshot updates copy-on-write per catalog (Arc per table, clone only the changed one), FxHash for internal maps, procs by index; re-profile after.
 - done when: create/drop loop before/after (macOS and Linux); catalog rows/data dir files = stock; stock binary green.
+
+### P5-74 select-only c=8: pread per block and per-block shared state in storage
+- status: doing (p5-74 agent, Linux)
+- deps: none
+- owns: crates/storage (bufmgr read path, smgr)
+- do: from P5-69 (Linux, -S c=8): ~13% of time is kernel copy from pread of data pages on every block, where stock serves them from shared buffers; each block read also takes a shared lock, bumps a shared counter and a shared file-handle count (0.6% at c=8, grows with clients). First find why hits miss the pool (pool size vs shared_buffers, which pages are read, eviction, whether index/heap pages are kept after the read); count preads per statement ours vs stock at c=1 and c=8 (strace -c -f). Then make the hit path take no shared lock (bufmgr.c BufTableLookup partition locks + PinBuffer CAS).
+- done when: preads/statement and -S tps at c=1/8/32 before/after on Linux; crashtest + stock binary green.
+
+### P5-75 tpcb executor startup and prepare extras (CPU/xact c=8 ~1.16x)
+- status: todo
+- deps: P5-73
+- owns: crates/catalog (relcache-like per-snapshot caches), crates/query (exec init, prepare)
+- do: from P5-70's per-xact split (c=1, us stock/ours): executor startup 8.1/15.8: the target relation's index info (ExecOpenIndices / BuildIndexInfo) is rebuilt every statement (2.2-2.7): cache it per catalog snapshot like rel_derived (P5-36f); index scan startup 5.4, target-list compile 2.3. Prepare work stock has no counterpart for: constant folding 2.9, permission marking 2.4 (fold into analyze/plan like stock's eval_const_expressions + setrefs). Simple-query rest 3.3/13.4: profile what is left after P5-69.
+- done when: per-xact bucket table before/after on Linux (P5-70 method, build/scratch/p570/); stock binary green.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -661,8 +675,11 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 
 ## Done log
+
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-18 P5-70: tpcb commit path: no futex wake per commit without waiters, unlocked sync-rep check, lazy ModifyTable layouts; syscalls/xact = stock, CPU/xact ~1.05x (c=1) / ~1.16x (c=8) on a re-measure (the 1.4x was the swapping host); WAL records = stock; batch check + crashtest 20/20 green; new P5-75.
+- 2026-12-18 P5-69: simple-query path outside the planner: settings cached per change, one clock read per statement, lock-free committed-catalog reads; SELECT 1 c=8 287k -> 438k tps, CPU/statement -5-9% at c=1; syscalls already = stock; batch check green (stock 576, regress 243/243, isolation 139/139, contrib 197/197); new P5-74.
 - 2026-12-18 P5-67: GROUP BY estimates count bool items as 2 like stock; check.sh --regress --isolation green (stock 576, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-18 P5-32c: Linux re-baseline: TPC-H serial 1.17x / default 1.19x stock (was 1.37/1.31), COPY plain 1.08x (was 2.63), create/drop 1.55x (was 2.93), tpcb CPU/xact 1.4x (was 1.6-1.7), select-only 0.61-0.76; tasks P5-69..P5-73; linux-profile.sh now keeps +lse.
 - 2026-12-18 P5-66: sort/hash sizes from real column types; Sort Disk and hash join Batches/Memory = stock; sort_disk test was vacuous, fixed; check.sh --regress --isolation green (stock 575, regress 243/243, isolation 139/139, contrib 197/197).

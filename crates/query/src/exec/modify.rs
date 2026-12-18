@@ -24,7 +24,6 @@ use crate::nodes::{
 use crate::trigger::{AfterQueue, BEFORE, DELETE, INSERT, INSTEAD, ROW, RelTriggers, UPDATE};
 use catalog::{PgAttribute, PgClass};
 use errors::{PgError, Result, error, sqlstate};
-use std::collections::HashSet;
 use std::rc::Rc;
 use storage::{Attr, Tid, TmFailure, heapam};
 use types::Datum;
@@ -734,6 +733,9 @@ pub(crate) fn stored_generated(
     attrs: &[PgAttribute],
 ) -> Result<Vec<(usize, ExprState)>> {
     let cat = cx.io.cat;
+    if !attrs.iter().any(|a| a.attgenerated == b's') {
+        return Ok(Vec::new());
+    }
     let mut layout: Layout = attrs
         .iter()
         .enumerate()
@@ -1224,7 +1226,7 @@ struct Mt<'c, 'p> {
     leaf_conflicts: Vec<(storage::Oid, Conflict<'p>)>,
     /// The rows this statement changed (to tell those from rows its
     /// triggers changed).
-    mine: HashSet<(storage::Oid, Tid)>,
+    mine: storage::FastSet<(storage::Oid, Tid)>,
     after: AfterQueue,
     /// MERGE: a row changed twice is an error, not skipped.
     merge: bool,
@@ -1523,7 +1525,9 @@ fn start_rows<'c, 'p>(
         router = Some(crate::partition::Router::for_insert(cat, *relid)?);
     }
     let attrs = main.attrs;
-    let rls = {
+    let rls = if wcos.is_empty() {
+        Vec::new()
+    } else {
         // (the row, then its ctid and tableoid: see `with_sys`)
         let mut layout: Layout = (attrs.iter().enumerate())
             .map(|(i, a)| ((*rti, a.attnum), i))
@@ -1562,7 +1566,7 @@ fn start_rows<'c, 'p>(
             partitioned,
             conflict: None,
             leaf_conflicts: Vec::new(),
-            mine: HashSet::new(),
+            mine: Default::default(),
             after: after.clone(),
             merge: true,
             want_old: uses_old_new(returning),
@@ -1608,7 +1612,10 @@ fn start_rows<'c, 'p>(
     for (i, v) in extras.iter().enumerate() {
         layout.insert((v.varno, v.varattno), attrs.len() + 2 + i);
     }
-    old_new_layout(&mut layout, *rti, attrs, attrs.len() + 2 + extras.len());
+    // (OLD/NEW appear only in RETURNING)
+    if !returning.is_empty() {
+        old_new_layout(&mut layout, *rti, attrs, attrs.len() + 2 + extras.len());
+    }
     let sys = uses_sys(returning);
     if sys {
         let n = attrs.len();
@@ -1707,7 +1714,7 @@ fn start_rows<'c, 'p>(
         partitioned,
         conflict,
         leaf_conflicts,
-        mine: HashSet::new(),
+        mine: Default::default(),
         after: after.clone(),
         merge: false,
         want_old: uses_old_new(returning),
