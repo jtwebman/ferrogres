@@ -30323,6 +30323,17 @@ fn subquery_stats() {
     );
 }
 
+/// `sql/group_estimates.sql` (P5-67: GROUP BY row estimates, estimate_num_groups:
+/// boolean keys, per-relation clamps, WHERE, expressions, no statistics, joins).
+#[test]
+fn group_estimates() {
+    difftest_file(
+        "group_estimates.sql",
+        include_str!("sql/group_estimates.sql"),
+        20,
+    );
+}
+
 /// `sql/join_removal.sql` (P1-176: left joins to a relation distinct for
 /// the join quals and read nowhere else are removed; semi joins to one are
 /// inner joins).

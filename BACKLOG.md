@@ -470,7 +470,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: sort_disk covers bool/int2/char columns equal to stock; hash join Batches/Memory Usage and HashAgg Memory/Disk lines equal to stock for a few cases incl. those types; stock binary + regress green.
 
 ### P5-67 multi-column GROUP BY row estimates differ from stock
-- status: doing (p5-67 agent, macOS)
+- status: done (p5-67: upstream estimate_num_groups counts any boolean-typed grouping expression as 2 groups at once (no Var expansion, no rel clamp); ours put a bool column with the rel's other columns (clamped: group by k,b ~20000 vs stock 40000), expanded `s > 100` to its Vars, returned input rows for `random() > 0.5` (volatile check first), and 1 for all-bool lists. Fix in plan/cost.rs num_groups. Stock test group_estimates (30000-row table so ANALYZE reads every row): 18 queries incl. joins, WHERE, expressions, no-stats column = stock. check.sh --regress --isolation green (stock 576). Left: SRF multiplier in grouping keys; dropping duplicates of known-equal Vars across rels; ExplainCtx::num_groups default-guess flag still counts Vars inside bool exprs (Memoize only))
 - deps: none
 - owns: crates/query/src/plan (estimate_num_groups, selfuncs)
 - do: from P5-66: `group by k, b` estimates rows=39930 on stock vs 20013 on ours; `group by k,b,q1..q5,c,s` 60000 vs 20055 (hash_mem.sql's hj_i-like tables). Compare with selfuncs.c estimate_num_groups: per-rel grouping of vars, product of ndistinct clamped to rel rows (clamp only when >1 var from the same rel), the reduction for restriction selectivity (estimate_num_groups' "reldistinct * (1 - pow(...))" adjustment), extended statistics (ndistinct), and expressions vs plain Vars. Different estimates change hash table sizing and plans.
@@ -484,7 +484,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: hash_mem asserts Memory and Disk for the spilled cases and they equal stock.
 
 ### P5-69 simple-query path CPU (select-only 0.6-0.76x, CPU/statement 1.3-1.9x)
-- status: todo
+- status: doing (p5-69 agent, Linux)
 - deps: none
 - owns: crates/server (tcop simple query, session), crates/guc, crates/query entry points
 - do: from P5-32c (Linux, re-profile with the +lse fix first): parse+plan 31% of server CPU, execute 31%, syscalls 20%, malloc/free ~5% for `SELECT abalance FROM pgbench_accounts WHERE aid = $1`. Planner trims are exhausted (P5-36 slices 1-6, P5-64). Look outside the planner: per-statement GUC resolution (resolve on SET, not per statement), clock_gettime calls per statement vs stock's (statement_timestamp once; skip timing when track_* off), syscalls per statement vs stock (strace -c both servers: recv/send batching, sigprocmask, getrusage), executor startup/shutdown per statement, result row encoding. Compare per-statement syscall counts and the non-planner parts of the profile with stock's postgres -s / perf.
@@ -512,7 +512,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: COPY with index before/after on Linux; WAL record list = stock; crashtest + stock binary green.
 
 ### P5-73 create/drop table loop (1.55x): catalog snapshot updates
-- status: todo
+- status: doing (p5-73 agent, macOS)
 - deps: none
 - owns: crates/catalog (CatalogSnapshot), crates/query DDL paths
 - do: from P5-32c profile: catalog snapshot cloning per DDL step, SipHash-keyed maps, CatalogSnapshot::proc scans. Make snapshot updates copy-on-write per catalog (Arc per table, clone only the changed one), FxHash for internal maps, procs by index; re-profile after.
@@ -663,6 +663,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-18 P5-67: GROUP BY estimates count bool items as 2 like stock; check.sh --regress --isolation green (stock 576, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-18 P5-32c: Linux re-baseline: TPC-H serial 1.17x / default 1.19x stock (was 1.37/1.31), COPY plain 1.08x (was 2.63), create/drop 1.55x (was 2.93), tpcb CPU/xact 1.4x (was 1.6-1.7), select-only 0.61-0.76; tasks P5-69..P5-73; linux-profile.sh now keeps +lse.
 - 2026-12-18 P5-66: sort/hash sizes from real column types; Sort Disk and hash join Batches/Memory = stock; sort_disk test was vacuous, fixed; check.sh --regress --isolation green (stock 575, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-18 P5-61: heap scan per-page tuple parsing, qual stages reuse walks; Linux cached Q6 1.21x -> ~1.0x stock; check.sh --regress --isolation green (stock 574, regress 243/243, isolation 139/139, contrib 197/197), crashtest 20/20.
