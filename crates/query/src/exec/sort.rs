@@ -647,7 +647,7 @@ pub(crate) fn mintuple_len_ty(row: &[Option<Datum>], tys: &[Option<ColTy>]) -> u
 }
 
 /// Where `d` ends when stored at offset `off` of a tuple's data.
-fn datum_end(off: usize, d: &Datum, ty: Option<ColTy>) -> usize {
+pub(crate) fn datum_end(off: usize, d: &Datum, ty: Option<ColTy>) -> usize {
     match (d, ty) {
         (_, Some(t)) if t.len > 0 => off.next_multiple_of(t.align()) + t.len as usize,
         (_, Some(t)) if t.len == -2 => off + d.as_bytes().len() + 1,

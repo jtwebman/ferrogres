@@ -30872,10 +30872,12 @@ fn sort_disk() {
 
 /// `sql/hash_mem.sql` (P5-66: hash join Batches/Memory Usage and HashAggregate
 /// Memory Usage / Batches of EXPLAIN ANALYZE equal stock's, with bool, int2
-/// and "char" columns: stored tuple sizes from typlen/typalign).
+/// and "char" columns: stored tuple sizes from typlen/typalign; P5-68: a
+/// spilling HashAggregate's Memory and Disk Usage too, by-reference
+/// transition states, growing tables).
 #[test]
 fn hash_mem() {
-    difftest_file("hash_mem.sql", include_str!("sql/hash_mem.sql"), 15);
+    difftest_file("hash_mem.sql", include_str!("sql/hash_mem.sql"), 30);
 }
 
 /// `sql/agg_eager.sql` (P1-270: eager aggregation below inner, outer,

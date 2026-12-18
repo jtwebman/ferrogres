@@ -1870,6 +1870,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 done: false,
                 grouped: *grouped,
                 tys: sort::plan_types(cat, child).into(),
+                spill: agg::spill_shape(cat, child),
             }))
         }
         Plan::WindowAgg {
