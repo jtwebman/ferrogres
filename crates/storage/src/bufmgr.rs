@@ -53,6 +53,35 @@
 //! handed out that no record covered by then (an error between change and
 //! record) is logged whole, so no unlogged change reaches the disk.
 //!
+//! Reading a pinned page in place (P5-61; the buffer README's rules 2
+//! and 5, `heapgettup_pagemode`): a seq scan pins its block's frame and,
+//! under the frame's share lock ([`Buffers::read_frame`]), takes each
+//! normal tuple's line pointer and header fields; after that it reads
+//! the tuples' bytes from the frame's page with only the pin. That holds
+//! because, while any pin is held on a frame:
+//! - its page stays in the same allocation: a held page is the frame's
+//!   own `Box`, moved out and put back (never another one), and only an
+//!   unpinned frame is a victim, so the bytes are not freed nor reused
+//!   for another block (a dropped block's frame keeps its page, unmapped,
+//!   until unpinned);
+//! - a normal tuple's bytes past its header don't change: tuples move or
+//!   go away only under a cleanup lock, the page held and no one else's
+//!   pin on it ([`Pool::cleanup_ok`], asked with the page held, so a scan
+//!   that pins it later waits for the page to come back before reading
+//!   it). On-access pruning checks; VACUUM with others' pins changes the
+//!   line pointers only (no `repair_fragmentation`, logged without
+//!   `XLHP_CLEANUP_LOCK`); inserts add tuples in free space; updates,
+//!   deletes, locks, freezing and hint bits change headers only (which
+//!   the scan took under the lock); the checksum goes in the page header.
+//!
+//! Not covered, so those copy as before: inplace updates of catalog
+//! tuples (`heap_inplace_update`), and redo, which restores full-page
+//! images over pinned pages (stock's standby readers live with it, as
+//! the bytes are the same; ours copy while in recovery), temporary
+//! relations (local buffers). A writer changing a held page while a
+//! scan reads other bytes of it is the same sharing as stock's (a race
+//! in Rust's model only on bytes the reader never reads).
+//!
 //! Temporary relations' pages are the owning session's local buffers
 //! ([`crate::localbuf`]), never logged nor checkpointed, and need no
 //! lock: a pool takes its session's out of the table while it uses them.

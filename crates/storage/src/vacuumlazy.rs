@@ -1149,6 +1149,8 @@ struct PruneParams {
     set_vm: bool,
     reason: u8,
     xid: TransactionId,
+    /// Our pins on the block besides the hold (a scan's own).
+    ours: u32,
 }
 
 /// `heap_page_prune_and_freeze` past the fast path, on block `blk` whose
@@ -1229,13 +1231,21 @@ fn prune_and_freeze(
         (c.buffers).hint_held(pool, rel, Fork::Main, blk, true, hint_prune)?;
     }
     if do_prune || do_freeze || do_set_vm {
-        // in place: log_prune's record covers it
+        // Tuples move only under a cleanup lock (IsBufferCleanupOK, asked
+        // with the page held: a scan pinning it later waits for it to go
+        // back): scans read pinned pages in place. Else only the line
+        // pointers change (logged without XLHP_CLEANUP_LOCK, replayed so).
+        // ponytail: stock's VACUUM skips such a page (lazy_scan_noprune);
+        // ours leaves its space fragmented until a later prune removes
+        // something there. An on-access prune gets here with others' pins
+        // only if one pinned between its check and the hold.
+        let cleanup = pool.cleanup_ok(rel, Fork::Main, blk, pp.ours);
         let p = pool.held_mut(&c.smgr, rel, Fork::Main, blk)?;
         if do_hint_prune {
             hint_prune(p);
         }
         if do_prune {
-            execute(&mut p[..], &st, false);
+            execute(&mut p[..], &st, !cleanup);
         }
         // heap_freeze_prepared_tuples
         for &(off, xmax, im2, im) in &st.frozen {
@@ -1259,7 +1269,7 @@ fn prune_and_freeze(
             vm,
             new_vmbits,
             conflict_xid,
-            do_prune,
+            do_prune && cleanup,
             pp.reason,
             &st.frozen,
             &st.redirected,
@@ -1313,7 +1323,7 @@ pub fn prune_wanted(c: &Cluster, rel: RelFileLocator, p: &[u8], o: &PruneOpt) ->
 
 /// [`prune_wanted`]'s test of the page alone: its `pd_prune_xid` if the
 /// page is worth pruning once that is older than the horizon.
-fn prune_wanted_page(p: &[u8], o: &PruneOpt) -> Option<TransactionId> {
+pub(crate) fn prune_wanted_page(p: &[u8], o: &PruneOpt) -> Option<TransactionId> {
     if page::is_new(p) {
         return None;
     }
@@ -1417,6 +1427,7 @@ fn prune_opt_then(
         set_vm: o.read_only,
         reason: XLOG_HEAP2_PRUNE_ON_ACCESS,
         xid: o.xid,
+        ours,
     };
     let st = prune_and_freeze(&mut pool, c, rel, blk, &pp, old_vmbits)?;
     if st.set_all_visible {
@@ -1598,6 +1609,7 @@ pub fn vacuum_heap(
                     set_vm: true,
                     reason: XLOG_HEAP2_PRUNE_VACUUM_SCAN,
                     xid,
+                    ours: 0,
                 },
                 old_vmbits,
             )?;

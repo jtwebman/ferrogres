@@ -2359,6 +2359,60 @@ fn index_fetch_keeps_pin() {
     assert!(a.contains("row: \"(0,35)\"\ntag: \"UPDATE 1\""), "{a}");
 }
 
+/// P5-61: a seq scan reads its pinned page in place, so VACUUM must not
+/// move tuples on a page someone pins (stock skips pruning it,
+/// lazy_scan_noprune; ours prunes line pointers only): a scan pauses on a
+/// page whose dead tuples sit between its live ones while VACUUM, an
+/// insert and an update run, and still returns the right rows.
+#[test]
+fn seqscan_in_place_vacuum() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let render = |o| difftest::diff::render(&o, false, &Default::default()).join("\n");
+    let run = |srv: &Server| {
+        let mut a = difftest::Session::connect(config(srv)).unwrap();
+        let mut b = difftest::Session::connect(config(srv)).unwrap();
+        let mut out = vec![render(a.run(
+            "create table sv (id int4, pad text) with (autovacuum_enabled = off); \
+             insert into sv select g, repeat(chr(65 + g % 26), 100) || g from generate_series(1, 50) g; \
+             delete from sv where id % 2 = 1",
+            None,
+            false,
+            false,
+        ))];
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            [
+                "vacuum sv",
+                "insert into sv select g, 'z' from generate_series(1000, 1010) g",
+                "update sv set pad = 'u' where id in (40, 90)",
+            ]
+            .map(|q| b.run(q, None, false, false))
+        });
+        // (pauses on row 4, on block 0, while the other session goes)
+        out.push(render(a.run(
+            "select ctid, id, pad, case when id = 4 then pg_sleep(2) end from sv",
+            None,
+            false,
+            false,
+        )));
+        out.extend(other.join().unwrap().map(render));
+        out.push(render(a.run(
+            "vacuum sv; select count(*), sum(id), sum(length(pad)) from sv",
+            None,
+            false,
+            false,
+        )));
+        out.join("\n")
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = (run(&stock), run(&ours));
+    assert!(a == b, "{}", first_diff(&a, &b));
+    assert!(a.contains("row: \"(0,6)\" | \"6\" | \"GGG"), "{a}");
+}
+
 /// P5-33: index-only scans take rows from the index on all-visible heap
 /// pages: EXPLAIN (ANALYZE, BUFFERS) buffer counts and Heap Fetches as
 /// stock's on a vacuumed table and after updates, backward and covering
