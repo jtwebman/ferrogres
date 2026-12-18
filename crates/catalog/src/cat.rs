@@ -281,7 +281,31 @@ impl<R> RowsOf for Split<R> {
 
 #[cfg(test)]
 mod tests {
-    use super::Cat;
+    use super::{Cat, Split, SplitRow};
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct R(u32, u8);
+    impl SplitRow for R {
+        fn split_oid(&self) -> u32 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn split_changes_one_part() {
+        let a: Split<R> = vec![R(20000, 0), R(5, 0), R(6, 0)].into();
+        assert_eq!(a.iter().map(|r| r.0).collect::<Vec<_>>(), [5, 6, 20000]);
+        let mut b = a.clone();
+        b.push(R(20001, 0));
+        b.find_mut(20000).unwrap().1 = 1;
+        b.retain(|r| r.0 != 7);
+        assert!(b.sys.same(&a.sys) && !b.user.same(&a.user));
+        b.swap_in(vec![R(6, 2)]);
+        assert!(!b.sys.same(&a.sys) && *b.sys == [R(5, 0), R(6, 2)]);
+        assert_eq!(*b.user, [R(20000, 1), R(20001, 0)]);
+        b.remove_rels([20000]);
+        assert_eq!((b.len(), a.len()), (3, 3));
+    }
 
     #[test]
     fn shares_until_changed() {

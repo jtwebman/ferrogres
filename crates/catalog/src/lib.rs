@@ -1488,10 +1488,10 @@ impl CatalogSnapshot {
             )
         });
         let (type_oid, type_name_nsp) = ((sys_oid, user_oid), (sys_name, user_name));
-        // type I/O depends on pg_proc too
+        // kept with the user types; depends on pg_proc and the system types too
         let (type_io, io_procs) = ios.get(
-            |k: &Cat<PgProc>| k.same(&r.proc),
-            r.proc.clone(),
+            |k: &BuiltinKey| k.0.same(&r.proc) && k.1.same(&r.typ.sys),
+            (r.proc.clone(), r.typ.sys.clone()),
             || type_ios_of(&r.typ, &r.proc, &proc_oid, &builtin_ios, &r.proc),
         );
         let (database_oid, database_name) =
