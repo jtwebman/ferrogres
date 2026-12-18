@@ -498,7 +498,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: syscalls/xact table ours vs stock before/after; CPU/xact before/after (c=1, c=8); crashtest + stock binary green.
 
 ### P5-71 TPC-H Q13 / Q17 remaining gap (default 1.93x / 1.74x)
-- status: todo
+- status: doing (p5-71 agent, macOS)
 - deps: none
 - owns: crates/query/src/exec (agg, hash join, gather), crates/types (like)
 - do: from P5-32c: Q13 1.47 serial / 1.93 default, Q17 1.30 / 1.74; in default mode most of Q17's work lands on the leader (parallel work distribution: compare per-worker rows in EXPLAIN ANALYZE VERBOSE with stock; leader participation, parallel_leader_participation, Gather pulling). Q13: two-literal matcher for `not like '%special%requests%'`, int-key fast path in hash aggregate, bulk free of hash rows; check EXPLAIN = stock first.
