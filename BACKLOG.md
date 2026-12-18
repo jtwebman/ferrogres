@@ -428,7 +428,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: tpcb c=1 and c=8 CPU/xact before/after recorded (macOS, and Linux when the container is free) and closer to stock; WAL record list unchanged (pg_waldump diff vs main and stock); check.sh --regress --isolation + crashtest green.
 
 ### P5-61 seq scan per-row cost on Linux (Q6 1.4x, Q10, Q17's scan)
-- status: todo
+- status: doing (p5-61 agent, Linux)
 - deps: none
 - owns: crates/storage heap scan page access, crates/query/src/exec seq scan
 - do: from P5-58: with every page in shared_buffers Q6 is still 1.25-1.28x on Linux (1.03x macOS); per row our deform and scan bookkeeping take 2-3x stock's, no single hot spot. (1) The scan copies each page out of the buffer (memcpy ~3%); stock reads tuples in place under a pin (heapgettup_pagemode + page-at-a-time visibility). Needs the bufmgr guarantee that a pinned page is not rewritten under a reader (see the bufmgr.rs design note from P5-59: held pages are moved out of the frame). (2) Fuse advance/current/seq_next per-row checks into one loop per page. (3) Compare aarch64 codegen (LSE atomics, bounds checks in deform) on Linux.
@@ -442,7 +442,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q13/Q17 serial and default before/after on Linux; EXPLAIN VERBOSE output still = stock; md5 = stock; stock binary + regress green.
 
 ### P5-63 tpcb CPU per transaction grows with clients (1.5x stock at c=1, 1.9x at c=32)
-- status: doing (p5-63 agent, Linux)
+- status: done (p5-63: grew c=1 -> c=32 on main: each waiting commit copied all inserted-but-unwritten WAL under the insert lock before trying the write lock and again after each wake (>256 kB copies mmap/munmap) ~7% CPU + 5.5% off-CPU insert-lock waits; softirq 6.9%; every xact end woke all row-lock waiters + every page put-back took one global mutex and woke all page waiters ~2.2% CPU + 1.5% off-CPU. Not growing: snapshots 0.5-0.8%, procarray lock, lock fast path, buffer mapping. Landed (storage): XLogFlush group-commit shape (write lock only if free, only the holder copies WAL up to the insert position, reused buffer, waiters recheck flushed LSN on release; ack only after flush, WAL before data), xact-lock waits 16 partitions by xid with waiter counts, page waits 16 partitions by frame. c=32 profile: WAL copy gone, flush_upto 7.7 -> 4.3%, softirq 6.9 -> 1.7%, insert-lock waits 5.5 -> 0.2%; off-CPU now commit flush 45% / client 28% / row locks 7% (stock 51/26/11). CPU/xact ratios not measurable (host load 25-50, VM swapping; 30-100% swings): most runs no longer rise from c=8 to c=32. check.sh stock 571/572 (connection_flood load flake, 5/5 alone) + regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66, crashtest 20/20. Left: c=1 gap is front end (P5-36/41); one WAL insert mutex (stock 8 insertion locks; waits 0.2%); on-access prune recomputes the horizon across all backends per check (0.5% at c=32; needs a PruneOpt field built in query exec); quiet-Linux-box measurement)
 - deps: none
 - owns: crates/storage (lock manager, WAL insert/flush, clog/xact, procarray/snapshots, bufmgr mapping), crates/server session hot path
 - do: from P5-52 (Linux, after P5-59/60): tpcb CPU us/xact ours/stock c=1 468/310 (1.51x), c=8 454/338 (1.34x), c=32 466/249 (1.87x); stock's CPU per xact falls with clients (group commit, batching) while ours stays flat or rises; at c=32 ours waits on WAL fsync 45% and gets 0.56x tps (fewer commits per flush, P5-38). Find what grows with concurrency: spinning/yield loops (on-CPU waits), cache-line ping-pong on shared atomics (procarray, WAL insert position, buffer mapping, lock manager partitions), snapshot building cost vs number of backends, commit path (group commit / flush batching like XLogFlush's "write as much as is ready", CommitDelay off). perf on-CPU + off-CPU (FERRO_PROFILE_MODE=offcpu) at c=1 vs c=32, compare per-xact symbol shares.
@@ -576,7 +576,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: upstream subscription and pg_combinebackup TAP tests for these pass (P9-1 runner).
 
 ### P9-57 TAP recovery/038_save_logical_slots_shutdown flaky (slot confirmed_flush vs shutdown checkpoint)
-- status: todo
+- status: doing (p9-57 agent, macOS)
 - deps: none
 - owns: crates/storage (checkpointer shutdown, logical slot save), crates/server walsender shutdown
 - do: fails ~3 of 4 runs on main (2026-12-17): "not ok 2 - Check that the slot's confirmed_flush LSN is the same as the latest_checkpoint location". Stock's shutdown waits for walsenders to send all WAL up to the shutdown checkpoint and the subscriber to confirm it, then CheckPointReplicationSlots(is_shutdown=true) saves slots whose confirmed_flush moved (slot.c last_saved_confirmed_flush). Find which step we skip or order differently.
@@ -593,6 +593,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P5-63: WAL group-commit shape like stock, partitioned lock/page waits; c=32 WAL copy (~7% CPU) gone; stock 571/572 (connection_flood load flake), regress 243/243, isolation 139/139, contrib 197/197, crashtest 20/20.
 - 2026-12-17 P9-55 + P5-62 (one batch): two flaky tests were real bugs (standby conflict double count, origin drop race); Q17 Linux 2.09x -> 1.65x stock; check.sh --regress --isolation green (stock 572, regress 243/243, isolation 139/139, contrib 197/197), TAP subscription 615/615.
 - 2026-12-17 P5-52: bgwriter not needed (eviction writes ~2% at tpcb c=8/32 Linux); new Linux tpcb baseline 0.79/0.94/0.56 tps, CPU/xact 1.51x/1.34x/1.87x -> P5-63.
 - 2026-12-17 P5-60: heap update/delete/lock/prune change held pages in place, WAL = main; check.sh --regress --isolation green (stock 571, regress 243/243, isolation 139/139, contrib 197/197), crashtest 20/20.
