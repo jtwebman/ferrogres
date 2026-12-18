@@ -1651,3 +1651,25 @@ Left:
    buffer) for one column; stock's `slot_getattr` of a column at a cached offset is a few instructions. A per-scan
    fast path for "one fixed-offset column" would live in the storage crate.
 3. Only seq scans defer; index and bitmap heap scans (and a Project over a scan) return whole rows.
+
+## P5-53 Q9 `p_name like '%green%'` estimate (macOS, 2026-12-17)
+
+No bug: the gap P5-50 saw (ours 12121/16162 rows vs stock 8081/6061) is ANALYZE's random sample, one draw each.
+The estimate is histogram_selectivity's matches among the 99 inner bounds of p_name's histogram (no fixed prefix,
+101 bounds, no MCVs, nullfrac 0): 6061 = 3/99 x 200000, 8081 = 4/99, 12121 = 6/99, 16162 = 8/99. True count: 10664.
+
+- Selectivity code: `selfuncs.rs patternsel` follows like_support.c patternsel_common and selfuncs.c
+  histogram_selectivity (min_hist_size 10, n_skip 1, hist_size < 100 blend, clamp, MCV part, nullfrac).
+- Stats, table sampled whole (part_small, 20000 rows): pg_stats for p_name (null_frac, n_distinct, avg_width,
+  histogram_bounds, correlation) byte-identical to stock.
+- Sampling, full part (200000 rows, 30000 sampled), 100 ANALYZEs each: green bounds (of 101) mean 5.31 sd 2.01
+  stock, 5.67 sd 2.21 ours; p_partkey median bound mean 100006 sd 494 stock, 99944 sd 554 ours. Same distribution.
+  Single draws ranged 2..10 on stock (4040..20202 rows); one check had stock at 12121 and ours at 6061.
+  acquire_sample_rows (Knuth S block sampler, Vitter X/Z reservoir) matches analyze.c/sampling.c step by step.
+- Q9 at SF1 with both servers re-ANALYZEd until the part estimate was 8081: EXPLAIN (COSTS OFF) identical; costs
+  differ in the last digits from the other tables' samples (rows 101024 vs 101013); serial EXPLAIN ANALYZE prints
+  `Buckets: 16384 (originally 8192)` for part's Hash on both. Only diff left: the final Sort's
+  `external merge  Disk: 19512kB` vs stock's 20808kB (spill file format, not this task).
+
+Stock seeds ANALYZE from pg_global_prng_state (random per backend), so a fixed-seed match isn't possible; compare
+Q9 plans after pinning the estimate (re-ANALYZE part until both agree), not across one random draw.
