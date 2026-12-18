@@ -615,10 +615,10 @@ pub struct WalStats {
 #[derive(Debug, Default)]
 pub(crate) struct WalIo {
     /// Whether the lock is held, [`Writer`] while it isn't, and how many
-    /// times it was let go. The mutex is only held briefly: a pthread
-    /// mutex held across the I/O hands itself to waiters one by one (a
-    /// convoy that idles the disk).
-    state: Mutex<(bool, Writer, u64)>,
+    /// times it was let go, and how many wait on `free`. The mutex is
+    /// only held briefly: a pthread mutex held across the I/O hands itself
+    /// to waiters one by one (a convoy that idles the disk).
+    state: Mutex<(bool, Writer, u64, u32)>,
     free: Condvar,
     /// `LogwrtResult.Write`, `.Flush`: written, durable up to here.
     written: AtomicU64,
@@ -643,8 +643,12 @@ impl Drop for WriteLock {
         g.1 = std::mem::take(&mut self.w);
         g.0 = false;
         g.2 += 1;
+        // (no futex wake per commit when nobody waits)
+        let waiters = g.3 > 0;
         drop(g);
-        self.io.free.notify_all();
+        if waiters {
+            self.io.free.notify_all();
+        }
     }
 }
 
@@ -749,7 +753,7 @@ impl WalIo {
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, (bool, Writer, u64)> {
+    fn state(&self) -> MutexGuard<'_, (bool, Writer, u64, u32)> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -757,7 +761,9 @@ impl WalIo {
     fn lock(self: &Arc<Self>) -> WriteLock {
         let mut g = self.state();
         while g.0 {
+            g.3 += 1;
             g = self.free.wait(g).unwrap_or_else(|e| e.into_inner());
+            g.3 -= 1;
         }
         g.0 = true;
         let w = std::mem::take(&mut g.1);
@@ -789,7 +795,9 @@ impl WalIo {
     fn wait_release(&self, released: u64) {
         let mut g = self.state();
         while g.0 && g.2 == released {
+            g.3 += 1;
             g = self.free.wait(g).unwrap_or_else(|e| e.into_inner());
+            g.3 -= 1;
         }
     }
 

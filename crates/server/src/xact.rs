@@ -557,17 +557,17 @@ impl Xact {
                 }
                 Abort | SubAbort => {}
                 End => {
-                    let saved = save_chars(guc);
+                    let saved = self.chain.then(|| save_chars(guc));
                     self.commit_transaction(guc)?;
                     self.end_chain(guc, saved);
                 }
                 AbortEnd => {
-                    let saved = save_chars(guc);
+                    let saved = self.chain.then(|| save_chars(guc));
                     self.cleanup_transaction();
                     self.end_chain(guc, saved);
                 }
                 AbortPending => {
-                    let saved = save_chars(guc);
+                    let saved = self.chain.then(|| save_chars(guc));
                     self.abort_transaction(guc);
                     self.cleanup_transaction();
                     self.end_chain(guc, saved);
@@ -591,7 +591,7 @@ impl Xact {
                     }
                     match self.block() {
                         End => {
-                            let saved = save_chars(guc);
+                            let saved = self.chain.then(|| save_chars(guc));
                             self.commit_transaction(guc)?;
                             self.end_chain(guc, saved);
                         }
@@ -630,10 +630,10 @@ impl Xact {
 
     /// The end of a top-level transaction: idle, or AND CHAIN's new
     /// transaction with the same characteristics.
-    fn end_chain(&mut self, guc: &mut Guc, saved: Chars) {
+    fn end_chain(&mut self, guc: &mut Guc, saved: Option<Chars>) {
         self.set(Default);
         if self.chain {
-            self.start_transaction(guc, Some(saved));
+            self.start_transaction(guc, saved);
             self.set(InProgress);
             self.chain = false;
         }
