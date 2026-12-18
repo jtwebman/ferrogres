@@ -85,6 +85,9 @@ pub struct Session {
     /// ([`crate::xact::Xact::live`]), its timer (`None`: not armed or
     /// disabled by an error), and the setting as last seen.
     pub xact_timer: (Option<u64>, Rc<Cell<Option<crate::timer::Key>>>, i32),
+    /// The date/time settings statements run with, and the settings
+    /// ([`guc::Guc::changes`]) they were read for.
+    pub(crate) dt: Option<(u64, types::DateTimeConfig)>,
     /// The loaded `timezone_abbreviations` set and its name.
     pub abbrevs: Option<(String, Arc<types::datetime::AbbrevTable>)>,
     /// The `lc_monetary`, `lc_numeric`, `lc_time` values the cached locale data was read for.
@@ -250,6 +253,7 @@ impl Session {
             conn_fd: -1,
             conn_check: None,
             xact_timer: (None, xact_key, 0),
+            dt: None,
             abbrevs: None,
             locale: None,
             temp_buffers: 0,

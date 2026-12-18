@@ -279,6 +279,24 @@ impl Catalogs {
         Ok(c)
     }
 
+    /// [`Self::get_cached`] if it isn't `current`.
+    pub fn get_cached_if_changed(
+        &self,
+        cache: &CatalogCache,
+        db: Oid,
+        name: &str,
+        current: &Arc<CatalogSnapshot>,
+    ) -> Result<Option<Arc<CatalogSnapshot>>, PgError> {
+        let generation = self.generation.load(Ordering::Acquire);
+        if let Some((g, c)) = &*cache.0.borrow()
+            && *g == generation
+        {
+            return Ok((!Arc::ptr_eq(c, current)).then(|| c.clone()));
+        }
+        let c = self.get_cached(cache, db, name)?;
+        Ok((!Arc::ptr_eq(&c, current)).then_some(c))
+    }
+
     /// The shared catalogs (pg_authid, pg_database, pg_db_role_setting)
     /// as of the last commit that changed them, for connection startup:
     /// any loaded snapshot has them, else template1's is loaded.

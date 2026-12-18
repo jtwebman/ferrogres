@@ -296,6 +296,11 @@ impl Xact {
         std::mem::take(&mut self.to_log.borrow_mut())
     }
 
+    /// The session's handle on the cluster (none in bootstrap).
+    pub fn cluster(&self) -> Option<&Arc<Cluster>> {
+        self.storage.as_ref().map(|s| &s.cluster)
+    }
+
     /// The open storage transaction.
     pub fn tx(&self) -> Result<&Transaction, PgError> {
         self.tx.as_ref().ok_or_else(no_tx)
@@ -384,9 +389,30 @@ impl Xact {
     /// The committed catalogs this transaction's own started from
     /// (`current` if it did no DDL yet).
     pub fn catalog_base(&self, current: &Arc<CatalogSnapshot>) -> Arc<CatalogSnapshot> {
-        self.ddl
-            .as_ref()
-            .map_or(current.clone(), |(b, _)| b.clone())
+        self.catalog_base_ref(current).clone()
+    }
+
+    pub fn catalog_base_ref<'a>(
+        &'a self,
+        current: &'a Arc<CatalogSnapshot>,
+    ) -> &'a Arc<CatalogSnapshot> {
+        self.ddl.as_ref().map_or(current, |(b, _)| b)
+    }
+
+    /// [`Self::catalog`] if it isn't `current` (no clone otherwise).
+    pub fn catalog_if_changed(
+        &self,
+        current: &Arc<CatalogSnapshot>,
+    ) -> Result<Option<Arc<CatalogSnapshot>>, PgError> {
+        if let Some((_, ours)) = &self.ddl {
+            return Ok((!Arc::ptr_eq(ours, current)).then(|| ours.clone()));
+        }
+        match &self.storage {
+            Some(s) => s
+                .catalogs
+                .get_cached_if_changed(&s.last, s.db, &s.dbname, current),
+            None => Ok(None),
+        }
     }
 
     /// Procedural code ended `n` transactions and started new ones

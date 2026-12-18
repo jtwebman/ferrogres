@@ -38,6 +38,14 @@ type Row = Vec<Option<Vec<u8>>>;
 /// live in the query crate's session map, shared with SQL PREPARE.
 pub type Prepared = query::preparecmds::PreparedStmt;
 
+/// `*cell = Some(c.clone())` unless it holds `c` already (a clone and a
+/// drop of a count all sessions share).
+fn set_arc<T>(cell: &std::cell::RefCell<Option<Arc<T>>>, c: &Arc<T>) {
+    if !cell.borrow().as_ref().is_some_and(|x| Arc::ptr_eq(x, c)) {
+        *cell.borrow_mut() = Some(c.clone());
+    }
+}
+
 /// Needs the executor but isn't one the query crate analyzed.
 fn unknown(p: &Prepared) -> bool {
     p.plan.is_none() && p.stmt.as_ref().is_some_and(|s| needs_executor(&s.stmt))
@@ -681,9 +689,9 @@ impl Session {
         let shadow = self.shadow.clone();
         shadow.borrow_mut().append(out);
         let min = self.min_messages();
-        let dt = self.datetime_config();
-        let cat = self.catalog.clone();
-        let cols = p.columns().map(<[Column]>::to_vec);
+        // (binary output only: the catalogs' count is shared by all sessions)
+        let cat = formats.contains(&1).then(|| self.catalog.clone());
+        let cols = p.columns();
         let mut desc = desc;
         let mut count = 0;
         let lang = self.client_catalog();
@@ -703,7 +711,7 @@ impl Session {
                     }
                 }
                 if desc {
-                    if let Some(c) = &cols {
+                    if let Some(c) = cols {
                         row_description(conv, c, formats)?.encode(&mut shadow.borrow_mut());
                     }
                     desc = false;
@@ -712,11 +720,11 @@ impl Session {
                     return Ok(());
                 }
                 let mut row: Row = row.into_iter().map(|v| v.map(String::into_bytes)).collect();
-                if formats.contains(&1) {
-                    for (i, (v, c)) in row.iter_mut().zip(cols.iter().flatten()).enumerate() {
+                if let Some(cat) = &cat {
+                    for (i, (v, c)) in row.iter_mut().zip(cols.into_iter().flatten()).enumerate() {
                         if let Some(t) = v {
                             if format(formats, i) == 1 {
-                                *t = to_binary_ctx(ctx, &cat, &dt, (c.type_oid, t), conv)?;
+                                *t = to_binary_ctx(ctx, cat, ctx.dt, (c.type_oid, t), conv)?;
                             } else {
                                 conv.to_client(t)?;
                             }
@@ -1064,8 +1072,16 @@ impl Session {
     fn start_xact_command_same_ts(&mut self) {
         self.arm_timeout();
         self.sync_keepalives();
-        let c = self.shared.cluster();
-        self.guc.effective_wal_logical = Some(c.slots.effective_logical(c.in_recovery()));
+        // (the session's handle: Shared::cluster takes a lock and counts
+        // shared Arcs)
+        let logical = match self.xact.cluster() {
+            Some(c) => c.slots.effective_logical(c.in_recovery()),
+            None => {
+                let c = self.shared.cluster();
+                c.slots.effective_logical(c.in_recovery())
+            }
+        };
+        self.guc.effective_wal_logical = Some(logical);
         // ponytail: per statement; a function's SET of these applies from
         // the next statement on
         if let Some(io) = self.flags.io.get() {
@@ -1410,9 +1426,38 @@ impl Session {
     /// IntervalStyle, TimeZone and timezone_abbreviations as set now, and
     /// the transaction and statement clocks.
     fn datetime_config(&mut self) -> types::DateTimeConfig {
-        let (guc, abbrevs_cache, locale_cache) = (&self.guc, &mut self.abbrevs, &mut self.locale);
-        // rebuilt only when a setting changes (Guc::memo)
-        let mut dt = guc.memo(|g| {
+        self.sync_datetime_config();
+        self.dt.as_ref().unwrap().1.clone()
+    }
+
+    /// [`Self::datetime_config`] made current in `self.dt`, for the query
+    /// context to borrow: no clone per statement (its shared `Arc`s,
+    /// the time zone data and the locale, would be counted up and down by
+    /// every session).
+    fn sync_datetime_config(&mut self) {
+        let changes = self.guc.changes();
+        // rebuilt only when a setting changes
+        if !matches!(&self.dt, Some((c, _)) if *c == changes) {
+            let dt = self.read_datetime_config();
+            self.dt = Some((changes, dt));
+        }
+        let dt = &mut self.dt.as_mut().unwrap().1;
+        // (a fresh sink: a clone kept elsewhere has the last one)
+        dt.warnings = Default::default();
+        dt.case_mode = self.catalog.case_mode(100);
+        dt.encoding = self.catalog.encoding();
+        errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);
+        dt.stmt_start = self.xact.stmt_start;
+        (dt.xact_start).set(
+            self.xact
+                .tx()
+                .map_or(dt.stmt_start, |t| t.start_timestamp()),
+        );
+    }
+
+    fn read_datetime_config(&mut self) -> types::DateTimeConfig {
+        let (g, abbrevs_cache, locale_cache) = (&self.guc, &mut self.abbrevs, &mut self.locale);
+        {
             let tzdb = match g.tzdb() {
                 Some(d) => d.clone(),
                 None => Arc::new(types::datetime::TzDb::builtin_only()),
@@ -1454,19 +1499,7 @@ impl Session {
             dt.xmloption_document = g.enum_str("xmloption") == "document";
             dt.xmlbinary_hex = g.enum_str("xmlbinary") == "hex";
             dt
-        });
-        // the memoized copy shares its warnings sink
-        dt.warnings = Default::default();
-        dt.case_mode = self.catalog.case_mode(100);
-        dt.encoding = self.catalog.encoding();
-        errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);
-        dt.stmt_start = self.xact.stmt_start;
-        (dt.xact_start).set(
-            self.xact
-                .tx()
-                .map_or(dt.stmt_start, |t| t.start_timestamp()),
-        );
-        dt
+        }
     }
 
     /// Runs `f` with what the query crate needs: the latest catalogs, the
@@ -1476,9 +1509,7 @@ impl Session {
         &mut self,
         f: impl FnOnce(&query::QueryCtx) -> Result<R, PgError>,
     ) -> Result<R, PgError> {
-        if let Some(c) = self.xact.catalog()?
-            && !Arc::ptr_eq(&c, &self.catalog)
-        {
+        if let Some(c) = self.xact.catalog_if_changed(&self.catalog)? {
             self.catalog = c;
             self.search_path = None;
         }
@@ -1520,8 +1551,8 @@ impl Session {
             && self.lock_wait_for.as_ref().is_some_and(|(n, c, g)| {
                 *n == self.xact.serial && Arc::ptr_eq(c, &self.catalog) && *g == hot.changes
             });
-        self.lock_wait_for = Some((self.xact.serial, self.catalog.clone(), hot.changes));
         if !same {
+            self.lock_wait_for = Some((self.xact.serial, self.catalog.clone(), hot.changes));
             let io = self.xact.tx()?.cluster().io.clone();
             let flags = self.flags.clone();
             let w = self.guc.memo(|g| Waits {
@@ -1633,9 +1664,12 @@ impl Session {
             },
         };
         // a DETACH CONCURRENTLY the snapshot sees: the partition is gone
-        let catalog = (self.catalog).for_snapshot(self.xact.tx()?.cluster(), &snapshot);
         let (read_only, output) = (hot.read_only, hot.output);
-        let dt = self.datetime_config();
+        self.sync_datetime_config();
+        let dt = &self.dt.as_ref().unwrap().1;
+        // (borrowed: the catalogs' count is shared by all sessions)
+        let cluster = self.xact.tx()?.cluster();
+        let catalog = (self.catalog.nodetached_for(cluster, &snapshot)).unwrap_or(&self.catalog);
         let guc = std::cell::RefCell::new(&mut self.guc);
         let ctx = query::QueryCtx {
             xact: self.xact.tx()?,
@@ -1644,16 +1678,19 @@ impl Session {
             read_only,
             role,
             superuser: self.superuser,
-            catalog: &catalog,
+            catalog,
             search_path: &self.search_path.as_ref().unwrap().2,
             output,
             cancel: &self.flags.cancel,
             guc: &guc,
             session: &self.query,
-            dt: &dt,
+            dt,
         };
-        *self.query.catalog.borrow_mut() = Some(self.catalog.clone());
-        *self.query.catalog_base.borrow_mut() = Some(self.xact.catalog_base(&self.catalog));
+        set_arc(&self.query.catalog, &self.catalog);
+        set_arc(
+            &self.query.catalog_base,
+            self.xact.catalog_base_ref(&self.catalog),
+        );
         self.query.xact_gen.set(self.xact.generation);
         query::portalcmds::drop_dead_cursors(&ctx);
         let r = f(&ctx);
