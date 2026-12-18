@@ -477,7 +477,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: estimates = stock for those queries and a few more (one rel / several rels / with WHERE / with expressions); EXPLAIN = stock; stock binary + regress green.
 
 ### P5-68 HashAggregate spill passes take more groups than stock (Memory 225 vs 169 kB, Disk off)
-- status: doing (p5-68 agent, macOS)
+- status: done (p5-68 2026-12-18: causes: entry context blocks grew to 8MB (stock caps at work_mem/16, min 8kB), spilled tuples narrower than stock's physical tlist (unread columns as NULL), by-ref transition state memory a fixed 8kB, bucket arrays growing across passes unmodelled. Now an aset.c model for hashcontext (string_agg, array_agg of scalars, numeric sum/avg/var, int8/int128 accumulators, float/int avg arrays, plain by-ref values) and metacxt. ~60 queries at 64kB..1GB equal stock. Left -> P5-77)
 - deps: none
 - owns: crates/query/src/exec/agg.rs
 - do: from P5-66 (stock test hash_mem, work_mem 64kB, hj_i): Batches equal but peak Memory 225 kB vs stock 169 kB and Disk 2088 vs 3344 kB for `group by b,s,c,k`: ours lets a later batch pass grow to ~1360 more groups. Compare nodeAgg.c hash_agg_set_limits (ngroups_limit from mem_limit minus the tape buffers, HASHAGG_READ_BUFFER_SIZE/WRITE_BUFFER_SIZE, hash_mem_multiplier), hash_agg_check_limits (checks after each new group against meta + entry + tuple memory), hashagg_recompute_limits per batch with the batch's input estimate, and hash_choose_num_partitions. Then byref transition states in the memory model.
@@ -538,6 +538,13 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: crates/storage (bufmgr Pool::forget / unmap_where)
 - do: from P5-73: DROP/TRUNCATE call Pool::forget -> unmap_where, which walks the whole buffer map keyed (RelFileLocator, Fork, u32): 1.4% of the create/drop loop on macOS, 4.95% in the P5-32c Linux profile. Stock (bufmgr.c DropRelationsAllBuffers / FindAndDropRelationBuffers) looks up each block when the relation's blocks total under BUF_DROP_FULL_SCAN_THRESHOLD (NBuffers/32), else scans once for all relations. Do the same on top of whatever map P5-74 leaves; then the create/drop number on Linux (P5-73 had none).
 - done when: create/drop loop before/after on macOS and Linux; crashtest + stock binary green.
+
+### P5-77 HashAgg spill accounting leftovers
+- status: todo
+- deps: none
+- owns: crates/query/src/exec/agg.rs, crates/query planner agg costing
+- do: from P5-68: not modelled: jsonb_agg (64kB: 283 batches stock vs 85 ours), array_agg of arrays, range_agg, interval avg, numeric carry digit after 9999 inputs/group. Hash table tuple assumed to hold only the group keys; full-width spill tuple only under a plain seq scan child. Planner: sum(int8) + avg(int8) share one transition state but ours costs it twice (cost 5044 vs 4744), so partitions differ at 256kB/1MB (count_agg_clauses / shared transfn costing).
+- done when: hash_mem covers those aggregates and the shared-state case at 64kB and 256kB, equal to stock.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -685,6 +692,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-18 P5-68: spilled HashAggregate Batches/Memory/Disk = stock (block cap, physical-tlist spill tuples, by-ref state and bucket growth models); batch check green (stock 576, regress 243/243, isolation 139/139, contrib 197/197); new P5-77.
 - 2026-12-18 P5-74: select-only reads = stock's (the c=8 gap is CPU outside storage -> P5-75); session-local file handles, fork sizes and xact slots (~1 us/statement at c=8); batch check + crashtest 20/20 green.
 - 2026-12-18 P5-73: create/drop at parity on macOS (1.38-1.41x -> 0.96-1.03x): system/user split of the big catalogs, copy-on-write ACLs and SQL bodies, cached type I/O maps; VACUUM order from a pg_class scan; batch check green (stock 576, regress 243/243, isolation 139/139, contrib 197/197); new P5-76.
 - 2026-12-18 P5-70: tpcb commit path: no futex wake per commit without waiters, unlocked sync-rep check, lazy ModifyTable layouts; syscalls/xact = stock, CPU/xact ~1.05x (c=1) / ~1.16x (c=8) on a re-measure (the 1.4x was the swapping host); WAL records = stock; batch check + crashtest 20/20 green; new P5-75.
