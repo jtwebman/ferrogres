@@ -2222,12 +2222,10 @@ impl<'a> Rel<'a, '_> {
                 }
                 None
             }
-            Expr::NullTest(n) if !n.argisrow && self.matches_col(ix, col, &n.arg) => {
-                one(None)
-            }
-            Expr::Bool(b) if b.boolop == BoolExprType::Or => {
-                self.match_orclause(ix, col, &b.args).and_then(|q| one(Some(q)))
-            }
+            Expr::NullTest(n) if !n.argisrow && self.matches_col(ix, col, &n.arg) => one(None),
+            Expr::Bool(b) if b.boolop == BoolExprType::Or => self
+                .match_orclause(ix, col, &b.args)
+                .and_then(|q| one(Some(q))),
             Expr::RowCompare(rc) if !gin && !ix.gist && ix.brin.is_none() && !ix.hash => {
                 self.match_rowcompare(ix, col, clause, rc)
             }
@@ -3040,8 +3038,7 @@ impl<'a> Rel<'a, '_> {
         let max_io = max_io + corr * corr * (min_io - max_io);
         let qpquals: Vec<&Expr> = (self.restrict(ix).iter())
             .filter(|q| {
-                !clauses.iter().any(|c| !c.lossy && c.is(q))
-                    && !self.redundant_with(q, &clauses)
+                !clauses.iter().any(|c| !c.lossy && c.is(q)) && !self.redundant_with(q, &clauses)
             })
             .collect();
         let qc = self.qual_cost(qpquals);
