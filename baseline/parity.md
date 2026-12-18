@@ -2082,8 +2082,8 @@ per statement on both sides, which hides it (CPU ratio 1.34 at c=1, 1.52 at c=8)
 
 Shared state that grows with clients (self us/statement of ours at c=1 -> c=8 -> c=32, main): `Transam::claim`
 0 -> 0.29 -> 0.26 (every transaction CAS'd each taken xmin slot, an exclusive cache line per other session, under
-the slot list's lock), `LockTable::claim_fast` 0.04 -> 0.26 -> 0.22 (same for fast-path lock slots, which also
-shared cache lines), `bufmgr::Shared::lookup_pin` 0.19 -> 0.46 -> 0.43 (partition lock + pin CAS on the btree
+the slot list's lock), `LockTable::claim_fast` 0.04 -> 0.26 -> 0.22 (same for fast-path lock slots, unpadded so
+neighbours shared cache lines), `bufmgr::Shared::lookup_pin` 0.19 -> 0.46 -> 0.43 (partition lock + pin CAS on the btree
 root's frame: stock's same design, `LWLockAcquire` grows 0.07 -> 0.15 there), `Shared::alloc` 0.13 -> 0.35 (miss
 path, two partition write locks: as stock's `BufferAlloc`), `Shared::nblocks` 0.07 -> 0.15 (the pool-wide size
 map's read lock, taken by the planner and by every index heap fetch), `Smgr::block_file` 0.40 -> 0.46 (fd cache
