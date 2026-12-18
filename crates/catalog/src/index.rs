@@ -545,7 +545,7 @@ impl CatalogSnapshot {
             },
         )?;
         let mut rows = self.rows.clone();
-        crate::tablecmds::swap_in(&mut rows.index, new, |r| r.indexrelid);
+        rows.index.swap_in(new);
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
@@ -616,14 +616,14 @@ impl CatalogSnapshot {
                 e.set("indisvalid", boolean(n));
             },
         )?;
-        crate::tablecmds::swap_in(&mut rows.index, new_rows, |r| r.indexrelid);
+        rows.index.swap_in(new_rows);
         // the index's constraint and the foreign keys using it, and their triggers
         let cons = self.update::<crate::PgConstraint>(
             x,
             |c| c.conindid == old,
             |_, e| e.set("conindid", oid(new)),
         )?;
-        crate::tablecmds::swap_in(&mut rows.constraint, cons, |r| r.oid);
+        rows.constraint.swap_in(cons);
         let trigs = self.update::<crate::PgTrigger>(
             x,
             |t| t.tgconstrindid == old,
@@ -731,7 +731,7 @@ impl CatalogSnapshot {
                     e.set("coninhcount", int2(1));
                 },
             )?;
-            crate::tablecmds::swap_in(&mut rows.constraint, new, |r| r.oid);
+            rows.constraint.swap_in(new);
             w.depend((PG_CONSTRAINT, cc, 0), (PG_CONSTRAINT, pc, 0), b'P')?;
             w.depend((PG_CONSTRAINT, cc, 0), (PG_CLASS, table, 0), b'S')?;
         }
@@ -772,7 +772,7 @@ impl CatalogSnapshot {
                     e.set("connoinherit", boolean(true));
                 },
             )?;
-            crate::tablecmds::swap_in(&mut rows.constraint, new, |r| r.oid);
+            rows.constraint.swap_in(new);
         }
         Ok(CatalogSnapshot::new(self.db, rows))
     }
@@ -785,7 +785,7 @@ impl CatalogSnapshot {
             |_, e| e.set("indcheckxmin", boolean(true)),
         )?;
         let mut rows = self.rows.clone();
-        crate::tablecmds::swap_in(&mut rows.index, new, |r| r.indexrelid);
+        rows.index.swap_in(new);
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 

@@ -4,7 +4,7 @@
 //! `typecmds`, whose pg_type row helpers it uses.
 
 use super::*;
-use crate::opcmds::{owner_dep, replace};
+use crate::opcmds::owner_dep;
 
 /// A base type's resolved parameters.
 #[derive(Clone, Debug)]
@@ -124,7 +124,11 @@ impl CatalogSnapshot {
         if d.elem != 0 {
             w.depend(me, (PG_TYPE, d.elem, 0), b'n')?;
         }
-        replace(&mut rows.typ, |t| t.oid == shell, row);
+        {
+            if let Some(r) = rows.typ.find_mut(shell) {
+                *r = row;
+            }
+        };
 
         // the array type: alignment int or double only
         let align = if d.align == b'd' { b'd' } else { b'i' };
@@ -151,7 +155,11 @@ impl CatalogSnapshot {
         }
         x.command_counter_increment()?; // the array row must be visible
         let arow: PgType = self.update_catalog_row(x, PG_TYPE, array_oid, &extra)?;
-        replace(&mut rows.typ, |t| t.oid == array_oid, arow);
+        {
+            if let Some(r) = rows.typ.find_mut(array_oid) {
+                *r = arow;
+            }
+        };
         Ok((shell, CatalogSnapshot::new(self.db, rows)))
     }
 }
@@ -232,7 +240,11 @@ impl CatalogSnapshot {
             w.depend((PG_TYPE, typ, 0), (PG_PROC, f, 0), b'n')?;
         }
         let arr = row.typarray;
-        replace(&mut rows.typ, |t| t.oid == typ, row);
+        {
+            if let Some(r) = rows.typ.find_mut(typ) {
+                *r = row;
+            }
+        };
         if !implicit_array && (p.typmodin.is_some() || p.typmodout.is_some()) && arr != 0 {
             let ap = TypeParams {
                 typmodin: p.typmodin,

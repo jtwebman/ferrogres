@@ -119,30 +119,72 @@ impl<R> Cat<R> {
     }
 }
 
-/// `pg_attribute`'s rows in two [`Cat`]s: those of relations initdb made
-/// (`attrelid` below `FirstNormalObjectId`), which hardly ever change, and
-/// the rest. A DDL statement copies and reindexes only the part it
-/// changes, not the ~3000 rows of the system catalogs every time.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Attrs {
-    pub sys: Cat<crate::PgAttribute>,
-    pub user: Cat<crate::PgAttribute>,
+/// A catalog's rows in two [`Cat`]s: those of objects initdb made (below
+/// `FirstNormalObjectId`), which hardly ever change, and the rest. A DDL
+/// statement copies and reindexes only the part it changes, not the
+/// hundreds of system rows (pg_class, pg_type, ...; ~3000 in pg_attribute)
+/// every time. Iteration is `sys` then `user`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Split<R> {
+    pub sys: Cat<R>,
+    pub user: Cat<R>,
 }
 
-impl Attrs {
-    /// Whether relation `relid`'s rows are in [`Self::sys`].
-    pub fn is_sys(relid: crate::Oid) -> bool {
-        relid < storage::xact::FIRST_NORMAL_OBJECT_ID
-    }
-
-    fn part(&mut self, relid: crate::Oid) -> &mut Cat<crate::PgAttribute> {
-        match Self::is_sys(relid) {
-            true => &mut self.sys,
-            false => &mut self.user,
+impl<R> Default for Split<R> {
+    fn default() -> Self {
+        Split {
+            sys: Cat::default(),
+            user: Cat::default(),
         }
     }
+}
 
-    pub fn iter(&self) -> impl Iterator<Item = &crate::PgAttribute> {
+/// `pg_attribute`'s rows, split by `attrelid`.
+pub type Attrs = Split<crate::PgAttribute>;
+
+/// A row of a [`Split`] catalog.
+pub trait SplitRow: Clone {
+    /// The OID that picks the part: the object's, or its relation's.
+    fn split_oid(&self) -> crate::Oid;
+    /// What [`Split::swap_in`] replaces by.
+    fn same_key(&self, o: &Self) -> bool {
+        self.split_oid() == o.split_oid()
+    }
+}
+
+macro_rules! split_by_oid {
+    ($($r:ident . $f:ident),*) => {$(
+        impl SplitRow for crate::$r {
+            fn split_oid(&self) -> crate::Oid {
+                self.$f
+            }
+        }
+    )*};
+}
+split_by_oid!(
+    PgClass.oid,
+    PgType.oid,
+    PgConstraint.oid,
+    PgIndex.indexrelid
+);
+
+impl SplitRow for crate::PgAttribute {
+    fn split_oid(&self) -> crate::Oid {
+        self.attrelid
+    }
+    fn same_key(&self, o: &Self) -> bool {
+        (self.attrelid, self.attnum) == (o.attrelid, o.attnum)
+    }
+}
+
+impl<R> Split<R> {
+    /// Whether the rows of OID `oid` (see [`SplitRow::split_oid`]) are in
+    /// [`Self::sys`].
+    pub fn is_sys(oid: crate::Oid) -> bool {
+        oid < storage::xact::FIRST_NORMAL_OBJECT_ID
+    }
+
+    pub fn iter(&self) -> std::iter::Chain<std::slice::Iter<'_, R>, std::slice::Iter<'_, R>> {
         self.sys.iter().chain(self.user.iter())
     }
 
@@ -153,43 +195,74 @@ impl Attrs {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
 
-    pub fn push(&mut self, a: crate::PgAttribute) {
-        self.part(a.attrelid).push(a);
-    }
-
-    /// Drop the rows of relations `rels`: a part none of them is in is
-    /// neither read nor copied.
-    pub fn remove_rels(&mut self, rels: impl IntoIterator<Item = crate::Oid>) {
-        let rels: std::collections::HashSet<crate::Oid, crate::FastHash> =
-            rels.into_iter().collect();
-        for (sys, c) in [(true, &mut self.sys), (false, &mut self.user)] {
-            if rels.iter().any(|&r| Self::is_sys(r) == sys) {
-                c.retain(|a| !rels.contains(&a.attrelid));
-            }
+impl<R: SplitRow> Split<R> {
+    fn part(&mut self, oid: crate::Oid) -> &mut Cat<R> {
+        match Self::is_sys(oid) {
+            true => &mut self.sys,
+            false => &mut self.user,
         }
     }
 
-    /// Rows replaced by `(attrelid, attnum)`, or added.
-    pub fn swap_in(&mut self, new: Vec<crate::PgAttribute>) {
+    pub fn push(&mut self, r: R) {
+        self.part(r.split_oid()).push(r);
+    }
+
+    /// [`Cat::retain`] on both parts.
+    pub fn retain(&mut self, mut keep: impl FnMut(&R) -> bool) {
+        self.sys.retain(&mut keep);
+        self.user.retain(keep);
+    }
+
+    /// The row of OID `oid` (the first, if several), to change in place;
+    /// only its part is copied.
+    pub fn find_mut(&mut self, oid: crate::Oid) -> Option<&mut R> {
+        let part = self.part(oid);
+        let i = part.iter().position(|r| r.split_oid() == oid)?;
+        Some(&mut part[i])
+    }
+
+    /// Rows replaced by [`SplitRow::same_key`], or added.
+    pub fn swap_in(&mut self, new: Vec<R>) {
         for n in new {
-            let part = self.part(n.attrelid);
-            match (part.iter()).position(|r| (r.attrelid, r.attnum) == (n.attrelid, n.attnum)) {
+            let part = self.part(n.split_oid());
+            match part.iter().position(|r| r.same_key(&n)) {
                 Some(i) => part[i] = n,
                 None => part.push(n),
             }
         }
     }
+
+    /// Drop the rows of OIDs `oids`: a part none of them is in is
+    /// neither read nor copied.
+    pub fn remove_rels(&mut self, oids: impl IntoIterator<Item = crate::Oid>) {
+        let oids: std::collections::HashSet<crate::Oid, crate::FastHash> =
+            oids.into_iter().collect();
+        for (sys, c) in [(true, &mut self.sys), (false, &mut self.user)] {
+            if oids.iter().any(|&r| Self::is_sys(r) == sys) {
+                c.retain(|a| !oids.contains(&a.split_oid()));
+            }
+        }
+    }
 }
 
-impl From<Vec<crate::PgAttribute>> for Attrs {
-    fn from(rows: Vec<crate::PgAttribute>) -> Self {
+impl<R: SplitRow> From<Vec<R>> for Split<R> {
+    fn from(rows: Vec<R>) -> Self {
         let (sys, user): (Vec<_>, Vec<_>) =
-            (rows.into_iter()).partition(|a| Self::is_sys(a.attrelid));
-        Attrs {
+            (rows.into_iter()).partition(|r| Self::is_sys(r.split_oid()));
+        Split {
             sys: sys.into(),
             user: user.into(),
         }
+    }
+}
+
+impl<'a, R> IntoIterator for &'a Split<R> {
+    type Item = &'a R;
+    type IntoIter = std::iter::Chain<std::slice::Iter<'a, R>, std::slice::Iter<'a, R>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 
@@ -202,8 +275,8 @@ impl<R> RowsOf for Cat<R> {
     type R = R;
 }
 
-impl RowsOf for Attrs {
-    type R = crate::PgAttribute;
+impl<R> RowsOf for Split<R> {
+    type R = R;
 }
 
 #[cfg(test)]

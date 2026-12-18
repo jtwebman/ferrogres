@@ -98,7 +98,7 @@ impl CatalogSnapshot {
         let row =
             self.update_catalog_row::<PgType>(x, PG_TYPE, typ, &vec![("typname", name(&newname))])?;
         let mut rows = self.rows.clone();
-        if let Some(r) = rows.typ.iter_mut().find(|r| r.oid == typ) {
+        if let Some(r) = rows.typ.find_mut(typ) {
             *r = row;
         }
         Ok(Some(CatalogSnapshot::new(self.db, rows)))
