@@ -526,7 +526,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: preads/statement and -S tps at c=1/8/32 before/after on Linux; crashtest + stock binary green.
 
 ### P5-75 tpcb executor startup and prepare extras (CPU/xact c=8 ~1.16x)
-- status: todo
+- status: doing (p5-75 agent, Linux)
 - deps: P5-73
 - owns: crates/catalog (relcache-like per-snapshot caches), crates/query (exec init, prepare)
 - do: from P5-70's per-xact split (c=1, us stock/ours): executor startup 8.1/15.8: the target relation's index info (ExecOpenIndices / BuildIndexInfo) is rebuilt every statement (2.2-2.7): cache it per catalog snapshot like rel_derived (P5-36f); index scan startup 5.4, target-list compile 2.3. Prepare work stock has no counterpart for: constant folding 2.9, permission marking 2.4 (fold into analyze/plan like stock's eval_const_expressions + setrefs). Simple-query rest 3.3/13.4: profile what is left after P5-69. From P5-74 (-S c=8: user CPU outside storage 24 vs stock 12.5 us/statement): CatalogSnapshot::btree_shared, relation_info and rel_derived grow 0.07 -> 0.31 us from c=1 to c=8 (shared cache contention: make them per-session or lock-free reads).
