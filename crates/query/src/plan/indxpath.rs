@@ -1293,6 +1293,14 @@ impl<'a> Rel<'a, '_> {
 
     fn selectivity_uncached(&self, quals: &[&Expr]) -> f64 {
         let (rti, rel) = (self.r.rti, (self.r.relid, self.tuples, !self.expr_stats));
+        if self.r.phv_quals.is_empty() {
+            return cost::selectivity_with_index_exprs(
+                self.cat,
+                quals,
+                &|varno| (varno == rti).then_some(rel),
+                &|v| self.col_stat(v),
+            );
+        }
         // a qual computing a lateral PlaceHolderVar (its outer Vars nested
         // loop parameters by now) reads the PlaceHolderVar, a variable of
         // this relation without statistics (examine_variable)
@@ -2540,7 +2548,7 @@ impl<'a> Rel<'a, '_> {
         bitmap: bool,
     ) -> Vec<IndexPath> {
         let ix = &self.indexes[ixno];
-        let clauses: Vec<IClause> = set.iter().flatten().cloned().collect();
+        let mut clauses: Vec<IClause> = set.iter().flatten().cloned().collect();
         // !amoptionalkey
         if ix.hash && clauses.is_empty() {
             return Vec::new();
@@ -2569,14 +2577,19 @@ impl<'a> Rel<'a, '_> {
             }
             out.push(ip);
         };
+        let back = match useful_possible && !ix.gist {
+            true => self.useful_pathkeys(self.index_pathkeys(ix, true)),
+            false => Vec::new(),
+        };
         if !clauses.is_empty() || !fwd_keys.is_empty() || useful_predicate || only {
-            add(self.cost_index(ixno, clauses.clone(), fwd_keys, orderbys, false, only));
+            let cs = match back.is_empty() {
+                true => std::mem::take(&mut clauses),
+                false => clauses.clone(),
+            };
+            add(self.cost_index(ixno, cs, fwd_keys, orderbys, false, only));
         }
-        if useful_possible && !ix.gist {
-            let back = self.useful_pathkeys(self.index_pathkeys(ix, true));
-            if !back.is_empty() {
-                add(self.cost_index(ixno, clauses, back, Vec::new(), true, only));
-            }
+        if !back.is_empty() {
+            add(self.cost_index(ixno, clauses, back, Vec::new(), true, only));
         }
         out
     }
@@ -2626,7 +2639,7 @@ impl<'a> Rel<'a, '_> {
                 }
                 s
             } else {
-                set.clone()
+                set
             };
             if self.nppi > 0 {
                 // get_join_index_paths: a column's join clauses before its

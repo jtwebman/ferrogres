@@ -1711,7 +1711,10 @@ pub(crate) fn selectivity_with_index_exprs(
                 ));
             }
         }
-        statlists.push((v.varno, stats));
+        // (no list for a table without statistics objects)
+        if !stats.is_empty() {
+            statlists.push((v.varno, stats));
+        }
     }
     // find_single_rel_for_clauses
     let mut rels = es
@@ -1724,7 +1727,6 @@ pub(crate) fn selectivity_with_index_exprs(
         .filter(|&r| rels.all(|v| v.varno == r));
     let ext = single
         .and_then(|r| statlists.into_iter().find(|s| s.0 == r))
-        .filter(|s| !s.1.is_empty())
         .map(|(varno, stats)| super::extstats::ExtRel {
             varno,
             stats,
