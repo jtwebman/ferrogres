@@ -511,6 +511,11 @@ pub struct SessionIo {
     pub ignore_checksum_failure: AtomicBool,
     /// What reading damaged pages raised ([`Self::take_damaged`]).
     damaged: Mutex<Damaged>,
+    /// The segment files this session reads blocks from.
+    files: crate::smgr::FileCache,
+    /// The xmin and fast-path lock slots its last transaction had.
+    pub(crate) xmin_hint: crate::xact::SlotHint<crate::xact::XminSlot>,
+    pub(crate) fast_hint: crate::xact::SlotHint<crate::lmgr::FastSlot>,
 }
 
 /// Messages for the session to send (or log), and checksum failures per
@@ -1332,7 +1337,7 @@ impl Shared {
         io.count_usage(|u| u.reads += 1);
         let (rel, fork, blk) = tag;
         let w = io.wait.start(crate::wait_event::DATA_FILE_READ);
-        let r = smgr.read_block(&rel, fork, blk, &mut page);
+        let r = smgr.read_block_in(Some(&io.files), &rel, fork, blk, &mut page);
         drop(w);
         if let Err(e) = r {
             match idx {
@@ -1387,7 +1392,7 @@ impl Shared {
         let w = io.wait.start(crate::wait_event::DATA_FILE_READ);
         let r = {
             let mut bufs: Vec<&mut [u8; BLCKSZ]> = run.iter_mut().map(|(_, p)| &mut **p).collect();
-            smgr.read_blocks(&rel, fork, blk, &mut bufs)
+            smgr.read_blocks_in(Some(&io.files), &rel, fork, blk, &mut bufs)
         };
         drop(w);
         let got = match r {

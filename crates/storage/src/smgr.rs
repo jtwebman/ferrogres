@@ -12,7 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// `GLOBALTABLESPACE_OID` (pg_global) and `DEFAULTTABLESPACE_OID` (pg_default).
@@ -197,12 +197,39 @@ impl Fds {
     }
 }
 
+/// Bumped each time [`Fds`] is write-locked (whenever an entry may go), on
+/// a cache line of its own: a [`FileCache`] is good while it holds still.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct FdsGen(AtomicU64);
+
+/// How many segment files a [`FileCache`] keeps.
+const SESSION_FILES: usize = 8;
+
+/// A session's own handles to the segments it last read blocks from (each
+/// backend's VFD cache in stock, fd.c): a block read finds its file here
+/// without the shared [`Fds`] lock, clock or `Arc` count, which every
+/// session would otherwise bounce between CPUs. Emptied when [`Fds`] has
+/// changed since (its generation moved) or for another [`Smgr`].
+#[derive(Debug, Default)]
+pub struct FileCache(Mutex<SessionFiles>);
+
+#[derive(Debug, Default)]
+struct SessionFiles {
+    /// The [`Smgr`]'s `fds` and its generation the entries are good for.
+    owner: usize,
+    epoch: u64,
+    files: Vec<((RelFileLocator, Fork, u32), Arc<File>)>,
+}
+
 /// File access rooted at a data folder. Clones share the open files.
 #[derive(Clone, Debug)]
 pub struct Smgr {
     root: PathBuf,
     /// Read-locked for a hit (most reads), write-locked to change.
     fds: Arc<std::sync::RwLock<Fds>>,
+    /// `fds`' generation ([`FileCache`]).
+    fds_gen: Arc<FdsGen>,
     /// Tests' fault injection ([`Smgr::fail_once`]).
     fault: Arc<Mutex<Option<(String, bool)>>>,
     /// Tests' disk full ([`Smgr::disk_full_while`]).
@@ -237,6 +264,7 @@ impl Smgr {
                 max: MAX_FILES,
                 ..Default::default()
             })),
+            fds_gen: Arc::default(),
             fault: Arc::default(),
             full_switch: Arc::default(),
             stopped: Arc::default(),
@@ -299,7 +327,12 @@ impl Smgr {
     }
 
     fn fds(&self) -> std::sync::RwLockWriteGuard<'_, Fds> {
-        self.fds.write().unwrap_or_else(|e| e.into_inner())
+        let g = self.fds.write().unwrap_or_else(|e| e.into_inner());
+        // (under the lock, before any entry goes: a session that still
+        // sees the old value may use a file as it is let go, as one that
+        // took its `Arc` just before could)
+        self.fds_gen.0.fetch_add(1, Ordering::SeqCst);
+        g
     }
 
     /// `path` opened read-write (created if `create`), from the cache if
@@ -377,6 +410,42 @@ impl Smgr {
         }
         fds.paths.insert(key, path);
         Ok(f)
+    }
+
+    /// `f` on the segment file holding block `blkno`, from the session's
+    /// `cache` when it has it ([`FileCache`]), else from [`Self::block_file`]
+    /// (then kept there). A cache in use by another thread of the session
+    /// (a parallel scan's) is skipped, not waited for.
+    fn with_block_file<R>(
+        &self,
+        cache: Option<&FileCache>,
+        rel: &RelFileLocator,
+        fork: Fork,
+        blkno: u32,
+        f: impl FnOnce(&File) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let Some(mut c) = cache.and_then(|c| c.0.try_lock().ok()) else {
+            return f(&*self.block_file(rel, fork, blkno)?);
+        };
+        let epoch = self.fds_gen.0.load(Ordering::SeqCst);
+        let owner = Arc::as_ptr(&self.fds) as usize;
+        if c.epoch != epoch || c.owner != owner {
+            c.files.clear();
+            (c.epoch, c.owner) = (epoch, owner);
+        }
+        let key = (*rel, fork, blkno / RELSEG_SIZE);
+        if let Some((_, file)) = c.files.iter().find(|(k, _)| *k == key) {
+            return f(file);
+        }
+        let file = self.block_file(rel, fork, blkno)?;
+        // (only if nothing was let go since the generation read above)
+        if self.fds_gen.0.load(Ordering::SeqCst) == epoch {
+            if c.files.len() >= SESSION_FILES {
+                c.files.remove(0);
+            }
+            c.files.push((key, file.clone()));
+        }
+        f(&file)
     }
 
     /// The data folder.
@@ -1286,17 +1355,31 @@ impl Smgr {
         blkno: u32,
         bufs: &mut [&mut [u8; BLCKSZ]],
     ) -> Result<usize> {
+        self.read_blocks_in(None, rel, fork, blkno, bufs)
+    }
+
+    /// [`Self::read_blocks`] through a session's [`FileCache`].
+    pub(crate) fn read_blocks_in(
+        &self,
+        cache: Option<&FileCache>,
+        rel: &RelFileLocator,
+        fork: Fork,
+        blkno: u32,
+        bufs: &mut [&mut [u8; BLCKSZ]],
+    ) -> Result<usize> {
         let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
         let mut v: Vec<&mut [u8]> = bufs.iter_mut().map(|b| &mut b[..]).collect();
         let n = loop {
-            let r = self.block_file(rel, fork, blkno);
-            match r.and_then(|f| crate::fsync::preadv_file(&f, &mut v, offset)) {
+            let r = self.with_block_file(cache, rel, fork, blkno, |f| {
+                crate::fsync::preadv_file(f, &mut v, offset)
+            });
+            match r {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 r => break r.unwrap_or(0) / BLCKSZ,
             }
         };
         if n == 0 {
-            self.read_block(rel, fork, blkno, bufs[0])?;
+            self.read_block_in(cache, rel, fork, blkno, bufs[0])?;
             return Ok(1);
         }
         Ok(n)
@@ -1309,10 +1392,21 @@ impl Smgr {
         blkno: u32,
         buf: &mut [u8; BLCKSZ],
     ) -> Result<()> {
+        self.read_block_in(None, rel, fork, blkno, buf)
+    }
+
+    /// [`Self::read_block`] through a session's [`FileCache`].
+    pub(crate) fn read_block_in(
+        &self,
+        cache: Option<&FileCache>,
+        rel: &RelFileLocator,
+        fork: Fork,
+        blkno: u32,
+        buf: &mut [u8; BLCKSZ],
+    ) -> Result<()> {
         let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
         let path = || Self::seg_path(rel, fork, blkno / RELSEG_SIZE);
-        let n = (self.block_file(rel, fork, blkno))
-            .and_then(|f| read_full(&f, offset, buf))
+        let n = (self.with_block_file(cache, rel, fork, blkno, |f| read_full(f, offset, buf)))
             .map_err(|e| match e.kind() {
                 io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
                     open_error(&path(), &e)
@@ -1394,9 +1488,13 @@ mod tests {
             backend: None,
         };
         let page = |b: u8| [b; BLCKSZ];
+        // (each through a session file cache of its own, as the pool reads)
+        let caches = [FileCache::default(), FileCache::default()];
         let read = |s: &Smgr, blk| {
             let mut p = [0; BLCKSZ];
-            s.read_block(&r, Fork::Main, blk, &mut p).map(|_| p[0])
+            let c = &caches[std::ptr::eq(s, &other) as usize];
+            s.read_block_in(Some(c), &r, Fork::Main, blk, &mut p)
+                .map(|_| p[0])
         };
         s.create(&r, Fork::Main).unwrap();
         s.write_block(&r, Fork::Main, 0, &page(1)).unwrap();
