@@ -1787,8 +1787,29 @@ fn clone_index(
     })
 }
 
-/// One index of a table being written (`IndexInfo` + its relation).
+/// One index of a table being written (`IndexInfo` + its relation): the
+/// catalog-derived part, shared, and the expressions compiled for this
+/// statement.
 pub(crate) struct IndexInfo {
+    d: std::sync::Arc<IndexDesc>,
+    pub(crate) exprs: Vec<ExprState>,
+    pred: Option<ExprState>,
+    /// A BRIN index's state (`bt` then only names the index; per
+    /// statement: it caches compiled expressions).
+    pub brin: Option<crate::brinutil::BrinDesc>,
+}
+
+impl std::ops::Deref for IndexInfo {
+    type Target = IndexDesc;
+    fn deref(&self) -> &IndexDesc {
+        &self.d
+    }
+}
+
+/// What an [`IndexInfo`] derives from the catalogs alone (its relcache
+/// entry, `RelationGetIndexList` + `BuildIndexInfo`): kept per catalog
+/// snapshot for a user table's btree indexes ([`open_indexes`]).
+pub(crate) struct IndexDesc {
     pub bt: BtIndex,
     /// A GIN index's state (`bt` then only names the index).
     pub gin: Option<crate::ginutil::GinInfo>,
@@ -1798,8 +1819,6 @@ pub(crate) struct IndexInfo {
     pub hash: Option<crate::hashutil::HashInfo>,
     /// An SP-GiST index's state (`bt` then only names the index).
     pub spgist: Option<storage::spgist::SpgIndex>,
-    /// A BRIN index's state (`bt` then only names the index).
-    pub brin: Option<crate::brinutil::BrinDesc>,
     /// An extension access method's index (`bt` then only names the index).
     pub ext: Option<&'static dyn ext::indexam::IndexAm>,
     /// An exclusion constraint's operators (`ii_ExclusionOps`).
@@ -1808,8 +1827,9 @@ pub(crate) struct IndexInfo {
     pub oid: Oid,
     /// Per index column: the heap column, or 0 for the next expression.
     attnums: Vec<i16>,
-    pub(crate) exprs: Vec<ExprState>,
-    pred: Option<ExprState>,
+    /// `indexprs` and `indpred`, parsed.
+    expr_nodes: Vec<Expr>,
+    pred_node: Option<Expr>,
     /// `indnkeyatts`.
     nkey: usize,
     /// Could a foreign key reference it (relcache.c `isKey`: unique, no
@@ -1860,15 +1880,73 @@ pub(crate) fn open_indexes(
     if !rel.is_some_and(|r| r.relhasindex) {
         return Ok(Vec::new());
     }
-    let layout = heap_layout(cat, relid);
+    // A user table's btree indexes read nothing but the snapshot (a
+    // catalog's locators move with the relation map, other access methods
+    // read their metapages): kept for the next statement, as the relcache
+    // keeps rd_indexlist and each index's entry.
+    // (BRIN states, built now only: such a list is never kept)
+    let mut brins = Vec::new();
+    let descs = match relid >= storage::xact::FIRST_NORMAL_OBJECT_ID {
+        true => cat.rel_derived_if(relid, || index_descs(cat, c, relid, &mut brins))?,
+        false => std::sync::Arc::new(index_descs(cat, c, relid, &mut brins)?.0),
+    };
+    let layout = (descs.iter())
+        .any(|d| !d.expr_nodes.is_empty() || d.pred_node.is_some())
+        .then(|| heap_layout(cat, relid));
+    let mut brins = brins.into_iter();
+    (descs.iter())
+        .map(|d| compile_info(cat, d.clone(), brins.next().flatten(), layout.as_ref()))
+        .collect()
+}
+
+/// The ready indexes' [`IndexDesc`]s of table `relid`, and whether they
+/// may be kept with the snapshot.
+fn index_descs(
+    cat: &CatalogSnapshot,
+    c: &storage::Cluster,
+    relid: Oid,
+    brins: &mut Vec<Option<crate::brinutil::BrinDesc>>,
+) -> Result<(Vec<std::sync::Arc<IndexDesc>>, bool)> {
+    let mut keep = true;
     let mut out = Vec::new();
     for ind in cat.indexes_of(relid) {
         if !ind.indisready || !ind.indislive {
             continue;
         }
-        out.push(index_info(cat, c, ind.indexrelid, &layout)?);
+        let (d, brin, k) = index_desc(cat, c, ind.indexrelid)?;
+        keep &= k;
+        out.push(std::sync::Arc::new(d));
+        brins.push(brin);
     }
-    Ok(out)
+    Ok((out, keep))
+}
+
+/// [`IndexInfo`] of `d`, its expressions and predicate compiled over the
+/// heap row (`layout`, needed only when it has them).
+fn compile_info(
+    cat: &CatalogSnapshot,
+    d: std::sync::Arc<IndexDesc>,
+    brin: Option<crate::brinutil::BrinDesc>,
+    layout: Option<&Layout>,
+) -> Result<IndexInfo> {
+    let (exprs, pred) = match layout {
+        Some(l) => (
+            (d.expr_nodes.iter())
+                .map(|e| compile(cat, e, l))
+                .collect::<Result<_>>()?,
+            d.pred_node
+                .as_ref()
+                .map(|n| compile(cat, n, l))
+                .transpose()?,
+        ),
+        None => (Vec::new(), None),
+    };
+    Ok(IndexInfo {
+        d,
+        exprs,
+        pred,
+        brin,
+    })
 }
 
 /// [`open_indexes`] for writing rows as the current user: an index
@@ -1908,6 +1986,17 @@ fn index_info(
     index: Oid,
     layout: &Layout,
 ) -> Result<IndexInfo> {
+    let (d, brin, _) = index_desc(cat, c, index)?;
+    compile_info(cat, std::sync::Arc::new(d), brin, Some(layout))
+}
+
+/// The [`IndexDesc`] of `index`, and whether it reads only the snapshot
+/// (a btree index whose comparisons are built in); a BRIN index's state.
+fn index_desc(
+    cat: &CatalogSnapshot,
+    c: &storage::Cluster,
+    index: Oid,
+) -> Result<(IndexDesc, Option<crate::brinutil::BrinDesc>, bool)> {
     let ind = cat.index(index).unwrap();
     let is_gin = cat.rel_am(index) == crate::ginutil::GIN_AM_OID;
     let gist = if cat.rel_am(index) == crate::gistutil::GIST_AM_OID {
@@ -1945,6 +2034,7 @@ fn index_info(
         .or_else(|| brin.as_ref().map(|b| (b.ix.loc, b.ix.name.clone())))
         .or_else(|| hash.as_ref().map(|h| (h.ix.loc, h.ix.name.clone())))
         .or_else(|| spgist.as_ref().map(|s| (s.loc, s.name.clone())));
+    let mut keep = false;
     let (bt, gin) = if let Some((loc, name)) = named {
         let bt = BtIndex {
             loc,
@@ -1981,7 +2071,13 @@ fn index_info(
         };
         (bt, Some(g))
     } else {
-        (crate::partsupport::btree(cat, c, index)?, None)
+        let asked = std::cell::Cell::new(false);
+        let bt = cat.btree_shared(c, index, &|p| {
+            asked.set(true);
+            crate::partsupport::sql_support(cat, p)
+        })?;
+        keep = !asked.get();
+        ((*bt).clone(), None)
     };
     let exprs = match &ind.indexprs {
         Some(s) => crate::nodes::read::string_to_list(s)?,
@@ -1989,10 +2085,6 @@ fn index_info(
     };
     let pred_node = match &ind.indpred {
         Some(s) => Some(crate::nodes::read::string_to_node(s)?),
-        None => None,
-    };
-    let pred = match &pred_node {
-        Some(n) => Some(compile(cat, n, layout)?),
         None => None,
     };
     let mut ix_cols: Vec<i16> = ind.indkey.iter().copied().filter(|&a| a != 0).collect();
@@ -2080,17 +2172,14 @@ fn index_info(
                 vtypes,
             }
         });
-    Ok(IndexInfo {
+    let d = IndexDesc {
         excl,
         oid: index,
         attnums: ind.indkey.clone(),
-        exprs: exprs
-            .iter()
-            .map(|e| compile(cat, e, layout))
-            .collect::<Result<_>>()?,
+        expr_nodes: exprs,
+        pred_node,
         fk_key: ind.indisunique && ind.indexprs.is_none() && ind.indpred.is_none(),
         nkey,
-        pred,
         key_cols: cols.join(", "),
         key_types,
         bt,
@@ -2098,13 +2187,13 @@ fn index_info(
         gist,
         hash,
         spgist,
-        brin,
         ext,
         schema,
         deferred: !ind.indimmediate,
         cols: ix_cols,
         hint_cols,
-    })
+    };
+    Ok((d, brin, keep))
 }
 
 /// The attnums of the Vars in `e` (`pull_varattnos`).

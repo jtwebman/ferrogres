@@ -1978,13 +1978,26 @@ impl CatalogSnapshot {
         relid: Oid,
         build: impl FnOnce() -> Result<T>,
     ) -> Result<std::sync::Arc<T>> {
+        self.rel_derived_if(relid, || Ok((build()?, true)))
+    }
+
+    /// [`Self::rel_derived`], `build` saying whether its value may be kept
+    /// (false: it read more than this snapshot this time).
+    pub fn rel_derived_if<T: std::any::Any + Send + Sync>(
+        &self,
+        relid: Oid,
+        build: impl FnOnce() -> Result<(T, bool)>,
+    ) -> Result<std::sync::Arc<T>> {
         let key = (relid, std::any::TypeId::of::<T>());
         let hit = self.derived.read().unwrap().get(&key).cloned();
         if let Some(v) = hit.and_then(|v| v.downcast().ok()) {
             return Ok(v);
         }
-        let v = std::sync::Arc::new(build()?);
-        self.derived.write().unwrap().insert(key, v.clone());
+        let (v, keep) = build()?;
+        let v = std::sync::Arc::new(v);
+        if keep {
+            self.derived.write().unwrap().insert(key, v.clone());
+        }
         Ok(v)
     }
 
