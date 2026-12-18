@@ -6,16 +6,27 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 Finished tasks are archived in `docs/backlog-done.md` (grep it by task ID); a dep
 that isn't in this file is done.
 
-## Current state (lead, 2026-12-16)
+## Current state (lead, 2026-12-18)
 
 - **History rewrite 2026-12-17 (owner OK):** main rewritten to drop fuzz/target (old tip c98bd946); p5-58 and p5-60 transplanted onto it; nothing old left.
 
 - **Phase:** 5, speed (owner: functionality first, then perf to 1.0x stock judged on Linux, then the soak run P9-11).
-- **Last batch check** (P5-50 merge, 2026-12-16): stock 569/569, check ok, regress 243/243, isolation 139/139,
-  contrib 197/197, modules 8/8, ecpg 66/66, qfuzz clean. TAP 25,277/25,485 (`tests/tap-passcount.txt`).
-- **Perf next, by impact:** P5-59 btree insert in place (COPY with index, tpcb; doing), P5-36 rest (index path costing ~19%), P5-58 TPC-H per-query (Q17/Q6/Q13), P5-36 rest (planner CPU per statement),
-  P5-53 Q9 LIKE estimate, P5-50 rest (join output columns), P5-52 bgwriter (measure first), P5-32 re-baseline
-  every benchmark (baseline/parity.md's top tables predate the 2026-12-16 work).
+- **PAUSED 2026-12-18:** owner needed the machine for day-job work; no agents running, no servers left. Two paused
+  branches with worktrees kept: P5-75 (`p5-75`, agent-a12566248545afc8e) and P5-71 (`p5-71`, agent-ab3c0dc1e34203f0b);
+  their status lines say what is committed and what is not. Resume each in a new agent from its branch (read its
+  `git log main..p5-7x` and uncommitted diff first), or restart. Ask the owner before restarting agents.
+- **Last batch check** (P5-68 merge b025dda2, 2026-12-18): stock 576 + 1 ignored, regress 243/243, isolation 139/139,
+  contrib 197/197, modules 8/8, ecpg 66/66; crashtest 20/20 on P5-74 and P5-70. TAP 25,277/25,485 (`tests/tap-passcount.txt`;
+  not re-saved since 100_bugs / 038 were fixed: a full `tap.sh --save` is due).
+- **Linux ratios** (P5-32c + later): TPC-H SF1 serial 1.17x, default 1.19x (Q13 1.93 / Q17 1.74 default: P5-71);
+  tpcb CPU/xact ~1.05x c=1, ~1.16x c=8 (P5-70 re-measure); select-only ours/stock tps ~0.91 c=1, 0.65-0.72 c=8,
+  0.85-0.97 c=32 (P5-74: block reads = stock; the gap is ~2x user CPU per statement outside storage: P5-75);
+  COPY plain 1.08x, with btree 1.57x (P5-72); create/drop macOS 0.96-1.03x after P5-73 (no Linux number: P5-76).
+- **Perf next, by impact:** resume P5-75 (per-statement CPU: exec startup, prepare extras, shared catalog caches),
+  P5-71 (Q13/Q17), P5-72 (COPY with index), P5-76 (DROP buffer scan, then create/drop on Linux), P5-77 (HashAgg
+  leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
+- **Measurement scripts:** build/scratch/p570/ (tpcb stock/main/branch rotation, strace, per-function buckets) and
+  build/scratch/p574/ (-S reads, strace, profiles); gitignored, main checkout only.
 - **Machine rules:** at most 2 agents; only one while a batch check or whole-stock run is going (memory);
   Linux perf tasks one at a time (shared `ferro-linux-work` volume and CPU); macOS allows 32 SysV shm
   segments machine-wide, so whole-stock runs use `--test-threads=4` and parallel shm failures are rerun alone;
@@ -498,7 +509,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: syscalls/xact table ours vs stock before/after; CPU/xact before/after (c=1, c=8); crashtest + stock binary green.
 
 ### P5-71 TPC-H Q13 / Q17 remaining gap (default 1.93x / 1.74x)
-- status: doing (p5-71 agent, macOS)
+- status: paused 2026-12-18 (owner needed the machine; branch p5-71 in .claude/worktrees/agent-ab3c0dc1e34203f0b, 3 commits: LIKE literal runs by substring search (like_match.c), hashed agg states in one array per set, int4 keys hash with hash_uint32; uncommitted agg.rs = half-done restructure of hash_groups' group storage (finish or drop). No timings or stock-binary run yet; measure on macOS with scripts/bench-tpch.sh, Linux by the lead after)
 - deps: none
 - owns: crates/query/src/exec (agg, hash join, gather), crates/types (like)
 - do: from P5-32c: Q13 1.47 serial / 1.93 default, Q17 1.30 / 1.74; in default mode most of Q17's work lands on the leader (parallel work distribution: compare per-worker rows in EXPLAIN ANALYZE VERBOSE with stock; leader participation, parallel_leader_participation, Gather pulling). Q13: two-literal matcher for `not like '%special%requests%'`, int-key fast path in hash aggregate, bulk free of hash rows; check EXPLAIN = stock first.
@@ -526,7 +537,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: preads/statement and -S tps at c=1/8/32 before/after on Linux; crashtest + stock binary green.
 
 ### P5-75 tpcb executor startup and prepare extras (CPU/xact c=8 ~1.16x)
-- status: doing (p5-75 agent, Linux)
+- status: paused 2026-12-18 (owner needed the machine; branch p5-75 in .claude/worktrees/agent-a12566248545afc8e, 7 commits: btree IndexInfo per snapshot, index scan keeps the shared btree descriptor, per-thread shards for btree/rel_derived caches, one fold ExecCx per prepare, toast map FxHash, RelationIsScannable walk only with unpopulated matviews, RelPerm bitsets; uncommitted parity.md notes; was adding a Cols unit test. Resume: finish, measure on Linux (P5-70 method), clippy + stock binary; nothing verified yet)
 - deps: P5-73
 - owns: crates/catalog (relcache-like per-snapshot caches), crates/query (exec init, prepare)
 - do: from P5-70's per-xact split (c=1, us stock/ours): executor startup 8.1/15.8: the target relation's index info (ExecOpenIndices / BuildIndexInfo) is rebuilt every statement (2.2-2.7): cache it per catalog snapshot like rel_derived (P5-36f); index scan startup 5.4, target-list compile 2.3. Prepare work stock has no counterpart for: constant folding 2.9, permission marking 2.4 (fold into analyze/plan like stock's eval_const_expressions + setrefs). Simple-query rest 3.3/13.4: profile what is left after P5-69. From P5-74 (-S c=8: user CPU outside storage 24 vs stock 12.5 us/statement): CatalogSnapshot::btree_shared, relation_info and rel_derived grow 0.07 -> 0.31 us from c=1 to c=8 (shared cache contention: make them per-session or lock-free reads).
