@@ -3101,6 +3101,11 @@ impl Transaction {
     // matches src/backend/replication/syncrep.c SyncRepWaitForLSN
     pub fn sync_rep_wait(&self, lsn: xlog::Lsn, mode: u8) {
         use crate::syncrep::Waited;
+        // unlocked, as stock reads sync_standbys_status: none defined, no
+        // wait
+        if !self.cluster.syncrep.defined() {
+            return;
+        }
         let (interrupted, notice) = {
             let w = self.lock_wait.borrow();
             (w.sync_rep_interrupt.clone(), w.notice.clone())
