@@ -568,10 +568,18 @@ pub(crate) fn type_ty(cat: &CatalogSnapshot, typ: storage::Oid) -> Option<ColTy>
 /// table entry `rti`'s columns.
 fn scan_rel(plan: &Plan, rti: usize) -> Option<storage::Oid> {
     match plan {
-        Plan::SeqScan { scanrelid, relid, .. }
-        | Plan::IndexScan { scanrelid, relid, .. }
-        | Plan::BitmapHeapScan { scanrelid, relid, .. }
-        | Plan::TidScan { scanrelid, relid, .. } => (*scanrelid == rti).then_some(*relid),
+        Plan::SeqScan {
+            scanrelid, relid, ..
+        }
+        | Plan::IndexScan {
+            scanrelid, relid, ..
+        }
+        | Plan::BitmapHeapScan {
+            scanrelid, relid, ..
+        }
+        | Plan::TidScan {
+            scanrelid, relid, ..
+        } => (*scanrelid == rti).then_some(*relid),
         Plan::NestLoop { outer, inner, .. }
         | Plan::HashJoin { outer, inner, .. }
         | Plan::MergeJoin { outer, inner, .. } => {
@@ -604,7 +612,11 @@ pub(crate) fn plan_types(cat: &CatalogSnapshot, plan: &Plan) -> Vec<Option<ColTy
 }
 
 /// The columns of a Sort's rows: its child's, then the computed `exprs`.
-pub(crate) fn sort_types(cat: &CatalogSnapshot, child: &Plan, exprs: &[crate::nodes::Expr]) -> RowTy {
+pub(crate) fn sort_types(
+    cat: &CatalogSnapshot,
+    child: &Plan,
+    exprs: &[crate::nodes::Expr],
+) -> RowTy {
     let mut t = plan_types(cat, child);
     t.extend(exprs.iter().map(|e| type_ty(cat, e.typ())));
     t.into()
@@ -644,7 +656,9 @@ fn datum_end(off: usize, d: &Datum, ty: Option<ColTy>) -> usize {
             off.next_multiple_of(n) + n
         }
         (Datum::Toasted(t), _) if t.chunk_id.is_some() => off + 18,
-        (Datum::Toasted(t), ty) => off.next_multiple_of(ty.map_or(4, ColTy::align)) + t.size as usize,
+        (Datum::Toasted(t), ty) => {
+            off.next_multiple_of(ty.map_or(4, ColTy::align)) + t.size as usize
+        }
         (b, _) if b.as_bytes().len() <= 126 => off + 1 + b.as_bytes().len(),
         (b, ty) => off.next_multiple_of(ty.map_or(4, ColTy::align)) + 4 + b.as_bytes().len(),
     }
@@ -712,7 +726,14 @@ impl Tapes {
 
 impl Tapes {
     /// Stock's read of the next tuple (or the run end) from input `i`.
-    fn sim_read(&mut self, i: usize, t: Option<&SortTuple>, ds: bool, ra: bool, tys: &[Option<ColTy>]) {
+    fn sim_read(
+        &mut self,
+        i: usize,
+        t: Option<&SortTuple>,
+        ds: bool,
+        ra: bool,
+        tys: &[Option<ColTy>],
+    ) {
         let n = t.map_or(4, |t| disk_len(ds, ra, tys, &t.row));
         self.sin[i].read(&mut self.set, n);
     }
@@ -1171,7 +1192,13 @@ impl Tuplesort {
         for i in 0..active {
             let t = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)?;
             if sim {
-                tapes.sim_read(i, t.as_ref(), self.datum_sort, self.random_access, &self.tys);
+                tapes.sim_read(
+                    i,
+                    t.as_ref(),
+                    self.datum_sort,
+                    self.random_access,
+                    &self.tys,
+                );
             }
             if let Some(t) = t {
                 self.cmp.heap_insert(scx, &mut heap, t)?;
