@@ -568,7 +568,7 @@ fn mark_query(
     }
     for (rte, p) in q.rtable.iter_mut().zip(rels) {
         if p.is_some() {
-            rte.perm = p.map(Box::new);
+            rte.perm = p.map(std::sync::Arc::new);
         }
     }
     // Nested queries have relations of their own.

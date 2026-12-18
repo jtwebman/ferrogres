@@ -132,7 +132,7 @@ pub(super) fn pull_up_subqueries(cat: &CatalogSnapshot, q: &mut Query) {
         simple_values_to_result(cat, q);
         const_functions_to_results(cat, q);
     }
-    let mut tried = BTreeSet::new();
+    let mut tried = super::Relids::default();
     // where the next subquery WHERE goes among the top-level conjuncts
     let mut top_at = 0;
     loop {
@@ -1324,7 +1324,7 @@ fn const_functions_to_results(cat: &CatalogSnapshot, q: &mut Query) {
     if !q.grouping_sets.is_empty() {
         return;
     }
-    let mut rels = BTreeSet::new();
+    let mut rels = super::Relids::default();
     for n in &q.jointree.fromlist {
         rels_of(n, &mut rels);
     }

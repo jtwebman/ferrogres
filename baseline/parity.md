@@ -1018,6 +1018,138 @@ second `inline_query` in `plan_one` repeats the rewriter's), `Query::clone` per 
 classes 3.4% (no single hot spot: `candidate`, `level0`), the planner's `Planner`/`Estimator` drops ~1.5%, memmove of
 `Prepared` (1.6 kB) and `Planner` (2 kB) moves ~1%. No Linux numbers (the container was in use).
 
+## P5-36e planner CPU per statement (macOS, in process)
+
+`plan_timing` as in P5-36d (`--profile profiling`, `PLAN_TIMING_N=100000`, server allocator, 2026-12-17, shared Mac,
+load 8-10). Before = main at the start (67e5ab35), after = p5-36e, run alternately; us best of 5 rounds (+-0.3),
+instructions per iteration as before (the SELECT row includes `query::run`, a second prepare).
+
+| statement | prepare us before / after | instr/iter before / after |
+|---|---|---|
+| select-only SELECT by aid | 5.96 / 5.85 | 229.3k / 220.1k (-4.0%) |
+| UPDATE pgbench_accounts | 6.90 / 6.63 | 129.3k / 124.1k (-4.0%) |
+| UPDATE pgbench_tellers | 6.87 / 6.52 | 128.6k / 123.6k (-3.9%) |
+| UPDATE pgbench_branches | 6.73 / 6.41 | 125.3k / 120.4k (-3.9%) |
+| INSERT pgbench_history | 3.83 / 3.78 | 97.7k / 97.1k (noise) |
+
+Per step against stock (create_index_paths / cost_index / add_path): ours makes the same paths (seq scan, the index
+scan, the bitmap heap scan stock also builds from the index path, no partial paths for a table under
+`min_parallel_table_scan_size`), computes the clause's selectivity once (memo, like stock's cached `norm_selec`), and
+`btcostestimate` takes the unique-key shortcut like stock. What it did on top: copied the clause sets per index and
+per path direction, cloned each matched clause twice (`IClauseData` keeps the clause once now, `quals()`), compared
+whole expressions where stock compares RestrictInfo pointers (identity first now), allocated in the selectivity
+path for PlaceHolderVar quals and statistics objects a table doesn't have, and searched for a single relation
+only extended statistics use. Also: `prepare_scans` counts column uses in one sorted list instead of six hash maps
+(18 -> 9 allocations), and the top planning level no longer reruns `null_whole_rows` that prepare ran before folding
+(`Env::rows_nulled`). (A SELECT prepare made 156 allocations at the start, counted with a test-only wrapper.)
+
+Left (sample profile, SELECT prepare): `best_scan_and_partial` still ~20% but flat: `relation_info` 2.3% (seven
+small Vecs per index; a per-snapshot cache of the quals-independent part would remove most), index path / Rc drops
+~1%, `spec`/`create_plan` copies ~1%, `bt_correlation`'s stats array decode 0.6% (stock decodes too). Outside it:
+`fold_query` 3.7%, equivalence classes 3-4% (a `BTreeSet` of relids per member: one allocation each), the `Query`
+copy per planning level + its drop ~3% (`RelPerm` boxes with BTreeSets per RTE; an `Arc<RelPerm>` would share them,
+outside plan/), `collect_needed` 2.5%, `lock_query`'s `lock_rel_indexes` catalog lookups 0.5%. No Linux numbers.
+
+## P5-36f planner CPU per statement (macOS, in process)
+
+`plan_timing` as in P5-36e (`--profile profiling`, `PLAN_TIMING_N=100000`, server allocator, 2026-12-17, shared Mac,
+load 5-10). Before = main at the start (f7e2714e), after = p5-36f; us best of 5 rounds (+-0.3), instructions per
+iteration as before (the SELECT row includes `query::run`, a second prepare).
+
+| statement | prepare us before / after | instr/iter before / after |
+|---|---|---|
+| select-only SELECT by aid | 5.63 / 5.48 | 220.3k / 211.7k (-3.9%) |
+| UPDATE pgbench_accounts | 6.55 / 6.40 | 124.1k / 119.7k (-3.5%) |
+| UPDATE pgbench_tellers | 6.46 / 6.41 | 123.6k / 119.1k (-3.6%) |
+| UPDATE pgbench_branches | 6.21 / 6.06 | 120.5k / 116.0k (-3.7%) |
+| INSERT pgbench_history | 3.85 / 3.72 | 97.2k / 95.5k (-1.7%) |
+
+Structural changes, each step measured: (1) a per-relation cache on the catalog snapshot,
+`CatalogSnapshot::rel_derived(relid, build)` (keyed by relation OID and value type, behind an `RwLock` like
+`btree_cached`'s descriptors). The snapshot is immutable and DDL, ANALYZE (pg_statistic), TRUNCATE (relfilenode) and
+in-place pg_class updates publish a new one, so a new snapshot is the invalidation, at the same command boundary as
+stock's relcache invalidation; another session's DDL arrives with the snapshot it publishes. The planner keeps
+`get_relation_info`'s quals-independent part per index there (`IndexDesc`: index list order, keys, opfamilies,
+collations, sort options, AM kind, folded index expressions and predicate over range table entry 1, `amcanreturn`);
+per statement it still reads what stock reads per statement: block counts (`RelationGetNumberOfBlocks`), the btree
+metapage height, BRIN/GIN metapage stats, partial-index tuple estimates, predicate proofs against the quals, and the
+btree descriptor through the existing per-snapshot cache. -1.2% (relation_info was 2.2% of a SELECT prepare). Analysis
+keeps each relation's column names there too (relcache's `rd_att`; eref shares the `Arc`): -0.8%. (2) `Relids`
+(plan/relids.rs, a u64 for range table indexes under 64, sorted Vec above): equivalence-class members and the
+per-level FROM-list relation sets (`rels_of` takes any `Extend<usize>`): -1.5%. (3) `RangeTblEntry::perm` is an
+`Arc<RelPerm>`, so the `Query` copy per planning level no longer copies three `BTreeSet`s per entry: -0.5%.
+Invalidation checked by stock test `planner_relcache_invalidation` (EXPLAIN with costs, identical to stock, across
+CREATE/DROP INDEX, expression and partial indexes over a second range table entry, rolled-back CREATE INDEX, ANALYZE,
+TRUNCATE + insert, another session's CREATE INDEX / ANALYZE / DROP INDEX).
+
+Left: the profile is still flat. The cache can't take more: stock also reads block counts and metapages per statement.
+Allocation is the biggest structural gap left (malloc/free + the allocator's thread-local lookups ~12% of a macOS
+prepare; stock's planner pallocs from one memory context it frees at once); ~250 other `BTreeSet<usize>` relid sets
+remain, mostly in the join search (no gain for single-table statements); `Perms::rels` still copies each `RelPerm`
+(0.1%). No Linux numbers.
+
+## P5-64 allocation in parse/analyze/plan (macOS, in process)
+
+`plan_timing` as in P5-36f (`--profile profiling`, `PLAN_TIMING_N=100000`, server allocator, 2026-12-17, shared Mac,
+load 6-10); cycles per iteration = `/usr/bin/time -l` "cycles elapsed", same method as instructions.
+
+**Measured first.** Allocations per statement (`PLAN_TIMING_ALLOCS=1` build of the query stock test: a counting
+wrapper around the server allocator, call sites from backtraces; `ALLOC_DUMP=<text>` prints whole backtraces):
+parse 14 (SELECT) / 18 (UPDATE) / 20 (INSERT), prepare 123 / 147 / 82. Allocation counts are flat: no call site
+makes more than 2 for SELECT; for UPDATE the `Query` copy per planning level (`plan_level`, 11: the target list's
+`resname` strings, the range table), `plan_query`'s per-level stacks (7: `levels`, `cte_levels`, `level_ctes`,
+`level_dead`, `level_subs`, `plan_names`, `done_levels` each grow from empty), `whole_row_junk`'s column names (4),
+`aclchk::mark_query`'s column sets (4-5, `BTreeSet<i16>`), and 1-2 everywhere else. By phase (UPDATE): planner 99
+(index paths 27, `prepare_scans` 13), analysis 31, rest 17. In steady state every allocation is the fast path
+(counted: no `slow_alloc`, no page created or released per statement; 5-6 `local_free_slow` for a class's sole page).
+
+Cost per allocation: `__rust_alloc` is ~25 instructions (size class, `HEAP` thread-local, page list pop),
+`__rust_dealloc` ~30 (segment mask, page head, owner compare, push). On macOS each `HEAP` access is a call to dyld's
+`_tlv_get_addr` (8 instructions: descriptor key, `mrs tpidrro_el0`, slot load, offset add). Hot loop (new ignored
+test `cargo test --release -p alloc --test stress speed -- --ignored --nocapture`: batches of 128 mixed small
+blocks): 2.0-2.1 ns per alloc + free. In context (sample profile, UPDATE prepare): `__rust_alloc` + `__rust_dealloc`
++ `_tlv_get_addr` + std's `__rust_no_alloc_shim_is_unstable_v2` (an empty call std makes per allocation) = 11.5% of
+samples, ~4.5 ns per allocation and free; the rest of the gap to the hot loop is cache misses on blocks and page
+headers, not instructions.
+
+**Options, by measured gain:**
+- (a) Thread-local fast path, tried and not landed: the segment owner became the thread register (`tpidrro_el0` on
+  macOS, `tpidr_el0` on Linux; free needs no thread-local at all) and macOS allocation read the heap pointer from the
+  pthread key's TSD slot directly (Go's runtime and mimalloc do the same; checked against `pthread_getspecific` at
+  heap creation). Instructions -3% (SELECT 211.7k -> 205.4k, UPDATE 119.6k -> 116.3k: ~20 per alloc + free), but
+  cycles -2% (SELECT) / +-1% (UPDATE) over three alternating rounds, inside the noise, and the hot loop got slower
+  (2.05 -> 2.3 ns; free-only variant equal). Apple cores run the predicted `blr` to `_tlv_get_addr` nearly for free;
+  the cost is latency, which the change does not shorten. On Linux the thread-local is already local-exec after
+  linking (`mrs tpidr_el0` + offset; not measured here), so nothing to gain there either.
+- (b) Fewer allocations, landed where local: `same_level_children` (explain) and its mutable twin in fdw return
+  iterators instead of a `Vec` per plan node (the planner walks each level's plan three times: `live_levels`,
+  `mark_async_append`, `name_columns`), and a column reference's name parts stay on the stack. Prepare 123 -> 118
+  (SELECT), 147 -> 139 (UPDATE). The remaining sites each make 1-2; each allocation + free is ~0.07% of a prepare, so
+  even 20 more removed is ~1.5%. Not done: `resname` as `Arc<str>` (104 uses across crates; ~10 allocations per
+  UPDATE), `oper_by_key` building a `String` key per operator lookup (catalog crate; 2 per statement), the per-level
+  stacks in one `Vec` of a struct (45 uses, 4 allocations), `RelPerm`'s `BTreeSet`s (public, used by exec and fdw).
+- (c) A per-statement bump arena: skipped. The planner's data are owned trees (`Expr`, `Plan`, `Query`) that end
+  up in `Prepared` and cached plans, mixed with planner-internal ones (paths, equivalence classes, clause sets) that
+  point into them. An arena on stable Rust means `&'arena` lifetimes on every planner type (no custom allocator
+  for `Vec`/`Box` without the unstable `allocator_api`), and copying out everything that outlives the statement; an
+  allocator-level "statement mode" cannot know which blocks outlive it. It is the only option that removes the
+  ~10% (no frees, no drop walks), but it is a planner rewrite, not a slice.
+
+| statement | prepare us before / after | instr/iter before / after | cycles/iter before / after |
+|---|---|---|---|
+| select-only SELECT by aid | 5.41 / 5.45 | 211.7k / 210.5k (-0.6%) | 56.1k / 54.5k (noise) |
+| UPDATE pgbench_accounts | 6.34 / 6.45 | 119.7k / 118.5k (-1.0%) | 29.3k / 29.5k (noise) |
+| UPDATE pgbench_tellers | 6.21 / 6.27 | 119.1k / 118.0k (-0.9%) | 29.4k / 29.5k |
+| UPDATE pgbench_branches | 6.17 / 6.18 | 116.2k / 115.0k (-1.0%) | 28.7k / 28.7k |
+| INSERT pgbench_history | 3.73 / 3.76 | 95.6k / 95.2k (-0.4%) | 21.1k / 21.6k (noise) |
+
+(us and cycles: best of 3 alternating rounds, 6 for the first two cycle columns; the machine was shared, +-0.3 us,
+cycles +-3%.) Plans unchanged (nothing in plan
+choice touched). Conclusion: allocation is ~10% of a macOS prepare because a prepare makes ~140 allocations, not
+because each is slow; the allocator's fast path is at its floor. Left for later: the arena (needs a design for
+lifetimes), and thin LTO (`--profile dist`) inlines `__rust_alloc` into callers and drops std's per-allocation shim
+call (not measured here). No Linux numbers (the container was in use).
+
 ## Linux-specific checks against stock
 
 - `io_method`: stock 20 defaults to `worker` (async reads in IO worker processes, `io_combine_limit` 16 = 128 kB reads);
@@ -1587,3 +1719,25 @@ Left:
 2. Deform: `deform_some`'s per-call setup (closure, `begin`, need-flag scan) for one or two columns; stock's
    `slot_getsomeattrs` with a cached `tts_nvalid` is a few instructions.
 3. Q10/Q17 serial gaps are in the joins (hash `find`, probe deform), not the scan.
+
+## P5-53 Q9 `p_name like '%green%'` estimate (macOS, 2026-12-17)
+
+No bug: the gap P5-50 saw (ours 12121/16162 rows vs stock 8081/6061) is ANALYZE's random sample, one draw each.
+The estimate is histogram_selectivity's matches among the 99 inner bounds of p_name's histogram (no fixed prefix,
+101 bounds, no MCVs, nullfrac 0): 6061 = 3/99 x 200000, 8081 = 4/99, 12121 = 6/99, 16162 = 8/99. True count: 10664.
+
+- Selectivity code: `selfuncs.rs patternsel` follows like_support.c patternsel_common and selfuncs.c
+  histogram_selectivity (min_hist_size 10, n_skip 1, hist_size < 100 blend, clamp, MCV part, nullfrac).
+- Stats, table sampled whole (part_small, 20000 rows): pg_stats for p_name (null_frac, n_distinct, avg_width,
+  histogram_bounds, correlation) byte-identical to stock.
+- Sampling, full part (200000 rows, 30000 sampled), 100 ANALYZEs each: green bounds (of 101) mean 5.31 sd 2.01
+  stock, 5.67 sd 2.21 ours; p_partkey median bound mean 100006 sd 494 stock, 99944 sd 554 ours. Same distribution.
+  Single draws ranged 2..10 on stock (4040..20202 rows); one check had stock at 12121 and ours at 6061.
+  acquire_sample_rows (Knuth S block sampler, Vitter X/Z reservoir) matches analyze.c/sampling.c step by step.
+- Q9 at SF1 with both servers re-ANALYZEd until the part estimate was 8081: EXPLAIN (COSTS OFF) identical; costs
+  differ in the last digits from the other tables' samples (rows 101024 vs 101013); serial EXPLAIN ANALYZE prints
+  `Buckets: 16384 (originally 8192)` for part's Hash on both. Only diff left: the final Sort's
+  `external merge  Disk: 19512kB` vs stock's 20808kB (spill file format, not this task).
+
+Stock seeds ANALYZE from pg_global_prng_state (random per backend), so a fixed-seed match isn't possible; compare
+Q9 plans after pinning the estimate (re-ANALYZE part until both agree), not across one random draw.

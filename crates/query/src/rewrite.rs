@@ -1244,7 +1244,7 @@ fn mark_for_locking(q: &mut Query) {
                     if !q.locked.contains(r) {
                         q.locked.push(*r);
                     }
-                    if let Some(p) = &mut q.rtable[r - 1].perm {
+                    if let Some(p) = q.rtable[r - 1].perm.as_mut().map(std::sync::Arc::make_mut) {
                         p.required |= catalog::ACL_UPDATE;
                     }
                 }
@@ -1739,7 +1739,10 @@ fn rewrite_target_view(
     // the view columns written; it keeps the SELECT columns the view
     // reads. The view's own entry stays checked as before.
     if let Some(vp) = q.rtable[rti - 1].perm.as_deref().cloned()
-        && let Some(p) = q.rtable[new - 1].perm.as_deref_mut()
+        && let Some(p) = q.rtable[new - 1]
+            .perm
+            .as_mut()
+            .map(std::sync::Arc::make_mut)
     {
         // adjust_view_column_set
         let map = |cols: &std::collections::BTreeSet<i16>| {

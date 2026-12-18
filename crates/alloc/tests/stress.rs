@@ -165,3 +165,30 @@ fn thread_exit_with_live_blocks() {
         std::thread::spawn(move || drop(blocks)).join().unwrap();
     }
 }
+
+/// P5-64: ns per small alloc + free through the global allocator, in the
+/// pattern of a statement's planning (a batch of mixed small sizes, freed in
+/// order). `cargo test --release -p alloc --test stress speed -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn speed() {
+    const SIZES: [usize; 8] = [16, 24, 32, 48, 64, 96, 128, 200];
+    let mut ptrs = [std::ptr::null_mut(); 128];
+    let best = (0..5)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            for r in 0..20_000 {
+                for (i, p) in ptrs.iter_mut().enumerate() {
+                    let l = Layout::from_size_align(SIZES[(i + r) % 8], 8).unwrap();
+                    *p = std::hint::black_box(unsafe { alloc(l) });
+                }
+                for (i, p) in ptrs.iter().enumerate() {
+                    let l = Layout::from_size_align(SIZES[(i + r) % 8], 8).unwrap();
+                    unsafe { dealloc(*p, l) };
+                }
+            }
+            t.elapsed().as_nanos() as f64 / (20_000.0 * 128.0)
+        })
+        .fold(f64::MAX, f64::min);
+    eprintln!("{best:.2} ns per alloc + free");
+}

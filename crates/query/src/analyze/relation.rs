@@ -95,16 +95,19 @@ impl ParseState<'_> {
         let rel = self.cx.cat.rel(relid).unwrap();
         let relkind = rel.relkind;
         let attrs = self.cx.cat.columns(relid);
-        let mut colnames: Vec<String> = attrs
-            .iter()
-            .map(|a| {
-                if a.attisdropped {
-                    String::new()
-                } else {
-                    a.attname.clone()
-                }
-            })
-            .collect();
+        // the relation's own column names, kept per catalog snapshot
+        // (relcache's rd_att)
+        struct ColNames(std::sync::Arc<Vec<String>>);
+        let mut colnames = (self.cx.cat)
+            .rel_derived(relid, || {
+                let names = attrs.iter().map(|a| match a.attisdropped {
+                    true => String::new(),
+                    false => a.attname.clone(),
+                });
+                Ok(ColNames(std::sync::Arc::new(names.collect())))
+            })?
+            .0
+            .clone();
         let alias = rv.alias.as_ref().map(|a| Alias {
             aliasname: a.aliasname.clone(),
             colnames: a.colnames.clone().into(),
@@ -124,7 +127,7 @@ impl ParseState<'_> {
                     a.colnames.len()
                 ));
             }
-            let live = (colnames.iter_mut())
+            let live = (std::sync::Arc::make_mut(&mut colnames).iter_mut())
                 .zip(attrs.iter())
                 .filter(|(_, a)| !a.attisdropped);
             for ((c, _), n) in live.zip(a.colnames.iter()) {
@@ -142,7 +145,7 @@ impl ParseState<'_> {
             .into();
         let eref = Alias {
             aliasname,
-            colnames: colnames.into(),
+            colnames,
         };
         self.add_rte(RangeTblEntry {
             kind: RteKind::Relation {
@@ -718,14 +721,24 @@ impl ParseState<'_> {
                 loc,
             ));
         }
-        let strs: Vec<Option<&str>> = cref
-            .fields
-            .iter()
-            .map(|f| match f {
+        fn field(f: &ast::ColumnField) -> Option<&str> {
+            match f {
                 ast::ColumnField::String(s) => Some(s.as_str()),
                 ast::ColumnField::AStar => None,
-            })
-            .collect();
+            }
+        }
+        // (up to 4 names on the stack: one allocation less per column)
+        let mut few = [None; 4];
+        let many: Vec<Option<&str>>;
+        let strs: &[Option<&str>] = if cref.fields.len() <= 4 {
+            for (s, f) in few.iter_mut().zip(&cref.fields) {
+                *s = field(f);
+            }
+            &few[..cref.fields.len()]
+        } else {
+            many = cref.fields.iter().map(field).collect();
+            &many
+        };
         let whole_row = |up: u32, n: usize| self.whole_row_expr(up, n, loc);
         let qualified = |schema: Option<&str>, rel: &str, col: Option<&str>| -> Result<Expr> {
             let Some((up, n)) = self.refname_nsitem(schema, rel, loc)? else {
@@ -763,7 +776,7 @@ impl ParseState<'_> {
                 }
             }
         };
-        match strs.as_slice() {
+        match strs {
             [Some(col)] => match self.col_name_to_var(col, false, loc)? {
                 Some(e) => Ok(e),
                 None => {
@@ -786,7 +799,7 @@ impl ParseState<'_> {
                         error!(
                             sqlstate::FEATURE_NOT_SUPPORTED,
                             "cross-database references are not implemented: %s",
-                            name_list(&strs)
+                            name_list(strs)
                         ),
                         loc,
                     ));
@@ -797,7 +810,7 @@ impl ParseState<'_> {
                 error!(
                     sqlstate::SYNTAX_ERROR,
                     "improper qualified name (too many dotted names): %s",
-                    name_list(&strs)
+                    name_list(strs)
                 ),
                 loc,
             )),

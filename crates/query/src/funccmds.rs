@@ -1825,7 +1825,7 @@ impl ext::Cx for ExtCx<'_, '_> {
         name: &str,
         library: &str,
         function: &str,
-        data: usize,
+        data: &[u8],
         local: bool,
     ) -> ext::Result<()> {
         let env = ext::host::result(self.env())?;

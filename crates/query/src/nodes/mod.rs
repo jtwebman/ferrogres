@@ -1756,7 +1756,7 @@ pub struct RangeTblEntry {
     /// `RTEPermissionInfo` of a relation entry ([`crate::aclchk::mark`]);
     /// kept when a view's entry becomes its subquery, so the view itself
     /// is still checked.
-    pub perm: Option<Box<crate::aclchk::RelPerm>>,
+    pub perm: Option<std::sync::Arc<crate::aclchk::RelPerm>>,
     /// `TABLESAMPLE` of a relation entry.
     pub tablesample: Option<Box<TableSampleClause>>,
 }

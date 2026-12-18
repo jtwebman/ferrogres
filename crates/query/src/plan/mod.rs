@@ -72,6 +72,8 @@ mod partagg;
 pub(crate) mod partprune;
 pub(crate) mod planagg;
 mod pullup;
+mod relids;
+use relids::Relids;
 pub(crate) mod selfuncs;
 mod sublinks;
 pub(crate) mod support;
@@ -2347,7 +2349,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if cfg!(debug_assertions) {
         crate::nodes::nullingrels::check(&q)?;
     }
-    wholerow::null_whole_rows(g.cat, &mut q);
+    // (the top level's were nulled before folding: [`Env::rows_nulled`])
+    if g.levels.len() > 1 || !g.env.is_some_and(|e| e.rows_nulled.get()) {
+        wholerow::null_whole_rows(g.cat, &mut q);
+    }
     let extras = returning_extras_block(&q);
     debug_assert!(
         extras.is_some(),
@@ -2547,7 +2552,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         q.target_list
             .retain(|t| t.resjunk || !(delete || plain(t) || dead(t)));
         // the other tables' ctids go before RETURNING's columns
-        let mut in_tree = BTreeSet::new();
+        let mut in_tree = Relids::default();
         q.jointree
             .fromlist
             .iter()
@@ -2696,7 +2701,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         }
         // the other relations: an unlocked table's ctid (ROW_MARK_REFERENCE),
         // the whole row of one that isn't a table (ROW_MARK_COPY)
-        let mut in_tree = BTreeSet::new();
+        let mut in_tree = Relids::default();
         q.jointree
             .fromlist
             .iter()
@@ -2772,7 +2777,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         // (ROW_MARK_REFERENCE) and the whole rows of its other relations
         // (ROW_MARK_COPY), before the target's ctid. ponytail: not an
         // inheritance parent's (its members are scanned again).
-        let mut in_tree = BTreeSet::new();
+        let mut in_tree = Relids::default();
         q.jointree
             .fromlist
             .iter()
@@ -2947,12 +2952,12 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         p.collect_needed();
         // process_security_barrier_quals: a relation's securityQuals are
         // its first scan quals.
-        let mut in_tree = BTreeSet::new();
+        let mut in_tree = Relids::default();
         q.jointree
             .fromlist
             .iter()
             .for_each(|n| rels_of(n, &mut in_tree));
-        for &r in &in_tree {
+        for r in in_tree.iter() {
             let mut cs = Vec::new();
             for e in &q.rte(r).security_quals {
                 conjuncts(e.clone(), &mut cs);
@@ -5252,11 +5257,9 @@ pub(crate) fn renumber_junk(tl: &mut [TargetEntry]) {
     }
 }
 
-fn rels_of(n: &JoinNode, out: &mut BTreeSet<usize>) {
+fn rels_of(n: &JoinNode, out: &mut impl Extend<usize>) {
     match n {
-        JoinNode::Rel(r) => {
-            out.insert(*r);
-        }
+        JoinNode::Rel(r) => out.extend([*r]),
         JoinNode::Join(j) => {
             rels_of(&j.larg, out);
             rels_of(&j.rarg, out);
@@ -8216,10 +8219,6 @@ impl Planner<'_, '_> {
         // reltarget: every Var use except inside the pushed quals
         // (in order of appearance: build_base_rel_tlists adds the target
         // list's Vars first, then those of the quals needed above the scan)
-        let mut count: HashMap<(usize, i16), i64> = HashMap::default();
-        let mut occ: Vec<(usize, i16)> = Vec::new();
-        // (the uses outside the join PlaceHolderVars)
-        let mut non_phv: HashMap<(usize, i16), i64> = HashMap::default();
         // (build_base_rel_tlists: the target list; then
         // find_lateral_references, RTE by RTE; then deconstruct_jointree's
         // quals; then the rest)
@@ -8308,17 +8307,32 @@ impl Planner<'_, '_> {
                 }
             }
         }
-        count.reserve(uses.len());
-        non_phv.reserve(uses.len());
-        occ.reserve(uses.len());
-        for (k, outside) in uses {
-            *count.entry(k).or_default() += 1;
-            occ.push(k);
-            if outside {
-                *non_phv.entry(k).or_default() += 1;
-            }
+        // Per column used (sorted, `col`): its uses (`all`), those outside
+        // the join PlaceHolderVars (`non_phv`), those left after taking
+        // the pushed quals' out (`count`; columns only those quals read
+        // don't matter), its own scan's pushed quals' uses (`own`) and
+        // whether a join clause reads it (`join`).
+        #[derive(Default, Clone, Copy)]
+        struct Uses {
+            all: i64,
+            non_phv: i64,
+            count: i64,
+            own: i64,
+            join: bool,
         }
-        let mut skip: HashMap<(usize, i16), i64> = count.clone();
+        let mut keys: Vec<(usize, i16)> = uses.iter().map(|u| u.0).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let col = |k: (usize, i16)| keys.binary_search(&k).ok();
+        let mut cnt = vec![Uses::default(); keys.len()];
+        for &(k, outside) in &uses {
+            let c = &mut cnt[col(k).unwrap()];
+            c.all += 1;
+            c.non_phv += outside as i64;
+        }
+        for c in &mut cnt {
+            c.count = c.all;
+        }
         // (a join clause pushed into a LATERAL table's scan stays a join
         // clause for its reltarget: stock's parameterized path)
         let lat_pushed = |r: usize, e: &Expr| {
@@ -8326,19 +8340,24 @@ impl Planner<'_, '_> {
                 && (q.rte(r).tablesample.is_some() || !self.phv_lateral(r).is_empty())
                 && e.vars().iter().any(|v| v.varlevelsup == 0 && v.varno != r)
         };
+        // the columns only join PlaceHolderVars read above the scan (a
+        // qual pushed into another relation's scan reads it as a parameter)
         for (&r, qs) in &self.pushed {
             for e in qs {
                 if lat_pushed(r, e) {
                     continue;
                 }
                 for v in e.vars() {
-                    *count.entry((v.varno, v.varattno)).or_default() -= 1;
+                    if let Some(i) = col((v.varno, v.varattno)) {
+                        cnt[i].count -= 1;
+                        cnt[i].own += (v.varno == r) as i64;
+                    }
                 }
             }
         }
         // Inheritance children's copies of the parent's securityQuals
         // (for EXPLAIN) aren't read above the scan either.
-        let mut in_tree = BTreeSet::new();
+        let mut in_tree = Relids::default();
         q.jointree
             .fromlist
             .iter()
@@ -8346,28 +8365,15 @@ impl Planner<'_, '_> {
         for (i, rte) in q.rtable.iter().enumerate() {
             if !in_tree.contains(&(i + 1)) {
                 for v in rte.security_quals.iter().flat_map(|e| e.vars()) {
-                    *count.entry((v.varno, v.varattno)).or_default() -= 1;
-                }
-            }
-        }
-        // the columns only join PlaceHolderVars read above the scan (a
-        // qual pushed into another relation's scan reads it as a parameter)
-        let mut own: HashMap<(usize, i16), i64> = HashMap::default();
-        for (&r, qs) in &self.pushed {
-            for v in qs
-                .iter()
-                .filter(|e| !lat_pushed(r, e))
-                .flat_map(|e| e.vars())
-            {
-                if v.varno == r {
-                    *own.entry((r, v.varattno)).or_default() += 1;
+                    if let Some(i) = col((v.varno, v.varattno)) {
+                        cnt[i].count -= 1;
+                    }
                 }
             }
         }
         // a join clause's columns are needed at the join even when a
         // class makes the clause redundant (distribute_qual_to_rels adds
         // them before process_equivalence)
-        let mut join_cols: HashSet<(usize, i16)> = HashSet::default();
         fn join_quals<'e>(n: &'e JoinNode, out: &mut Vec<&'e Expr>) {
             if let JoinNode::Join(j) = n {
                 join_quals(&j.larg, out);
@@ -8380,37 +8386,41 @@ impl Planner<'_, '_> {
             .fromlist
             .iter()
             .for_each(|n| join_quals(n, &mut quals));
+        let mut cs = Vec::new();
         for e in quals {
-            let mut cs = Vec::new();
             conjuncts_ref(e, &mut cs);
-            for c in cs {
-                let vs: Vec<_> = c
-                    .vars()
-                    .into_iter()
-                    .filter(|v| v.varlevelsup == 0)
-                    .collect();
-                if vs.iter().any(|v| v.varno != vs[0].varno) {
-                    join_cols.extend(vs.iter().map(|v| (v.varno, v.varattno)));
+        }
+        for c in cs {
+            let vs = c.vars();
+            let mut vs = vs.iter().filter(|v| v.varlevelsup == 0);
+            let Some(first) = vs.next().map(|v| v.varno) else {
+                continue;
+            };
+            if vs.any(|v| v.varno != first) {
+                for v in c.vars().iter().filter(|v| v.varlevelsup == 0) {
+                    if let Some(i) = col((v.varno, v.varattno)) {
+                        cnt[i].join = true;
+                    }
                 }
             }
         }
-        for (k, all) in &skip {
-            let own = own.get(k).copied().unwrap_or(0);
-            if all - own <= 0 && !join_cols.contains(k) {
+        for (k, c) in keys.iter().zip(&cnt) {
+            if c.all - c.own <= 0 && !c.join {
                 self.scan_only.insert(*k);
-            } else if non_phv.get(k).copied().unwrap_or(0) - own <= 0 {
+            } else if c.non_phv - c.own <= 0 {
                 self.phv_only.insert(*k);
             }
         }
-        // the uses removed above are taken to be the latest ones (the target list comes first)
-        for (k, s) in skip.iter_mut() {
-            *s -= count[k].max(0);
-        }
-        let mut kept = Vec::new();
-        for k in occ.into_iter().rev() {
-            match skip.get_mut(&k) {
-                Some(s) if *s > 0 => *s -= 1,
-                _ => kept.push(k),
+        // the uses removed above are taken to be the latest ones (the
+        // target list comes first)
+        let mut skip: Vec<i64> = cnt.iter().map(|c| c.all - c.count.max(0)).collect();
+        let mut kept = Vec::with_capacity(uses.len());
+        for &(k, _) in uses.iter().rev() {
+            let s = &mut skip[col(k).unwrap()];
+            if *s > 0 {
+                *s -= 1;
+            } else {
+                kept.push(k);
             }
         }
         kept.reverse();
@@ -8436,11 +8446,11 @@ impl Planner<'_, '_> {
         for k in early.into_iter().chain(late) {
             self.upper_needed.entry(k.0).or_default().insert(k.1);
         }
-        let mut rels = BTreeSet::new();
+        let mut rels = Relids::default();
         for n in &q.jointree.fromlist {
             rels_of(n, &mut rels);
         }
-        for &r in &rels {
+        for r in rels.iter() {
             let relid = match q.rte(r).kind {
                 RteKind::Relation { relid, .. } => relid,
                 _ if self.union_rel(r) => 0,

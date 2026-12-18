@@ -770,7 +770,9 @@ impl Build<'_> {
         for e in made {
             matched |= self
                 .ecs
-                .process_with(cat, e, domain, &|e| clause_varnos(q, e))
+                .process_with(cat, e, domain, &|e| {
+                    clause_varnos(q, e).into_iter().collect()
+                })
                 .is_ok();
         }
         matched.then_some(top)
@@ -830,7 +832,9 @@ impl Build<'_> {
                 // member's would)
                 if native {
                     self.ecs
-                        .process_with(cat, e, domain, &|e| clause_varnos(qq, e))
+                        .process_with(cat, e, domain, &|e| {
+                            clause_varnos(qq, e).into_iter().collect()
+                        })
                         .is_ok()
                 } else {
                     later.push((domain, e));
@@ -993,7 +997,7 @@ impl Build<'_> {
                         match self
                             .ecs
                             .process_with(self.cat, c.clone(), self.domain, &|e| {
-                                clause_varnos(sq, e)
+                                clause_varnos(sq, e).into_iter().collect()
                             }) {
                             Ok(()) => {
                                 uniq.push(self.add(c));
@@ -1209,7 +1213,9 @@ impl Build<'_> {
         let c = if (ok || self.nulled_above(&c, p)) && self.secure(&c) {
             let (q, scope) = (self.q, &self.null_scope);
             match self.ecs.process_with(self.cat, c, self.domain, &|e| {
-                &clause_varnos(q, e) | &nulled_rels(e, scope)
+                (&clause_varnos(q, e) | &nulled_rels(e, scope))
+                    .into_iter()
+                    .collect()
             }) {
                 Ok(()) => return,
                 Err(c) => c,
@@ -7678,12 +7684,7 @@ impl Planner<'_, '_> {
         // (have_relevant_eclass_joinclause counts a class with a constant)
         let const_ecs: Vec<BTreeSet<usize>> = (b.ecs.0.iter())
             .filter(|ec| ec.has_const())
-            .map(|ec| {
-                ec.members
-                    .iter()
-                    .flat_map(|m| m.relids.iter().copied())
-                    .collect()
-            })
+            .map(|ec| ec.members.iter().flat_map(|m| m.relids.iter()).collect())
             .filter(|r: &BTreeSet<usize>| r.len() > 1)
             .collect();
         b.base_clauses(&mut top);
@@ -8025,11 +8026,7 @@ impl Planner<'_, '_> {
             }
         }
         for ec in ecs.iter().filter(|ec| !ec.has_const()) {
-            let at: BTreeSet<usize> = ec
-                .members
-                .iter()
-                .flat_map(|m| m.relids.iter().copied())
-                .collect();
+            let at: BTreeSet<usize> = ec.members.iter().flat_map(|m| m.relids.iter()).collect();
             for m in &ec.members {
                 add(&m.expr, &at);
             }
@@ -9431,8 +9428,8 @@ fn shape_rels(s: &Shape) -> BTreeSet<usize> {
 /// makes parameterized paths made the join clause of class `k` (of
 /// `ecs`) to relation `x` with its own member first.
 fn fdw_made_first(ecs: &[Ec], t: usize, k: usize, x: usize) -> bool {
-    let own = BTreeSet::from([t]);
-    let mut covered: Vec<&BTreeSet<usize>> = Vec::new();
+    let own = super::equivclass::Relids::from_iter([t]);
+    let mut covered: Vec<&super::equivclass::Relids> = Vec::new();
     for (k2, ec) in ecs.iter().enumerate() {
         if ec.has_const() || !ec.members.iter().any(|m| m.relids == own) {
             continue;

@@ -6,7 +6,100 @@
 
 // the server binary's allocator, so plan_timing measures what it runs
 #[global_allocator]
-static GLOBAL: alloc::Alloc = alloc::Alloc;
+static GLOBAL: Counting = Counting;
+
+/// P5-64: built with `PLAN_TIMING_ALLOCS=1` in the environment, plan_timing
+/// also prints the allocations of one parse and prepare by call site (the
+/// first frame outside std; build with `CARGO_PROFILE_PROFILING_DEBUG=2` for
+/// inlined frames), and with `ALLOC_DUMP=<text>` at run time the whole
+/// backtrace of sites containing it. Compiled out otherwise.
+const COUNT_ALLOCS: bool = option_env!("PLAN_TIMING_ALLOCS").is_some();
+static TRACK: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static SITES: std::cell::RefCell<HashMap<String, usize>> = Default::default();
+    static IN_TRACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct Counting;
+
+fn track() {
+    if !COUNT_ALLOCS || !TRACK.load(Ordering::Relaxed) || IN_TRACK.get() {
+        return;
+    }
+    IN_TRACK.set(true);
+    let bt = format!("{:?}", std::backtrace::Backtrace::force_capture());
+    // the first frame past the allocator and std/alloc/core/hashbrown
+    let site = bt
+        .split("{ fn: \"")
+        .skip_while(|f| !f.starts_with("__rustc::"))
+        .map(|f| f.trim_start_matches('<'))
+        .find(|f| {
+            !["alloc::", "core::", "std::", "hashbrown::", "__rustc::"]
+                .iter()
+                .any(|p| f.starts_with(p))
+                && !f.contains("/rustc/")
+                && !f.contains("rustlib")
+        })
+        .map_or("?".to_string(), |f| {
+            let name = f.split('"').next().unwrap_or("");
+            let line = f
+                .split("line: ")
+                .nth(1)
+                .map_or("", |l| l.split(' ').next().unwrap_or(""));
+            let file = f
+                .split("file: \"")
+                .nth(1)
+                .and_then(|l| l.split('"').next())
+                .unwrap_or("");
+            format!(
+                "{name} {}:{line}",
+                file.rsplit("crates/").next().unwrap_or("")
+            )
+        });
+    if std::env::var("ALLOC_DUMP").is_ok_and(|d| site.contains(&d)) {
+        eprintln!("{bt}");
+    }
+    SITES.with_borrow_mut(|m| *m.entry(site).or_default() += 1);
+    IN_TRACK.set(false);
+}
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        track();
+        unsafe { alloc::Alloc.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        unsafe { alloc::Alloc.dealloc(p, l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        track();
+        unsafe { alloc::Alloc.alloc_zeroed(l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        track();
+        unsafe { alloc::Alloc.realloc(p, l, n) }
+    }
+}
+
+/// Runs `f` once with allocation tracking on; prints the total and the top sites.
+fn print_alloc_sites(what: &str, f: &mut dyn FnMut()) {
+    if !COUNT_ALLOCS {
+        return;
+    }
+    SITES.with_borrow_mut(|m| m.clear());
+    TRACK.store(true, Ordering::Relaxed);
+    f();
+    TRACK.store(false, Ordering::Relaxed);
+    let mut v: Vec<_> = SITES.with_borrow_mut(std::mem::take).into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    eprintln!(
+        "  {what}: {} allocations",
+        v.iter().map(|x| x.1).sum::<usize>()
+    );
+    for (site, n) in v.iter() {
+        eprintln!("    {n:4} {site}");
+    }
+}
 
 use catalog::CatalogSnapshot;
 use std::collections::HashMap;
@@ -1105,6 +1198,12 @@ fn plan_timing() {
                 });
                 let stmts = parser::raw_parser(sql, Default::default(), &mut notices).unwrap();
                 let prep = us(&mut || {
+                    query::prepare(sql, &stmts[0], &ctx).unwrap();
+                });
+                print_alloc_sites("parse", &mut || {
+                    parser::raw_parser(sql, Default::default(), &mut notices).unwrap();
+                });
+                print_alloc_sites("prepare", &mut || {
                     query::prepare(sql, &stmts[0], &ctx).unwrap();
                 });
                 let mut line = format!("{sql}: parse {parse:.2} us, prepare {prep:.2} us");

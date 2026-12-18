@@ -92,7 +92,7 @@ fn attach(cx: &dyn Cx, a: Args) -> Result<Option<Datum>> {
             ));
         }
     };
-    cx.injection_point_attach(&name, "injection_points", function, 0, local(cx)?)?;
+    cx.injection_point_attach(&name, "injection_points", function, &[], local(cx)?)?;
     void()
 }
 
@@ -107,7 +107,7 @@ fn attach_func(cx: &dyn Cx, a: Args) -> Result<Option<Datum>> {
     let data = a
         .get(3)
         .and_then(|d| d.as_ref())
-        .map_or(0, |d| d.as_bytes().len());
+        .map_or(&[][..], |d| d.as_bytes());
     cx.injection_point_attach(&name, &lib, &function, data, false)?;
     void()
 }

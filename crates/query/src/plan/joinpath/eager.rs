@@ -245,7 +245,7 @@ pub(super) fn setup(
         }
     }
     for ec in &info.ecs {
-        let by = ec.relids();
+        let by = ec.relids().iter().collect();
         for m in &ec.members {
             for v in m.expr.vars() {
                 need(v, false, &by);

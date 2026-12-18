@@ -1130,8 +1130,8 @@ fn start_logical<S: Read + Write>(
         .detail(
             "Streaming transactions committing after %X/%08X, reading WAL from %X/%08X.",
             errors::args![
-                (confirmed.max(start) >> 32) as u32,
-                confirmed.max(start) as u32,
+                (confirmed >> 32) as u32,
+                confirmed as u32,
                 (restart >> 32) as u32,
                 restart as u32
             ],
@@ -1171,14 +1171,17 @@ fn start_logical<S: Read + Write>(
     };
     let mut acked = confirmed;
     let r = stream_loop(c, s, &mut st, &mut |c, s, st, stop| {
+        // WalSndWaitForWal at shutdown: a logical walsender never enters
+        // "stopping"; it flushes what's inserted, sends it all, waits for
+        // the client to confirm (WalSndDone) and leaves before the
+        // shutdown checkpoint, which then saves the slot (confirmed_flush
+        // = the checkpoint's location: CheckPointReplicationSlots
+        // is_shutdown)
         if stop >= STOP_INIT {
-            s.cluster.walsnds.update(s.pid, |w| w.state = "stopping");
+            s.cluster.flush_wal(Lsn::MAX)?;
         }
         // LogicalConfirmReceivedLocation. Not saved once a shutdown
-        // began: the shutdown checkpoint writes the slot before its
-        // record, so confirmed_flush on disk stays the checkpoint's
-        // location (CheckPointReplicationSlots is_shutdown) even though
-        // the client then confirms the record too
+        // began: the shutdown checkpoint writes the changed slot
         if st.flush > acked {
             d.confirm(&s.cluster, st.flush, stop == 0)?;
             acked = st.flush;
@@ -1613,7 +1616,8 @@ fn walsnd_loop<S: Read + Write>(
                     w.state = "streaming";
                 }
             });
-            if stop >= STOP_DONE && !st.done_sending {
+            // XLogSendLogical: caught up and stopping is got_SIGUSR2
+            if (stop >= STOP_DONE || st.logical && stop >= STOP_INIT) && !st.done_sending {
                 // WalSndDone
                 send(c, s, st, stop)?;
                 let replicated = if st.flush != 0 { st.flush } else { st.write };

@@ -1780,7 +1780,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
     collate::try_assign_query_collations(cx, &mut q)?;
     // the columns given values need INSERT (transformInsertStmt's
     // insertedCols; the rest of the target's needs come from aclchk::mark)
-    q.rtable[target_rti - 1].perm = Some(Box::new(crate::aclchk::RelPerm {
+    q.rtable[target_rti - 1].perm = Some(std::sync::Arc::new(crate::aclchk::RelPerm {
         inserted: q.target_list.iter().map(|t| t.resno).collect(),
         ..Default::default()
     }));
