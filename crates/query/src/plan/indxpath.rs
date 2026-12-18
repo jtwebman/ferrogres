@@ -1911,7 +1911,7 @@ impl<'a> Rel<'a, '_> {
                         Expr::Bool(a) if a.boolop == BoolExprType::And => {
                             self.tid_quals_from(&a.args.iter().collect::<Vec<_>>())
                         }
-                        _ if self.promotable(arm) && self.tid_equal_or_any(arm) => {
+                        _ if self.tid_equal_or_any(arm) && self.promotable(arm) => {
                             vec![arm.clone()]
                         }
                         _ => Vec::new(),
@@ -1925,7 +1925,7 @@ impl<'a> Rel<'a, '_> {
                 if !rlst.is_empty() && (orlist.is_empty() || rlst.len() < orlist.len()) {
                     orlist = rlst;
                 }
-            } else if self.promotable(q) && self.tid_equal_or_any(q) && tidclause.is_none() {
+            } else if tidclause.is_none() && self.tid_equal_or_any(q) && self.promotable(q) {
                 tidclause = Some(q);
             }
         }
@@ -2789,6 +2789,9 @@ impl<'a> Rel<'a, '_> {
 
     /// `generate_bitmap_or_paths`.
     fn bitmap_or_paths(&self, clauses: &[&Expr], other: &[&Expr]) -> Vec<Bitmap> {
+        if !clauses.iter().any(|c| is_or(c).is_some()) {
+            return Vec::new();
+        }
         let all: Vec<&Expr> = clauses.iter().chain(other).copied().collect();
         let mut out = Vec::new();
         for &c in clauses {
