@@ -1595,7 +1595,7 @@ fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
     // error details show them to a user who can't SELECT them
     if p.query.command_type == CmdType::Insert {
         let mut cols: Vec<i16> = (p.perms.rels.iter())
-            .flat_map(|r| r.inserted.iter().chain(&r.updated).copied())
+            .flat_map(|r| r.inserted.iter().chain(r.updated.iter()))
             .collect();
         cols.sort_unstable();
         cols.dedup();
