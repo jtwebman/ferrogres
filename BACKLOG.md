@@ -491,7 +491,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: syscalls and CPU per select-only statement before/after on Linux, closer to stock; stock binary green.
 
 ### P5-70 tpcb syscalls and commit path per transaction (CPU/xact ~1.4x)
-- status: todo
+- status: doing (p5-70 agent, Linux)
 - deps: none
 - owns: crates/server session/tcop, crates/storage (xact commit, WAL write/flush calls)
 - do: from P5-32c: 31% of tpcb CPU is in syscalls, planner 24% over 7 statements. strace -c -f on each server for N transactions: syscalls per xact by type (pwrite/fdatasync/futex/clock_gettime/recvfrom/sendto/epoll/kill); remove ours beyond stock's (e.g. per-statement clock reads where stock uses the cached statement start, extra futex wakes, WAL writes split in pieces, per-statement setitimer for statement_timeout). Then re-measure CPU/xact.
