@@ -278,7 +278,7 @@ impl CatalogSnapshot {
         }
         w.owner_dep(procoid, d.owner)?;
         if let Some(b) = &d.sqlbody {
-            rows.sqlbody.insert(procoid, Some(b.clone()));
+            std::sync::Arc::make_mut(&mut rows.sqlbody).insert(procoid, Some(b.clone()));
         }
         Ok((procoid, CatalogSnapshot::new(self.db, rows)))
     }
@@ -340,8 +340,11 @@ impl CatalogSnapshot {
             *p = row;
         }
         match sqlbody {
-            Some(Some(b)) => _ = rows.sqlbody.insert(o, Some(b)),
-            Some(None) => _ = rows.sqlbody.remove(&o),
+            Some(Some(b)) => _ = std::sync::Arc::make_mut(&mut rows.sqlbody).insert(o, Some(b)),
+            Some(None) if rows.sqlbody.contains_key(&o) => {
+                std::sync::Arc::make_mut(&mut rows.sqlbody).remove(&o);
+            }
+            Some(None) => {}
             None => {}
         }
         CatalogSnapshot::new(self.db, rows)
@@ -465,7 +468,9 @@ impl CatalogSnapshot {
         let mut rows = self.rows.clone();
         rows.proc.retain(|p| p.oid != proc);
         rows.aggregate.retain(|a| a.aggfnoid != proc);
-        rows.sqlbody.remove(&proc);
+        if rows.sqlbody.contains_key(&proc) {
+            std::sync::Arc::make_mut(&mut rows.sqlbody).remove(&proc);
+        }
         rows.acls.remove(&(PG_PROC, proc, 0));
         Ok(CatalogSnapshot::new(self.db, rows))
     }

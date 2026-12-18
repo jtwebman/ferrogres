@@ -199,7 +199,7 @@ pub struct Rows {
     pub index: Cat<PgIndex>,
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
     /// if it is stored compressed or out of line (no TOAST reads yet).
-    pub sqlbody: HashMap<Oid, Option<String>>,
+    pub sqlbody: std::sync::Arc<HashMap<Oid, Option<String>>>,
     /// Identity columns' sequences (`getIdentitySequence`): the
     /// `pg_depend` internal dependencies of sequences on columns, as
     /// `(sequence, table, attnum)`.
@@ -909,7 +909,7 @@ fn fill_from(
         rows.subscription.retain(|s| s.subdbid == db.oid);
     }
     if changed!(proc) || changed!(sqlbody) {
-        rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
+        rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?.into();
     }
     if changed!(identity_seqs) {
         rows.identity_seqs = sequence::read_identity_seqs(c, &s)?;
