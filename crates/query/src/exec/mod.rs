@@ -1513,11 +1513,6 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let stages = scan_stages(cols, &desc, &qual, convert, direct);
             let mut scan = HeapScan::shared(cx.xact.cluster().clone(), loc)?;
             scan.prune_on_access(cx.prune_opt(*relid));
-            // (not catalogs: inplace updates change their tuples under a
-            // pin; a sample scan reads its blocks' tuples by number)
-            if sample.is_none() && *relid >= storage::xact::FIRST_NORMAL_OBJECT_ID {
-                scan.read_in_place();
-            }
             if let Some(parallel::Shared::Blocks(b)) = cx.shared(plan) {
                 scan.set_parallel(b);
             }

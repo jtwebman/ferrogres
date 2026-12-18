@@ -322,7 +322,12 @@ impl ExecCx<'_> {
     }
 
     /// `nfiltered1` (`which` 1) or `nfiltered2` (2) of the running node.
+    /// (Inline: a scan's quals ask it per row filtered out.)
+    #[inline]
     pub fn filtered(&self, which: u8) {
+        if self.instr.is_none() {
+            return;
+        }
         self.instr(|i| {
             if which == 2 {
                 i.nfiltered2 += 1.0

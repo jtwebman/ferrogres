@@ -475,7 +475,9 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
                 desc.len()
             }
         };
-        out.resize(desc.len(), None);
+        if out.len() != desc.len() {
+            out.resize(desc.len(), None);
+        }
         let natts = self.natts();
         let hasnull = self.infomask & HEAP_HASNULL != 0;
         let wanted = |i: usize| need.is_none_or(|n| n[i]);
@@ -1516,14 +1518,9 @@ pub struct HeapScan<'a> {
     rel: RelFileLocator,
     nblocks: u32,
     next_block: u32,
-    /// The current page, copied out of its frame, unless we read it in
-    /// place (`frame`).
+    /// The current page, copied out of its frame (see the bufmgr design
+    /// note on reading in place).
     page: Box<[u8; BLCKSZ]>,
-    /// The page in the frame of the block we hold pinned, when the scan
-    /// reads in place ([`Self::read_in_place`]; see the bufmgr design
-    /// note, "Reading a pinned page in place").
-    frame: Option<FramePage>,
-    in_place: bool,
     /// The current page's normal tuples as [`Self::load`] found them
     /// (`rs_vistuples`), the next one to look at, and the one
     /// [`Self::advance`] reached (index + 1; 0: none).
@@ -1568,10 +1565,8 @@ pub struct HeapScan<'a> {
 }
 
 /// A normal tuple of a scan's current page as [`HeapScan::load`] found
-/// it under the frame's share lock: its line pointer, and its header
-/// fields (`page_collect_tuples`; a scan reading the page in place may
-/// not read those from the page later: other sessions set hint bits and
-/// xmax there while it holds only the pin).
+/// it: its line pointer and header fields (`page_collect_tuples`), parsed
+/// once per page rather than per call.
 #[derive(Clone, Copy, Debug)]
 struct Item {
     off: u16,
@@ -1630,15 +1625,6 @@ fn collect(page: &[u8], max_off: u16, items: &mut Vec<Item>) -> Option<(u16, usi
     }
     None
 }
-
-/// Where a pinned frame's page is, for [`HeapScan`] reading it in place.
-#[derive(Clone, Copy, Debug)]
-struct FramePage(std::ptr::NonNull<u8>);
-
-// SAFETY: a plain address of a frame's page, shared memory of the buffer
-// pool; what may be read through it is the bufmgr design note's rule.
-unsafe impl Send for FramePage {}
-unsafe impl Sync for FramePage {}
 
 /// A parallel heap scan's shared state (`ParallelBlockTableScanDescData`):
 /// the blocks it scans (the first participant's first block and count:
@@ -1747,8 +1733,6 @@ impl<'a> HeapScan<'a> {
             nblocks,
             next_block: 0,
             page: Box::new([0; BLCKSZ]),
-            frame: None,
-            in_place: false,
             items: Vec::new(),
             next_item: 0,
             cur: 0,
@@ -1819,6 +1803,7 @@ impl<'a> HeapScan<'a> {
     }
 
     /// The relation scanned.
+    #[inline]
     pub fn rel(&self) -> RelFileLocator {
         self.rel
     }
@@ -1841,19 +1826,8 @@ impl<'a> HeapScan<'a> {
         self.prune = Some(o);
     }
 
-    /// Read pages in place under the pin rather than copying them
-    /// (`heapgettup_pagemode`), for a scan that reads its tuples only
-    /// through [`Self::advance`] / [`Self::current`]. Shared relations
-    /// only, and not in recovery (redo doesn't keep to the rule that lets
-    /// a pinned page be read without its lock).
-    pub fn read_in_place(&mut self) {
-        self.in_place = self.rel.backend.is_none() && !self.in_recovery;
-    }
-
-    /// Let go of the page we were on (`ReleaseBuffer`); its tuples go too
-    /// (a page read in place may change once unpinned).
+    /// Let go of the page we were on (`ReleaseBuffer`), and its tuples.
     fn unpin(&mut self) {
-        self.frame = None;
         self.items.clear();
         (self.next_item, self.cur, self.bad) = (0, 0, None);
         if let Some(p) = self.pinned.take() {
@@ -1868,34 +1842,15 @@ impl<'a> HeapScan<'a> {
         }
     }
 
-    /// Take in block `blk` of the frame `pin` holds, under its share
-    /// lock: copied into our page, or read in place; its tuples collected.
-    /// `None` if the frame no longer holds the block, else its prune hint
-    /// if it is worth pruning ([`crate::vacuumlazy::prune_wanted_page`]).
+    /// Copy block `blk` of the frame `pin` holds into our page and take
+    /// in its tuples ([`Self::take_copy`]); `None` if the frame no longer
+    /// holds it.
     fn take_frame(&mut self, pin: &crate::BufPin) -> Option<Option<TransactionId>> {
+        let (c, page) = (&*self.cluster, &mut self.page);
         let i = pin.frame.expect("pinned frame");
-        let c = &*self.cluster;
-        let (page, items, prune) = (&mut self.page, &mut self.items, &self.prune);
-        let in_place = self.in_place;
-        let r = (c.buffers).read_frame(i, pin.rel, Fork::Main, pin.blk, |p| {
-            let src = match in_place {
-                true => p,
-                false => {
-                    page.copy_from_slice(p);
-                    &page[..]
-                }
-            };
-            let (max_off, flags, bad) = Self::scan_page(src, items);
-            let hint = prune
-                .as_ref()
-                .and_then(|o| crate::vacuumlazy::prune_wanted_page(src, o));
-            let at = in_place.then(|| FramePage(std::ptr::NonNull::from(p).cast()));
-            (max_off, flags, bad, hint, at)
-        })?;
-        let (max_off, flags, bad, hint, at) = r;
-        (self.max_off, self.bad, self.frame) = (max_off, bad, at);
-        self.all_visible = !self.in_recovery && flags & page::PD_ALL_VISIBLE != 0;
-        Some(hint)
+        let copy = |p: &[u8]| page.copy_from_slice(p);
+        (c.buffers).read_frame(i, pin.rel, Fork::Main, pin.blk, copy)?;
+        Some(self.take_copy())
     }
 
     /// The highest line pointer of `page` and its flags, its tuples into
@@ -1910,10 +1865,11 @@ impl<'a> HeapScan<'a> {
         (max_off, page::header(page).flags, bad)
     }
 
-    /// [`Self::take_frame`] for the page in `self.page` (copied).
+    /// Take in the tuples of the page in `self.page`; its prune hint if
+    /// it is worth pruning ([`crate::vacuumlazy::prune_wanted_page`]).
     fn take_copy(&mut self) -> Option<TransactionId> {
         let (max_off, flags, bad) = Self::scan_page(&self.page[..], &mut self.items);
-        (self.max_off, self.bad, self.frame) = (max_off, bad, None);
+        (self.max_off, self.bad) = (max_off, bad);
         self.all_visible = !self.in_recovery && flags & page::PD_ALL_VISIBLE != 0;
         (self.prune.as_ref()).and_then(|o| crate::vacuumlazy::prune_wanted_page(&self.page[..], o))
     }
@@ -2065,6 +2021,7 @@ impl<'a> HeapScan<'a> {
 
     /// The blocks read since the last call as (hits, reads), for the
     /// statistics (`pgstat_count_buffer_hit` / `_read`).
+    #[inline]
     pub fn take_blocks(&mut self) -> (u32, u32) {
         (
             std::mem::take(&mut self.hits),
@@ -2073,6 +2030,7 @@ impl<'a> HeapScan<'a> {
     }
 
     /// The dead tuples pruning removed since the last call.
+    #[inline]
     pub fn take_pruned(&mut self) -> u64 {
         std::mem::take(&mut self.pruned)
     }
@@ -2095,6 +2053,7 @@ impl<'a> HeapScan<'a> {
     /// not for snapshots taken during recovery, nor here for scans begun
     /// in it).
     // matches src/backend/access/heap/heapam.c heap_prepare_pagescan
+    #[inline]
     pub fn page_all_visible(&self) -> bool {
         self.all_visible
     }
@@ -2105,10 +2064,8 @@ impl<'a> HeapScan<'a> {
     }
 
     /// The tuple at line pointer `off` of the current page (no visibility
-    /// check), `None` if it is not a normal one. Not for a scan reading
-    /// in place.
+    /// check), `None` if it is not a normal one.
     pub fn tuple_at(&self, off: u16) -> Result<Option<HeapTuple>> {
-        assert!(self.frame.is_none(), "HeapScan::tuple_at reading in place");
         let at = (self.next_block - 1, off);
         Ok(Self::view_at(&self.page[..], self.rel, at)?.map(|t| t.to_owned()))
     }
@@ -2177,9 +2134,7 @@ impl<'a> HeapScan<'a> {
 
     /// The tuple the last successful [`Self::advance`] reached, in its
     /// page: valid until the next `advance` (copy it with
-    /// [`HeapTuple::to_owned`] to keep it). Its header fields are as the
-    /// scan found them on reaching the page (`data`'s first bytes may
-    /// differ by then when read in place: read them from the fields).
+    /// [`HeapTuple::to_owned`] to keep it).
     #[inline]
     pub fn current(&self) -> HeapTuple<&[u8]> {
         let it = (self.cur.checked_sub(1))
@@ -2191,15 +2146,7 @@ impl<'a> HeapScan<'a> {
     #[inline]
     fn view(&self, it: &Item) -> HeapTuple<&[u8]> {
         let (start, len) = (it.start as usize, it.len as usize);
-        let data = match self.frame {
-            // SAFETY: the frame of the block we hold pinned; collect()
-            // checked start + len <= BLCKSZ; while we hold the pin the
-            // page stays in that allocation and no one changes a normal
-            // tuple's bytes past its header (bufmgr design note, "Reading
-            // a pinned page in place").
-            Some(f) => unsafe { std::slice::from_raw_parts(f.0.as_ptr().add(start), len) },
-            None => &self.page[start..start + len],
-        };
+        let data = &self.page[start..start + len];
         HeapTuple {
             tid: (self.next_block - 1, it.off),
             xmin: it.xmin,
