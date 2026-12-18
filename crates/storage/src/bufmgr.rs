@@ -53,6 +53,22 @@
 //! handed out that no record covered by then (an error between change and
 //! record) is logged whole, so no unlogged change reaches the disk.
 //!
+//! Scans copy each page out of its frame; reading it in place under the
+//! pin (`heapgettup_pagemode`, the buffer README's rules 2 and 5) was
+//! built and measured in P5-61 and gained nothing on Linux or macOS (the
+//! copy's cache misses move to the deform; baseline/parity.md "P5-61").
+//! What it takes, should that change: under the frame's share lock take
+//! each normal tuple's line pointer and header fields (other sessions set
+//! hints and xmax in headers while we only pin); then the tuple bytes are
+//! stable while pinned, as a held page is the frame's own `Box` moved out
+//! and back, only unpinned frames are victims, and inserts, updates,
+//! deletes, locks, freezing, hints and checksums touch only free space or
+//! headers; tuples move only in `repair_fragmentation`, which then must
+//! ask [`Pool::cleanup_ok`] with the page held (VACUUM doesn't today: it
+//! relies on scans copying) and, without it, change line pointers only
+//! (logged without `XLHP_CLEANUP_LOCK`). Catalog inplace updates and
+//! standby redo (full-page images over pinned pages) would keep copying.
+//!
 //! Temporary relations' pages are the owning session's local buffers
 //! ([`crate::localbuf`]), never logged nor checkpointed, and need no
 //! lock: a pool takes its session's out of the table while it uses them.

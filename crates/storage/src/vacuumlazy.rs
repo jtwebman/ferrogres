@@ -1313,7 +1313,7 @@ pub fn prune_wanted(c: &Cluster, rel: RelFileLocator, p: &[u8], o: &PruneOpt) ->
 
 /// [`prune_wanted`]'s test of the page alone: its `pd_prune_xid` if the
 /// page is worth pruning once that is older than the horizon.
-fn prune_wanted_page(p: &[u8], o: &PruneOpt) -> Option<TransactionId> {
+pub(crate) fn prune_wanted_page(p: &[u8], o: &PruneOpt) -> Option<TransactionId> {
     if page::is_new(p) {
         return None;
     }

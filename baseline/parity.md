@@ -1652,6 +1652,74 @@ Left:
    fast path for "one fixed-offset column" would live in the storage crate.
 3. Only seq scans defer; index and bitmap heap scans (and a Project over a scan) return whole rows.
 
+## P5-61 seq scan per-row and per-page cost: TPC-H Q6 on Linux (2026-12-18)
+
+Setup: `ferro-linux` container (arm64, 6 CPUs, cpu-clock perf only). "CPU-only": table `li` = lineitem's first 1.5M
+rows, `shared_buffers=1GB`, every page cached, serial, stock and ours alternating, best of 7, md5 equal. Host load 2-4
+during the final runs; the same binary moved up to 5% between phases, and a change to one function's code
+(`seq_next`) without any runtime effect moved `count(*)` by up to 20% (see below).
+
+Profiles, Q6 CPU-only before the change. Stock: `tts_buffer_heap_getsomeattrs` 24.8%, `ExecInterpExpr` 21.9%,
+`heap_prepare_pagescan` 6.2%, `heapgettup_pagemode` 5.1%, `ExecStoreBufferHeapTuple` 3.2%. Ours: `deform_some` 30.3%,
+`qual_n` 20.6%, `seq_next` 15.1%, `HeapScan::advance` 9.0%, the 8 kB page copy (glibc memcpy) 4.6%. Quals cost the
+same; per-row scan bookkeeping (~27 ms vs ~12 ms) and deform (~28 vs 16 ms) were the gap. macOS (`sample`, after):
+the same shape (`seq_next` with the inlined quals 45%, `deform_some` 32%, page copy 6.5%, `take_copy` 4.6%); macOS was
+at 1.03x before and is 0.89x after, so the Linux-only part was the bookkeeping, not the page copy. TPC-H Q10 serial
+(default `shared_buffers`, Linux): `deform_some` 16.5% + 3.2%, `seq_next` 11.5%, the io worker's kernel copy 8.7%,
+hash join `find` 5.6%, `bpchar_eq` 3.6%.
+
+What was tried:
+1. Reading in place under the pin (no page copy): built (d33b8f5e) and measured; no gain on Linux or macOS (serial
+   Q6 71.9/72.7 in place vs 72.8 ms copying; parallel 26.4/27.5 vs 27.1): the copy's cache misses move to the deform.
+   Dropped; the design and what it needs (VACUUM's defrag must ask `Pool::cleanup_ok` with the page held, else only
+   change line pointers) is in `crates/storage/src/bufmgr.rs`'s module doc.
+2. Codegen: `+lse` is already on (`.cargo/config.toml`). The `dist` profile (thin LTO, codegen-units=1): Q6 slower
+   (91.4 vs 79 ms), build 219 s. `-C target-cpu=native`: no change (80.1 vs 79.1 ms), build 89 s. Kept as is.
+
+What landed:
+- `HeapScan` parses a page's line pointers and tuple headers once, when the page is taken (`collect`: an `Item` per
+  LP_NORMAL tuple, with offset, length, infomasks, xmin/xmax/cid/ctid; a corrupt one is reported where the old walk
+  reported it); `advance` is a counter bump for a raw (executor) scan, `current` a slice of the copied page. The
+  on-access prune hint comes from the same pass (`take_copy`).
+- A later qual stage whose columns the first stage's walk passed reads each at the start `DeformPos` kept
+  (`HeapTuple::walked_value`) instead of another `deform_some` call; `expr::qual_one` for the one qual a stage has;
+  `#[inline]` on the per-row accessors (no LTO in release, so cross-crate small fns weren't inlined);
+  `ExecCx::filtered` returns early without instrumentation.
+
+CPU-only, ms (ours/stock):
+
+| query | main | after |
+|---|---|---|
+| Q6 | 79.8 (1.21) | 66.2-66.7 (0.99-1.02) |
+| `count(*) where l_returnflag='R'` | 77.2 (1.28) | 68.7 (1.15) |
+| Q1 | 660 (1.12) | 658-670 (1.11-1.12) |
+| `count(*)` | 60.3 (1.55) | 54.0-54.8 (1.40) |
+
+TPC-H sf1, default settings, seconds (ours/stock), best of 5, after/before/after back to back:
+
+| query | after | before (main) | after |
+|---|---|---|---|
+| Q6 serial | 0.311 (1.12) | 0.322 (0.96) | 0.309 (0.93) |
+| Q10 serial | 0.684 (1.49) | 0.703 (1.28) | 0.640 (1.26) |
+| Q1 serial | 2.758 (1.14) | 2.797 (1.12) | 2.785 (1.13) |
+| Q17 serial | 0.574 (1.56) | 0.539 (1.38) | 0.602 (1.36) |
+| Q6 default | 0.123 (0.98) | 0.142 (1.02) | 0.147 (1.03) |
+| Q10 default | 0.302 (1.32) | 0.293 (1.34) | 0.318 (1.44) |
+| Q1 default | 0.949 (1.20) | 0.944 (1.19) | 0.966 (1.20) |
+| Q17 default | 0.589 (1.57) | 0.589 (1.45) | 0.654 (1.55) |
+
+Stock's own Q6 serial moved 0.278-0.337 s between phases; at default `shared_buffers` Q6 reads lineitem through the io
+workers (kernel copy 8-14% of samples), which this task didn't touch, so the end-to-end change is within the noise.
+
+Left:
+1. `count(*)` (no quals, no columns) is still 1.40x: what's left is `seq_next`'s fixed per-row cost (the visibility,
+   predicate-lock and stats checks, the stage loop, the `Vec` row return through `next_node` and the aggregate). Its
+   codegen is fragile: the same source with one call un-inlined ran 54 vs 64 ms. Splitting a no-qual, all-visible
+   fast loop out of `seq_next` would make it stable.
+2. Deform: `deform_some`'s per-call setup (closure, `begin`, need-flag scan) for one or two columns; stock's
+   `slot_getsomeattrs` with a cached `tts_nvalid` is a few instructions.
+3. Q10/Q17 serial gaps are in the joins (hash `find`, probe deform), not the scan.
+
 ## P5-53 Q9 `p_name like '%green%'` estimate (macOS, 2026-12-17)
 
 No bug: the gap P5-50 saw (ours 12121/16162 rows vs stock 8081/6061) is ANALYZE's random sample, one draw each.

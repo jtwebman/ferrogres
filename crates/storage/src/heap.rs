@@ -475,7 +475,9 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
                 desc.len()
             }
         };
-        out.resize(desc.len(), None);
+        if out.len() != desc.len() {
+            out.resize(desc.len(), None);
+        }
         let natts = self.natts();
         let hasnull = self.infomask & HEAP_HASNULL != 0;
         let wanted = |i: usize| need.is_none_or(|n| n[i]);
@@ -567,6 +569,29 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
             }
             None => (0..lo).try_for_each(one),
         }
+    }
+
+    /// Column `i`'s value (`None`: NULL, or past the tuple's natts: the
+    /// caller has the missing value) when earlier
+    /// [`Self::deform_some`] calls on this tuple with `pos` walked past it
+    /// (`i < pos.walked()`): no walk and no flags to look through, a
+    /// slot's `tts_values[i]` (a seq scan's later stages, a probe's fill).
+    #[inline]
+    pub fn walked_value(
+        &self,
+        c: &Cluster,
+        toast: &dyn crate::toast::ToastRels,
+        i: usize,
+        pos: &DeformPos,
+    ) -> Result<Option<Datum>> {
+        debug_assert!(i < pos.valid);
+        if i >= self.natts() || self.is_null(i) {
+            return Ok(None);
+        }
+        let tp = &self.data.as_ref()[self.hoff as usize..];
+        let detoast = &mut |ptr: &types::varlena::External| crate::toast::detoast(c, toast, ptr);
+        self.fetch(tp, pos.starts[i] as usize, pos.cols[i], detoast)
+            .map(Some)
     }
 
     /// The staged deform's walk over present columns `range` from `off`:
@@ -793,8 +818,16 @@ pub struct DeformPos {
 
 impl DeformPos {
     /// For the next tuple.
+    #[inline]
     pub fn reset(&mut self) {
         (self.valid, self.next) = (0, 0);
+    }
+
+    /// How many columns' starts earlier calls on this tuple know
+    /// ([`HeapTuple::walked_value`] reads those).
+    #[inline]
+    pub fn walked(&self) -> usize {
+        self.valid
     }
 }
 
@@ -1516,8 +1549,18 @@ pub struct HeapScan<'a> {
     rel: RelFileLocator,
     nblocks: u32,
     next_block: u32,
+    /// The current page, copied out of its frame (see the bufmgr design
+    /// note on reading in place).
     page: Box<[u8; BLCKSZ]>,
-    off: u16,
+    /// The current page's normal tuples as [`Self::load`] found them
+    /// (`rs_vistuples`), the next one to look at, and the one
+    /// [`Self::advance`] reached (index + 1; 0: none).
+    items: Vec<Item>,
+    next_item: usize,
+    cur: usize,
+    /// A corrupt line pointer or tuple header after `items` on the page
+    /// (`lp_off`, length): the error the scan reports on reaching it.
+    bad: Option<(u16, usize)>,
     max_off: u16,
     done: bool,
     /// Blocks read since `take_blocks`: from our modified pages (hits) and
@@ -1546,14 +1589,72 @@ pub struct HeapScan<'a> {
     /// [`Vis::Latest`]'s snapshot and the lock owner it is registered
     /// under ([`Cluster::scan_snapshot`]).
     latest: Option<(Snapshot, u64)>,
-    /// The tuple [`Self::advance`] reached: its header, and where its
-    /// bytes are in `page` (not copied out: `heapgettup_pagemode` returns
-    /// tuples pointing into the page too).
-    cur: Option<HeapTuple<(usize, usize)>>,
     /// The current page was all-visible when read, and the scan didn't
     /// start during recovery ([`Self::page_all_visible`]).
     all_visible: bool,
     in_recovery: bool,
+}
+
+/// A normal tuple of a scan's current page as [`HeapScan::load`] found
+/// it: its line pointer and header fields (`page_collect_tuples`), parsed
+/// once per page rather than per call.
+#[derive(Clone, Copy, Debug)]
+struct Item {
+    off: u16,
+    start: u16,
+    len: u16,
+    infomask2: u16,
+    infomask: u16,
+    hoff: u8,
+    xmin: TransactionId,
+    xmax: TransactionId,
+    cid: u32,
+    ctid: (u32, u16),
+}
+
+/// The normal tuples of `page` (line pointers `1..=max_off`) into `items`
+/// (`page_collect_tuples` without its visibility test). A corrupt line
+/// pointer or tuple header stops it: its `lp_off` and length, for the
+/// error the scan reports when it gets there.
+fn collect(page: &[u8], max_off: u16, items: &mut Vec<Item>) -> Option<(u16, usize)> {
+    items.clear();
+    for off in 1..=max_off {
+        let lp = page::item_id(page, off);
+        if lp.flags != LP_NORMAL {
+            continue;
+        }
+        let (start, len) = (lp.off as usize, lp.len as usize);
+        if start < HEADER_SIZE || start + len > BLCKSZ || len < HEADER_LEN {
+            return Some((lp.off, len));
+        }
+        // (read_header's checks)
+        let d = &page[start..start + len];
+        let (infomask2, infomask, hoff) = (u16_at(d, 18), u16_at(d, 20), d[22]);
+        let natts = (infomask2 & HEAP_NATTS_MASK) as usize;
+        let bitmap = match infomask & HEAP_HASNULL {
+            0 => 0,
+            _ => natts.div_ceil(8),
+        };
+        if (hoff as usize) < HEADER_LEN + bitmap || hoff as usize > len {
+            return Some((lp.off, len));
+        }
+        items.push(Item {
+            off,
+            start: lp.off,
+            len: lp.len,
+            infomask2,
+            infomask,
+            hoff,
+            xmin: u32_at(d, 0),
+            xmax: u32_at(d, 4),
+            cid: u32_at(d, 8),
+            ctid: (
+                (u16_at(d, 12) as u32) << 16 | u16_at(d, 14) as u32,
+                u16_at(d, 16),
+            ),
+        });
+    }
+    None
 }
 
 /// A parallel heap scan's shared state (`ParallelBlockTableScanDescData`):
@@ -1663,7 +1764,10 @@ impl<'a> HeapScan<'a> {
             nblocks,
             next_block: 0,
             page: Box::new([0; BLCKSZ]),
-            off: 0,
+            items: Vec::new(),
+            next_item: 0,
+            cur: 0,
+            bad: None,
             max_off: 0,
             done: false,
             hits: 0,
@@ -1677,7 +1781,6 @@ impl<'a> HeapScan<'a> {
             strategy,
             parallel: None,
             latest,
-            cur: None,
             all_visible: false,
             in_recovery,
         })
@@ -1724,14 +1827,14 @@ impl<'a> HeapScan<'a> {
             None => c.buffers.scan_strategy(self.nblocks),
             Some(_) => None,
         };
-        (self.next_block, self.off, self.max_off, self.distance) = (0, 0, 0, 0);
+        (self.next_block, self.max_off, self.distance) = (0, 0, 0);
         self.done = false;
-        self.cur = None;
         self.all_visible = false;
         Ok(true)
     }
 
     /// The relation scanned.
+    #[inline]
     pub fn rel(&self) -> RelFileLocator {
         self.rel
     }
@@ -1754,8 +1857,10 @@ impl<'a> HeapScan<'a> {
         self.prune = Some(o);
     }
 
-    /// Let go of the page we were on (`ReleaseBuffer`).
+    /// Let go of the page we were on (`ReleaseBuffer`), and its tuples.
     fn unpin(&mut self) {
+        self.items.clear();
+        (self.next_item, self.cur, self.bad) = (0, 0, None);
         if let Some(p) = self.pinned.take() {
             self.cluster.unpin(p);
         }
@@ -1768,15 +1873,36 @@ impl<'a> HeapScan<'a> {
         }
     }
 
-    /// Copy block `blk` of the frame `pin` holds into our page; `false`
-    /// if the frame no longer holds it.
-    fn copy_pinned(&mut self, pin: &crate::BufPin) -> bool {
+    /// Copy block `blk` of the frame `pin` holds into our page and take
+    /// in its tuples ([`Self::take_copy`]); `None` if the frame no longer
+    /// holds it.
+    fn take_frame(&mut self, pin: &crate::BufPin) -> Option<Option<TransactionId>> {
         let (c, page) = (&*self.cluster, &mut self.page);
         let i = pin.frame.expect("pinned frame");
         let copy = |p: &[u8]| page.copy_from_slice(p);
-        (c.buffers)
-            .read_frame(i, pin.rel, Fork::Main, pin.blk, copy)
-            .is_some()
+        (c.buffers).read_frame(i, pin.rel, Fork::Main, pin.blk, copy)?;
+        Some(self.take_copy())
+    }
+
+    /// The highest line pointer of `page` and its flags, its tuples into
+    /// `items` ([`collect`]).
+    fn scan_page(page: &[u8], items: &mut Vec<Item>) -> (u16, u16, Option<(u16, usize)>) {
+        if page::is_new(page) {
+            items.clear();
+            return (0, 0, None);
+        }
+        let max_off = page::max_offset(page);
+        let bad = collect(page, max_off, items);
+        (max_off, page::header(page).flags, bad)
+    }
+
+    /// Take in the tuples of the page in `self.page`; its prune hint if
+    /// it is worth pruning ([`crate::vacuumlazy::prune_wanted_page`]).
+    fn take_copy(&mut self) -> Option<TransactionId> {
+        let (max_off, flags, bad) = Self::scan_page(&self.page[..], &mut self.items);
+        (self.max_off, self.bad) = (max_off, bad);
+        self.all_visible = !self.in_recovery && flags & page::PD_ALL_VISIBLE != 0;
+        (self.prune.as_ref()).and_then(|o| crate::vacuumlazy::prune_wanted_page(&self.page[..], o))
     }
 
     /// Make block `blkno` the current page, pinned (`read_stream_next_buffer`);
@@ -1815,11 +1941,14 @@ impl<'a> HeapScan<'a> {
             }
         }
         let pin = pin.map(|p| p.0);
+        let mut hint = None;
         if let Some(p) = pin {
-            if self.copy_pinned(&p) {
-                self.pinned = Some(p);
-            } else {
-                self.cluster.unpin(p);
+            match self.take_frame(&p) {
+                Some(h) => {
+                    hint = h;
+                    self.pinned = Some(p);
+                }
+                None => self.cluster.unpin(p),
             }
         }
         let c = &*self.cluster;
@@ -1839,28 +1968,38 @@ impl<'a> HeapScan<'a> {
             } else {
                 self.reads += 1;
             }
+            hint = self.take_copy();
         }
-        if let Some(o) = &self.prune
-            && crate::vacuumlazy::prune_wanted(c, self.rel, &self.page[..], o)
+        // heap_page_prune_opt: the horizon (which takes a lock) last
+        let c = &*self.cluster;
+        if let (Some(o), Some(x)) = (&self.prune, hint)
+            && crate::xact::xid_precedes(x, c.removable_horizon(self.rel, o.top_xid))
         {
             let ours = self.pinned.is_some() as u32;
             if let Some(n) = crate::vacuumlazy::prune_opt_ours(c, self.rel, blkno, o, ours)? {
                 self.pruned += n;
-                c.buffers
-                    .read(&c.io, &c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
+                // read it again, pruned
+                let pin = self.pinned.take();
+                let again = (pin.as_ref())
+                    .is_some_and(|p| p.frame.is_some() && self.take_frame(p).is_some());
+                self.pinned = pin;
+                if !again {
+                    let c = &*self.cluster;
+                    (c.buffers).read(
+                        &c.io,
+                        &c.smgr,
+                        self.rel,
+                        Fork::Main,
+                        blkno,
+                        &mut self.page,
+                    )?;
+                    self.take_copy();
+                }
             }
         }
         if self.pinned.is_none() {
-            self.pinned = Some(c.pin(self.rel, blkno));
+            self.pinned = Some(self.cluster.pin(self.rel, blkno));
         }
-        self.max_off = if page::is_new(&self.page[..]) {
-            0
-        } else {
-            page::max_offset(&self.page[..])
-        };
-        self.all_visible =
-            !self.in_recovery && page::header(&self.page[..]).flags & page::PD_ALL_VISIBLE != 0;
-        self.off = 0;
         Ok(())
     }
 
@@ -1913,6 +2052,7 @@ impl<'a> HeapScan<'a> {
 
     /// The blocks read since the last call as (hits, reads), for the
     /// statistics (`pgstat_count_buffer_hit` / `_read`).
+    #[inline]
     pub fn take_blocks(&mut self) -> (u32, u32) {
         (
             std::mem::take(&mut self.hits),
@@ -1921,6 +2061,7 @@ impl<'a> HeapScan<'a> {
     }
 
     /// The dead tuples pruning removed since the last call.
+    #[inline]
     pub fn take_pruned(&mut self) -> u64 {
         std::mem::take(&mut self.pruned)
     }
@@ -1943,6 +2084,7 @@ impl<'a> HeapScan<'a> {
     /// not for snapshots taken during recovery, nor here for scans begun
     /// in it).
     // matches src/backend/access/heap/heapam.c heap_prepare_pagescan
+    #[inline]
     pub fn page_all_visible(&self) -> bool {
         self.all_visible
     }
@@ -1994,7 +2136,19 @@ impl<'a> HeapScan<'a> {
 
     /// Move to the next visible tuple ([`Self::current`]); `false` at
     /// the end. After an `Err` the scan is finished.
+    #[inline]
     pub fn advance(&mut self) -> Result<bool> {
+        // (the next tuple of the page, for a scan checking no visibility)
+        if matches!(self.vis, Vis::Raw) && self.next_item < self.items.len() {
+            self.next_item += 1;
+            self.cur = self.next_item;
+            return Ok(true);
+        }
+        self.advance_slow()
+    }
+
+    #[inline(never)]
+    fn advance_slow(&mut self) -> Result<bool> {
         if self.done {
             return Ok(false);
         }
@@ -2002,24 +2156,49 @@ impl<'a> HeapScan<'a> {
             Ok(true) => Ok(true),
             r => {
                 self.done = true;
-                self.cur = None;
+                self.items.clear();
+                (self.next_item, self.cur) = (0, 0);
                 r
             }
         }
     }
 
-    /// The tuple the last successful [`Self::advance`] reached, in the
-    /// scan's copy of its page: valid until the next `advance` (copy it
-    /// with [`HeapTuple::to_owned`] to keep it).
+    /// The tuple the last successful [`Self::advance`] reached, in its
+    /// page: valid until the next `advance` (copy it with
+    /// [`HeapTuple::to_owned`] to keep it).
     #[inline]
     pub fn current(&self) -> HeapTuple<&[u8]> {
-        let c = self.cur.as_ref().expect("HeapScan::current before advance");
-        c.with_data(&self.page[c.data.0..c.data.1])
+        let it = (self.cur.checked_sub(1))
+            .and_then(|i| self.items.get(i))
+            .expect("HeapScan::current before advance");
+        self.view(it)
+    }
+
+    #[inline]
+    fn view(&self, it: &Item) -> HeapTuple<&[u8]> {
+        let (start, len) = (it.start as usize, it.len as usize);
+        let data = &self.page[start..start + len];
+        HeapTuple {
+            tid: (self.next_block - 1, it.off),
+            xmin: it.xmin,
+            xmax: it.xmax,
+            cid: it.cid,
+            ctid: it.ctid,
+            infomask2: it.infomask2,
+            infomask: it.infomask,
+            hoff: it.hoff,
+            data,
+            lp_off: it.start,
+            rel: Some(self.rel),
+        }
     }
 
     fn step(&mut self) -> Result<bool> {
         loop {
-            if self.off >= self.max_off {
+            let Some(it) = self.items.get(self.next_item).copied() else {
+                if let Some((off, len)) = self.bad.take() {
+                    return Err(corrupted(off, len));
+                }
                 // (the blocks to read ahead: the rest of a parallel
                 // scan's chunk, which are consecutive)
                 let next = match &mut self.parallel {
@@ -2035,26 +2214,27 @@ impl<'a> HeapScan<'a> {
                 self.next_block = blk + 1;
                 self.load(blk, left.min(self.nblocks - blk - 1))?;
                 continue;
-            }
-            self.off += 1;
-            let at = (self.next_block - 1, self.off);
-            let Some(t) = Self::view_at(&self.page[..], self.rel, at)? else {
-                continue;
             };
-            let t = &t;
+            self.next_item += 1;
             let ok = match &self.vis {
-                Vis::Latest => {
-                    let snap = &self.latest.as_ref().expect("Latest scan snapshot").0;
-                    visible(t, snap, &self.cluster)?
-                }
                 Vis::Raw => true,
-                Vis::Mvcc(x, snap) => self.all_visible || satisfies_mvcc(t, snap, x)?,
-                Vis::Toast => satisfies_toast(t),
-                Vis::Historic(h) => satisfies_historic(t, self.rel, h, &self.cluster)?,
+                Vis::Mvcc(..) if self.all_visible => true,
+                vis => {
+                    let t = &self.view(&it);
+                    match vis {
+                        Vis::Latest => {
+                            let snap = &self.latest.as_ref().expect("Latest scan snapshot").0;
+                            visible(t, snap, &self.cluster)?
+                        }
+                        Vis::Mvcc(x, snap) => satisfies_mvcc(t, snap, x)?,
+                        Vis::Toast => satisfies_toast(t),
+                        Vis::Historic(h) => satisfies_historic(t, self.rel, h, &self.cluster)?,
+                        Vis::Raw => true,
+                    }
+                }
             };
             if ok {
-                let start = t.lp_off as usize;
-                self.cur = Some(t.with_data((start, start + t.data.len())));
+                self.cur = self.next_item;
                 return Ok(true);
             }
         }
