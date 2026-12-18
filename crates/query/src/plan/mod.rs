@@ -2347,7 +2347,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if cfg!(debug_assertions) {
         crate::nodes::nullingrels::check(&q)?;
     }
-    wholerow::null_whole_rows(g.cat, &mut q);
+    // (the top level's were nulled before folding: [`Env::rows_nulled`])
+    if g.levels.len() > 1 || !g.env.is_some_and(|e| e.rows_nulled.get()) {
+        wholerow::null_whole_rows(g.cat, &mut q);
+    }
     let extras = returning_extras_block(&q);
     debug_assert!(
         extras.is_some(),

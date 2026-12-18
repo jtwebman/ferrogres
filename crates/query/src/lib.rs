@@ -1463,13 +1463,17 @@ pub(crate) fn prepare_full(
             Some(b) => plan::clauses::fold_query_bound(&copy::bare_cx(ctx), folded, b),
             None => plan::clauses::fold_query(&copy::bare_cx(ctx), folded),
         };
+        // (the unfolded query of a deferred error wasn't nulled)
+        let nulled = folded_ok.is_ok();
         match (folded_ok, spare) {
             (Ok(()), Some(c)) => query = c,
             (Ok(()), None) => {}
             (Err(e), _) if defer => plan_error = plan_error.take().or(Some(e)),
             (Err(e), _) => return Err(e),
         }
+        env.rows_nulled.set(nulled);
         let planned = plan::plan_with(ctx.catalog, &query, Some(&env));
+        env.rows_nulled.set(false);
         // (a remote estimate's error: stock raises it while planning)
         let planned = planned.and_then(|p| {
             pcx.as_ref().map_or(Ok(()), |c| c.take_error())?;

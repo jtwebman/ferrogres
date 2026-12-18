@@ -170,6 +170,9 @@ pub struct Env<'a> {
     /// all rows; a cursor's (`CURSOR_OPT_FAST_PLAN`) is set with
     /// [`Env::fast_plan`].
     pub tuple_fraction: f64,
+    /// The query given to `plan_with` went through `null_whole_rows`
+    /// already (prepare does it before folding): its level skips it.
+    pub rows_nulled: std::cell::Cell<bool>,
 }
 
 /// The scan strategies planner hooks leave a table (`pgs_mask`'s scan
@@ -213,6 +216,7 @@ impl<'a> Env<'a> {
             planner_hooks: Default::default(),
             fdw: None,
             tuple_fraction: 0.0,
+            rows_nulled: Default::default(),
         }
     }
 
