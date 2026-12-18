@@ -1613,7 +1613,7 @@ pub struct Transaction {
     binary_upgrade: RefCell<Option<std::rc::Rc<BinaryUpgrade>>>,
     /// The TOAST tables of the heaps written, as their callers' catalog
     /// snapshots had them ([`Transaction::set_toast`]).
-    toast_infos: RefCell<HashMap<RelFileLocator, std::rc::Rc<crate::toast::ToastInfo>>>,
+    toast_infos: RefCell<crate::FastMap<RelFileLocator, std::rc::Rc<crate::toast::ToastInfo>>>,
     /// `xactStartTimestamp`: microseconds since 2000-01-01 (a timestamptz).
     start_time: Cell<i64>,
     /// Who holds this transaction's relation locks in the shared table.
