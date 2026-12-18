@@ -2033,8 +2033,8 @@ its backends + live background processes, ours = the whole process; tps medians 
 
 The host was busy (load 1.3-4.9, other agent); rounds spread 10-30%, so the branch's 1-3% is within the noise.
 Ours/stock CPU per transaction was 1.05 (c=1) and 1.16-1.19 (c=8) in these runs, 1.23-1.24 by the profiles;
-the 1.4x of P5-32c no longer shows. (Stock's tps is lower at c=1 here: its fdatasync on its own data dir is
-slower, which costs it no CPU.)
+the 1.4x of P5-32c no longer shows. (Stock's tps is lower at c=1 in these runs: time spent waiting, not on
+CPU, not looked into.)
 
 Left (outside server/storage): planner and analyzer CPU; prepare work outside them (fold_query 2.9, aclchk::mark
 2.4 us/xact); executor startup per DML statement (index_info per statement -> cache it with the catalog
