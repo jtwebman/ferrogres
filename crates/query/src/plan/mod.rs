@@ -72,6 +72,8 @@ mod partagg;
 pub(crate) mod partprune;
 pub(crate) mod planagg;
 mod pullup;
+mod relids;
+use relids::Relids;
 pub(crate) mod selfuncs;
 mod sublinks;
 pub(crate) mod support;
@@ -2550,7 +2552,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         q.target_list
             .retain(|t| t.resjunk || !(delete || plain(t) || dead(t)));
         // the other tables' ctids go before RETURNING's columns
-        let mut in_tree = BTreeSet::new();
+        let mut in_tree = Relids::default();
         q.jointree
             .fromlist
             .iter()
@@ -2699,7 +2701,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         }
         // the other relations: an unlocked table's ctid (ROW_MARK_REFERENCE),
         // the whole row of one that isn't a table (ROW_MARK_COPY)
-        let mut in_tree = BTreeSet::new();
+        let mut in_tree = Relids::default();
         q.jointree
             .fromlist
             .iter()
@@ -2775,7 +2777,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         // (ROW_MARK_REFERENCE) and the whole rows of its other relations
         // (ROW_MARK_COPY), before the target's ctid. ponytail: not an
         // inheritance parent's (its members are scanned again).
-        let mut in_tree = BTreeSet::new();
+        let mut in_tree = Relids::default();
         q.jointree
             .fromlist
             .iter()
@@ -2950,12 +2952,12 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         p.collect_needed();
         // process_security_barrier_quals: a relation's securityQuals are
         // its first scan quals.
-        let mut in_tree = BTreeSet::new();
+        let mut in_tree = Relids::default();
         q.jointree
             .fromlist
             .iter()
             .for_each(|n| rels_of(n, &mut in_tree));
-        for &r in &in_tree {
+        for r in in_tree.iter() {
             let mut cs = Vec::new();
             for e in &q.rte(r).security_quals {
                 conjuncts(e.clone(), &mut cs);
@@ -5255,11 +5257,9 @@ pub(crate) fn renumber_junk(tl: &mut [TargetEntry]) {
     }
 }
 
-fn rels_of(n: &JoinNode, out: &mut BTreeSet<usize>) {
+fn rels_of(n: &JoinNode, out: &mut impl Extend<usize>) {
     match n {
-        JoinNode::Rel(r) => {
-            out.insert(*r);
-        }
+        JoinNode::Rel(r) => out.extend([*r]),
         JoinNode::Join(j) => {
             rels_of(&j.larg, out);
             rels_of(&j.rarg, out);
@@ -8357,7 +8357,7 @@ impl Planner<'_, '_> {
         }
         // Inheritance children's copies of the parent's securityQuals
         // (for EXPLAIN) aren't read above the scan either.
-        let mut in_tree = BTreeSet::new();
+        let mut in_tree = Relids::default();
         q.jointree
             .fromlist
             .iter()
@@ -8446,11 +8446,11 @@ impl Planner<'_, '_> {
         for k in early.into_iter().chain(late) {
             self.upper_needed.entry(k.0).or_default().insert(k.1);
         }
-        let mut rels = BTreeSet::new();
+        let mut rels = Relids::default();
         for n in &q.jointree.fromlist {
             rels_of(n, &mut rels);
         }
-        for &r in &rels {
+        for r in rels.iter() {
             let relid = match q.rte(r).kind {
                 RteKind::Relation { relid, .. } => relid,
                 _ if self.union_rel(r) => 0,

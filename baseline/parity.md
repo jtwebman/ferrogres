@@ -1050,6 +1050,44 @@ small Vecs per index; a per-snapshot cache of the quals-independent part would r
 copy per planning level + its drop ~3% (`RelPerm` boxes with BTreeSets per RTE; an `Arc<RelPerm>` would share them,
 outside plan/), `collect_needed` 2.5%, `lock_query`'s `lock_rel_indexes` catalog lookups 0.5%. No Linux numbers.
 
+## P5-36f planner CPU per statement (macOS, in process)
+
+`plan_timing` as in P5-36e (`--profile profiling`, `PLAN_TIMING_N=100000`, server allocator, 2026-12-17, shared Mac,
+load 5-10). Before = main at the start (f7e2714e), after = p5-36f; us best of 5 rounds (+-0.3), instructions per
+iteration as before (the SELECT row includes `query::run`, a second prepare).
+
+| statement | prepare us before / after | instr/iter before / after |
+|---|---|---|
+| select-only SELECT by aid | 5.63 / 5.48 | 220.3k / 211.7k (-3.9%) |
+| UPDATE pgbench_accounts | 6.55 / 6.40 | 124.1k / 119.7k (-3.5%) |
+| UPDATE pgbench_tellers | 6.46 / 6.41 | 123.6k / 119.1k (-3.6%) |
+| UPDATE pgbench_branches | 6.21 / 6.06 | 120.5k / 116.0k (-3.7%) |
+| INSERT pgbench_history | 3.85 / 3.72 | 97.2k / 95.5k (-1.7%) |
+
+Structural changes, each step measured: (1) a per-relation cache on the catalog snapshot,
+`CatalogSnapshot::rel_derived(relid, build)` (keyed by relation OID and value type, behind an `RwLock` like
+`btree_cached`'s descriptors). The snapshot is immutable and DDL, ANALYZE (pg_statistic), TRUNCATE (relfilenode) and
+in-place pg_class updates publish a new one, so a new snapshot is the invalidation, at the same command boundary as
+stock's relcache invalidation; another session's DDL arrives with the snapshot it publishes. The planner keeps
+`get_relation_info`'s quals-independent part per index there (`IndexDesc`: index list order, keys, opfamilies,
+collations, sort options, AM kind, folded index expressions and predicate over range table entry 1, `amcanreturn`);
+per statement it still reads what stock reads per statement: block counts (`RelationGetNumberOfBlocks`), the btree
+metapage height, BRIN/GIN metapage stats, partial-index tuple estimates, predicate proofs against the quals, and the
+btree descriptor through the existing per-snapshot cache. -1.2% (relation_info was 2.2% of a SELECT prepare). Analysis
+keeps each relation's column names there too (relcache's `rd_att`; eref shares the `Arc`): -0.8%. (2) `Relids`
+(plan/relids.rs, a u64 for range table indexes under 64, sorted Vec above): equivalence-class members and the
+per-level FROM-list relation sets (`rels_of` takes any `Extend<usize>`): -1.5%. (3) `RangeTblEntry::perm` is an
+`Arc<RelPerm>`, so the `Query` copy per planning level no longer copies three `BTreeSet`s per entry: -0.5%.
+Invalidation checked by stock test `planner_relcache_invalidation` (EXPLAIN with costs, identical to stock, across
+CREATE/DROP INDEX, expression and partial indexes over a second range table entry, rolled-back CREATE INDEX, ANALYZE,
+TRUNCATE + insert, another session's CREATE INDEX / ANALYZE / DROP INDEX).
+
+Left: the profile is still flat. The cache can't take more: stock also reads block counts and metapages per statement.
+Allocation is the biggest structural gap left (malloc/free + the allocator's thread-local lookups ~12% of a macOS
+prepare; stock's planner pallocs from one memory context it frees at once); ~250 other `BTreeSet<usize>` relid sets
+remain, mostly in the join search (no gain for single-table statements); `Perms::rels` still copies each `RelPerm`
+(0.1%). No Linux numbers.
+
 ## Linux-specific checks against stock
 
 - `io_method`: stock 20 defaults to `worker` (async reads in IO worker processes, `io_combine_limit` 16 = 128 kB reads);

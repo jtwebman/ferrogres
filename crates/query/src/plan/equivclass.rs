@@ -23,9 +23,9 @@
 //! levels (a relation's `securityQuals` never enter a class).
 
 use super::cost::{self, func_volatility};
+pub(super) use super::relids::Relids;
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
-use std::collections::BTreeSet;
 use storage::Oid;
 
 const BTREE_AM_OID: Oid = 403;
@@ -37,7 +37,7 @@ const BOOLOID: Oid = 16;
 pub(super) struct Em {
     pub expr: Expr,
     /// Level-0 relations it reads.
-    pub relids: BTreeSet<usize>,
+    pub relids: Relids,
     pub typ: Oid,
     pub is_const: bool,
 }
@@ -58,8 +58,10 @@ impl Ec {
         self.members.iter().any(|m| m.is_const)
     }
 
-    pub fn relids(&self) -> BTreeSet<usize> {
-        self.members.iter().flat_map(|m| m.relids.clone()).collect()
+    pub fn relids(&self) -> Relids {
+        let mut r = Relids::default();
+        self.members.iter().for_each(|m| r.union_with(&m.relids));
+        r
     }
 
     /// The btree family pathkeys and merge joins use.
@@ -71,7 +73,7 @@ impl Ec {
 #[derive(Default)]
 pub(super) struct Ecs(pub Vec<Ec>);
 
-fn level0(e: &Expr) -> BTreeSet<usize> {
+fn level0(e: &Expr) -> Relids {
     (e.vars().iter())
         .filter(|v| v.varlevelsup == 0)
         .map(|v| v.varno)
@@ -176,7 +178,7 @@ impl Ecs {
         cat: &CatalogSnapshot,
         c: Expr,
         domain: usize,
-        rels: &dyn Fn(&Expr) -> BTreeSet<usize>,
+        rels: &dyn Fn(&Expr) -> Relids,
     ) -> Result<(), Expr> {
         let Some(families) = candidate(cat, &c) else {
             return Err(c);
@@ -222,7 +224,7 @@ impl Ecs {
                     .map(|_| k)
             })
         };
-        let em = |e: Expr, relids: BTreeSet<usize>, typ: Oid| Em {
+        let em = |e: Expr, relids: Relids, typ: Oid| Em {
             is_const: relids.is_empty(),
             expr: e,
             relids,
@@ -320,7 +322,7 @@ impl Ecs {
                 if m.relids.len() != 1 {
                     continue;
                 }
-                let r = *m.relids.first().expect("one rel");
+                let r = m.relids.first().expect("one rel");
                 match prev.iter_mut().find(|p| p.0 == r) {
                     Some(p) => {
                         let pm = &ec.members[p.1];

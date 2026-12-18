@@ -547,7 +547,7 @@ fn child_mark_columns(cat: &CatalogSnapshot, q: &mut Query, rti: usize, kids: &[
     // the parent's whole row, where the level joins: computed at its scan
     // (stock's whole-row Var in the parent's reltarget, translated per
     // member), as wholerow.rs scan_whole_rows does for other whole rows
-    let mut rels = BTreeSet::new();
+    let mut rels = super::Relids::default();
     (q.jointree.fromlist.iter()).for_each(|n| super::rels_of(n, &mut rels));
     if rels.len() < 2 {
         return;
@@ -588,7 +588,7 @@ type UnionRel = (usize, Vec<(usize, Vec<Expr>)>);
 /// The subquery members of the flattened UNION ALL `flat` keep their
 /// entries (they are this level's already).
 fn add_union_leaves(cat: &CatalogSnapshot, q: &mut Query, flat: Option<usize>) -> Vec<UnionRel> {
-    let mut rels = std::collections::BTreeSet::new();
+    let mut rels = super::Relids::default();
     (q.jointree.fromlist.iter()).for_each(|n| super::rels_of(n, &mut rels));
     let mut out = Vec::new();
     for rti in rels {

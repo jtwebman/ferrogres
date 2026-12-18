@@ -25248,6 +25248,79 @@ fn cached_plan_revalidation() {
     assert!(bad.is_empty(), "{}", bad.join("\n\n"));
 }
 
+/// P5-36f: the planner keeps each table's index descriptors per catalog
+/// snapshot (relcache entry); plans see CREATE/DROP INDEX, ANALYZE,
+/// TRUNCATE + insert, rolled back DDL and another session's DDL exactly
+/// when stock does. Same EXPLAIN output (costs included) as stock.
+#[test]
+fn planner_relcache_invalidation() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let ex = "explain select * from rc where a = 5";
+    let exb = "explain select * from rc where b = 3";
+    // rc as the second range table entry: index expressions and
+    // predicates over it
+    let ex2 = "explain select * from (values (1)) v(x), rc where rc.b + 1 = 7 and rc.c > 950";
+    let ex3 = "explain select * from (values (1)) v(x), rc where rc.c > 1990";
+    let steps = [
+        (0, Run("drop table if exists rc")),
+        (0, Run("create table rc (a int, b int, c int)")),
+        (
+            0,
+            Run("insert into rc select g, g % 100, g from generate_series(1, 2000) g"),
+        ),
+        (0, Run("analyze rc")),
+        (0, Run(ex)),
+        (0, Run("create index rc_a on rc (a)")),
+        (0, Run(ex)),
+        (0, Run(ex2)),
+        (0, Run("create index rc_e on rc ((b + 1))")),
+        (0, Run("create index rc_p on rc (c) where c > 900")),
+        (0, Run(ex2)),
+        (0, Run(ex3)),
+        (0, Run("drop index rc_a")),
+        (0, Run(ex)),
+        (0, Run("begin")),
+        (0, Run("create index rc_a2 on rc (a)")),
+        (0, Run(ex)),
+        (0, Run("rollback")),
+        (0, Run(ex)),
+        (0, Run("create index rc_a on rc (a)")),
+        (0, Run("update rc set a = 5 where a < 1500")),
+        (0, Run(ex)),
+        (0, Run("analyze rc")),
+        (0, Run(ex)),
+        (0, Run("truncate rc")),
+        (0, Run(ex)),
+        (
+            0,
+            Run("insert into rc select g, g, g from generate_series(1, 3000) g"),
+        ),
+        (0, Run(ex)),
+        (0, Run(exb)),
+        (1, Run("create index rc_b on rc (b)")),
+        (0, Run(exb)),
+        (1, Run("analyze rc")),
+        (0, Run(exb)),
+        (1, Run("drop index rc_b")),
+        (0, Run(exb)),
+        (0, Run("drop table rc")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, &steps), lock_steps(&ours, 2, &steps));
+    assert!(
+        ["on rc_e", "using rc_p", "using rc_a2", "using rc_b"]
+            .iter()
+            .all(|i| a.iter().any(|l| l.contains(i))),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-63: a utility statement that waited for a lock behind a table
 /// rewrite reads with the snapshot it started with or a new one, as stock
 /// does (PortalRunUtility's snapshot comes before ProcessUtility's locks;

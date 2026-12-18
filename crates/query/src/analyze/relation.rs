@@ -95,16 +95,19 @@ impl ParseState<'_> {
         let rel = self.cx.cat.rel(relid).unwrap();
         let relkind = rel.relkind;
         let attrs = self.cx.cat.columns(relid);
-        let mut colnames: Vec<String> = attrs
-            .iter()
-            .map(|a| {
-                if a.attisdropped {
-                    String::new()
-                } else {
-                    a.attname.clone()
-                }
-            })
-            .collect();
+        // the relation's own column names, kept per catalog snapshot
+        // (relcache's rd_att)
+        struct ColNames(std::sync::Arc<Vec<String>>);
+        let mut colnames = (self.cx.cat)
+            .rel_derived(relid, || {
+                let names = attrs.iter().map(|a| match a.attisdropped {
+                    true => String::new(),
+                    false => a.attname.clone(),
+                });
+                Ok(ColNames(std::sync::Arc::new(names.collect())))
+            })?
+            .0
+            .clone();
         let alias = rv.alias.as_ref().map(|a| Alias {
             aliasname: a.aliasname.clone(),
             colnames: a.colnames.clone().into(),
@@ -124,7 +127,7 @@ impl ParseState<'_> {
                     a.colnames.len()
                 ));
             }
-            let live = (colnames.iter_mut())
+            let live = (std::sync::Arc::make_mut(&mut colnames).iter_mut())
                 .zip(attrs.iter())
                 .filter(|(_, a)| !a.attisdropped);
             for ((c, _), n) in live.zip(a.colnames.iter()) {
@@ -142,7 +145,7 @@ impl ParseState<'_> {
             .into();
         let eref = Alias {
             aliasname,
-            colnames: colnames.into(),
+            colnames,
         };
         self.add_rte(RangeTblEntry {
             kind: RteKind::Relation {

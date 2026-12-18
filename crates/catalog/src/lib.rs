@@ -287,6 +287,8 @@ pub struct CatalogSnapshot {
     /// [`CatalogSnapshot::btree_cached`]'s descriptors, built once per
     /// snapshot (the relcache entry's `rd_support`, `rd_indoption`, ...).
     btrees: std::sync::RwLock<HashMap<Oid, std::sync::Arc<storage::nbtree::BtIndex>, FastHash>>,
+    /// [`CatalogSnapshot::rel_derived`]'s values, by relation and type.
+    derived: std::sync::RwLock<HashMap<(Oid, std::any::TypeId), Derived, FastHash>>,
     pub rows: Rows,
     database_oid: Ix<Oid>,
     database_name: Ix<String>,
@@ -371,6 +373,8 @@ fn multi<R, K: Hash + Eq>(rows: &[R], key: impl Fn(&R) -> K) -> Multi<K> {
     }
     std::sync::Arc::new(m)
 }
+
+type Derived = std::sync::Arc<dyn std::any::Any + Send + Sync>;
 
 /// The last value built for a key, kept with a catalog's indexes ([`Cat`]).
 struct Memo<K, V>(std::sync::Mutex<Option<(K, V)>>);
@@ -1484,6 +1488,7 @@ impl CatalogSnapshot {
             spc_costs: std::sync::OnceLock::new(),
             spc_dirty: false.into(),
             btrees: Default::default(),
+            derived: Default::default(),
             database_oid,
             database_name,
             auth_oid,
@@ -1858,6 +1863,28 @@ impl CatalogSnapshot {
     /// `RelationGetIndexList`: a table's indexes, by OID.
     pub fn indexes_of(&self, relid: Oid) -> impl Iterator<Item = &PgIndex> {
         list(&self.rows.index, &self.ind_rel, &relid)
+    }
+
+    /// What `build` derives from this snapshot's rows for relation `relid`,
+    /// kept for later statements on this snapshot, one value per type `T`
+    /// (relcache.c's entry: `rd_indexlist`, `rd_att`, ... built once).
+    /// DDL, ANALYZE and in-place pg_class updates make a new snapshot, which
+    /// starts empty: the invalidation. So `build` must read nothing but
+    /// this snapshot (no storage, no session state), and `T` must not hold
+    /// on to the snapshot (a cycle).
+    pub fn rel_derived<T: std::any::Any + Send + Sync>(
+        &self,
+        relid: Oid,
+        build: impl FnOnce() -> Result<T>,
+    ) -> Result<std::sync::Arc<T>> {
+        let key = (relid, std::any::TypeId::of::<T>());
+        let hit = self.derived.read().unwrap().get(&key).cloned();
+        if let Some(v) = hit.and_then(|v| v.downcast().ok()) {
+            return Ok(v);
+        }
+        let v = std::sync::Arc::new(build()?);
+        self.derived.write().unwrap().insert(key, v.clone());
+        Ok(v)
     }
 
     pub fn rules(&self, relid: Oid) -> Vec<&PgRewrite> {

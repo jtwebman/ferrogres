@@ -1116,7 +1116,7 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
     )?;
     // the columns set need UPDATE (transformUpdateTargetList's
     // updatedCols; the rest of the target's needs come from aclchk::mark)
-    ps.rtable[rti - 1].perm = Some(Box::new(crate::aclchk::RelPerm {
+    ps.rtable[rti - 1].perm = Some(std::sync::Arc::new(crate::aclchk::RelPerm {
         updated: set.iter().map(|s| s.0).collect(),
         ..Default::default()
     }));
