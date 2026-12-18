@@ -456,7 +456,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: allocations per statement and instr/statement before/after (macOS and Linux); plans unchanged; stock binary + regress green.
 
 ### P5-65 external sort spill size differs from stock (EXPLAIN ANALYZE Disk: kB)
-- status: todo
+- status: doing (p5-65 agent, macOS)
 - deps: none
 - owns: crates/query/src/exec sort (tuplesort/logtape equivalent)
 - do: from P5-53: TPC-H Q9 serial EXPLAIN ANALYZE final Sort prints `Sort Method: external merge  Disk: 19512kB` for us vs 20808kB for stock. Stock reports LogicalTapeSetBlocks * BLCKSZ / 1024 (tuplesort.c tuplesort_get_stats, logtape.c block accounting incl. freed/reused blocks and the merge's preread buffers). Compare our spill format (tuple header/length words per tuple like writetup_heap: unsigned int len + MinimalTuple) and the block accounting; regress can't see it (EXPLAIN ANALYZE numbers are filtered) but users and tools do.
