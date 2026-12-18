@@ -512,7 +512,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: COPY with index before/after on Linux; WAL record list = stock; crashtest + stock binary green.
 
 ### P5-73 create/drop table loop (1.55x): catalog snapshot updates
-- status: doing (p5-73 agent, macOS)
+- status: done (p5-73 2026-12-18, macOS: create/drop 100x loop 1.38-1.41x -> 0.96-1.03x stock, server CPU/1000 iterations 1.68 -> 1.29 s. Split<R> (generalizes Attrs) for pg_class/pg_type/pg_constraint/pg_index: initdb rows + user rows, each with cached indexes, lookups by OID pick the part, iteration = system rows then user rows; Cat::retain no copy when nothing removed; Acls + pg_proc SQL bodies copy-on-write; type I/O maps cached per pg_type/pg_proc (FxHash); pgstat skips pg_proc when shared; VACUUM/ANALYZE without tables scan pg_class heap order (get_all_vacuum_rels; snapshot order broke xid_wraparound). Catalog rows = stock, data dir = stock but pg_internal.init. Left: Linux number (container busy), DROP's Pool::forget full-map scan -> P5-76; rest is file open() (as stock), commit WAL write, catalog btree inserts)
 - deps: none
 - owns: crates/catalog (CatalogSnapshot), crates/query DDL paths
 - do: from P5-32c profile: catalog snapshot cloning per DDL step, SipHash-keyed maps, CatalogSnapshot::proc scans. Make snapshot updates copy-on-write per catalog (Arc per table, clone only the changed one), FxHash for internal maps, procs by index; re-profile after.
@@ -531,6 +531,13 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: crates/catalog (relcache-like per-snapshot caches), crates/query (exec init, prepare)
 - do: from P5-70's per-xact split (c=1, us stock/ours): executor startup 8.1/15.8: the target relation's index info (ExecOpenIndices / BuildIndexInfo) is rebuilt every statement (2.2-2.7): cache it per catalog snapshot like rel_derived (P5-36f); index scan startup 5.4, target-list compile 2.3. Prepare work stock has no counterpart for: constant folding 2.9, permission marking 2.4 (fold into analyze/plan like stock's eval_const_expressions + setrefs). Simple-query rest 3.3/13.4: profile what is left after P5-69.
 - done when: per-xact bucket table before/after on Linux (P5-70 method, build/scratch/p570/); stock binary green.
+
+### P5-76 DROP's buffer pool scan: per-block lookups for small relations
+- status: todo
+- deps: P5-74
+- owns: crates/storage (bufmgr Pool::forget / unmap_where)
+- do: from P5-73: DROP/TRUNCATE call Pool::forget -> unmap_where, which walks the whole buffer map keyed (RelFileLocator, Fork, u32): 1.4% of the create/drop loop on macOS, 4.95% in the P5-32c Linux profile. Stock (bufmgr.c DropRelationsAllBuffers / FindAndDropRelationBuffers) looks up each block when the relation's blocks total under BUF_DROP_FULL_SCAN_THRESHOLD (NBuffers/32), else scans once for all relations. Do the same on top of whatever map P5-74 leaves; then the create/drop number on Linux (P5-73 had none).
+- done when: create/drop loop before/after on macOS and Linux; crashtest + stock binary green.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -678,6 +685,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-18 P5-73: create/drop at parity on macOS (1.38-1.41x -> 0.96-1.03x): system/user split of the big catalogs, copy-on-write ACLs and SQL bodies, cached type I/O maps; VACUUM order from a pg_class scan; batch check green (stock 576, regress 243/243, isolation 139/139, contrib 197/197); new P5-76.
 - 2026-12-18 P5-70: tpcb commit path: no futex wake per commit without waiters, unlocked sync-rep check, lazy ModifyTable layouts; syscalls/xact = stock, CPU/xact ~1.05x (c=1) / ~1.16x (c=8) on a re-measure (the 1.4x was the swapping host); WAL records = stock; batch check + crashtest 20/20 green; new P5-75.
 - 2026-12-18 P5-69: simple-query path outside the planner: settings cached per change, one clock read per statement, lock-free committed-catalog reads; SELECT 1 c=8 287k -> 438k tps, CPU/statement -5-9% at c=1; syscalls already = stock; batch check green (stock 576, regress 243/243, isolation 139/139, contrib 197/197); new P5-74.
 - 2026-12-18 P5-67: GROUP BY estimates count bool items as 2 like stock; check.sh --regress --isolation green (stock 576, regress 243/243, isolation 139/139, contrib 197/197).
