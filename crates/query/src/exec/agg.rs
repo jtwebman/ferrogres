@@ -7,9 +7,11 @@
 //! table's groups (stock's units: bucket array, group key tuples and
 //! per-group states) pass the limit, rows of new groups go to partition
 //! files by their hash bits, and each partition is a batch aggregated
-//! later, spilling again on more bits if need be. ponytail: by-reference
-//! transition values don't count toward the limit (stock counts their
-//! memory context), and each hashed grouping set runs on its own.
+//! later, spilling again on more bits if need be. The memory counted is a
+//! model of stock's three contexts (the bucket arrays' AllocSet, the
+//! entries' bump context, the by-reference transition states' AllocSet),
+//! fed the allocations stock's code would make. ponytail: each hashed
+//! grouping set runs on its own.
 //! Finished groups go through a tuplestore, grouping sets' input too.
 
 use super::expr::{ExprState, Layout, Row, compile};
@@ -241,6 +243,8 @@ pub struct AggRun {
     /// The input arrives sorted by `order` (`aggpresorted`).
     presorted: bool,
     trans: Trans,
+    /// A by-reference transition type's `typlen` (not `internal`).
+    transref: Option<i16>,
     init: Option<Datum>,
     fin: Final,
     /// Moving-aggregate mode (windows): the inverse transition function
@@ -684,6 +688,11 @@ impl AggRun {
             distinct: !a.aggdistinct.is_empty(),
             presorted: a.aggpresorted,
             trans,
+            transref: (transtype != INTERNAL)
+                .then(|| cat.typ(transtype))
+                .flatten()
+                .filter(|t| !t.typbyval)
+                .map(|t| t.typlen),
             init,
             fin,
             inv,
@@ -738,6 +747,156 @@ impl AggRun {
             Trans::StringAgg => State::Str(None),
             Trans::ArrayAgg { .. } | Trans::RangeAgg { .. } => State::Arr(ArrayBuild::default()),
             Trans::Json { .. } => State::Json(None),
+        }
+    }
+
+    /// `initialize_aggregate`'s copy of a by-reference initial value into
+    /// the aggregate context: float8_accum's `{0,0,0}` (a 48-byte float8
+    /// array), int2/int4_avg_accum's `{0,0}` (40 bytes of int8 array).
+    fn track_init(&self, m: &mut Aset, g: &mut TransMem) {
+        let size = match (&self.trans, self.transref, &self.init) {
+            (Trans::Float, ..) => 48,
+            (Trans::IntAvg, ..) => 40,
+            (Trans::Generic { .. }, Some(len), Some(d)) => datum_size(len, d, false),
+            _ => return,
+        };
+        g.c[0] = m.alloc(size);
+    }
+
+    /// The allocations the transition function made for input `a` in the
+    /// aggregate context, now that `st` has taken it (`old`: a by-reference
+    /// plain state's value before). ponytail: plain by-reference values,
+    /// string_agg, array_agg of scalars and the numeric/int128 accumulators;
+    /// other `internal` states (array_agg of arrays, range_agg, the json
+    /// aggregates, interval avg) and numeric's carry digit after 9999 inputs
+    /// aren't counted.
+    fn track(
+        &self,
+        m: &mut Aset,
+        g: &mut TransMem,
+        st: &State,
+        a: &[Option<Datum>],
+        old: Option<Option<Datum>>,
+    ) {
+        // (a Finalize Agg's combine functions: not counted)
+        if self.split == AggSplit::Final {
+            return;
+        }
+        match (&self.trans, st) {
+            // execExprInterp.c ExecAggInitGroup, ExecAggCopyTransValue: a
+            // new value (the input's, or one the function made) copied in,
+            // then the old one freed. ponytail: a function returning its
+            // input on a tie (text_larger's arg2) is taken as the rule.
+            (Trans::Generic { .. }, State::Value { v, .. }) => {
+                let (Some(len), Some(old)) = (self.transref, old) else {
+                    return;
+                };
+                let input = a.first().and_then(Option::as_ref);
+                let from_input = |v: &Datum| input.is_some_and(|i| i.bytes() == v.bytes());
+                let changed = match (&old, v) {
+                    (_, Some(n)) if from_input(n) => true,
+                    (Some(o), Some(n)) => o.bytes() != n.bytes(),
+                    (None, None) => false,
+                    _ => true,
+                };
+                if changed {
+                    let c = match v {
+                        Some(n) => m.alloc(datum_size(len, n, from_input(n))),
+                        None => Chunk::None,
+                    };
+                    m.free(std::mem::replace(&mut g.c[0], c));
+                }
+            }
+            // varlena.c makeStringAggState, stringinfo.c enlargeStringInfo
+            (Trans::StringAgg, State::Str(Some((buf, _)))) => {
+                if g.c[0] == Chunk::None {
+                    g.c[0] = m.alloc(24);
+                    g.c[1] = m.alloc(1024);
+                    g.n = 1024;
+                }
+                if buf.len() + 1 > g.n {
+                    let mut n = g.n * 2;
+                    while buf.len() + 1 > n {
+                        n *= 2;
+                    }
+                    g.c[1] = m.realloc(g.c[1], n);
+                    g.n = n;
+                }
+            }
+            // arrayfuncs.c initArrayResult (no subcontext: 8 elements),
+            // accumArrayResult
+            (
+                Trans::ArrayAgg {
+                    elem,
+                    arrays: false,
+                },
+                State::Arr(b),
+            ) => {
+                if g.c[0] == Chunk::None {
+                    g.c[0] = m.alloc(48);
+                    g.c[1] = m.alloc(64);
+                    g.c[2] = m.alloc(8);
+                    g.n = 8;
+                }
+                if b.n as usize > g.n {
+                    g.n *= 2;
+                    g.c[1] = m.realloc(g.c[1], g.n * 8);
+                    g.c[2] = m.realloc(g.c[2], g.n);
+                }
+                // a by-reference element's copy (a varlena detoasted)
+                if !elem.byval
+                    && let Some(Some(d)) = a.first()
+                {
+                    m.alloc(datum_size(elem.len, d, false));
+                }
+            }
+            // numeric.c makeNumericAggState, do_numeric_accum,
+            // accum_sum_rescale (int8_accum's NumericAggState too)
+            (Trans::Numeric { x2 }, _)
+                if self.argtype == typoid::NUMERIC || (*x2 && self.argtype == typoid::INT8) =>
+            {
+                if g.c[0] == Chunk::None {
+                    g.c[0] = m.alloc(144);
+                }
+                let Some(Some(d)) = a.first() else { return };
+                let int8;
+                let x = if self.argtype == typoid::NUMERIC {
+                    d.as_bytes()
+                } else {
+                    int8 = types::int8_numeric(d.as_i64());
+                    &int8[..]
+                };
+                let Some(shape) = numeric_shape(x) else {
+                    return;
+                };
+                let TransMem {
+                    c,
+                    n,
+                    weight,
+                    n2,
+                    weight2,
+                } = g;
+                accum_rescale(m, (weight, n), &mut c[1..3], shape);
+                // mul_var(X, X, dscale * 2): the square's shape
+                if *x2
+                    && let Ok(sq) = types::numeric_mul(x, x)
+                    && let Some(shape) = numeric_shape(&sq)
+                {
+                    accum_rescale(m, (weight2, n2), &mut c[3..5], shape);
+                }
+            }
+            // numeric.c makeInt128AggState (int8_avg_accum, int2/4_accum)
+            (Trans::Numeric { .. }, _) if g.c[0] == Chunk::None => g.c[0] = m.alloc(48),
+            _ => {}
+        }
+    }
+
+    /// A by-reference transition value before an advance, when tracking
+    /// memory.
+    fn old_value(&self, mem: &Option<&mut Aset>, g: &Group) -> Option<Option<Datum>> {
+        match (mem, self.transref, &g.state) {
+            (Some(_), Some(_), Some(State::Value { v, .. })) => Some(v.clone()),
+            _ => None,
         }
     }
 
@@ -1393,6 +1552,8 @@ struct Group {
     /// many.
     sort: Option<Box<Tuplesort>>,
     n: usize,
+    /// Its transition state's chunks in hashed aggregation's memory.
+    mem: TransMem,
 }
 
 type SortKeys = Vec<(SortKey, Support)>;
@@ -1588,7 +1749,13 @@ impl<'a> AggNode {
     }
 
     /// `advance_aggregates` for input row `r`.
-    fn advance(&self, groups: &mut [Group], r: &Row, cx: &ExecCx<'a>) -> Result<()> {
+    fn advance(
+        &self,
+        groups: &mut [Group],
+        r: &Row,
+        cx: &ExecCx<'a>,
+        mut mem: Option<&mut Aset>,
+    ) -> Result<()> {
         for ((a, g), share) in self.aggs.iter().zip(groups).zip(&self.share) {
             if share.is_some() {
                 continue;
@@ -1604,7 +1771,11 @@ impl<'a> AggNode {
                     Some(e) => [e.eval(r, cx, None)?],
                     None => [None],
                 };
+                let old = a.old_value(&mem, g);
                 a.advance(cx, g.state.as_mut().unwrap(), &v[..a.nargs])?;
+                if let Some(m) = mem.as_deref_mut() {
+                    a.track(m, &mut g.mem, g.state.as_ref().unwrap(), &v, old);
+                }
                 continue;
             }
             let vals: Row = a
@@ -1613,7 +1784,11 @@ impl<'a> AggNode {
                 .map(|e| e.eval(r, cx, None))
                 .collect::<Result<_>>()?;
             if a.order.is_empty() {
+                let old = a.old_value(&mem, g);
                 a.advance(cx, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
+                if let Some(m) = mem.as_deref_mut() {
+                    a.track(m, &mut g.mem, g.state.as_ref().unwrap(), &vals, old);
+                }
             } else if a.presorted {
                 // Presorted DISTINCT only skips repeats of the last input.
                 if a.distinct {
@@ -1768,7 +1943,7 @@ impl<'a> AggNode {
                     first = r.clone();
                 }
                 for st in &mut states {
-                    self.advance(st, &r, cx)?;
+                    self.advance(st, &r, cx, None)?;
                 }
             }
             for (i, st) in states.into_iter().enumerate() {
@@ -1909,6 +2084,7 @@ impl<'a> AggNode {
         let mut tables: Vec<SimpleHash> = (hp.sets.iter())
             .map(|h| SimpleHash::new(h.nbuckets.min(cap)))
             .collect();
+        let mut meta = Meta::new(&tables, &hp.sets);
         let mut batches: Vec<Batch> = Vec::new();
         let mut source: Option<Batch> = None;
         // hash_tapeset
@@ -1925,7 +2101,11 @@ impl<'a> AggNode {
             let mut groups: Vec<Vec<(Row, Vec<Group>, u64)>> =
                 hp.sets.iter().map(|_| Vec::new()).collect();
             // hash_tuplescxt
-            let mut bump = Bump::new(work_block_size(spill::work_mem(cx)));
+            let block = work_block_size(spill::work_mem(cx));
+            let mut bump = Bump::new(block);
+            // hashcontext's per-tuple memory: by-reference transition
+            // states (ReScanExprContext each pass)
+            let mut aset = Aset::new(block);
             let mut ngroups = 0;
             let mut spill_mode = false;
             let mut outs: Vec<Option<HashSpill>> = hp.sets.iter().map(|_| None).collect();
@@ -1967,13 +2147,17 @@ impl<'a> AggNode {
                     let g = if spill_mode {
                         tables[set].lookup(h, |g| eq(gs, g))?
                     } else {
+                        let size = tables[set].buckets();
                         let (g, found) = tables[set].insert(h, gs.len(), |g| eq(gs, g))?;
+                        if tables[set].buckets() != size {
+                            meta.grow(set, tables[set].buckets());
+                        }
                         if !found {
                             bump.alloc(self.entry_bytes(keys, &r));
-                            gs.push((r.clone(), self.new_groups(), int4.unwrap_or(0)));
+                            let mut states = self.new_groups();
                             ngroups += 1;
                             // hash_agg_check_limits
-                            let meta = meta_mem(&tables);
+                            let meta = meta.allocated();
                             let forced =
                                 ngroups >= 1000 && attached(cx, "hash-aggregate-spill-1000");
                             if forced {
@@ -1981,16 +2165,21 @@ impl<'a> AggNode {
                             }
                             spill_mode = spill.is_some()
                                 && (forced
-                                    || meta + bump.allocated + HASHKEY_MEM > mem_limit
+                                    || meta + bump.allocated + aset.allocated as f64 > mem_limit
                                     || ngroups as f64 > ngroups_limit);
                             if spill_mode {
                                 inject(cx, "hash-aggregate-enter-spill-mode")?;
                             }
+                            // initialize_aggregate: initial values copied in
+                            for (a, g) in self.aggs.iter().zip(&mut states) {
+                                a.track_init(&mut aset, &mut g.mem);
+                            }
+                            gs.push((r.clone(), states, int4.unwrap_or(0)));
                         }
                         Some(g)
                     };
                     match g {
-                        Some(g) => self.advance(&mut groups[set][g].1, &r, cx)?,
+                        Some(g) => self.advance(&mut groups[set][g].1, &r, cx, Some(&mut aset))?,
                         None => {
                             let out = match &mut outs[set] {
                                 Some(o) => o,
@@ -2024,15 +2213,15 @@ impl<'a> AggNode {
             }
             // hash_agg_update_metrics
             let npart: usize = outs.iter().flatten().map(|o| o.parts.len()).sum();
-            let meta = meta_mem(&tables);
+            let meta = meta.allocated();
             let buffers = BUF * (npart + source.is_some() as usize) as f64;
             st.mem_peak = st
                 .mem_peak
-                .max((meta + bump.allocated + HASHKEY_MEM + buffers) as u64);
+                .max((meta + bump.allocated + aset.allocated as f64 + buffers) as u64);
             let disk = lset.blocks();
             st.disk_kb = st.disk_kb.max(disk * (BLCKSZ as u64 / 1024));
             if ngroups > 0 {
-                entrysize = TUPLE_HASH_ENTRY as f64 + HASHKEY_MEM / ngroups as f64;
+                entrysize = TUPLE_HASH_ENTRY as f64 + aset.allocated as f64 / ngroups as f64;
             }
             // the batch read is done (LogicalTapeClose)
             drop(source.take());
@@ -2130,7 +2319,7 @@ impl<'a> AggNode {
         if let Some(f) = &first {
             // (the first row becomes the output row: no copy of it)
             cx.check_cancel()?;
-            self.advance(&mut groups, f, cx)?;
+            self.advance(&mut groups, f, cx, None)?;
             loop {
                 let Some(n) = self.child.next(cx)? else {
                     self.done = true;
@@ -2143,7 +2332,7 @@ impl<'a> AggNode {
                     break;
                 }
                 cx.check_cancel()?;
-                self.advance(&mut groups, &n, cx)?;
+                self.advance(&mut groups, &n, cx, None)?;
                 self.child.recycle(n);
             }
         }
@@ -2155,9 +2344,183 @@ impl<'a> AggNode {
     }
 }
 
-/// The memory of the hashed aggregation's per-tuple context
-/// (`hashcontext->ecxt_per_tuple_memory`): its first block.
-const HASHKEY_MEM: f64 = 8192.0;
+/// A chunk of an [`Aset`]: none, one of a free list's size class, or a
+/// block of its own of this many bytes.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Chunk {
+    #[default]
+    None,
+    Small(u8),
+    Large(u32),
+}
+
+/// A transition state's chunks (stock's palloc'd pieces of it) and the
+/// sizes they were made for: string_agg's StringInfo (struct, buffer,
+/// `maxlen`), array_agg's ArrayBuildState (struct, values, nulls,
+/// `alen`), a NumericAggState (struct, `sumX`'s digit arrays, its weight
+/// and `ndigits`).
+#[derive(Default)]
+struct TransMem {
+    c: [Chunk; 5],
+    n: usize,
+    weight: i32,
+    /// `sumX2`'s.
+    n2: usize,
+    weight2: i32,
+}
+
+/// numeric.c accum_sum_rescale: the accumulator (`weight`, `ndigits`)
+/// widened for a value of `w`, `nd`; its two digit arrays (`pos`, `neg`)
+/// palloc'd anew when it changes, then the old ones freed.
+fn accum_rescale(
+    m: &mut Aset,
+    acc: (&mut i32, &mut usize),
+    arrays: &mut [Chunk],
+    (w, nd): (i32, i32),
+) {
+    let (ow, on) = (*acc.0, *acc.1 as i32);
+    let (mut aw, mut an) = (ow, on);
+    if w >= aw {
+        aw = w + 1;
+        an += aw - ow;
+    }
+    let (ar, vr) = (an - aw - 1, nd - w - 1);
+    if vr > ar {
+        an += vr - ar;
+    }
+    if an != on || aw != ow {
+        let pos = m.alloc(an as usize * 4);
+        let neg = m.alloc(an as usize * 4);
+        m.free(arrays[0]);
+        m.free(arrays[1]);
+        arrays[0] = pos;
+        arrays[1] = neg;
+        *acc.0 = aw;
+        *acc.1 = an as usize;
+    }
+}
+
+/// The bytes `datumCopy` takes for `d` of a by-reference type of `typlen`:
+/// a varlena as `stored` in a tuple keeps its short header.
+fn datum_size(typlen: i16, d: &Datum, stored: bool) -> usize {
+    let n = d.bytes().map_or(0, <[u8]>::len);
+    match typlen {
+        l if l > 0 => l as usize,
+        -2 => n + 1,
+        _ if stored && n < 127 => n + 1,
+        _ => n + 4,
+    }
+}
+
+/// `MemoryContextMemAllocated` of an AllocSet (aset.c) made with
+/// `ALLOCSET_DEFAULT_MINSIZE`/`INITSIZE` and `max` blocks: hashed
+/// aggregation's per-tuple memory (`hashcontext`, CreateWorkExprContext),
+/// where by-reference transition states live. Free chunks are counted per
+/// size class.
+struct Aset {
+    allocated: usize,
+    /// Free bytes in the current block.
+    free: usize,
+    next: usize,
+    max: usize,
+    limit: usize,
+    freelist: [u32; 11],
+}
+
+/// aset.c `ALLOC_BLOCKHDRSZ`, `ALLOC_CHUNKHDRSZ`.
+const ALLOC_BLOCKHDRSZ: usize = 40;
+const ALLOC_CHUNKHDRSZ: usize = 8;
+
+impl Aset {
+    // matches src/backend/utils/mmgr/aset.c AllocSetContextCreateInternal
+    // (the keeper block holds the 200-byte context header),
+    // AllocSetComputeChunkLimit
+    fn new(max: usize) -> Aset {
+        let mut limit = 8192;
+        while limit + ALLOC_CHUNKHDRSZ > (max - ALLOC_BLOCKHDRSZ) / 4 {
+            limit >>= 1;
+        }
+        Aset {
+            allocated: 8192,
+            free: 8192 - 200 - ALLOC_BLOCKHDRSZ,
+            next: 8192,
+            max,
+            limit,
+            freelist: [0; 11],
+        }
+    }
+
+    /// `AllocSetFreeIndex`.
+    fn fidx(size: usize) -> usize {
+        if size > 8 {
+            (usize::BITS - (size - 1).leading_zeros()) as usize - 3
+        } else {
+            0
+        }
+    }
+
+    // matches src/backend/utils/mmgr/aset.c AllocSetAlloc,
+    // AllocSetAllocLarge, AllocSetAllocFromNewBlock
+    fn alloc(&mut self, size: usize) -> Chunk {
+        if size > self.limit {
+            let b = maxalign(size) + ALLOC_BLOCKHDRSZ + ALLOC_CHUNKHDRSZ;
+            self.allocated += b;
+            return Chunk::Large(b as u32);
+        }
+        let f = Aset::fidx(size);
+        if self.freelist[f] > 0 {
+            self.freelist[f] -= 1;
+            return Chunk::Small(f as u8);
+        }
+        let cs = 8 << f;
+        if self.free < cs + ALLOC_CHUNKHDRSZ {
+            // the rest of the block goes to the free lists
+            while self.free >= 8 + ALLOC_CHUNKHDRSZ {
+                let mut a = Aset::fidx(self.free - ALLOC_CHUNKHDRSZ);
+                if self.free - ALLOC_CHUNKHDRSZ != 8 << a {
+                    a -= 1;
+                }
+                self.free -= (8 << a) + ALLOC_CHUNKHDRSZ;
+                self.freelist[a] += 1;
+            }
+            let mut blk = self.next;
+            self.next = (self.next * 2).min(self.max);
+            while blk < cs + ALLOC_BLOCKHDRSZ + ALLOC_CHUNKHDRSZ {
+                blk <<= 1;
+            }
+            self.allocated += blk;
+            self.free = blk - ALLOC_BLOCKHDRSZ;
+        }
+        self.free -= cs + ALLOC_CHUNKHDRSZ;
+        Chunk::Small(f as u8)
+    }
+
+    // matches src/backend/utils/mmgr/aset.c AllocSetFree
+    fn free(&mut self, c: Chunk) {
+        match c {
+            Chunk::Small(f) => self.freelist[f as usize] += 1,
+            Chunk::Large(b) => self.allocated -= b as usize,
+            Chunk::None => {}
+        }
+    }
+
+    // matches src/backend/utils/mmgr/aset.c AllocSetRealloc
+    fn realloc(&mut self, c: Chunk, size: usize) -> Chunk {
+        match c {
+            Chunk::Large(b) => {
+                let nb = maxalign(size) + ALLOC_BLOCKHDRSZ + ALLOC_CHUNKHDRSZ;
+                self.allocated = self.allocated - b as usize + nb;
+                Chunk::Large(nb as u32)
+            }
+            Chunk::Small(f) if 8 << f >= size => c,
+            _ => {
+                let n = self.alloc(size);
+                self.free(c);
+                n
+            }
+        }
+    }
+}
 
 /// `MemoryContextMemAllocated` of the bump context holding the hash
 /// entries (`hash_tuplescxt`, bump.c): a first 8kB block, then blocks
@@ -2214,21 +2577,89 @@ impl Bump {
     }
 }
 
-/// `MemoryContextMemAllocated` of `hash_metacxt`: its first block, and
-/// the buckets arrays too big for it (an AllocSet's, aset.c).
-/// ponytail: stock's figure runs 8kB above this model's by a constant in
-/// every case checked (one more 8kB block somewhere in the hash table's
-/// contexts), so it's added here; where it really sits is unknown.
-fn meta_mem(tables: &[SimpleHash]) -> f64 {
-    16384.0
-        + tables
-            .iter()
-            .map(|t| match t.buckets() * TUPLE_HASH_ENTRY {
-                0..=4096 => 0,
-                4097..=8192 => 16384,
-                n => n + 40,
+/// `MemoryContextMemAllocated` of `hash_metacxt` (an AllocSet of default
+/// sizes), recursing: the tables' bucket arrays, which grow (a new array,
+/// then the old one freed: simplehash.h SH_GROW) across passes as well, and
+/// per table (execGrouping.c BuildTupleHashTable) its structs, slot and
+/// expressions and its standalone ExprContext (a child context with an
+/// 8kB block).
+struct Meta {
+    aset: Aset,
+    arrays: Vec<Chunk>,
+}
+
+impl Meta {
+    /// The tables of `sets` as BuildTupleHashTable makes them.
+    // matches src/backend/executor/execGrouping.c BuildTupleHashTable,
+    // execExpr.c ExecBuildHash32FromAttrs, ExecBuildGroupingEqual
+    fn new(tables: &[SimpleHash], sets: &[Hashed]) -> Meta {
+        let mut m = Aset::new(8 << 20);
+        let arrays = (tables.iter().zip(sets))
+            .map(|(t, h)| {
+                // ponytail: the hash slot holds the group keys only
+                let n = h.keys.0.len();
+                // TupleHashTableData, tuplehash_hash, the buckets
+                m.alloc(112);
+                m.alloc(48);
+                let c = m.alloc(t.buckets() * TUPLE_HASH_ENTRY);
+                // the table slot's tuple descriptor (TupleDescSize: a
+                // 32-byte header, CompactAttribute and FormData_pg_attribute
+                // per column) and the slot (MinimalTupleTableSlot, values,
+                // nulls)
+                m.alloc(32 + 108 * n);
+                m.alloc(120 + 8 * n + n.div_ceil(8) * 8);
+                // the hash ExprState: its intermediate result, 16 steps of
+                // 64 bytes (FETCHSOME, a VAR and a HASHDATUM per key, DONE),
+                // a one-argument FunctionCallInfo per key
+                m.alloc(120);
+                if n > 1 {
+                    m.alloc(16);
+                }
+                let steps = m.alloc(16 * 64);
+                (0..n).for_each(|_| _ = m.alloc(48));
+                if 2 * n + 2 > 16 {
+                    m.realloc(steps, (2 * n + 2).next_power_of_two() * 64);
+                }
+                // the equality ExprState: two FETCHSOMEs, four steps per
+                // key, DONE; per key an FmgrInfo and a two-argument
+                // FunctionCallInfo (object_aclcheck's default ACL, palloc'd
+                // and freed first, leaves the FmgrInfo its chunk), the jump
+                // list (5 cells inline, then 16 more)
+                m.alloc(120);
+                let (mut steps, mut cap, mut len) = (m.alloc(16 * 64), 16, 2);
+                for k in 0..n {
+                    let acl = m.alloc(48);
+                    m.free(acl);
+                    m.alloc(48);
+                    m.alloc(64);
+                    len += 4;
+                    if len > cap {
+                        cap *= 2;
+                        steps = m.realloc(steps, cap * 64);
+                    }
+                    if k == 0 {
+                        m.alloc(64);
+                    } else if k == 5 {
+                        m.alloc(128);
+                    }
+                }
+                // CreateStandaloneExprContext's ExprContext
+                m.alloc(144);
+                c
             })
-            .sum::<usize>() as f64
+            .collect();
+        Meta { aset: m, arrays }
+    }
+
+    /// Table `set` has grown to `buckets`.
+    fn grow(&mut self, set: usize, buckets: usize) {
+        let c = self.aset.alloc(buckets * TUPLE_HASH_ENTRY);
+        self.aset.free(std::mem::replace(&mut self.arrays[set], c));
+    }
+
+    fn allocated(&self) -> f64 {
+        (self.aset.allocated + 8192 * self.arrays.len()) as f64
+    }
 }
 
 /// `HASHAGG_MIN_PARTITIONS`, `HASHAGG_MAX_PARTITIONS`,
@@ -2259,6 +2690,26 @@ fn choose_num_partitions(
         bits = 32 - used_bits;
     }
     (1 << bits, bits)
+}
+
+/// A numeric's (weight, ndigits), `None` for NaN and the infinities
+/// (numeric.c init_var_from_num).
+fn numeric_shape(b: &[u8]) -> Option<(i32, i32)> {
+    let h = u16::from_le_bytes([*b.first()?, *b.get(1)?]);
+    if h & 0xC000 == 0xC000 {
+        return None;
+    }
+    if h & 0x8000 != 0 {
+        // NUMERIC_SHORT: a 6-bit weight with its sign bit
+        let w = (h & 0x3F) as i32;
+        let w = if h & 0x40 != 0 { w | !0x3F } else { w };
+        Some((w, (b.len() as i32 - 2) / 2))
+    } else {
+        Some((
+            i16::from_le_bytes([b[2], b[3]]) as i32,
+            (b.len() as i32 - 4) / 2,
+        ))
+    }
 }
 
 /// `INJECTION_POINT` in the statement's transaction.
