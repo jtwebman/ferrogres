@@ -20,6 +20,9 @@ pub(crate) struct LogSet {
     written: u64,
     free: BinaryHeap<Reverse<u64>>,
     forget: bool,
+    /// `enable_prealloc` (`LogicalTapeSetCreate(true, ...)`: hash
+    /// aggregation's spill tapes).
+    prealloc: bool,
 }
 
 /// One `LogicalTape`.
@@ -35,9 +38,20 @@ pub(crate) struct LogTape {
     buf_size: usize,
     rpos: usize,
     rnbytes: usize,
+    /// `ltsGetPreallocBlock`'s list (lowest block last) and its size.
+    prealloc: Vec<u64>,
+    prealloc_size: usize,
 }
 
 impl LogSet {
+    /// A set whose tapes preallocate their write blocks.
+    pub(crate) fn preallocating() -> LogSet {
+        LogSet {
+            prealloc: true,
+            ..LogSet::default()
+        }
+    }
+
     /// `LogicalTapeSetBlocks`.
     pub(crate) fn blocks(&self) -> u64 {
         self.written
@@ -75,15 +89,30 @@ impl LogSet {
 }
 
 impl LogTape {
+    /// `ltsGetBlock`.
+    fn get_block(&mut self, s: &mut LogSet) -> u64 {
+        if !s.prealloc {
+            return s.get_block();
+        }
+        if self.prealloc.is_empty() {
+            // TAPE_WRITE_PREALLOC_MIN .. TAPE_WRITE_PREALLOC_MAX
+            self.prealloc_size = (self.prealloc_size * 2).clamp(8, 128);
+            let mut v: Vec<u64> = (0..self.prealloc_size).map(|_| s.get_block()).collect();
+            v.reverse();
+            self.prealloc = v;
+        }
+        self.prealloc.pop().unwrap()
+    }
+
     /// `LogicalTapeWrite` of `n` bytes.
     pub(crate) fn write(&mut self, s: &mut LogSet, mut n: usize) {
         if self.cur.is_none() {
-            self.cur = Some(s.get_block());
+            self.cur = Some(self.get_block(s));
             self.pos = 0;
         }
         while n > 0 {
             if self.pos >= PAYLOAD {
-                let next = s.get_block();
+                let next = self.get_block(s);
                 let cur = self.cur.replace(next).unwrap();
                 s.write_block(cur);
                 self.chain.push_back(cur);
@@ -103,6 +132,11 @@ impl LogTape {
             self.chain.push_back(cur);
             self.last_nbytes = self.pos;
         }
+        // return the unused preallocated block numbers
+        for b in std::mem::take(&mut self.prealloc) {
+            s.release(b);
+        }
+        self.prealloc_size = 0;
         let b = buffer_size.max(BLCKSZ);
         self.buf_size = b - b % BLCKSZ;
         self.rpos = 0;

@@ -10,11 +10,9 @@ begin
 end $$;
 set work_mem = '64kB';
 set max_parallel_workers_per_gather = 0;
--- (no bool/int2 columns in sorted rows: mintuple_len counts by-value
--- columns as 4 or 8 bytes, stock 1 or 2)
-create table sd (i int, j bigint, t text, w text, n numeric, b bool, d date);
-insert into sd select (g * 7919) % 1000003, (g * 2000000011) % 1000000000000,
-  md5(g::text), repeat('x', (g % 400)::int) || md5(g::text), g::numeric / 7, g % 3 = 0, date '2000-01-01' + (g % 5000)
+create table sd (i int, j bigint, t text, w text, n numeric, b bool, d date, s int2, c "char", f float4);
+insert into sd select (g * 7919) % 1000003, (g::bigint * 2000000011) % 1000000000000,
+  md5(g::text), repeat('x', (g % 400)::int) || md5(g::text), g::numeric / 7, g % 3 = 0, date '2000-01-01' + (g % 5000), (g % 300)::int2, chr(65 + g % 20)::"char", g::float4
   from generate_series(1, 100000) g;
 select sort_stats('select i from sd order by i');
 select sort_stats('select i, j from sd order by j');
@@ -36,3 +34,10 @@ select sort_stats('select i, n from sd order by n');
 select sort_stats('select n, t from sd order by n');
 select sort_stats('select t, n from sd order by t');
 select sort_stats('select n from sd order by n+0');
+select sort_stats('select i, b from sd order by i');
+select sort_stats('select i, b, s, c, t from sd order by t');
+select sort_stats('select b, s, c, d, f, i from sd order by i');
+select sort_stats('select s, b from sd order by s');
+select sort_stats('select c, b, s, j from sd order by j');
+select sort_stats('select i, b, s, c, w from sd order by i limit 20');
+select sort_stats('select i, b, s, c, f from sd order by b, i');

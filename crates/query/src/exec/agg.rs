@@ -13,7 +13,8 @@
 //! Finished groups go through a tuplestore, grouping sets' input too.
 
 use super::expr::{ExprState, Layout, Row, compile};
-use super::sort::{Hll, Tuplesort, hash_uint32, maxalign, mintuple_len};
+use super::logtape::{LogSet, LogTape};
+use super::sort::{ColTy, Hll, Tuplesort, hash_uint32, maxalign, mintuple_len_ty};
 use super::spill::{self, Spill};
 use super::tuplehash::{Keys, SimpleHash};
 use super::tuplestore::Tuplestore;
@@ -1492,6 +1493,8 @@ pub struct AggNode {
     pub(super) done: bool,
     /// `AGG_SORTED` with no keys: no row for no input.
     pub(super) grouped: bool,
+    /// The input rows' columns (for their stored sizes).
+    pub(super) tys: super::sort::RowTy,
 }
 
 impl<'a> AggNode {
@@ -1756,8 +1759,11 @@ impl<'a> AggNode {
     /// states (`AggStatePerGroupData`).
     fn entry_bytes(&self, keys: &Keys, row: &[Option<Datum>]) -> f64 {
         let key: Row = keys.0.iter().map(|k| row[k.0].clone()).collect();
+        let tys: Vec<_> = (keys.0.iter())
+            .map(|k| self.tys.get(k.0).copied().flatten())
+            .collect();
         let ntrans = self.share.iter().filter(|s| s.is_none()).count();
-        (maxalign(mintuple_len(&key)) + 16 * ntrans) as f64
+        (maxalign(mintuple_len_ty(&key, &tys)) + 16 * ntrans) as f64
     }
 
     /// Every group of the hashed sets over `input`'s rows to `emit`, with
@@ -1811,6 +1817,8 @@ impl<'a> AggNode {
             .collect();
         let mut batches: Vec<Batch> = Vec::new();
         let mut source: Option<Batch> = None;
+        // hash_tapeset
+        let mut lset = LogSet::preallocating();
         loop {
             // the tables this pass fills: every set's, or the batch's set's
             let active: Vec<usize> = match &source {
@@ -1822,7 +1830,8 @@ impl<'a> AggNode {
             // value: compared without reading the row) by number
             let mut groups: Vec<Vec<(Row, Vec<Group>, u64)>> =
                 hp.sets.iter().map(|_| Vec::new()).collect();
-            let mut entry_mem = 0.0;
+            // hash_tuplescxt
+            let mut bump = Bump::new();
             let mut ngroups = 0;
             let mut spill_mode = false;
             let mut outs: Vec<Option<HashSpill>> = hp.sets.iter().map(|_| None).collect();
@@ -1838,8 +1847,15 @@ impl<'a> AggNode {
                         None => break,
                     },
                     Some(b) => match spill::read_row::<4>(&mut b.file)? {
-                        Some((h, r)) => (Some(u32::from_le_bytes(h)), r),
-                        None => break,
+                        Some((h, r)) => {
+                            b.lt.read(&mut lset, 4 + mintuple_len_ty(&r, &self.tys));
+                            (Some(u32::from_le_bytes(h)), r)
+                        }
+                        None => {
+                            // the read that finds the end
+                            b.lt.read(&mut lset, 4);
+                            break;
+                        }
                     },
                 };
                 for &set in &active {
@@ -1859,12 +1875,11 @@ impl<'a> AggNode {
                     } else {
                         let (g, found) = tables[set].insert(h, gs.len(), |g| eq(gs, g))?;
                         if !found {
-                            entry_mem += self.entry_bytes(keys, &r);
+                            bump.alloc(self.entry_bytes(keys, &r));
                             gs.push((r.clone(), self.new_groups(), int4.unwrap_or(0)));
                             ngroups += 1;
                             // hash_agg_check_limits
-                            let meta: usize = tables.iter().map(SimpleHash::buckets).sum();
-                            let meta = (meta * TUPLE_HASH_ENTRY) as f64;
+                            let meta = meta_mem(&tables);
                             let forced =
                                 ngroups >= 1000 && attached(cx, "hash-aggregate-spill-1000");
                             if forced {
@@ -1872,7 +1887,7 @@ impl<'a> AggNode {
                             }
                             spill_mode = spill.is_some()
                                 && (forced
-                                    || meta + entry_mem + 8192.0 > mem_limit
+                                    || meta + bump.allocated + HASHKEY_MEM > mem_limit
                                     || ngroups as f64 > ngroups_limit);
                             if spill_mode {
                                 inject(cx, "hash-aggregate-enter-spill-mode")?;
@@ -1905,7 +1920,7 @@ impl<'a> AggNode {
                                     outs[set].insert(HashSpill::new(sp, np, bits, used_bits)?)
                                 }
                             };
-                            out.put(h, &r)?;
+                            out.put(&mut lset, h, &r, &self.tys)?;
                         }
                     }
                 }
@@ -1915,28 +1930,21 @@ impl<'a> AggNode {
             }
             // hash_agg_update_metrics
             let npart: usize = outs.iter().flatten().map(|o| o.parts.len()).sum();
-            let meta: usize = tables.iter().map(SimpleHash::buckets).sum();
-            let meta = (meta * TUPLE_HASH_ENTRY) as f64;
+            let meta = meta_mem(&tables);
             let buffers = BUF * (npart + source.is_some() as usize) as f64;
-            st.mem_peak = st.mem_peak.max((meta + entry_mem + buffers) as u64);
-            let disk: u64 = (batches.iter().map(|b| b.file.len()))
-                .chain(source.iter().map(|b| b.file.len()))
-                .chain(
-                    outs.iter()
-                        .flatten()
-                        .flat_map(|o| o.parts.iter().map(|f| f.len())),
-                )
-                .map(|n| n.div_ceil(BLCKSZ as u64))
-                .sum();
+            st.mem_peak = st
+                .mem_peak
+                .max((meta + bump.allocated + HASHKEY_MEM + buffers) as u64);
+            let disk = lset.blocks();
             st.disk_kb = st.disk_kb.max(disk * (BLCKSZ as u64 / 1024));
             if ngroups > 0 {
-                entrysize = TUPLE_HASH_ENTRY as f64 + 8192.0 / ngroups as f64;
+                entrysize = TUPLE_HASH_ENTRY as f64 + HASHKEY_MEM / ngroups as f64;
             }
             // the batch read is done (LogicalTapeClose)
             drop(source.take());
             for (set, o) in outs.into_iter().enumerate() {
                 if let Some(o) = o {
-                    st.batches += o.finish(&mut batches, set)?;
+                    st.batches += o.finish(&mut lset, &mut batches, set)?;
                 }
             }
             // agg_retrieve_hash_table_in_memory
@@ -2053,6 +2061,66 @@ impl<'a> AggNode {
     }
 }
 
+/// The memory of the hashed aggregation's per-tuple context
+/// (`hashcontext->ecxt_per_tuple_memory`): its first block.
+const HASHKEY_MEM: f64 = 8192.0;
+
+/// `MemoryContextMemAllocated` of the bump context holding the hash
+/// entries (`hash_tuplescxt`, bump.c): a first 8kB block, then blocks
+/// doubling to 8MB, a chunk past `allocChunkLimit` in a block of its own.
+struct Bump {
+    allocated: f64,
+    free: usize,
+    next: usize,
+}
+
+impl Bump {
+    // matches src/backend/utils/mmgr/bump.c BumpContextCreate: the keeper
+    // block is 8192 less MAXALIGN(sizeof(BumpContext)) = 112, with a
+    // 32-byte block header
+    fn new() -> Bump {
+        Bump {
+            allocated: 8192.0,
+            free: 8192 - 112 - 32,
+            next: 8192,
+        }
+    }
+
+    // matches src/backend/utils/mmgr/bump.c BumpAlloc
+    fn alloc(&mut self, size: f64) {
+        let chunk = maxalign(size as usize);
+        // allocChunkLimit: 8MB halved while a chunk could take over 1/8
+        // of a block
+        if chunk > 512 * 1024 {
+            self.allocated += (chunk + 32) as f64;
+        } else if chunk > self.free {
+            let blk = self.next.max((chunk + 32).next_power_of_two());
+            self.next = (self.next * 2).min(8 << 20);
+            self.allocated += blk as f64;
+            self.free = blk - 32 - chunk;
+        } else {
+            self.free -= chunk;
+        }
+    }
+}
+
+/// `MemoryContextMemAllocated` of `hash_metacxt`: its first block, and
+/// the buckets arrays too big for it (an AllocSet's, aset.c).
+/// ponytail: stock's figure runs 8kB above this model's by a constant in
+/// every case checked (one more 8kB block somewhere in the hash table's
+/// contexts), so it's added here; where it really sits is unknown.
+fn meta_mem(tables: &[SimpleHash]) -> f64 {
+    16384.0
+        + tables
+            .iter()
+            .map(|t| match t.buckets() * TUPLE_HASH_ENTRY {
+                0..=4096 => 0,
+                4097..=8192 => 16384,
+                n => n + 40,
+            })
+            .sum::<usize>() as f64
+}
+
 /// `HASHAGG_MIN_PARTITIONS`, `HASHAGG_MAX_PARTITIONS`,
 /// `HASHAGG_PARTITION_FACTOR`, `HASHAGG_HLL_BIT_WIDTH`.
 const HASHAGG_MIN_PARTITIONS: f64 = 4.0;
@@ -2128,6 +2196,8 @@ fn set_limits(hash_mem: f64, entrysize: f64, input_groups: f64, used_bits: u32) 
 struct Batch {
     set: usize,
     file: BufFile,
+    /// Stock's block accounting of the same tape.
+    lt: LogTape,
     used_bits: u32,
     input_card: f64,
 }
@@ -2135,6 +2205,7 @@ struct Batch {
 /// `HashAggSpill`: the partitions rows of groups not in memory go to.
 struct HashSpill {
     parts: Vec<BufFile>,
+    lts: Vec<LogTape>,
     ntuples: Vec<u64>,
     hll: Vec<Hll>,
     shift: u32,
@@ -2149,6 +2220,7 @@ impl HashSpill {
             parts: (0..npartitions)
                 .map(|_| spill.file())
                 .collect::<Result<_>>()?,
+            lts: (0..npartitions).map(|_| LogTape::default()).collect(),
             ntuples: vec![0; npartitions],
             hll: (0..npartitions)
                 .map(|_| Hll::with_width(HASHAGG_HLL_BIT_WIDTH))
@@ -2159,7 +2231,13 @@ impl HashSpill {
     }
 
     /// `hashagg_spill_tuple`: the hash, then the row.
-    fn put(&mut self, hash: u32, row: &[Option<Datum>]) -> Result<()> {
+    fn put(
+        &mut self,
+        set: &mut LogSet,
+        hash: u32,
+        row: &[Option<Datum>],
+        tys: &[Option<ColTy>],
+    ) -> Result<()> {
         let p = if self.shift < 32 {
             ((hash & self.mask) >> self.shift) as usize
         } else {
@@ -2167,22 +2245,29 @@ impl HashSpill {
         };
         self.ntuples[p] += 1;
         self.hll[p].add(hash_uint32(hash));
+        // the hash, then the whole minimal tuple
+        self.lts[p].write(set, 4 + mintuple_len_ty(row, tys));
         spill::write_row(&mut self.parts[p], &hash.to_le_bytes(), row)
     }
 
     /// `hashagg_spill_finish`: each non-empty partition a batch of `set`
     /// on `batches`; returns how many.
-    fn finish(self, batches: &mut Vec<Batch>, set: usize) -> Result<u64> {
+    fn finish(self, lset: &mut LogSet, batches: &mut Vec<Batch>, set: usize) -> Result<u64> {
         let used_bits = 32 - self.shift;
         let mut n = 0;
-        for ((mut file, nt), hll) in self.parts.into_iter().zip(self.ntuples).zip(self.hll) {
+        for (((mut file, mut lt), nt), hll) in (self.parts.into_iter().zip(self.lts))
+            .zip(self.ntuples)
+            .zip(self.hll)
+        {
             if nt == 0 {
                 continue;
             }
             file.rewind()?;
+            lt.rewind_for_read(lset, BLCKSZ);
             batches.push(Batch {
                 set,
                 file,
+                lt,
                 used_bits,
                 input_card: hll.estimate(),
             });

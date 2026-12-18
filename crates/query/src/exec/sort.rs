@@ -33,7 +33,8 @@ use super::compare;
 use super::expr::Row;
 use super::logtape::{LogSet, LogTape};
 use super::spill::{self, Spill};
-use crate::nodes::SortKey;
+use crate::nodes::{Plan, SortKey};
+use catalog::CatalogSnapshot;
 use errors::Result;
 use std::cmp::Ordering;
 use std::mem::take;
@@ -532,44 +533,149 @@ pub(crate) fn chunk_space(n: usize) -> i64 {
         + 8
 }
 
+/// A column's storage properties (`typlen`, `typalign`), as
+/// `heap_compute_data_size` reads them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ColTy {
+    pub len: i16,
+    pub align: u8,
+}
+
+/// The columns of a node's rows; a missing or `None` entry means the
+/// type is unknown (the datum's own shape is guessed).
+pub(crate) type RowTy = std::sync::Arc<[Option<ColTy>]>;
+
+impl ColTy {
+    pub(crate) fn of(len: i16, align: u8) -> ColTy {
+        ColTy { len, align }
+    }
+    fn align(self) -> usize {
+        match self.align {
+            b'c' => 1,
+            b's' => 2,
+            b'd' => 8,
+            _ => 4,
+        }
+    }
+}
+
+/// A type's storage properties.
+pub(crate) fn type_ty(cat: &CatalogSnapshot, typ: storage::Oid) -> Option<ColTy> {
+    cat.typ(typ).map(|t| ColTy::of(t.typlen, t.typalign))
+}
+
+/// The relation whose scan (below pass-through nodes) produces range
+/// table entry `rti`'s columns.
+fn scan_rel(plan: &Plan, rti: usize) -> Option<storage::Oid> {
+    match plan {
+        Plan::SeqScan {
+            scanrelid, relid, ..
+        }
+        | Plan::IndexScan {
+            scanrelid, relid, ..
+        }
+        | Plan::BitmapHeapScan {
+            scanrelid, relid, ..
+        }
+        | Plan::TidScan {
+            scanrelid, relid, ..
+        } => (*scanrelid == rti).then_some(*relid),
+        Plan::NestLoop { outer, inner, .. }
+        | Plan::HashJoin { outer, inner, .. }
+        | Plan::MergeJoin { outer, inner, .. } => {
+            scan_rel(outer, rti).or_else(|| scan_rel(inner, rti))
+        }
+        Plan::Hash { child, .. }
+        | Plan::Gather { child, .. }
+        | Plan::Material { child, .. }
+        | Plan::Memoize { child, .. }
+        | Plan::Sort { child, .. }
+        | Plan::Unique { child, .. }
+        | Plan::LockRows { child, .. } => scan_rel(child, rti),
+        _ => None,
+    }
+}
+
+/// The storage properties of each output column of `plan` that is a
+/// base table column (the rest: unknown).
+pub(crate) fn plan_types(cat: &CatalogSnapshot, plan: &Plan) -> Vec<Option<ColTy>> {
+    if let Plan::Result { tlist, .. } | Plan::Project { tlist, .. } = plan {
+        return tlist.iter().map(|e| type_ty(cat, e.typ())).collect();
+    }
+    plan.layout()
+        .into_iter()
+        .map(|(rti, attno)| {
+            let a = cat.attribute(scan_rel(plan, rti)?, attno)?;
+            Some(ColTy::of(a.attlen, a.attalign))
+        })
+        .collect()
+}
+
+/// The columns of a Sort's rows: its child's, then the computed `exprs`.
+pub(crate) fn sort_types(
+    cat: &CatalogSnapshot,
+    child: &Plan,
+    exprs: &[crate::nodes::Expr],
+) -> RowTy {
+    let mut t = plan_types(cat, child);
+    t.extend(exprs.iter().map(|e| type_ty(cat, e.typ())));
+    t.into()
+}
+
 /// The bytes of `row`'s minimal tuple (`t_len`), as near as we can tell
 /// without its column types.
-/// ponytail: a by-value column counts 4 bytes if its word fits in 32 bits
-/// and 8 if not, by-reference values count as varlenas (short header up
-/// to 126 bytes), a TOAST pointer 18 bytes.
 pub(crate) fn mintuple_len(row: &[Option<Datum>]) -> usize {
+    mintuple_len_ty(row, &[])
+}
+
+/// The bytes of `row`'s minimal tuple of columns `tys`
+/// (`heap_compute_data_size` plus the minimal tuple header).
+/// ponytail: a column with an unknown type counts as its datum looks: a
+/// by-value one 4 bytes if its word fits in 32 bits and 8 if not,
+/// by-reference values as varlenas (short header up to 126 bytes), a
+/// TOAST pointer 18 bytes.
+// matches src/backend/access/common/heaptuple.c heap_compute_data_size
+pub(crate) fn mintuple_len_ty(row: &[Option<Datum>], tys: &[Option<ColTy>]) -> usize {
     let nulls = row.iter().any(|d| d.is_none());
     let hoff = maxalign(23 + if nulls { row.len().div_ceil(8) } else { 0 });
     // MINIMAL_TUPLE_OFFSET
-    hoff - 8 + row.iter().flatten().fold(0, datum_end)
+    hoff - 8
+        + row.iter().enumerate().fold(0, |off, (i, d)| match d {
+            Some(d) => datum_end(off, d, tys.get(i).copied().flatten()),
+            None => off,
+        })
 }
 
 /// Where `d` ends when stored at offset `off` of a tuple's data.
-fn datum_end(off: usize, d: &Datum) -> usize {
-    match d {
-        Datum::ByVal(v) => {
+fn datum_end(off: usize, d: &Datum, ty: Option<ColTy>) -> usize {
+    match (d, ty) {
+        (_, Some(t)) if t.len > 0 => off.next_multiple_of(t.align()) + t.len as usize,
+        (_, Some(t)) if t.len == -2 => off + d.as_bytes().len() + 1,
+        (Datum::ByVal(v), _) => {
             let n = if v >> 32 == 0 { 4 } else { 8 };
             off.next_multiple_of(n) + n
         }
-        Datum::Toasted(t) if t.chunk_id.is_some() => off + 18,
-        Datum::Toasted(t) => off.next_multiple_of(4) + t.size as usize,
-        b if b.as_bytes().len() <= 126 => off + 1 + b.as_bytes().len(),
-        b => off.next_multiple_of(4) + 4 + b.as_bytes().len(),
+        (Datum::Toasted(t), _) if t.chunk_id.is_some() => off + 18,
+        (Datum::Toasted(t), ty) => {
+            off.next_multiple_of(ty.map_or(4, ColTy::align)) + t.size as usize
+        }
+        (b, _) if b.as_bytes().len() <= 126 => off + 1 + b.as_bytes().len(),
+        (b, ty) => off.next_multiple_of(ty.map_or(4, ColTy::align)) + 4 + b.as_bytes().len(),
     }
 }
 
 /// Bytes stock's `writetup_heap` / `writetup_datum` put on a tape for
 /// `row`: a length word, the tuple without its header padding (10 bytes
 /// of `MinimalTupleData`), and a second length word for random access.
-fn disk_len(datum_sort: bool, random: bool, row: &[Option<Datum>]) -> usize {
+fn disk_len(datum_sort: bool, random: bool, tys: &[Option<ColTy>], row: &[Option<Datum>]) -> usize {
     let body = if datum_sort {
         match row.first() {
             Some(Some(Datum::ByVal(_))) => 8,
-            Some(Some(d)) => datum_end(0, d),
+            Some(Some(d)) => datum_end(0, d, tys.first().copied().flatten()),
             _ => 0,
         }
     } else {
-        mintuple_len(row) - 10
+        mintuple_len_ty(row, tys) - 10
     };
     4 + body + if random { 4 } else { 0 }
 }
@@ -620,8 +726,15 @@ impl Tapes {
 
 impl Tapes {
     /// Stock's read of the next tuple (or the run end) from input `i`.
-    fn sim_read(&mut self, i: usize, t: Option<&SortTuple>, ds: bool, ra: bool) {
-        let n = t.map_or(4, |t| disk_len(ds, ra, &t.row));
+    fn sim_read(
+        &mut self,
+        i: usize,
+        t: Option<&SortTuple>,
+        ds: bool,
+        ra: bool,
+        tys: &[Option<ColTy>],
+    ) {
+        let n = t.map_or(4, |t| disk_len(ds, ra, tys, &t.row));
         self.sin[i].read(&mut self.set, n);
     }
 }
@@ -687,9 +800,16 @@ pub struct Tuplesort {
     pub(crate) random_access: bool,
     /// A datum sort of a by-value type (`!base.tuples`).
     byval_datum: bool,
+    /// The rows' column types, for their stored sizes (may be empty).
+    tys: RowTy,
 }
 
 impl Tuplesort {
+    /// Say what types the rows' columns are (`tupDesc`).
+    pub(crate) fn set_types(&mut self, tys: RowTy) {
+        self.tys = tys;
+    }
+
     /// An in-memory sort, whatever the size.
     pub(crate) fn new(keys: &[(SortKey, Support)]) -> Tuplesort {
         Tuplesort::with_mem(keys, i64::MAX / 4, None, false)
@@ -736,6 +856,7 @@ impl Tuplesort {
             max_mem: 0,
             random_access: false,
             byval_datum: false,
+            tys: RowTy::from(Vec::new()),
         }
     }
 
@@ -762,10 +883,10 @@ impl Tuplesort {
         let n = if self.datum_sort {
             match row.first() {
                 Some(Some(Datum::ByVal(_))) | Some(None) | None => return 0,
-                Some(Some(d)) => datum_end(0, d),
+                Some(Some(d)) => datum_end(0, d, self.tys.first().copied().flatten()),
             }
         } else {
-            mintuple_len(row)
+            mintuple_len_ty(row, &self.tys)
         };
         if self.bound.is_none() {
             maxalign(n) as i64
@@ -905,7 +1026,7 @@ impl Tuplesort {
             spill::write_row(f, &[], &t.row)?;
             lt.write(
                 &mut tapes.set,
-                disk_len(self.datum_sort, self.random_access, &t.row),
+                disk_len(self.datum_sort, self.random_access, &self.tys, &t.row),
             );
         }
         spill::write_run_end(f)?;
@@ -1023,14 +1144,14 @@ impl Tuplesort {
             }
             tapes.select_new_tape()?;
             let mut heap = self.begin_merge(scx, &mut tapes, true)?;
-            let (ds, ra) = (self.datum_sort, self.random_access);
+            let (ds, ra, tys) = (self.datum_sort, self.random_access, self.tys.clone());
             while !heap.is_empty() {
                 let i = heap[0].src;
                 spill::write_row(&mut tapes.outputs[tapes.dest], &[], &heap[0].row)?;
-                let n = disk_len(ds, ra, &heap[0].row);
+                let n = disk_len(ds, ra, &tys, &heap[0].row);
                 tapes.sout[tapes.dest].write(&mut tapes.set, n);
                 let next = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)?;
-                tapes.sim_read(i, next.as_ref(), ds, ra);
+                tapes.sim_read(i, next.as_ref(), ds, ra, &tys);
                 match next {
                     Some(t) => self.cmp.heap_replace_top(scx, &mut heap, t)?,
                     None => {
@@ -1071,7 +1192,13 @@ impl Tuplesort {
         for i in 0..active {
             let t = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)?;
             if sim {
-                tapes.sim_read(i, t.as_ref(), self.datum_sort, self.random_access);
+                tapes.sim_read(
+                    i,
+                    t.as_ref(),
+                    self.datum_sort,
+                    self.random_access,
+                    &self.tys,
+                );
             }
             if let Some(t) = t {
                 self.cmp.heap_insert(scx, &mut heap, t)?;
