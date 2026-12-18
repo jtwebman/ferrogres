@@ -2,7 +2,7 @@
 # Profile the ferrogres server with perf under a workload (run in the Linux container:
 #   scripts/linux-check.sh profile            # FERRO_PROFILE=select-only:32 (default)
 #   FERRO_PROFILE=tpch:18 FERRO_PROFILE_SECS=30 scripts/linux-check.sh profile
-# Workloads: select-only:CLIENTS | tpcb:CLIENTS (pgbench scale 100, db bench) | tpch:Q[:serial] (SF1, db tpch; the
+# Workloads: copy:plain|idx | ddl (see below) | select-only:CLIENTS | tpcb:CLIENTS (pgbench scale 100, db bench) | tpch:Q[:serial] (SF1, db tpch; the
 # query is repeated for the whole sampling window; ":serial" sets max_parallel_workers_per_gather=0).
 # Needs the perf step's docker flags (linux-check.sh adds --cap-add SYS_ADMIN/PERFMON, seccomp=unconfined);
 # the VM has no hardware counters, so samples are cpu-clock (on-CPU time only: lock waits do not show,
@@ -29,7 +29,9 @@ if [ "${FERRO_PROFILE_SERVER:-ours}" = stock ]; then
   "$root/scripts/stock-server.sh" start $port > /dev/null
   trap '"$root/scripts/stock-server.sh" stop $port' EXIT
 else
-  RUSTFLAGS="-Cforce-frame-pointers=yes" cargo build -q --profile profiling -p server
+  # RUSTFLAGS replaces .cargo/config.toml rustflags, so repeat +lse here (else every atomic is an outlined call
+  # and profiles overstate atomics; benchmark builds already get +lse from the config)
+  RUSTFLAGS="-Cforce-frame-pointers=yes -Ctarget-feature=+lse" cargo build -q --profile profiling -p server
   export FERRO_BIN="$root/target/profiling/ferrogres"
   "$root/scripts/ferro-server.sh" start $port > /dev/null
   pid=$(cat "$build/ferro-bench-$port.pid")
@@ -54,6 +56,13 @@ case $kind in
       | perl -0pe 's/;\s*where rownum <= -1;/;/; s/;\s*where rownum <= (\d+);/\nlimit $1;/') > "$out.sql"
     (end=$(( $(date +%s) + secs + 8 )); while [ "$(date +%s)" -lt $end ]; do
        PGOPTIONS="$opts" "$bin/psql" -X -q -A -t -h "$build/sock" -p $port -U postgres -d tpch -f "$out.sql" > /dev/null; done) & ;;
+  copy|ddl)   # copy:plain | copy:idx (btree on l_orderkey) | ddl: SF1 lineitem COPY / create+drop table, repeated (needs build/tpch/sf1/lineitem.csv from `linux-bench.sh ddl`)
+    psql -d postgres -c "drop database if exists prof" -c "create database prof"
+    psql -d prof -c "create table li (l_orderkey int, l_partkey int, l_suppkey int, l_linenumber int, l_quantity numeric, l_extendedprice numeric, l_discount numeric, l_tax numeric, l_returnflag text, l_linestatus text, l_shipdate date, l_commitdate date, l_receiptdate date, l_shipinstruct text, l_shipmode text, l_comment text)"
+    [ "$arg" != idx ] || psql -d prof -c "create index li_ok on li (l_orderkey)"
+    (end=$(( $(date +%s) + secs + 8 )); while [ "$(date +%s)" -lt $end ]; do
+       if [ $kind = ddl ]; then for i in $(seq 100); do echo "create table ddl_t$i (a int primary key, b text); drop table ddl_t$i;"; done | psql -d prof > /dev/null
+       else psql -d prof -c "truncate li" -c "\\copy li from '$build/tpch/sf1/lineitem.csv' with (format csv, delimiter '|')" > /dev/null; fi; done) & ;;
   *) echo "unknown workload $w" >&2; exit 2 ;;
 esac
 wl=$!

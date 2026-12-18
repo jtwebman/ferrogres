@@ -8,6 +8,150 @@ ours side by side in the same container, stock initdb data dirs, default config,
 shares it, so only the ratios mean anything. Runs alternate stock/ours.
 macOS column: the latest figure in BACKLOG done notes (busy machine, +-2x; older than the Linux column).
 
+## P5-32c (2026-12-18): full re-baseline, Linux container, after P5-36d/e/f, P5-52, P5-56..P5-64
+
+Method as in slice a/b: `scripts/linux-check.sh bench` (stock 54391 and ours 54392 side by side, stock-initdb data dirs,
+default config, runs alternate stock/ours), arm64 Linux container (6 CPUs of the Docker VM's 8, 15.6 GiB), ours built
+`--release`. Best of 3 (best of 5 where it swung more than 15%: tpcb, select-only c=1, create/drop). Script changes this
+slice: `linux-bench.sh ddl` gained a `copyidx` row (COPY lineitem with a btree on l_orderkey); `linux-profile.sh` gained
+`copy:plain|idx` and `ddl` workloads (used for the profiles below).
+
+**Noise.** The Mac was busy with other work throughout: `uptime` load average 11-34 at every step (1:39 TPC-H start
+11.5/21.8/22.6; 1:46 pgbench start 16.9; 2:08 18.8-23.8; 2:36 11.9; 3:00 15.4). Load inside the container was 1.3-2 for
+single-client runs, 4-14 for tpcb c=8/c=32, 25-35 for select-only c=32 (pgbench's own threads). Other containers
+(postgres, redis, emulators) were up but idle. **The Docker VM was swapping**: at the end `free` showed swap 3052/3072 MiB
+used and `pswpout` 1.75M pages cumulative (earlier sessions plus the page cache of both 2 GB tpch databases). The write
+benchmarks swing wildly: tpcb c=1 stock ranged 441-1317 tps across rounds, c=8 stock 1802-4789, c=32 stock 5275-11486
+(slice b's stock was 2778/8644/19613, so the disk/VM was 2-4x slower this time). **tpcb tps ratios are not usable on this
+host; the CPU-per-transaction columns are the stable measure** and are what the gap list uses. TPC-H reads from a warm
+page cache and is steadier.
+
+### TPC-H SF1 (best of 3, `psql -A -t` md5 equal to stock for all 22 queries in both modes)
+
+Serial total 1.37x -> **1.17x** (12.95 s stock, 15.16 s ours); default (2 workers) 1.31x -> **1.19x** (6.77 s, 8.05 s).
+"slice b" = ratio on 2026-12-17.
+
+| query | serial stock s | serial ours s | serial ratio | slice b | default stock s | default ours s | default ratio | slice b | same md5 |
+|---|---|---|---|---|---|---|---|---|---|
+| Q1 | 2.432 | 2.799 | 1.15 | 1.24 | 0.834 | 0.976 | 1.17 | 1.13 | yes |
+| Q2 | 0.195 | 0.209 | 1.07 | 1.13 | 0.165 | 0.180 | 1.09 | 1.33 | yes |
+| Q3 | 0.506 | 0.517 | 1.02 | 1.43 | 0.239 | 0.280 | 1.17 | 1.26 | yes |
+| Q4 | 0.246 | 0.235 | 0.96 | 1.16 | 0.127 | 0.116 | 0.91 | 1.07 | yes |
+| Q5 | 0.958 | 0.968 | 1.01 | 1.12 | 0.377 | 0.404 | 1.07 | 1.19 | yes |
+| Q6 | 0.338 | 0.454 | 1.34 | 1.88 | 0.133 | 0.173 | 1.30 | 1.18 | yes |
+| Q7 | 0.948 | 1.196 | 1.26 | 1.25 | 0.391 | 0.460 | 1.18 | 1.35 | yes |
+| Q8 | 0.445 | 0.420 | 0.94 | 1.28 | 0.149 | 0.205 | 1.38 | 1.57 | yes |
+| Q9 | 1.361 | 1.460 | 1.07 | 1.39 | 0.904 | 0.694 | 0.77 | 0.74 | yes |
+| Q10 | 0.515 | 0.660 | 1.28 | 1.52 | 0.244 | 0.321 | 1.32 | 1.49 | yes |
+| Q11 | 0.051 | 0.063 | 1.24 | 1.15 | 0.054 | 0.064 | 1.19 | 1.33 | yes |
+| Q12 | 0.600 | 0.697 | 1.16 | 1.29 | 0.217 | 0.229 | 1.06 | 1.31 | yes |
+| Q13 | 0.873 | 1.283 | 1.47 | 1.68 | 0.329 | 0.635 | 1.93 | 1.98 | yes |
+| Q14 | 0.329 | 0.400 | 1.22 | 1.37 | 0.149 | 0.180 | 1.21 | 1.33 | yes |
+| Q15 | 0.643 | 0.830 | 1.29 | 1.44 | 0.296 | 0.327 | 1.10 | 1.40 | yes |
+| Q16 | 0.200 | 0.235 | 1.17 | 1.44 | 0.090 | 0.114 | 1.27 | 1.30 | yes |
+| Q17 | 0.430 | 0.557 | 1.30 | 1.91 | 0.345 | 0.602 | 1.74 | 1.90 | yes |
+| Q18 | 1.052 | 1.232 | 1.17 | 1.42 | 1.217 | 1.567 | 1.29 | 1.48 | yes |
+| Q19 | 0.034 | 0.034 | 1.00 | 1.26 | 0.031 | 0.028 | 0.90 | 1.15 | yes |
+| Q20 | 0.189 | 0.190 | 1.01 | 1.23 | 0.184 | 0.170 | 0.92 | 1.26 | yes |
+| Q21 | 0.538 | 0.662 | 1.23 | 1.53 | 0.260 | 0.299 | 1.15 | 1.49 | yes |
+| Q22 | 0.065 | 0.055 | 0.85 | 1.19 | 0.038 | 0.028 | 0.74 | 1.00 | yes |
+| total | 12.948 | 15.156 | 1.17 | 1.37 | 6.773 | 8.052 | 1.19 | 1.31 |  |
+
+### pgbench scale 100, 30 s runs (ours/stock tps, higher is better; CPU = server us per transaction, minimum over rounds)
+
+Two passes. "3 / 5" = first pass (3 rounds, all seven modes) / re-run with 5 rounds of tpcb and select-only c=1 because
+they swung. Tps is the best round of each side, so one lucky round moves the ratio; read the CPU column.
+
+| mode | clients | stock tps (3 / 5) | ours tps (3 / 5) | ratio (3 / 5) | slice b | stock cpu us/xact (3 / 5) | ours cpu (3 / 5) | cpu ratio (3 / 5) | slice b cpu ratio |
+|---|---|---|---|---|---|---|---|---|---|
+| tpcb | 1 | 1317 / 700 | 1591 / 671 | 1.21 / 0.96 | 0.85 | 227 / 326 | 311 / 449 | 1.37 / 1.38 | 1.65 |
+| tpcb | 8 | 4789 / 3833 | 2763 / 3078 | 0.58 / 0.80 | 0.65 | 285 / 335 | 413 / 489 | 1.45 / 1.46 | 1.74 |
+| tpcb | 32 | 9891 / 11486 | 7030 / 10860 | 0.71 / 0.95 | 0.61 | 252 / 203 | 356 / 289 | 1.41 / 1.42 | 1.61 |
+| select-only | 1 | 15640 / 26466 | 11664 / 16210 | 0.75 / 0.61 | 0.69 | 38 / 26 | 62 / 48 | 1.63 / 1.85 | 1.71 |
+| select-only -M prepared | 1 | 21662 | 18527 | 0.86 | 0.79 | 27 | 35 | 1.30 | 1.48 |
+| select-only | 8 | 254944 | 142183 | 0.56 | 0.50 | 19 | 36 | 1.89 | 2.12 |
+| select-only | 32 | 209001 | 159278 | 0.76 | 0.67 | 25 | 34 | 1.36 | 1.52 |
+
+CPU per transaction fell 15-20% on tpcb and 10-25% on select-only/prepared since slice b, but stock's CPU per statement is
+still 1.3-1.9x lower.
+
+### Create/drop and COPY (`linux-bench.sh ddl`; best of 5 for the first two rows, best of 3 for the third)
+
+| test | stock s | ours s | ours/stock | slice b |
+|---|---|---|---|---|
+| 100x `create table (int primary key, text)` + drop | 0.112 | 0.174 | 1.55 | 2.93 |
+| `\copy` SF1 lineitem (6M rows, csv), no indexes | 5.649 | 6.115 | 1.08 | 2.63 |
+| same with `create index on li (l_orderkey)` first | 7.681 | 12.061 | 1.57 | not measured |
+
+Run to run (best of 3 each): create/drop 2.05, 1.54, 1.55; COPY plain 1.12, 1.13, 1.08; COPY + btree 1.41, 1.57.
+x86_64 Linux is still not measured.
+
+### Worst gaps now (sorted by impact: ratio times how common the workload is)
+
+1. **Per-statement CPU on the simple read path**: select-only tps 0.56-0.76, CPU 1.3-1.9x stock (the most common
+   workload). Parse+analyze+plan is 31% of server CPU, executing 31%, syscalls 20%.
+2. **Per-transaction CPU on writes**: tpcb CPU/xact 1.4-1.46x at every client count (tps ratio 0.58-0.95, noisy).
+3. **TPC-H Q13 (1.47 serial / 1.93 default) and Q17 (1.30 / 1.74)**. Then Q6 1.30-1.34, Q8 default 1.38, Q10 1.28-1.32,
+   Q7, Q15, Q18, Q14 (1.17-1.29); totals 1.17 / 1.19.
+4. **COPY into an indexed table 1.41-1.57x** (plain COPY is nearly there at 1.08-1.13).
+5. **Create/drop table 1.54-2.05x** (DDL-heavy test suites and migrations; absolute cost is small, about 1.7 ms per pair against 1.1).
+
+At or under 1.05x: Q3/Q4/Q5/Q19/Q20/Q22 serial, Q4/Q9/Q19/Q20/Q22 default.
+
+### Top 5 gaps: profile and proposed task
+
+Profiles: `FERRO_PROFILE=<w> FERRO_PROFILE_SECS=20 scripts/linux-check.sh profile` (perf cpu-clock, 499 Hz, frame
+pointers, on-CPU time only; full reports in the volume under build/scratch/profile-*.txt). Percentages are of all server samples.
+
+**1. select-only (profile select-only:8).** Flat: nothing above 6.2% self. Inclusive: `simple_query` 84%;
+`query::prepare` 30.8% (`plan_with` 17.8%, `plan_level` 16.5%); `execute_params_ex` 31.3% (`IndexScanNode::next` 23.6%,
+of which buffer `Shared::load` 14.9%); kernel entry (`el0_svc`) 20.7%. Self: `__arch_copy_to_user` 6.2%,
+`_raw_spin_unlock_irqrestore` 4.6% (socket wakeups), outlined atomics (`ldadd8_relax/rel`, `cas4_acq`, `ldadd4_rel`, `cas8`,
+`swp4`) about 9% together (aarch64 baseline target, no LSE), `nbtree::compare` 2.4%, `Guc::lookup` 1.25%,
+`clock_gettime` 1.1%, malloc/free about 5%. Proposed task, "simple-query fast path": (a) try `-C target-feature=+lse` for
+the arm64 Linux build and measure (arm64 only; x86_64 has real atomics); (b) resolve the GUCs read per statement once per
+SET into the session instead of a string lookup per query; (c) a plan cache for the simple protocol keyed by statement
+text, or a single-table PK-equality fast path in `plan_level` that skips path enumeration; (d) skip `clock_gettime` per statement when
+timing/logging GUCs are off. Target: select-only c=1 CPU 1.6-1.8x -> 1.2x.
+
+**2. tpcb (profile tpcb:8).** 31% of CPU is in syscalls (`el0_svc` 30.7%): self `_raw_spin_unlock_irqrestore` 12.7% (wakeups for
+fsync/WAL and socket sends), `__arch_copy_to_user` 3.6%, `__arch_copy_from_user` 2.7%, `clock_gettime` 1.6%,
+`__rseq_handle_slowpath` 1%. User side: `simple_query` 75%; `query::prepare` 24.1% (the same planner cost as select-only,
+paid for each of tpcb's 7 statements per transaction); `modify::run_with` 24.2% (`Plain::next` 18.4%, `IndexScanNode::next` 15%).
+Proposed task, "tpcb statement and commit overhead": the planner share is task 1's; separately count syscalls per transaction with
+`strace -c -f` on one backend of each server and remove the extras (one `send` per statement response, no redundant
+`lseek`/`fstat`, one WAL `write` + one sync per commit group), and use the cached statement start timestamp instead of
+`clock_gettime` in the commit path. Judge it on CPU per transaction (target 1.45x -> 1.2x); the tps ratio swings 0.58-0.95 on this host.
+
+**3. TPC-H Q13 and Q17 (profiles tpch:13, tpch:17, default mode).** Q13 (customer left join orders with
+`o_comment not like '%special%requests%'`, group by count): `Node::seq_next` 12.4% (workers) + 6.4% (leader); hash aggregate
+(`SimpleHash::insert` 5.2 + 2.8%, `types::hashfn::hash` 4.6 + 2.7%, `hash_groups` 2.4 + 1.5%, `AggNode::finish` 1.8 + 1.1%);
+`like::match_nd` 3.8 + 1.7%; hash join `Tab::find` 3.3 + 1.8%; `drop_glue<[Option<Datum>]>` 1.4% (rows dropped one Datum at a time).
+Q17 (per-part correlated `avg(l_quantity)`): leader `seq_next` 17.9%, `deform_some` 7.7% + `deform_into` 6.2%, `HashJoin::next` 5.2%,
+`Tab::find` 2.9%, `HeapScan::take_copy` 2.6%; io-worker `copy_to_user` 8.3% + `checksum_rows` 2.9%. Almost all the work is on the
+leader, which explains 1.74x default against 1.30x serial: the parallel plan is not spreading the lineitem work. Proposed task,
+"Q13/Q17": compare `explain` against stock for both queries (Q17 first: find which scan/join runs serially on the leader),
+a two-literal substring matcher for `not like '%a%b%'` instead of generic `match_nd`, an int-key fast path in
+`SimpleHash::insert`, and release hash-table rows in bulk (arena reset) instead of per-row `drop_glue`.
+
+**4. COPY into a table with a btree (profile copy:idx).** 97% in `copy_from`; **46.3% is index insertion**
+(`insert_entries_of`, `insert_once` 44.9%, `Rel::insertonpg` 16.4%, `findinsertloc` 10.4%, `nbtree::compare` 3.8% self,
+`keep_natts_fast` 1.2%); `CopyReader::next` 27.5% (CSV parse: `read_line` 4.5%, `attrs_csv` 4.4%, `numeric::set_var_from_str`
+1.9%); `heapam::insert_multi` 20.4%; WAL `Buffers::log` 11.5%; allocator `alloc::sweep` 3.9% self. Proposed task, "COPY index
+maintenance": insert a batch's index tuples per leaf run under one buffer lock (the held-page path P5-59 added), check the
+rightmost-leaf fast path (stock caches the rightmost block for ascending keys; l_orderkey is ascending) is used, and log one
+btree insert record per run instead of per tuple. Target 1.57x -> 1.2x.
+
+**5. Create/drop table (profile ddl).** `utility` 70.9%: `create_relation_ext` 49.3% (`CatalogSnapshot::create_table`
+28.1%, `create_relation` 25.7%, `define_index_with` 19.2% for the primary key), `drop_table` 21.5% (`perform_deletion`
+21.2%, `drop_type_objects` 19%), commit 20%. Self: hash maps keyed `(RelFileLocator, Fork, u32)` 4.95% and SipHash
+(`RandomState::hash_one` 1.3%, `sip::Hasher::write` 1.2%), `CatalogSnapshot::proc` 3.1%, `CatalogSnapshot::new` 1.6%,
+clones of whole catalog vectors (`Vec<PgClass>`, `Vec<PgType>`, `Vec<PgConstraint>`, ACL tables, `String::clone`) about 3.4% together,
+malloc/free 5.6%, kernel file creation (ext4 inode insert, memcg charge) about 4%. Proposed task, "catalog snapshot cost on
+DDL": make `CatalogSnapshot` updates copy-on-write per catalog table (`Arc<Vec<..>>` swapped, not cloned and mutated), use the
+crate's FxHasher for the `(RelFileLocator, Fork, u32)` maps, and look procs up by index instead of scanning. Target 1.55x -> 1.25x.
+
+
 ## pgbench, scale 100, 30 s runs, best of 3 rounds (ours/stock tps, higher is better), 2026-12-17
 
 Stock and ours alternate order each round. Mac load average 17-24 during the runs (P5-55 on the host). "before" =
