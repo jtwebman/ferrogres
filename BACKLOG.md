@@ -372,7 +372,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: numbers in baseline/parity.md; bgwriter built and measured, or the task closed with the reason.
 
 ### P5-53 Q9 LIKE '%green%' row estimate 2.7x stock's
-- status: doing (p5-53 agent, macOS)
+- status: done, not a bug (p5-53: no-prefix pattern estimate = share of the 99 inner histogram bounds matching; stock 6061/8081 = 3/4 bounds, ours 12121/16162 = 6/8, true 10664. patternsel/histogram_selectivity match upstream; on a 20000-row copy sampled whole pg_stats for p_name is byte-identical to stock; 100 ANALYZEs each on SF1 part: matching bounds mean 5.31 sd 2.01 (stock) vs 5.67 sd 2.21 (ours), stock alone 2..10 bounds (4040..20202 rows); acquire_sample_rows = analyze.c/sampling.c. Stock seeds ANALYZE randomly per backend, so no fixed-seed comparison. With both at 8081: Q9 EXPLAIN (COSTS OFF) identical, Buckets 16384 (originally 8192) on both. Found: Q9 final Sort spill Disk 19512kB vs stock 20808kB -> P5-65)
 - deps: none
 - owns: crates/query/src/plan/ (LIKE selectivity), crates/types (pattern selectivity)
 - do: from P5-50: `p_name like '%green%'` estimated 16162 rows on Linux (12121 macOS) vs stock 6061 (8081): Q9's part Hash sized for 8 batches from the start and the default-mode plan differs; Buckets line `16384` vs stock `16384 (originally 8192)`. Compare with selfuncs.c patternsel/like_selectivity (fixed-prefix-less pattern: histogram scan via histogram_selectivity when the histogram has >= 100 entries, else the heuristic) and the ANALYZE sample of p_name.
@@ -454,6 +454,13 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: crates/alloc, crates/query (parse/analysis/plan allocation sites), crates/parser
 - do: from P5-36f: after six planner slices the profile is flat; malloc/free plus the allocator's thread-local lookups are ~12% of a macOS prepare (156 allocations per select-only prepare counted before P5-36e). Stock's parser/planner allocate from a MemoryContext freed in one go at statement end. Options to compare (design note first): (a) a fast thread-local path in crates/alloc for the small size classes these hit (measure what the TLS lookup costs on macOS vs Linux first: on Linux it may already be cheap); (b) a bump arena per statement for planner-internal data (bumpalo-style; Rust lifetimes make it invasive: nodes outliving the statement (cached plans) must not live in it); (c) cut allocation counts at the top sites (count per site with a counting allocator in the plan_timing test). Pick by measured gain per invasiveness.
 - done when: allocations per statement and instr/statement before/after (macOS and Linux); plans unchanged; stock binary + regress green.
+
+### P5-65 external sort spill size differs from stock (EXPLAIN ANALYZE Disk: kB)
+- status: todo
+- deps: none
+- owns: crates/query/src/exec sort (tuplesort/logtape equivalent)
+- do: from P5-53: TPC-H Q9 serial EXPLAIN ANALYZE final Sort prints `Sort Method: external merge  Disk: 19512kB` for us vs 20808kB for stock. Stock reports LogicalTapeSetBlocks * BLCKSZ / 1024 (tuplesort.c tuplesort_get_stats, logtape.c block accounting incl. freed/reused blocks and the merge's preread buffers). Compare our spill format (tuple header/length words per tuple like writetup_heap: unsigned int len + MinimalTuple) and the block accounting; regress can't see it (EXPLAIN ANALYZE numbers are filtered) but users and tools do.
+- done when: Disk: kB equal to stock for a few external sorts (int keys, text keys, wide rows, bounded/unbounded) on macOS; stock binary green.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -600,6 +607,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-17 P5-53: Q9 LIKE estimate gap is ANALYZE sampling variance, not a bug (identical stats sampled whole, same distribution over 100 runs); P5-65 sort spill size.
 - 2026-12-17 P5-64: allocations per statement measured (flat, ~140 per prepare; allocator already ~2 ns), small cuts ~1%; arena would need a planner rewrite; check.sh --regress --isolation green (stock 573, regress 243/243, isolation 139/139).
 - 2026-12-17 P5-36f: per-snapshot relation planning-info cache, Relids bitmapset, Arc RelPerm; ~4% fewer instructions per statement; check.sh --regress --isolation green (stock 573, regress 243/243, isolation 139/139, contrib 197/197).
 - 2026-12-17 P5-36e: planner CPU slice 5, ~4% fewer instructions per statement; check.sh --regress --isolation green (stock 572, regress 243/243, isolation 139/139, contrib 197/197).
