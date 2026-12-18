@@ -477,7 +477,7 @@ impl CatalogSnapshot {
             },
         )?;
         let mut rows = self.rows.clone();
-        swap_in(&mut rows.constraint, new, |r| r.oid);
+        rows.constraint.swap_in(new);
         let w = Writer { snap: self, x };
         let me = (PG_CONSTRAINT, con, 0);
         if parent != 0 {
@@ -551,7 +551,7 @@ impl CatalogSnapshot {
             },
         )?;
         let mut rows = self.rows.clone();
-        swap_in(&mut rows.constraint, new, |r| r.oid);
+        rows.constraint.swap_in(new);
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
@@ -568,7 +568,7 @@ impl CatalogSnapshot {
             |_, e| e.set("convalidated", boolean(v)),
         )?;
         let mut rows = self.rows.clone();
-        swap_in(&mut rows.constraint, new, |r| r.oid);
+        rows.constraint.swap_in(new);
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
@@ -682,7 +682,7 @@ impl CatalogSnapshot {
                 }
             },
         )?;
-        swap_in(&mut rows.index, new, |r| r.indexrelid);
+        rows.index.swap_in(new);
         let mut snap = CatalogSnapshot::new(self.db, rows);
         if c.deferrable {
             x.command_counter_increment()?;

@@ -9,7 +9,6 @@
 //!
 
 use crate::ddl::{Writer, ch, int4, name, oid};
-use crate::tablecmds::swap_in;
 use crate::{CatalogSnapshot, PgTablespace};
 use errors::{Result, error, sqlstate};
 use storage::{Oid, Transaction};
@@ -368,7 +367,7 @@ impl CatalogSnapshot {
             |r| r.oid == relid,
             |_, e| e.set("relhassubclass", crate::ddl::boolean(false)),
         )?;
-        swap_in(&mut rows.class, new, |r| r.oid);
+        rows.class.swap_in(new);
         Ok(Some(CatalogSnapshot::new(self.db, rows)))
     }
     /// `vac_update_relstats` for the numbers VACUUM/ANALYZE know:

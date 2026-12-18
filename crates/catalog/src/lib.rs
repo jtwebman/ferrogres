@@ -81,7 +81,7 @@ pub use acl::*;
 pub use aclcheck::*;
 pub use altertable::ConstraintChange;
 pub use castagg::{AggDef, PG_TRANSFORM};
-pub use cat::{Attrs, Cat};
+pub use cat::{Attrs, Cat, Split, SplitRow};
 pub use collation::{NewCollation, PG_COLLATION};
 pub use constraint::{FkSide, IndexConstraint, NewCheck, NewForeignKey};
 pub use conversion::PG_CONVERSION;
@@ -144,18 +144,18 @@ pub struct Rows {
     pub authid: Cat<PgAuthid>,
     pub auth_members: Cat<PgAuthMembers>,
     /// The non-NULL ACL columns, by `(classid, objid, objsubid)`.
-    pub acls: HashMap<(Oid, Oid, i16), Vec<AclItem>>,
+    pub acls: Acls,
     pub namespace: Cat<PgNamespace>,
-    pub class: Cat<PgClass>,
-    pub attribute: cat::Attrs,
-    pub typ: Cat<PgType>,
+    pub class: Split<PgClass>,
+    pub attribute: Attrs,
+    pub typ: Split<PgType>,
     pub proc: Cat<PgProc>,
     pub aggregate: Cat<PgAggregate>,
     pub operator: Cat<PgOperator>,
     pub cast: Cat<PgCast>,
     pub transform: Cat<PgTransform>,
     pub attrdef: Cat<PgAttrdef>,
-    pub constraint: Cat<PgConstraint>,
+    pub constraint: Split<PgConstraint>,
     pub collation: Cat<PgCollation>,
     pub conversion: Cat<PgConversion>,
     pub am: Cat<PgAm>,
@@ -196,10 +196,10 @@ pub struct Rows {
     pub user_mapping: Cat<PgUserMapping>,
     pub foreign_table: Cat<PgForeignTable>,
     pub trigger: Cat<PgTrigger>,
-    pub index: Cat<PgIndex>,
+    pub index: Split<PgIndex>,
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
     /// if it is stored compressed or out of line (no TOAST reads yet).
-    pub sqlbody: HashMap<Oid, Option<String>>,
+    pub sqlbody: std::sync::Arc<HashMap<Oid, Option<String>>>,
     /// Identity columns' sequences (`getIdentitySequence`): the
     /// `pg_depend` internal dependencies of sequences on columns, as
     /// `(sequence, table, attnum)`.
@@ -222,12 +222,93 @@ pub struct Rows {
     pub class_pin: storage::CatalogPin,
 }
 
+/// [`Rows::acls`]: shared between snapshots until changed, like [`Cat`].
+#[derive(Clone, Debug, Default)]
+pub struct Acls(std::sync::Arc<AclMap>);
+
+/// The non-NULL ACL columns, by `(classid, objid, objsubid)`.
+pub type AclMap = HashMap<(Oid, Oid, i16), Vec<AclItem>, FastHash>;
+
+impl std::ops::Deref for Acls {
+    type Target = AclMap;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Acls {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<AclMap> for Acls {
+    fn from(m: AclMap) -> Self {
+        Acls(m.into())
+    }
+}
+
+impl PartialEq for Acls {
+    fn eq(&self, o: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &o.0) || self.0 == o.0
+    }
+}
+
+impl Acls {
+    /// `HashMap::retain`, copying the map only if something goes.
+    pub fn retain(&mut self, mut keep: impl FnMut(&(Oid, Oid, i16), &Vec<AclItem>) -> bool) {
+        if self.0.iter().any(|(k, v)| !keep(k, v)) {
+            std::sync::Arc::make_mut(&mut self.0).retain(|k, v| keep(k, v));
+        }
+    }
+}
+
 type Ix<K> = std::sync::Arc<HashMap<K, usize, FastHash>>;
 type Multi<K> = std::sync::Arc<HashMap<K, Vec<usize>, FastHash>>;
-/// A `(name, namespace)` index keyed by [`name_key`], so building it
+/// An index over each part of a [`Split`]: `sys`'s, `user`'s. A
+/// `(name, namespace)` index is keyed by [`name_key`], so building it
 /// copies no names; lookups compare the row (a hash collision falls back
 /// to a scan).
-type NameIx = Ix<u64>;
+type Ix2<K> = (Ix<K>, Ix<K>);
+
+/// `build` over each part of `rows`, cached with the part.
+fn split_ix<R: Clone, T: Clone + Send + Sync + 'static>(
+    rows: &Split<R>,
+    build: impl Fn(&[R]) -> T,
+) -> (T, T) {
+    (rows.sys.indexed(&build), rows.user.indexed(&build))
+}
+
+/// [`get`] by OID in the part the OID is in.
+fn get_split<'a, R>(rows: &'a Split<R>, ix: &Ix2<Oid>, oid: Oid) -> Option<&'a R> {
+    match Split::<R>::is_sys(oid) {
+        true => get(&rows.sys, &ix.0, &oid),
+        false => get(&rows.user, &ix.1, &oid),
+    }
+}
+
+/// [`list`] over both parts.
+fn list_split<'a, R>(
+    rows: &'a Split<R>,
+    ix: &'a (Multi<Oid>, Multi<Oid>),
+    key: Oid,
+) -> impl Iterator<Item = &'a R> + use<'a, R> {
+    list(&rows.sys, &ix.0, &key).chain(list(&rows.user, &ix.1, &key))
+}
+
+/// A (name, namespace) lookup in an [`Ix2`] by [`name_key`]: the row `is` accepts
+/// (the last one, as a scan from the end would find).
+fn by_name_split<'a, R>(
+    rows: &'a Split<R>,
+    ix: &Ix2<u64>,
+    key: u64,
+    is: impl Fn(&&'a R) -> bool,
+) -> Option<&'a R> {
+    [(&rows.user, &ix.1), (&rows.sys, &ix.0)]
+        .into_iter()
+        .find_map(|(r, ix)| ix.get(&key).map(|&i| &r[i]).filter(&is))
+        .or_else(|| rows.iter().rfind(&is))
+}
 
 fn name_key(name: &str, nsp: Oid) -> u64 {
     use std::hash::BuildHasher;
@@ -296,15 +377,15 @@ pub struct CatalogSnapshot {
     auth_name: Ix<String>,
     nsp_oid: Ix<Oid>,
     nsp_name: Ix<String>,
-    rel_oid: Ix<Oid>,
-    rel_name_nsp: NameIx,
+    rel_oid: Ix2<Oid>,
+    rel_name_nsp: Ix2<u64>,
     /// `attrelid` → attributes sorted by `attnum` (system columns first).
     /// By `attrelid`: [`cat::Attrs::sys`]'s, [`cat::Attrs::user`]'s.
     att_rel: (Multi<Oid>, Multi<Oid>),
     /// Some column is a VIRTUAL generated one (every query's rewrite asks).
     pub has_virtual: bool,
-    type_oid: Ix<Oid>,
-    type_name_nsp: NameIx,
+    type_oid: Ix2<Oid>,
+    type_name_nsp: Ix2<u64>,
     proc_oid: Ix<Oid>,
     /// `proname` → procs in PROCNAMEARGSNSP order (args, then namespace).
     proc_name: Multi<String>,
@@ -315,8 +396,8 @@ pub struct CatalogSnapshot {
     oper_key: Ix<(String, Oid, Oid, Oid)>,
     cast_key: Ix<(Oid, Oid)>,
     attrdef_key: Ix<(Oid, i16)>,
-    con_oid: Ix<Oid>,
-    con_rel: Multi<Oid>,
+    con_oid: Ix2<Oid>,
+    con_rel: (Multi<Oid>, Multi<Oid>),
     inh_parent: Multi<Oid>,
     inh_rel: Multi<Oid>,
     part_rel: Ix<Oid>,
@@ -329,9 +410,9 @@ pub struct CatalogSnapshot {
     pol_rel: Multi<Oid>,
     trig_oid: Ix<Oid>,
     trig_rel: Multi<Oid>,
-    ind_oid: Ix<Oid>,
+    ind_oid: Ix2<Oid>,
     /// `indrelid` → the table's indexes, by OID (`RelationGetIndexList`).
-    ind_rel: Multi<Oid>,
+    ind_rel: (Multi<Oid>, Multi<Oid>),
     coll_oid: Ix<Oid>,
     coll_key: Ix<(String, i32, Oid)>,
     am_oid: Ix<Oid>,
@@ -343,13 +424,13 @@ pub struct CatalogSnapshot {
     amop_strategy: Ix<(Oid, Oid, Oid, i16)>,
     amop_opr: Multi<Oid>,
     amproc_num: Ix<(Oid, Oid, Oid, i16)>,
-    builtins: std::sync::Arc<HashMap<Oid, Builtin>>,
+    builtins: std::sync::Arc<HashMap<Oid, Builtin, FastHash>>,
     /// Strict functions on the extension API (not plain [`Builtin`]s).
-    ext_strict: std::sync::Arc<HashMap<Oid, Support>>,
+    ext_strict: std::sync::Arc<HashMap<Oid, Support, FastHash>>,
     /// Index access method handlers on the extension API, by function OID.
-    ext_am: std::sync::Arc<HashMap<Oid, &'static dyn ext::indexam::IndexAm>>,
-    type_io: std::sync::Arc<HashMap<Oid, TypeIo>>,
-    io_procs: std::sync::Arc<HashMap<Oid, Oid>>,
+    ext_am: std::sync::Arc<HashMap<Oid, &'static dyn ext::indexam::IndexAm, FastHash>>,
+    type_io: std::sync::Arc<HashMap<Oid, TypeIo, FastHash>>,
+    io_procs: std::sync::Arc<HashMap<Oid, Oid, FastHash>>,
     /// Text search dictionaries and configurations, built on first use.
     ts: std::sync::OnceLock<types::tsearch::config::TsCache>,
     /// What comparing records needs without the catalog, built on first use.
@@ -401,9 +482,9 @@ impl<K, V: Clone> Memo<K, V> {
 }
 
 type Natives = (
-    std::sync::Arc<HashMap<Oid, Builtin>>,
-    std::sync::Arc<HashMap<Oid, Support>>,
-    std::sync::Arc<HashMap<Oid, &'static dyn ext::indexam::IndexAm>>,
+    std::sync::Arc<HashMap<Oid, Builtin, FastHash>>,
+    std::sync::Arc<HashMap<Oid, Support, FastHash>>,
+    std::sync::Arc<HashMap<Oid, &'static dyn ext::indexam::IndexAm, FastHash>>,
 );
 
 /// The functions of `procs` the server runs natively: built-ins, and the
@@ -414,9 +495,9 @@ fn natives_of(
     sql_ascii: bool,
     libraries: &ext::Libraries,
 ) -> Natives {
-    let mut builtins: HashMap<Oid, Builtin> = HashMap::new();
-    let mut ext_strict: HashMap<Oid, Support> = HashMap::new();
-    let mut ext_am: HashMap<Oid, &'static dyn ext::indexam::IndexAm> = HashMap::new();
+    let mut builtins: HashMap<Oid, Builtin, FastHash> = HashMap::default();
+    let mut ext_strict: HashMap<Oid, Support, FastHash> = HashMap::default();
+    let mut ext_am: HashMap<Oid, &'static dyn ext::indexam::IndexAm, FastHash> = HashMap::default();
     for p in procs {
         let f = if p.prolang == INTERNAL_LANGUAGE_ID {
             (types::builtin_sql_ascii(&p.prosrc).filter(|_| sql_ascii))
@@ -447,8 +528,8 @@ fn natives_of(
 }
 
 type TypeIos = (
-    std::sync::Arc<HashMap<Oid, TypeIo>>,
-    std::sync::Arc<HashMap<Oid, Oid>>,
+    std::sync::Arc<HashMap<Oid, TypeIo, FastHash>>,
+    std::sync::Arc<HashMap<Oid, Oid, FastHash>>,
 );
 
 /// The part of [`type_ios_of`] that depends on the built-in types only.
@@ -456,12 +537,14 @@ struct BuiltinIos {
     by_funcs: HashMap<IoKey, TypeIo>,
     by_src: HashMap<(String, String, String, String), TypeIo>,
     by_text_io: HashMap<(String, String), TypeIo>,
-    type_io: HashMap<Oid, TypeIo>,
+    type_io: HashMap<Oid, TypeIo, FastHash>,
+    /// `type_io`'s I/O functions, to their types.
+    io_procs: HashMap<Oid, Oid, FastHash>,
 }
 
 type IoKey = (Oid, Oid, Oid, Oid);
-/// What [`BuiltinIos`] was built from: pg_proc and the built-in types' I/O functions.
-type BuiltinKey = (Cat<PgProc>, Vec<(Oid, IoKey)>);
+/// What [`BuiltinIos`] was built from: pg_proc and the built-in types.
+type BuiltinKey = (Cat<PgProc>, Cat<PgType>);
 
 fn io_key(t: &PgType) -> IoKey {
     (t.typinput, t.typoutput, t.typreceive, t.typsend)
@@ -471,13 +554,12 @@ fn io_key(t: &PgType) -> IoKey {
 /// `memo` keeps the built-in types' share (CREATE TABLE adds only user
 /// types, so the 600 rows of pg_type aren't hashed again each time).
 fn type_ios_of(
-    typs: &[PgType],
+    typs: &Split<PgType>,
     procs: &[PgProc],
     proc_oid: &Ix<Oid>,
     memo: &Memo<BuiltinKey, std::sync::Arc<BuiltinIos>>,
     procs_cat: &Cat<PgProc>,
 ) -> TypeIos {
-    let builtin = |t: &&PgType| t.oid < storage::xact::FIRST_NORMAL_OBJECT_ID;
     // A user-defined type whose I/O functions are built-ins (citext's
     // are `textin` and friends) uses that built-in's I/O.
     let prosrc = |f: Oid| -> &str {
@@ -494,22 +576,14 @@ fn type_ios_of(
             prosrc(t.typsend).to_string(),
         )
     };
-    let fingerprint: Vec<_> = typs
-        .iter()
-        .filter(builtin)
-        .map(|t| (t.oid, io_key(t)))
-        .collect();
     let b = memo.get(
-        |k| k.0.same(procs_cat) && k.1 == fingerprint,
-        (procs_cat.clone(), fingerprint.clone()),
+        |k| k.0.same(procs_cat) && k.1.same(&typs.sys),
+        (procs_cat.clone(), typs.sys.clone()),
         || {
-            let by_funcs: HashMap<_, TypeIo> = typs
-                .iter()
+            let by_funcs: HashMap<_, TypeIo> = (typs.sys.iter())
                 .filter_map(|t| Some((io_key(t), types::type_io(t.oid)?)))
                 .collect();
-            let by_src: HashMap<_, TypeIo> = typs
-                .iter()
-                .filter(builtin)
+            let by_src: HashMap<_, TypeIo> = (typs.sys.iter())
                 .filter(|t| t.typtype == b'b')
                 .filter_map(|t| Some((src_key(t), *by_funcs.get(&io_key(t))?)))
                 .filter(|(k, _)| !k.0.is_empty() && !k.0.starts_with("array_"))
@@ -520,21 +594,21 @@ fn type_ios_of(
                 .iter()
                 .map(|(k, io)| ((k.0.clone(), k.1.clone()), *io))
                 .collect();
-            let type_io = typs
-                .iter()
-                .filter(builtin)
+            let type_io: HashMap<Oid, TypeIo, FastHash> = (typs.sys.iter())
                 .filter_map(|t| Some((t.oid, *by_funcs.get(&io_key(t))?)))
                 .collect();
+            let io_procs = io_procs_of(typs.sys.iter(), &type_io);
             std::sync::Arc::new(BuiltinIos {
                 by_funcs,
                 by_src,
                 by_text_io,
                 type_io,
+                io_procs,
             })
         },
     );
     let mut type_io = b.type_io.clone();
-    for t in typs.iter().filter(|t| !builtin(t)) {
+    for t in typs.user.iter() {
         let io = b.by_funcs.get(&io_key(t)).or_else(|| {
             (t.typtype == b'b')
                 .then(|| {
@@ -551,13 +625,23 @@ fn type_ios_of(
             type_io.insert(t.oid, *io);
         }
     }
-    let mut io_procs = HashMap::new();
-    for t in typs.iter().filter(|t| type_io.contains_key(&t.oid)) {
+    let mut io_procs = b.io_procs.clone();
+    io_procs.extend(io_procs_of(typs.user.iter(), &type_io));
+    (type_io.into(), io_procs.into())
+}
+
+/// The I/O functions of those of `typs` in `type_io`, to their types.
+fn io_procs_of<'a>(
+    typs: impl Iterator<Item = &'a PgType>,
+    type_io: &HashMap<Oid, TypeIo, FastHash>,
+) -> HashMap<Oid, Oid, FastHash> {
+    let mut io_procs = HashMap::default();
+    for t in typs.filter(|t| type_io.contains_key(&t.oid)) {
         for f in [t.typinput, t.typoutput, t.typreceive, t.typsend] {
             io_procs.insert(f, t.oid);
         }
     }
-    (type_io.into(), io_procs.into())
+    io_procs
 }
 
 /// Where `R`'s columns are in `desc`, and how many leading columns to
@@ -849,14 +933,14 @@ fn fill_from(
         index,
     );
     if changed!(acls) {
-        rows.acls = acl::read_acls(c, src, &s, None)?;
+        rows.acls = acl::read_acls(c, src, &s, None)?.into();
     }
     if changed!(subscription) {
         rows.subscription = read_all(c, src, &s)?.into();
         rows.subscription.retain(|s| s.subdbid == db.oid);
     }
     if changed!(proc) || changed!(sqlbody) {
-        rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
+        rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?.into();
     }
     if changed!(identity_seqs) {
         rows.identity_seqs = sequence::read_identity_seqs(c, &s)?;
@@ -1169,11 +1253,11 @@ impl CatalogSnapshot {
         rows: &[(Oid, Oid)],
     ) -> Result<Option<CatalogSnapshot>> {
         /// The rows of `oids` that differ from `have`'s.
-        fn fresh<R: Row + PartialEq>(
+        fn fresh<'h, R: Row + PartialEq + 'h>(
             s: &CatalogSnapshot,
             c: &Cluster,
             x: Option<&storage::Transaction>,
-            have: &[R],
+            have: impl IntoIterator<Item = &'h R> + Copy,
             oids: &[Oid],
             key: fn(&R) -> Oid,
         ) -> Result<Vec<R>> {
@@ -1191,7 +1275,7 @@ impl CatalogSnapshot {
                 snap.curcid = snap.curcid.saturating_add(1);
                 for &o in oids {
                     for (_, r, _) in s.scan_rows_oid::<R>(x, &snap, loc, o)? {
-                        if have.iter().any(|h| key(h) == key(&r) && *h != r) {
+                        if have.into_iter().any(|h| key(h) == key(&r) && *h != r) {
                             out.push(r);
                         }
                     }
@@ -1205,7 +1289,7 @@ impl CatalogSnapshot {
                     let tids = ddl::index_tids(c, &bt, &[o])?;
                     for t in c.fetch_latest(loc, &tids)? {
                         let r: R = to_row(c, s, &t, &desc[..n], &idx, relname)?;
-                        if key(&r) == o && have.iter().any(|h| key(h) == o && *h != r) {
+                        if key(&r) == o && have.into_iter().any(|h| key(h) == o && *h != r) {
                             out.push(r);
                         }
                     }
@@ -1214,7 +1298,8 @@ impl CatalogSnapshot {
             }
             for t in c.scan(loc)? {
                 let r: R = to_row(c, s, &t?, &desc[..n], &idx, relname)?;
-                if oids.contains(&key(&r)) && have.iter().any(|h| key(h) == key(&r) && *h != r) {
+                if oids.contains(&key(&r)) && have.into_iter().any(|h| key(h) == key(&r) && *h != r)
+                {
                     out.push(r);
                 }
             }
@@ -1233,7 +1318,7 @@ impl CatalogSnapshot {
             return Ok(None);
         }
         let mut new = self.rows.clone();
-        tablecmds::swap_in(&mut new.class, class, |r| r.oid);
+        new.class.swap_in(class);
         tablecmds::swap_in(&mut new.database, dbs, |r| r.oid);
         Ok(Some(CatalogSnapshot::new(self.db, new)))
     }
@@ -1338,7 +1423,7 @@ impl CatalogSnapshot {
                 oids.len() == oids.iter().collect::<std::collections::HashSet<_>>().len()
             };
             assert!(
-                rows.class.has_index() || unique(rows.class.iter().map(|c| c.oid).collect()),
+                rows.class.user.has_index() || unique(rows.class.iter().map(|c| c.oid).collect()),
                 "duplicate pg_class row"
             );
             assert!(
@@ -1361,12 +1446,10 @@ impl CatalogSnapshot {
                 a.oprname.cmp(&b.oprname).then(key(a).cmp(&key(b)))
             });
         }
-        if !rows.index.has_index() {
-            rows.index.sort_by_key(|i| i.indexrelid);
-        }
-        if !rows.identity_seqs.is_empty() {
-            let have: std::collections::HashSet<Oid> = rows.class.iter().map(|c| c.oid).collect();
-            rows.identity_seqs.retain(|s| have.contains(&s.0));
+        for part in [&mut rows.index.sys, &mut rows.index.user] {
+            if !part.has_index() {
+                part.sort_by_key(|i| i.indexrelid);
+            }
         }
         let r = &rows;
 
@@ -1397,26 +1480,33 @@ impl CatalogSnapshot {
             (ext_db, sql_ascii, r.libraries.clone()),
             || natives_of(&r.proc, ext_db, sql_ascii, &r.libraries),
         );
-        let (type_oid, type_name_nsp) = r.typ.indexed(|v| {
+        let ((sys_oid, sys_name, _), (user_oid, user_name, ios)) = split_ix(&r.typ, |v| {
             (
                 ix(v, |t| t.oid),
                 ix(v, |t| name_key(&t.typname, t.typnamespace)),
+                std::sync::Arc::new(Memo::default()),
             )
         });
-        // type I/O depends on pg_proc too
-        let (type_io, io_procs) = type_ios_of(&r.typ, &r.proc, &proc_oid, &builtin_ios, &r.proc);
+        let (type_oid, type_name_nsp) = ((sys_oid, user_oid), (sys_name, user_name));
+        // kept with the user types; depends on pg_proc and the system types too
+        let (type_io, io_procs) = ios.get(
+            |k: &BuiltinKey| k.0.same(&r.proc) && k.1.same(&r.typ.sys),
+            (r.proc.clone(), r.typ.sys.clone()),
+            || type_ios_of(&r.typ, &r.proc, &proc_oid, &builtin_ios, &r.proc),
+        );
         let (database_oid, database_name) =
             (r.database).indexed(|v| (ix(v, |d| d.oid), ix(v, |d| d.datname.clone())));
         let (auth_oid, auth_name) =
             (r.authid).indexed(|v| (ix(v, |a| a.oid), ix(v, |a| a.rolname.clone())));
         let (nsp_oid, nsp_name) =
             (r.namespace).indexed(|v| (ix(v, |n| n.oid), ix(v, |n| n.nspname.clone())));
-        let (rel_oid, rel_name_nsp) = r.class.indexed(|v| {
+        let (rel_sys, rel_user) = split_ix(&r.class, |v| {
             (
                 ix(v, |c| c.oid),
                 ix(v, |c| name_key(&c.relname, c.relnamespace)),
             )
         });
+        let (rel_oid, rel_name_nsp) = ((rel_sys.0, rel_user.0), (rel_sys.1, rel_user.1));
         let (oper_oid, oper_name, oper_key) = r.operator.indexed(|v| {
             (
                 ix(v, |o| o.oid),
@@ -1426,8 +1516,10 @@ impl CatalogSnapshot {
                 }),
             )
         });
-        let (con_oid, con_rel) =
-            (r.constraint).indexed(|v| (ix(v, |c| c.oid), multi(v, |c| c.conrelid)));
+        let (con_sys, con_user) = split_ix(&r.constraint, |v| {
+            (ix(v, |c| c.oid), multi(v, |c| c.conrelid))
+        });
+        let (con_oid, con_rel) = ((con_sys.0, con_user.0), (con_sys.1, con_user.1));
         let (inh_parent, inh_rel) =
             (r.inherits).indexed(|v| (multi(v, |i| i.inhparent), multi(v, |i| i.inhrelid)));
         let (rng_type, rng_multi) =
@@ -1441,8 +1533,10 @@ impl CatalogSnapshot {
         });
         let (trig_oid, trig_rel) =
             (r.trigger).indexed(|v| (ix(v, |t| t.oid), multi(v, |t| t.tgrelid)));
-        let (ind_oid, ind_rel) =
-            (r.index).indexed(|v| (ix(v, |i| i.indexrelid), multi(v, |i| i.indrelid)));
+        let (ind_sys, ind_user) = split_ix(&r.index, |v| {
+            (ix(v, |i| i.indexrelid), multi(v, |i| i.indrelid))
+        });
+        let (ind_oid, ind_rel) = ((ind_sys.0, ind_user.0), (ind_sys.1, ind_user.1));
         let (coll_oid, coll_key) = r.collation.indexed(|v| {
             (
                 ix(v, |c| c.oid),
@@ -1483,7 +1577,11 @@ impl CatalogSnapshot {
             })
         };
         let (att_sys, att_user) = (att_ix(&r.attribute.sys), att_ix(&r.attribute.user));
-        CatalogSnapshot {
+        // sequences dropped since
+        let have = |s: &&(Oid, Oid, i16)| get_split(&r.class, &rel_oid, s.0).is_some();
+        let identity_seqs = (!r.identity_seqs.iter().all(|s| have(&s)))
+            .then(|| r.identity_seqs.iter().filter(have).copied().collect());
+        let mut snap = CatalogSnapshot {
             db,
             spc_costs: std::sync::OnceLock::new(),
             spc_dirty: false.into(),
@@ -1554,7 +1652,11 @@ impl CatalogSnapshot {
             omit_detached: false,
             nodetached: Default::default(),
             rows,
+        };
+        if let Some(v) = identity_seqs {
+            snap.rows.identity_seqs = v;
         }
+        snap
     }
 
     /// The catalogs as a statement with snapshot `snap` sees them: a
@@ -1709,20 +1811,22 @@ impl CatalogSnapshot {
     }
     /// RELOID
     pub fn rel(&self, oid: Oid) -> Option<&PgClass> {
-        get(&self.rows.class, &self.rel_oid, &oid)
+        get_split(&self.rows.class, &self.rel_oid, oid)
     }
     /// RELNAMENSP (`get_relname_relid`).
     pub fn rel_by_name(&self, name: &str, nsp: Oid) -> Option<&PgClass> {
         let is = |r: &&PgClass| r.relname == name && r.relnamespace == nsp;
-        let r = &self.rows.class[*self.rel_name_nsp.get(&name_key(name, nsp))?];
-        Some(r)
-            .filter(is)
-            .or_else(|| self.rows.class.iter().rfind(is))
+        by_name_split(
+            &self.rows.class,
+            &self.rel_name_nsp,
+            name_key(name, nsp),
+            is,
+        )
     }
     /// All `pg_attribute` rows of a relation by `attnum`, system columns
     /// (negative `attnum`) first.
     pub fn attributes(&self, relid: Oid) -> &[PgAttribute] {
-        let (rows, ix) = match cat::Attrs::is_sys(relid) {
+        let (rows, ix) = match Attrs::is_sys(relid) {
             true => (&self.rows.attribute.sys, &self.att_rel.0),
             false => (&self.rows.attribute.user, &self.att_rel.1),
         };
@@ -1750,15 +1854,12 @@ impl CatalogSnapshot {
     }
     /// TYPEOID
     pub fn typ(&self, oid: Oid) -> Option<&PgType> {
-        get(&self.rows.typ, &self.type_oid, &oid)
+        get_split(&self.rows.typ, &self.type_oid, oid)
     }
     /// TYPENAMENSP
     pub fn typ_by_name(&self, name: &str, nsp: Oid) -> Option<&PgType> {
         let is = |r: &&PgType| r.typname == name && r.typnamespace == nsp;
-        let r = &self.rows.typ[*self.type_name_nsp.get(&name_key(name, nsp))?];
-        Some(r)
-            .filter(is)
-            .or_else(|| self.rows.typ.iter().rfind(is))
+        by_name_split(&self.rows.typ, &self.type_name_nsp, name_key(name, nsp), is)
     }
     /// RANGETYPE
     pub fn range(&self, rngtypid: Oid) -> Option<&PgRange> {
@@ -1827,11 +1928,11 @@ impl CatalogSnapshot {
     }
     /// CONSTROID
     pub fn constraint(&self, oid: Oid) -> Option<&PgConstraint> {
-        get(&self.rows.constraint, &self.con_oid, &oid)
+        get_split(&self.rows.constraint, &self.con_oid, oid)
     }
     /// The constraints on a relation (by `conrelid`).
     pub fn constraints_of(&self, relid: Oid) -> impl Iterator<Item = &PgConstraint> {
-        list(&self.rows.constraint, &self.con_rel, &relid)
+        list_split(&self.rows.constraint, &self.con_rel, relid)
     }
     /// `find_inheritance_children`: the direct children of `parent`, by
     /// OID (none unless `relhassubclass`).
@@ -1857,12 +1958,12 @@ impl CatalogSnapshot {
     /// The rules of relation `relid` (`RelationBuildRuleLock`), by name.
     /// INDEXRELID
     pub fn index(&self, indexrelid: Oid) -> Option<&PgIndex> {
-        get(&self.rows.index, &self.ind_oid, &indexrelid)
+        get_split(&self.rows.index, &self.ind_oid, indexrelid)
     }
 
     /// `RelationGetIndexList`: a table's indexes, by OID.
     pub fn indexes_of(&self, relid: Oid) -> impl Iterator<Item = &PgIndex> {
-        list(&self.rows.index, &self.ind_rel, &relid)
+        list_split(&self.rows.index, &self.ind_rel, relid)
     }
 
     /// What `build` derives from this snapshot's rows for relation `relid`,
@@ -2031,13 +2132,13 @@ impl CatalogSnapshot {
             .flat_map(|&r| self.find_all_inheritors(r))
             .collect();
         // keys whose rows differ (or exist on one side only)
-        fn changed<R: PartialEq, K: Eq + std::hash::Hash + Clone>(
-            a: &[R],
-            b: &[R],
+        fn changed<'r, R: PartialEq + 'r, K: Eq + std::hash::Hash + Clone>(
+            a: impl IntoIterator<Item = &'r R>,
+            b: impl IntoIterator<Item = &'r R>,
             key: impl Fn(&R) -> K,
         ) -> Vec<K> {
-            let old: HashMap<K, &R> = a.iter().map(|r| (key(r), r)).collect();
-            let new: HashMap<K, &R> = b.iter().map(|r| (key(r), r)).collect();
+            let old: HashMap<K, &R> = a.into_iter().map(|r| (key(r), r)).collect();
+            let new: HashMap<K, &R> = b.into_iter().map(|r| (key(r), r)).collect();
             let mut out: Vec<K> = (old.keys())
                 .filter(|k| !new.contains_key(*k))
                 .cloned()
