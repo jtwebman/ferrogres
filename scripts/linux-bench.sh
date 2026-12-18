@@ -65,8 +65,9 @@ elif [ $what = ddl ]; then
   done
   [ -f "$build/tpch/sf1/lineitem.csv" ] || sed 's/|$//' "$build/tpch/sf1/lineitem.tbl" > "$build/tpch/sf1/lineitem.csv"
   echo "| test | stock s | ours s | ours/stock |"; echo "|---|---|---|---|"
-  for t in ddl copy; do
+  for t in ddl copy copyidx; do   # copyidx = copy with a btree on l_orderkey
     sb=9999; ob=9999
+    [ $t != copyidx ] || for p in 54391 54392; do psql -p $p -d ddlb -c "create index li_ok on li (l_orderkey)"; done
     for r in $(seq "$reps"); do
       for p in 54391 54392; do
         t0=$(tms)
