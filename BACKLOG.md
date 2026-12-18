@@ -484,7 +484,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: hash_mem asserts Memory and Disk for the spilled cases and they equal stock.
 
 ### P5-69 simple-query path CPU (select-only 0.6-0.76x, CPU/statement 1.3-1.9x)
-- status: todo
+- status: doing (p5-69 agent, Linux)
 - deps: none
 - owns: crates/server (tcop simple query, session), crates/guc, crates/query entry points
 - do: from P5-32c (Linux, re-profile with the +lse fix first): parse+plan 31% of server CPU, execute 31%, syscalls 20%, malloc/free ~5% for `SELECT abalance FROM pgbench_accounts WHERE aid = $1`. Planner trims are exhausted (P5-36 slices 1-6, P5-64). Look outside the planner: per-statement GUC resolution (resolve on SET, not per statement), clock_gettime calls per statement vs stock's (statement_timestamp once; skip timing when track_* off), syscalls per statement vs stock (strace -c both servers: recv/send batching, sigprocmask, getrusage), executor startup/shutdown per statement, result row encoding. Compare per-statement syscall counts and the non-planner parts of the profile with stock's postgres -s / perf.
