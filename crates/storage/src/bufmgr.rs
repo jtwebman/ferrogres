@@ -1918,6 +1918,9 @@ impl Pool {
     /// Put back the pages `pick` picks (`UnlockReleaseBuffer`); one with
     /// no frame is written out now if dirty (an eviction).
     fn return_held_where(&mut self, pick: &dyn Fn(&Tag) -> bool) {
+        if self.held.is_empty() {
+            return;
+        }
         let tags: Vec<Tag> = self.held.keys().filter(|t| pick(t)).copied().collect();
         for tag in tags {
             self.return_one(tag);

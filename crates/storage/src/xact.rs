@@ -1186,10 +1186,10 @@ impl Cluster {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&rel);
-        self.target_gens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&rel);
+        let mut g = self.target_gens.lock().unwrap_or_else(|e| e.into_inner());
+        (self.target_epoch).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        g.remove(&rel);
+        drop(g);
         self.catalog_files
             .lock()
             .unwrap_or_else(|e| e.into_inner())
