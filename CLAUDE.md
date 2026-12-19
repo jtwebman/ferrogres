@@ -94,7 +94,7 @@ The lead session coordinates; agents do the tasks in git worktrees.
   into hour-sized pieces when writing the brief (no time-box instruction to the agent).
 - **Agent briefs:** read upstream C in targeted ranges (grep first, then `sed -n`), not
   whole files; at the end run only clippy on the changed crates, their tests and the
-  task's own stock test, in the **foreground**; a whole-stock-binary run uses `-- --test-threads=4`
+  task's own stock test (or a few related ones by name), in the **foreground**; never the whole stock binary; the lead's batch run uses `-- --test-threads=4`
   (macOS allows 32 SysV shm segments machine-wide; two default-parallel runs exhaust it) — never `check.sh` or the suites, never
   background runs with sleep/Monitor polling loops (they wake the agent and the lead every
   few seconds); commit after each working piece; reply with a short summary (branch, what
@@ -106,8 +106,10 @@ The lead session coordinates; agents do the tasks in git worktrees.
   (merges without conflicts still break the build) plus the merged task's own stock test;
   update `BACKLOG.md` (status, Done-log line); push. Then clean up the merged task: stop processes it started
   (`ps -axo pid,command | grep -F <worktree-name>`, kill those PIDs only), `git worktree remove --force <path>`,
-  `git branch -d <branch>`, and `rm -rf build/tap-install-<worktree-name> build/tap/ferro-<worktree-name>`. Planner/executor or shared-catalog tasks:
-  run the whole stock binary (`cargo test -p server --test stock`) before merging, not just the task's test.
+  `git branch -d <branch>`, and `rm -rf build/tap-install-<worktree-name> build/tap/ferro-<worktree-name>`. No whole-stock-binary
+  run per task or merge, not even for planner/executor tasks (owner 2026-12-19: 20-30 min of tests after a 5-line change
+  is too slow); the ~10-merge batch check catches breakage, the lead fixes it then and carries on. One full test run on
+  the machine at a time.
 - About every 10 merges: `scripts/check.sh --regress` in the background (wait for its single
   completion notice, no polling), then `scripts/ferro-regress.sh --save` if the count rose.
 - Restart the lead session when its context gets long: everything it needs is in
