@@ -716,6 +716,51 @@ impl std::ops::Deref for Desc {
     }
 }
 
+/// A Seq Scan's state (`SeqScanState`), boxed: inline it made every
+/// [`Node`] 432 bytes, moved around by value through executor startup.
+pub struct SeqScanNode {
+    scan: HeapScan<'static>,
+    relid: Oid,
+    desc: Desc,
+    cols: Vec<i16>,
+    /// How many of `cols` the row returns; the others only the quals
+    /// read (`Plan::SeqScan::qual_only`): NULL in the row.
+    ret: usize,
+    missing: Vec<Option<Datum>>,
+    qual: Vec<ExprState>,
+    /// What to deform before each qual (and, last, before returning
+    /// the row): see [`scan_stages`].
+    stages: Vec<(Vec<bool>, Vec<usize>)>,
+    /// The last stage's columns a hash join probe deforms only for the
+    /// rows that find a candidate ([`Node::defer`], [`Node::fill`]).
+    later: Option<(Vec<bool>, Vec<usize>)>,
+    /// A probe's lone `int4` key: its column and where it starts in a
+    /// tuple without NULLs ([`Node::probe_int4`]).
+    key4: Option<(usize, usize)>,
+    convert: bool,
+    /// Every column is a distinct user column (no conversion): the
+    /// quals read `vals` (compiled for attno - 1, like stock's quals
+    /// over the scan slot), and a passing row's values move out of it.
+    direct: bool,
+    /// The deformed tuple and the row built from it, reused across
+    /// tuples (a row leaves as a copy once it passes the quals).
+    vals: Row,
+    row: Row,
+    /// How far the stages deformed the current tuple.
+    pos: storage::heap::DeformPos,
+    /// Tuples returned not yet counted (`pgstat_count_heap_getnext`).
+    returned: Returned,
+    /// The tuple returned last (`ss_ScanTupleSlot`'s).
+    last: Option<storage::Tid>,
+    /// A row buffer the parent handed back ([`Node::recycle`]).
+    spare: Row,
+    /// A Sample Scan's sampler.
+    sample: Option<Box<sample::SampleState>>,
+    /// `pgstat_count_heap_scan` done (at the first row, like
+    /// `table_beginscan`).
+    counted: bool,
+}
+
 /// A plan node's run-time state (`PlanState`).
 pub enum Node {
     Result {
@@ -726,48 +771,7 @@ pub enum Node {
         /// A row buffer the parent handed back ([`Node::recycle`]).
         spare: Row,
     },
-    SeqScan {
-        scan: Box<HeapScan<'static>>,
-        relid: Oid,
-        desc: Desc,
-        cols: Vec<i16>,
-        /// How many of `cols` the row returns; the others only the quals
-        /// read (`Plan::SeqScan::qual_only`): NULL in the row.
-        ret: usize,
-        missing: Vec<Option<Datum>>,
-        qual: Vec<ExprState>,
-        /// What to deform before each qual (and, last, before returning
-        /// the row): see [`scan_stages`].
-        stages: Vec<(Vec<bool>, Vec<usize>)>,
-        /// The last stage's columns a hash join probe deforms only for the
-        /// rows that find a candidate ([`Node::defer`], [`Node::fill`]).
-        later: Option<(Vec<bool>, Vec<usize>)>,
-        /// A probe's lone `int4` key: its column and where it starts in a
-        /// tuple without NULLs ([`Node::probe_int4`]).
-        key4: Option<(usize, usize)>,
-        convert: bool,
-        /// Every column is a distinct user column (no conversion): the
-        /// quals read `vals` (compiled for attno - 1, like stock's quals
-        /// over the scan slot), and a passing row's values move out of it.
-        direct: bool,
-        /// The deformed tuple and the row built from it, reused across
-        /// tuples (a row leaves as a copy once it passes the quals).
-        vals: Row,
-        row: Row,
-        /// How far the stages deformed the current tuple.
-        pos: storage::heap::DeformPos,
-        /// Tuples returned not yet counted (`pgstat_count_heap_getnext`).
-        returned: Returned,
-        /// The tuple returned last (`ss_ScanTupleSlot`'s).
-        last: Option<storage::Tid>,
-        /// A row buffer the parent handed back ([`Node::recycle`]).
-        spare: Row,
-        /// A Sample Scan's sampler.
-        sample: Option<Box<sample::SampleState>>,
-        /// `pgstat_count_heap_scan` done (at the first row, like
-        /// `table_beginscan`).
-        counted: bool,
-    },
+    SeqScan(Box<SeqScanNode>),
     IndexScan(Box<indexscan::IndexScanNode>),
     /// A Foreign Scan (nodeForeignscan.c).
     ForeignScan(Box<ForeignNode>),
@@ -816,8 +820,8 @@ pub enum Node {
     },
     Limit {
         child: Box<Node>,
-        offset: Option<ExprState>,
-        count: Option<ExprState>,
+        offset: Option<Box<ExprState>>,
+        count: Option<Box<ExprState>>,
         /// Rows still to return; `None` = not started.
         left: Option<Option<i64>>,
         /// WITH TIES: the sort columns, the last row within the count, and
@@ -1553,8 +1557,8 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             if let Some(parallel::Shared::Blocks(b)) = cx.shared(plan) {
                 scan.set_parallel(b);
             }
-            Node::SeqScan {
-                scan: Box::new(scan),
+            Node::SeqScan(Box::new(SeqScanNode {
+                scan,
                 relid: *relid,
                 desc,
                 cols: cols.clone(),
@@ -1581,7 +1585,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     .map(|ts| sample::SampleState::new(cat, ts).map(Box::new))
                     .transpose()?,
                 counted: false,
-            }
+            }))
         }
         Plan::IndexScan { .. } => {
             Node::IndexScan(Box::new(indexscan::IndexScanNode::new(cx, plan)?))
@@ -1767,11 +1771,11 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             child: Box::new(init(cx, child)?),
             offset: offset
                 .as_ref()
-                .map(|e| compile(cat, e, &Layout::new()))
+                .map(|e| compile(cat, e, &Layout::new()).map(Box::new))
                 .transpose()?,
             count: count
                 .as_ref()
-                .map(|e| compile(cat, e, &Layout::new()))
+                .map(|e| compile(cat, e, &Layout::new()).map(Box::new))
                 .transpose()?,
             left: None,
         },
@@ -2417,7 +2421,7 @@ impl<'a> Node {
     /// `WHERE CURRENT OF`.
     pub fn current_tid(&self) -> Option<(Oid, storage::Tid)> {
         match self {
-            Node::SeqScan { relid, last, .. } => last.map(|t| (*relid, t)),
+            Node::SeqScan(s) => s.last.map(|t| (s.relid, t)),
             Node::IndexScan(n) => n.current_tid(),
             Node::TidScan(n) => n.current_tid(),
             Node::Result { child: Some(c), .. } => c.current_tid(),
@@ -2455,16 +2459,10 @@ impl<'a> Node {
             Node::IndexScan(n) => n.rescan(),
             Node::Instr(i) => i.rescan(),
             // (ExecReScanSeqScan: table_rescan)
-            Node::SeqScan {
-                scan,
-                last,
-                counted,
-                sample: None,
-                ..
-            } => {
-                *last = None;
-                *counted = false;
-                scan.rescan().unwrap_or(false)
+            Node::SeqScan(s) if s.sample.is_none() => {
+                s.last = None;
+                s.counted = false;
+                s.scan.rescan().unwrap_or(false)
             }
             Node::BitmapHeapScan(n) => n.rescan(),
             Node::Result { child, done, .. } => {
@@ -2486,15 +2484,14 @@ impl<'a> Node {
     pub fn defer(&mut self, keep: &[usize]) -> bool {
         match self {
             Node::Instr(i) => i.inner.defer(keep),
-            Node::SeqScan {
-                desc,
-                cols,
-                stages,
-                later,
-                direct: true,
-                sample: None,
-                ..
-            } => {
+            Node::SeqScan(s) if s.direct && s.sample.is_none() => {
+                let SeqScanNode {
+                    desc,
+                    cols,
+                    stages,
+                    later,
+                    ..
+                } = &mut **s;
                 let (_, last) = stages.last().unwrap();
                 let (now, rest): (Vec<usize>, Vec<usize>) =
                     last.iter().partition(|j| keep.contains(j));
@@ -2522,16 +2519,20 @@ impl<'a> Node {
     pub fn fill(&mut self, cx: &ExecCx<'a>, row: &mut Row) -> Result<()> {
         match self {
             Node::Instr(i) => i.inner.fill(cx, row),
-            Node::SeqScan {
-                scan,
-                desc,
-                cols,
-                missing,
-                later: Some((need, fill)),
-                vals,
-                pos,
-                ..
-            } => {
+            Node::SeqScan(s) if s.later.is_some() => {
+                let SeqScanNode {
+                    scan,
+                    desc,
+                    cols,
+                    missing,
+                    later: Some((need, fill)),
+                    vals,
+                    pos,
+                    ..
+                } = &mut **s
+                else {
+                    unreachable!()
+                };
                 let t = scan.current();
                 let n = Some(&need[..]);
                 t.deform_some(cx.cluster, cx.io.cat, desc, n, false, vals, Some(pos))?;
@@ -2554,12 +2555,7 @@ impl<'a> Node {
     pub fn probe_col(&self, j: usize) -> Option<usize> {
         match self {
             Node::Instr(i) => i.inner.probe_col(j),
-            Node::SeqScan {
-                cols,
-                direct: true,
-                sample: None,
-                ..
-            } => Some(cols[j] as usize - 1),
+            Node::SeqScan(s) if s.direct && s.sample.is_none() => Some(s.cols[j] as usize - 1),
             _ => None,
         }
     }
@@ -2571,16 +2567,15 @@ impl<'a> Node {
     pub fn probe_int4(&mut self, i: usize) -> bool {
         match self {
             Node::Instr(n) => n.inner.probe_int4(i),
-            Node::SeqScan {
-                desc,
-                qual,
-                key4,
-                direct: true,
-                sample: None,
-                ..
-            } if qual.is_empty() && desc[i].len == 4 && desc[i].byval => {
-                *key4 = storage::heap::fixed_start(desc, i).map(|s| (i, s));
-                key4.is_some()
+            Node::SeqScan(s)
+                if s.direct
+                    && s.sample.is_none()
+                    && s.qual.is_empty()
+                    && s.desc[i].len == 4
+                    && s.desc[i].byval =>
+            {
+                s.key4 = storage::heap::fixed_start(&s.desc, i).map(|st| (i, st));
+                s.key4.is_some()
             }
             _ => false,
         }
@@ -2593,7 +2588,7 @@ impl<'a> Node {
     /// nodes don't test.
     pub fn next_probe(&mut self, cx: &ExecCx<'a>, keep: &mut Keep) -> Result<Option<Row>> {
         match self {
-            Node::SeqScan { .. } => self.seq_next(cx, Some(keep)),
+            Node::SeqScan(_) => self.seq_next(cx, Some(keep)),
             Node::Instr(i) => i.next_probe(cx, keep),
             _ => self.next(cx),
         }
@@ -2602,7 +2597,8 @@ impl<'a> Node {
     #[inline]
     pub fn recycle(&mut self, r: Row) {
         match self {
-            Node::SeqScan { spare, .. } | Node::Result { spare, .. } => *spare = r,
+            Node::SeqScan(s) => s.spare = r,
+            Node::Result { spare, .. } => *spare = r,
             Node::IndexScan(n) => n.recycle(r),
             Node::HashJoin(n) => n.recycle(r),
             Node::Instr(i) => i.inner.recycle(r),
@@ -2615,7 +2611,7 @@ impl<'a> Node {
     #[inline]
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         match self {
-            Node::SeqScan { .. } => self.seq_next(cx, None),
+            Node::SeqScan(_) => self.seq_next(cx, None),
             Node::IndexScan(n) => n.next(cx),
             Node::Instr(i) => i.next(cx),
             _ => self.next_node(cx),
@@ -2624,7 +2620,10 @@ impl<'a> Node {
 
     #[inline(never)]
     fn seq_next(&mut self, cx: &ExecCx<'a>, mut keep: Option<&mut Keep>) -> Result<Option<Row>> {
-        let Node::SeqScan {
+        let Node::SeqScan(s) = self else {
+            unreachable!()
+        };
+        let SeqScanNode {
             scan,
             relid,
             desc,
@@ -2645,10 +2644,7 @@ impl<'a> Node {
             spare,
             sample,
             counted,
-        } = self
-        else {
-            unreachable!()
-        };
+        } = &mut **s;
         loop {
             cx.check_cancel()?;
             if !*counted {
@@ -2840,7 +2836,7 @@ impl<'a> Node {
                     c.recycle(input);
                 }
             },
-            Node::SeqScan { .. } => unreachable!(),
+            Node::SeqScan(_) => unreachable!(),
             Node::IndexScan(n) => n.next(cx),
             Node::BitmapHeapScan(n) => n.next(cx),
             Node::TidScan(n) => n.next(cx),
@@ -3184,7 +3180,7 @@ impl<'a> Node {
                 done,
             } => {
                 if left.is_none() {
-                    let eval = |e: &Option<ExprState>| -> Result<Option<i64>> {
+                    let eval = |e: &Option<Box<ExprState>>| -> Result<Option<i64>> {
                         Ok(match e {
                             Some(e) => e.eval(&[], cx, None)?.map(|d| d.as_i64()),
                             None => None,

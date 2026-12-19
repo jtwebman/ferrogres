@@ -1750,7 +1750,9 @@ thread_local!(static SPARE_PAGE: std::cell::Cell<Option<Box<[u8; BLCKSZ]>>> = co
 
 impl ScanPage {
     fn new() -> Self {
-        ScanPage(Some(SPARE_PAGE.take().unwrap_or_else(|| Box::new([0; BLCKSZ]))))
+        ScanPage(Some(
+            SPARE_PAGE.take().unwrap_or_else(|| Box::new([0; BLCKSZ])),
+        ))
     }
 }
 
