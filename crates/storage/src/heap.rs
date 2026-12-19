@@ -104,6 +104,21 @@ impl RecordTypes {
     }
 }
 
+/// Where column `i` of `desc` starts in every tuple without NULLs, if it
+/// is in the leading run of fixed-width columns (`attcacheoff`); see
+/// [`HeapTuple::fixed_i32`].
+pub fn fixed_start(desc: &[Attr], i: usize) -> Option<usize> {
+    let mut off = 0usize;
+    for (k, a) in desc.iter().enumerate().take_while(|(_, a)| a.len > 0) {
+        let s = off.next_multiple_of(alignby(a.align));
+        if k == i {
+            return Some(s);
+        }
+        off = s + a.len as usize;
+    }
+    None
+}
+
 pub fn alignby(align: u8) -> usize {
     match align {
         b's' => 2,
@@ -380,6 +395,20 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
     /// Attributes physically present (`HeapTupleHeaderGetNatts`).
     pub fn natts(&self) -> usize {
         (self.infomask2 & HEAP_NATTS_MASK) as usize
+    }
+
+    /// Column `i` as a 4-byte by-value integer read in place, its start
+    /// `start` from [`fixed_start`] (a tuple without NULLs that has the
+    /// column; else `None`: deform it): a hash join probe's `int4` key
+    /// without a deform (`slot_getattr` through attcacheoff).
+    #[inline]
+    pub fn fixed_i32(&self, i: usize, start: usize) -> Option<i32> {
+        if self.infomask & HEAP_HASNULL != 0 || self.natts() <= i {
+            return None;
+        }
+        let at = self.hoff as usize + start;
+        let b = self.data.as_ref().get(at..at + 4)?;
+        Some(i32::from_le_bytes(b.try_into().unwrap()))
     }
 
     /// `att_isnull` for a present attribute (0-based).

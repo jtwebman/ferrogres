@@ -21,11 +21,16 @@ fn is_builtin(f: &Support, name: &str) -> bool {
 /// `hashint4` (`hash_uint32`), what a hash support function `f` returns for
 /// `v` when `int4` says `f` is it ([`int4_hash`]): the usual key type, hashed
 /// without the call.
-#[inline]
+#[inline(always)]
 pub fn hash_datum(f: &Support, int4: bool, v: &Datum) -> Result<u32> {
     if int4 {
         return Ok(types::hashfn::hash_uint32(v.as_i32() as u32));
     }
+    hash_call(f, v)
+}
+
+#[inline(never)]
+fn hash_call(f: &Support, v: &Datum) -> Result<u32> {
     Ok(f.call(std::slice::from_ref(v))?.as_i32() as u32)
 }
 

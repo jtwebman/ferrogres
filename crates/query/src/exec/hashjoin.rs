@@ -730,6 +730,9 @@ impl<'a> HashJoin {
                 _ => None,
             })
             .collect::<Option<Vec<_>>>();
+        if let Some([(ExprState::Slot(i), _, true)]) = probe.as_deref() {
+            outer_node.probe_int4(*i);
+        }
         Ok(HashJoin {
             jointype: *jointype,
             single_match: inner_unique.is_some() || *jointype == JoinType::Semi,
@@ -1063,9 +1066,14 @@ impl<'a> HashJoin {
                 // one where its chain has no candidate
                 // (the hash value of the row kept last: the one returned)
                 let (t, par, curbatch, kept) = (&self.t, &self.par, self.curbatch, Cell::new(0));
-                let mut keep = |vals: &[Option<types::Datum>]| -> Result<bool> {
-                    let Some(h) = hash_value(keys, vals, cx)? else {
-                        return Ok(false);
+                let mut keep = |vals: &[Option<types::Datum>], key: Option<i32>| {
+                    // (a lone int4 key the scan read: `hashint4`)
+                    let h = match key {
+                        Some(v) => types::hashfn::hash_uint32(v as u32),
+                        None => match hash_value(keys, vals, cx)? {
+                            Some(h) => h,
+                            None => return Ok(false),
+                        },
                     };
                     kept.set(h);
                     if par.is_none() && t.batch_of(h) != curbatch && t.skew.bucket(h).is_none() {

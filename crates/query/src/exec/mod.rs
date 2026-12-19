@@ -684,8 +684,10 @@ impl Drop for Returned {
     }
 }
 
-/// A [`Node::next_probe`] test over a scan's deformed tuple.
-pub type Keep<'k> = dyn FnMut(&[Option<Datum>]) -> Result<bool> + 'k;
+/// A [`Node::next_probe`] test over a scan's deformed tuple, or (second
+/// argument, `vals` then empty) over the lone `int4` key the scan read in
+/// place ([`Node::probe_int4`]).
+pub type Keep<'k> = dyn FnMut(&[Option<Datum>], Option<i32>) -> Result<bool> + 'k;
 
 /// A plan node's run-time state (`PlanState`).
 pub enum Node {
@@ -713,6 +715,9 @@ pub enum Node {
         /// The last stage's columns a hash join probe deforms only for the
         /// rows that find a candidate ([`Node::defer`], [`Node::fill`]).
         later: Option<(Vec<bool>, Vec<usize>)>,
+        /// A probe's lone `int4` key: its column and where it starts in a
+        /// tuple without NULLs ([`Node::probe_int4`]).
+        key4: Option<(usize, usize)>,
         convert: bool,
         /// Every column is a distinct user column (no conversion): the
         /// quals read `vals` (compiled for attno - 1, like stock's quals
@@ -1531,6 +1536,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 qual,
                 stages,
                 later: None,
+                key4: None,
                 convert,
                 direct,
                 vals: Vec::new(),
@@ -2528,6 +2534,27 @@ impl<'a> Node {
         }
     }
 
+    /// Have [`Node::next_probe`] read a lone `int4` probe key, tuple
+    /// column `i` ([`Node::probe_col`]), in place where it can, without a
+    /// deform: whether it will. A direct seq scan without quals (they run
+    /// first) does.
+    pub fn probe_int4(&mut self, i: usize) -> bool {
+        match self {
+            Node::SeqScan {
+                desc,
+                qual,
+                key4,
+                direct: true,
+                sample: None,
+                ..
+            } if qual.is_empty() && desc[i].len == 4 && desc[i].byval => {
+                *key4 = storage::heap::fixed_start(desc, i).map(|s| (i, s));
+                key4.is_some()
+            }
+            _ => false,
+        }
+    }
+
     /// [`Node::next`] leaving out the rows `keep` rejects: a seq scan
     /// tests each passing tuple's deformed values (see
     /// [`Node::probe_col`]) before it builds the row (a hash join's probe
@@ -2577,6 +2604,7 @@ impl<'a> Node {
             direct,
             vals,
             later: _,
+            key4,
             row,
             pos,
             returned,
@@ -2645,6 +2673,18 @@ impl<'a> Node {
             }
             returned.n += 1;
             let natts = t.natts();
+            // (the key read in place: no deform for the rows without a
+            // candidate, most of them)
+            let mut probed = false;
+            if let Some((i, start)) = *key4
+                && let Some(k) = keep.as_mut()
+                && let Some(v) = t.fixed_i32(i, start)
+            {
+                if !k(&[], Some(v))? {
+                    continue;
+                }
+                probed = true;
+            }
             if !*direct {
                 if row.capacity() == 0 {
                     *row = std::mem::take(spare);
@@ -2702,7 +2742,8 @@ impl<'a> Node {
             if pass {
                 if let Some(k) = keep.as_mut()
                     && *direct
-                    && !k(vals)?
+                    && !probed
+                    && !k(vals, None)?
                 {
                     continue;
                 }
