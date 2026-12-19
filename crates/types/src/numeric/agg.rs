@@ -4,7 +4,7 @@
 //! both; results match upstream's.
 
 use super::var::*;
-use super::{make_result, nan, ninf, num, numeric_div, pinf};
+use super::{SmallNum, make_result, nan, ninf, num, numeric_div, pinf};
 use crate::Result;
 
 /// `NumericAggState`. Start with [`NumericAggState::new`] (`calc_sum_x2`
@@ -53,8 +53,19 @@ impl NumericAggState {
         }
         self.note_scale(v.dscale());
         self.n += 1;
+        if let Some(x) = SmallNum::of(value) {
+            return self.accum_small(x);
+        }
         let neg = v.sign() == NUMERIC_NEG;
         self.sum_x.add(neg, v.weight(), v.dscale(), v.digit_iter());
+    }
+
+    /// [`accum`](Self::accum) of a finite value already unpacked (the
+    /// caller counted it: `n`, scale).
+    fn accum_small(&mut self, x: SmallNum) {
+        if !self.sum_x.add_small(x) {
+            self.sum_x.add_var(&x.var());
+        }
     }
 
     /// Integer inputs (`int2_accum`, `int8_avg_accum`, ...).
@@ -65,7 +76,7 @@ impl NumericAggState {
         // Like stock's Int128AggState (int8_avg_accum): an i128 add per row.
         self.note_scale(0);
         self.n += 1;
-        self.sum_x.int += value as i128;
+        self.accum_small(SmallNum::of_i64(value));
     }
 
     fn note_scale(&mut self, dscale: i32) {
@@ -77,7 +88,7 @@ impl NumericAggState {
         }
     }
 
-    fn accum_var(&mut self, x: &Var) {
+    pub(super) fn accum_var(&mut self, x: &Var) {
         self.note_scale(x.dscale);
         if self.calc_sum_x2 {
             self.sum_x2.add_var(&mul_var(x, x, x.dscale * 2));
@@ -295,9 +306,10 @@ struct SumAccum {
     dscale: i32,
     digits: Vec<i64>,
     uncarried: u64,
-    /// Integer inputs added up exactly (no overflow below 2^64 i64 adds);
-    /// folded into the digits by [`var`](Self::var).
-    int: i128,
+    /// Inputs that fit, added up exactly as one [`SmallNum`] (an i128 add
+    /// per row, like stock's Int128AggState for integers; the digits take
+    /// what would overflow it); folded into the digits by [`var`](Self::var).
+    small: Option<SmallNum>,
 }
 
 impl SumAccum {
@@ -310,6 +322,16 @@ impl SumAccum {
     fn add_var(&mut self, v: &Var) {
         let neg = v.sign == NUMERIC_NEG;
         self.add(neg, v.weight, v.dscale, v.digits.iter().copied());
+    }
+
+    /// Add `x` exactly into `small`; false (nothing changed) on overflow.
+    #[inline]
+    fn add_small(&mut self, x: SmallNum) -> bool {
+        let Some(s) = self.small.map_or(Some(x), |s| s.checked_add(x)) else {
+            return false;
+        };
+        self.small = Some(s);
+        true
     }
 
     /// `accum_sum_add` of a finite value given by sign, weight, dscale and
@@ -369,12 +391,12 @@ impl SumAccum {
 
     /// `accum_sum_final`: the sum, stripped.
     fn var(&self) -> Var {
-        if self.int != 0 {
+        if let Some(s) = self.small {
             let mut a = SumAccum {
-                int: 0,
+                small: None,
                 ..self.clone()
             };
-            a.add_var(&Var::from_i128(self.int));
+            a.add_var(&s.var());
             return a.var();
         }
         let nb = NBASE as i64;

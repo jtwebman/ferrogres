@@ -236,6 +236,86 @@ fn small(n: Num) -> Option<(i128, i32)> {
     Some((if neg { -m } else { m }, weight + 1 - ch.len() as i32))
 }
 
+/// A finite numeric as `m * NBASE^e` with its dscale, for arithmetic
+/// without packing between steps (the executor chains `a * (1 - b)` this
+/// way). Every operation gives the exact value the var routines would, or
+/// None when it can't (overflow, a result weight or dscale near the format
+/// limits): the caller then packs the operands and runs the general path,
+/// so results and errors are those of `numeric_add` etc.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmallNum {
+    m: i128,
+    e: i32,
+    dscale: i32,
+}
+
+/// Results with an exponent beyond this go the general way (they pack, but
+/// a further step could leave the int16 weight range).
+const SMALL_MAX_E: i32 = 1000;
+
+impl SmallNum {
+    /// The value of packed numeric `b`, if finite and short enough.
+    #[inline]
+    pub fn of(b: &[u8]) -> Option<SmallNum> {
+        let n = num(b);
+        if n.is_special() {
+            return None;
+        }
+        let (m, e) = small(n)?;
+        Some(SmallNum {
+            m,
+            e,
+            dscale: n.dscale(),
+        })
+    }
+    fn checked(m: i128, e: i32, dscale: i32) -> Option<SmallNum> {
+        (e.abs() <= SMALL_MAX_E && dscale <= NUMERIC_DSCALE_MASK as i32).then_some(SmallNum {
+            m,
+            e,
+            dscale,
+        })
+    }
+    /// `numeric_add`
+    #[inline]
+    pub fn checked_add(self, o: SmallNum) -> Option<SmallNum> {
+        let (m, e) = small_add((self.m, self.e), (o.m, o.e))?;
+        Self::checked(m, e, self.dscale.max(o.dscale))
+    }
+    /// `numeric_sub`
+    #[inline]
+    pub fn checked_sub(self, o: SmallNum) -> Option<SmallNum> {
+        let (m, e) = small_add((self.m, self.e), (-o.m, o.e))?;
+        Self::checked(m, e, self.dscale.max(o.dscale))
+    }
+    /// `numeric_mul`
+    #[inline]
+    pub fn checked_mul(self, o: SmallNum) -> Option<SmallNum> {
+        Self::checked(
+            self.m.checked_mul(o.m)?,
+            self.e + o.e,
+            self.dscale + o.dscale,
+        )
+    }
+    fn of_i64(v: i64) -> SmallNum {
+        SmallNum {
+            m: v as i128,
+            e: 0,
+            dscale: 0,
+        }
+    }
+    fn var(self) -> Var {
+        let mut v = Var::from_i128(self.m);
+        v.weight += self.e;
+        v.dscale = self.dscale;
+        v
+    }
+    /// The packed bytes (into a `Vec<u8>` or a datum).
+    #[inline]
+    pub fn pack<T: for<'b> From<&'b [u8]>>(self) -> Result<T> {
+        pack_small(self.m, self.e, self.dscale)
+    }
+}
+
 /// `x + y` of two [`small`] values, None on overflow.
 fn small_add((m1, e1): (i128, i32), (m2, e2): (i128, i32)) -> Option<(i128, i32)> {
     let scale = |m: i128, by: i32| m.checked_mul((NBASE as i128).checked_pow(by as u32)?);
@@ -1218,11 +1298,10 @@ pub fn numeric_add_to<T: for<'b> From<&'b [u8]> + From<Vec<u8>>>(a: &[u8], b: &[
             ninf()
         }));
     }
-    let dscale = x.dscale().max(y.dscale());
-    if let (Some(a), Some(b)) = (small(x), small(y))
-        && let Some((m, e)) = small_add(a, b)
+    if let (Some(a), Some(b)) = (SmallNum::of(a), SmallNum::of(b))
+        && let Some(r) = a.checked_add(b)
     {
-        return pack_small(m, e, dscale);
+        return r.pack();
     }
     make_result(&add_var(&x.var(), &y.var())).map(T::from)
 }
@@ -1248,11 +1327,10 @@ pub fn numeric_sub_to<T: for<'b> From<&'b [u8]> + From<Vec<u8>>>(a: &[u8], b: &[
             pinf()
         }));
     }
-    let dscale = x.dscale().max(y.dscale());
-    if let (Some(a), Some((m2, e2))) = (small(x), small(y))
-        && let Some((m, e)) = small_add(a, (-m2, e2))
+    if let (Some(a), Some(b)) = (SmallNum::of(a), SmallNum::of(b))
+        && let Some(r) = a.checked_sub(b)
     {
-        return pack_small(m, e, dscale);
+        return r.pack();
     }
     make_result(&sub_var(&x.var(), &y.var())).map(T::from)
 }
@@ -1284,12 +1362,10 @@ pub fn numeric_mul_to<T: for<'b> From<&'b [u8]> + From<Vec<u8>>>(a: &[u8], b: &[
             inf_times(y.is_pinf(), sign_internal(x), nan())
         }));
     }
-    let dscale = x.dscale() + y.dscale();
-    if let (Some((m1, e1)), Some((m2, e2))) = (small(x), small(y))
-        && let Some(m) = m1.checked_mul(m2)
-        && dscale <= NUMERIC_DSCALE_MASK as i32
+    if let (Some(a), Some(b)) = (SmallNum::of(a), SmallNum::of(b))
+        && let Some(r) = a.checked_mul(b)
     {
-        return pack_small(m, e1 + e2, dscale);
+        return r.pack();
     }
     let (v1, v2) = (x.var(), y.var());
     let mut r = mul_var(&v1, &v2, v1.dscale + v2.dscale);
