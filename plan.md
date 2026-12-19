@@ -127,7 +127,7 @@ Things engineers and DBAs have long wanted from Postgres. None of it competes wi
 - Transparent data encryption.
 - Column reordering.
 
-**Out of scope for now:** multi-master writes (owner 2026-12-19: local-first is read sync + writes through the server, phase 6) and built-in sharding (the Citus-style extension route covers these).
+**Out of scope for now:** multi-master writes (owner 2026-12-19: local-first is read sync + writes through the server, phase 6), home-region / geo-partitioned writes (owner 2026-12-19: few companies need it; stock row filters + RLS cover the DIY version) and built-in sharding (the Citus-style extension route covers these).
 
 ## Hard parts
 
