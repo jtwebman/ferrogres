@@ -10817,6 +10817,7 @@ impl Builder<'_> {
                     Some(h) => Plan::Agg {
                         split: crate::nodes::AggSplit::Simple,
                         grouped: false,
+                        has_aggs: false,
                         group: (keys.iter().zip(&cols))
                             .map(|((_, _, c), &col)| SortKey {
                                 col,

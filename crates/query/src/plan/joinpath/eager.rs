@@ -1069,6 +1069,7 @@ impl Builder<'_> {
             layout,
             split: AggSplit::Initial,
             grouped: false,
+            has_aggs: true,
             child: Box::new(input),
         }
     }

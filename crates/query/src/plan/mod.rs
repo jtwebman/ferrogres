@@ -6980,6 +6980,7 @@ impl Planner<'_, '_> {
                 top(Plan::Agg {
                     split: crate::nodes::AggSplit::Simple,
                     grouped: false,
+                    has_aggs: q.has_aggs,
                     group: group.clone(),
                     hashed: Some(AggHash {
                         procs,
@@ -7037,6 +7038,7 @@ impl Planner<'_, '_> {
                         split: crate::nodes::AggSplit::Simple,
                         // every GROUP BY key redundant: still AGG_SORTED
                         grouped: gc.is_empty() && !q.group_clause.is_empty(),
+                        has_aggs: q.has_aggs,
                         group,
                         hashed: None,
                         aggs,
@@ -8072,6 +8074,7 @@ impl Planner<'_, '_> {
         Plan::Agg {
             split: crate::nodes::AggSplit::Simple,
             grouped: false,
+            has_aggs: false,
             group,
             hashed: Some(AggHash {
                 procs,
