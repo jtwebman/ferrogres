@@ -641,8 +641,58 @@ fn set_var_from_non_decimal_integer_str(
     Ok((dest, cp))
 }
 
+/// [`numeric_in`]'s fast path (COPY of decimal columns): a plain
+/// `[+-]digits[.digits]` of at most 15 digits with no typmod, packed
+/// straight from its digits; the same bytes as the general path. `None`:
+/// anything else (spaces, exponent, `_`, specials, errors) takes that path.
+pub fn plain_numeric_in<T: for<'b> From<&'b [u8]>>(b: &[u8], typmod: i32) -> Option<T> {
+    if is_valid_typmod(typmod) {
+        return None;
+    }
+    let (neg, rest) = match b {
+        [b'-', r @ ..] => (true, r),
+        [b'+', r @ ..] => (false, r),
+        r => (false, r),
+    };
+    let (mut m, mut n, mut dscale, mut dp) = (0u64, 0, 0, false);
+    for &c in rest {
+        if c.is_ascii_digit() {
+            m = m * 10 + (c - b'0') as u64;
+            n += 1;
+            dscale += dp as i32;
+        } else if c == b'.' && !dp {
+            dp = true;
+        } else {
+            return None;
+        }
+        if n > 15 {
+            return None;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    // m * 10^-dscale as m' * NBASE^e: pad to whole NBASE digits (< 10^18)
+    let pad = (DEC_DIGITS - dscale % DEC_DIGITS) % DEC_DIGITS;
+    let m = (m * 10u64.pow(pad as u32)) as i128;
+    pack_small(
+        if neg { -m } else { m },
+        -(dscale + pad) / DEC_DIGITS,
+        dscale,
+    )
+    .ok()
+}
+
 /// `numeric_in`
 pub fn numeric_in(s: &str, typmod: i32) -> Result<Vec<u8>> {
+    match plain_numeric_in(s.as_bytes(), typmod) {
+        Some(v) => Ok(v),
+        None => numeric_in_general(s, typmod),
+    }
+}
+
+/// [`numeric_in`] without its fast path.
+fn numeric_in_general(s: &str, typmod: i32) -> Result<Vec<u8>> {
     let b = s.as_bytes();
     let mut cp = b.iter().take_while(|&&c| c != 0 && is_space(c)).count();
     let numstart = cp;
