@@ -20,7 +20,7 @@ use super::{ExecCx, MergeAppend, Node, Row, init, sort_fns};
 use crate::nodes::Plan;
 use errors::{Msg as ErrMsg, PgError, Result, error, sqlstate};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
@@ -48,7 +48,7 @@ enum Msg {
 /// A worker's statistics at its end: EXPLAIN ANALYZE's, with its plan's
 /// node keys in pre-order, and its table counts.
 struct WorkerEnd {
-    instr: Option<(Vec<usize>, HashMap<usize, Instr>)>,
+    instr: Option<(Vec<usize>, super::instr::HashMap<usize, Instr>)>,
     counts: crate::pgstat::WorkerCounts,
 }
 

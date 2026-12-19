@@ -6,10 +6,29 @@ use super::{ExecCx, Node, Row};
 use crate::nodes::Plan;
 use errors::Result;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::HashMap as StdMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Node keys are addresses: one multiply instead of SipHash per row.
+#[derive(Default)]
+pub struct KeyHasher(u64);
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 = (self.0 << 8 | x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+pub type HashMap<K, V> = StdMap<K, V, BuildHasherDefault<KeyHasher>>;
 
 /// Node-specific detail lines (`show_sort_info`, `show_hash_info`, ...).
 #[derive(Clone, Debug, Default)]
@@ -298,9 +317,10 @@ impl ExecCx<'_> {
 
     /// The session's shared block hits and reads so far (`pgBufferUsage`).
     pub(crate) fn blocks(&self) -> (i64, i64) {
-        let mut r = (0, 0);
-        self.stat(|s, _| r = (s.io_hits, s.io_reads));
-        r
+        self.io.env.map_or((0, 0), |e| {
+            let s = e.session.stats.borrow();
+            (s.io_hits, s.io_reads)
+        })
     }
 
     /// The session's WAL usage so far (`pgWalUsage`) if WAL is counted,
