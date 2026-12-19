@@ -857,7 +857,7 @@ impl Session {
         self.log.log(&e);
         (self.conv().error(&e, self.client_catalog().as_deref())).encode(out);
         self.xact.abort_current(&mut self.guc);
-        let sub = self.xact.tx().ok().filter(|_| self.xact.is_sub());
+        let sub = self.xact.tx_opt().filter(|_| self.xact.is_sub());
         query::portalcmds::drop_failed_cursors(&self.query, sub);
         // ReplicationSlotRelease + ReplicationSlotCleanup: no slot is held
         // across a top-level error, and temporary ones go
@@ -1544,7 +1544,7 @@ impl Session {
             self.sync_role();
             self.mark_role_synced();
         }
-        let temp = (self.xact.tx().ok()).and_then(|tx| self.query.temp_namespace(tx));
+        let temp = (self.xact.tx_opt()).and_then(|tx| self.query.temp_namespace(tx));
         // Temp tables may have been read since: learn whether the local
         // buffers are made.
         self.sync_local_buffers(temp.is_some() && self.guc.nloc_buffer == 0);
@@ -2661,7 +2661,7 @@ impl Session {
     fn portal(&mut self, name: &[u8]) -> Option<&mut Portal> {
         let g = self.xact.generation;
         // a failed subtransaction's portals stay until ROLLBACK TO cleans up
-        let tx = self.xact.tx().ok().filter(|_| !self.xact.is_aborted());
+        let tx = self.xact.tx_opt().filter(|_| !self.xact.is_aborted());
         let dead = |p: &Portal| {
             p.generation != g || p.subid.zip(tx).is_some_and(|(id, tx)| !tx.subid_live(id))
         };
@@ -2954,7 +2954,7 @@ impl Session {
         };
         rest().map_err(|e| params_context(e, &portal, params_str.as_deref()))?;
         let generation = self.xact.generation;
-        let subid = self.xact.tx().ok().map(|t| t.subid());
+        let subid = self.xact.tx_opt().map(|t| t.subid());
         self.portals.insert(
             portal,
             Portal {

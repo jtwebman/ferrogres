@@ -1596,22 +1596,27 @@ fn start_rows<'c, 'p>(
         )?;
         return Ok(Rows::Done(n, rows.into_iter()));
     }
-    // RETURNING reads the row, then ctid and tableoid.
-    let mut layout: Layout = attrs
-        .iter()
-        .enumerate()
-        .map(|(i, a)| ((*rti, a.attnum), i))
-        .collect();
-    layout.insert((*rti, -1), attrs.len());
-    layout.insert((*rti, -6), attrs.len() + 1);
-    // then the FROM/USING tables' columns RETURNING reads
-    let extras = match operation {
-        CmdType::Insert => Vec::new(),
-        _ => crate::analyze::returning_extras(*rti, returning),
+    // RETURNING reads the row, then ctid and tableoid. (Not built for a
+    // statement with neither RETURNING nor view checks: per statement.)
+    let mut layout = Layout::new();
+    let extras = if returning.is_empty() && wcos.is_empty() {
+        Vec::new()
+    } else {
+        layout = (attrs.iter().enumerate())
+            .map(|(i, a)| ((*rti, a.attnum), i))
+            .collect();
+        layout.insert((*rti, -1), attrs.len());
+        layout.insert((*rti, -6), attrs.len() + 1);
+        // then the FROM/USING tables' columns RETURNING reads
+        let extras = match operation {
+            CmdType::Insert => Vec::new(),
+            _ => crate::analyze::returning_extras(*rti, returning),
+        };
+        for (i, v) in extras.iter().enumerate() {
+            layout.insert((v.varno, v.varattno), attrs.len() + 2 + i);
+        }
+        extras
     };
-    for (i, v) in extras.iter().enumerate() {
-        layout.insert((v.varno, v.varattno), attrs.len() + 2 + i);
-    }
     // (OLD/NEW appear only in RETURNING)
     if !returning.is_empty() {
         old_new_layout(&mut layout, *rti, attrs, attrs.len() + 2 + extras.len());

@@ -667,7 +667,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
   47 vs 24 ms with 4.6 vs 3.5 MB on disk, merge join + incsort + group agg 164 vs 111 ms).
 
 ### P5-88 per-statement overhead outside the planner (executor startup, session code, rewrite)
-- status: doing (p5-88c), (slice b done p5-88b 2026-12-19: shared tuple descs per snapshot, PerThread shard per thread, send_notices fast path, boxed Prepared, no utility clock read; macOS -1% instructions/xact; Linux after-numbers lost to a shared-volume collision. Next slice c: Prepared drop, expression compile, target-table setup, IndexKeys::new cache (see slice-b note)), slice a done p5-88a 2026-12-19: rewrite fast path, prune_opt not a bug; slice b p5-88b 2026-12-19: shared tuple descs, send_notices fast path, boxed Prepared, session per-statement trims (~1% instr/xact); next: Linux after-numbers on a quiet volume, then the gaps in the slice-b note)
+- status: doing (p5-88c; slice c on branch p5-88c 2026-12-19: per-message read/UTF-8/ps trims, no tx error per message, call args compiled in place, RETURNING layout and check_function_vars skipped when unused; macOS tpcb -1.2% / select-only -1.3% instr; macOS xctrace bucket scripts in baseline/p570/macos), (slice b done p5-88b 2026-12-19: shared tuple descs per snapshot, PerThread shard per thread, send_notices fast path, boxed Prepared, no utility clock read; macOS -1% instructions/xact; Linux after-numbers lost to a shared-volume collision. Next slice c: Prepared drop, expression compile, target-table setup, IndexKeys::new cache (see slice-b note)), slice a done p5-88a 2026-12-19: rewrite fast path, prune_opt not a bug; slice b p5-88b 2026-12-19: shared tuple descs, send_notices fast path, boxed Prepared, session per-statement trims (~1% instr/xact); next: Linux after-numbers on a quiet volume, then the gaps in the slice-b note)
 - deps: none
 - owns: crates/query/src/exec/init, crates/query/src/rewrite, crates/server/src/session.rs
 - do: from P5-32d tpcb buckets (us/xact stock -> ours, Linux): exec_init 4.6 -> 10.5 (c=1) / 6.5 -> 15.0 (c=8); rewrite 0.5 -> 3.4 / 1.2 -> 4.4 (a no-op rewrite on plain tables); simple_query_other 2.7 -> 8.9 / 5.3 -> 16.5 plus prepare_other + other(session) 3.3 -> 10.9 / 5.0 -> 17.6. Also select-only c=1 profile: `vacuumlazy::prune_opt_then` 6.9% on the read path (stock's heap_page_prune_opt only prunes when the page's prune hint says so and it is nearly full; check ours does not enter prune_and_freeze per fetch), `Session::hot` 0.6%, `rel_by_name` 1.2%. Use build/scratch-style buckets (`baseline/p570/buckets.sh`, LEAF=1 DRILL="exec_init rewrite simple_query_other").
@@ -707,6 +707,26 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
   ~0.5 (recheck + arg compile, btree_shared probe, opfamily lookups per qual: cacheable per index+opno); `target` ~0.85 (open_indexes_as 0.23,
   open_toast rebuilding ToastInfo per statement 0.10, RelTriggers::load 0.08); Layout hash maps per node ~0.3; exec_init memmove of `Node`
   (432 B) / `Prepared` returns inside prepare_full ~0.45; `statement_snapshot` 0.3; `session_cx` authid_by_name per utility statement 0.1.
+- slice c (p5-88c, 2026-12-19, macOS only): **landed**: (1) a simple Query's text is the message's bytes when valid UTF-8 (`String::from_utf8`,
+  no `from_utf8_lossy` copy: its per-char scan was ~0.3% of tpcb session CPU); (2) `wire::read_body` reads a message <= 64 kB with one
+  `read_exact` (it was `read_to_end` from an empty Vec: doubling reallocs + probe reads, ~0.9%; bigger messages still grow as data arrives);
+  (3) ps display reuses its buffer, ASCII uppercase in place; (4) `refresh_log` per protocol message read the transaction via `tx().ok()`,
+  building and dropping a "no storage transaction is open" PgError whenever idle (`Xact::tx_opt`); (5) `call_args`: a call with every
+  argument positional compiles `f.args` in place (expand_function_arguments deep-cloned each argument tree at every nesting level and
+  parsed proargdefaults); (6) ModifyTable builds its RETURNING layout only with RETURNING or WCOs; (7) `check_function_vars` returns at
+  once without a function RTE (it walked every Var of the query per statement). **Instructions** (`/usr/bin/time -l` on the server,
+  autovacuum off, data dir cloned fresh per run from a vacuumed scale-10 snapshot, 3 alternating pairs each, load 7-10): tpcb (15k xacts,
+  fresh data: FPIs included) 1.880M -> 1.858M instr/xact (-22k, -1.2%, every pair); select-only (100k) 205.6k -> 202.9k (-1.3%, every pair).
+  xctrace CPU Profiler (on-CPU samples, tpcb synchronous_commit=off; `baseline/p570/macos/README`): other(session) 5.1% -> 4.3% of session
+  samples, exec_init 7.2 -> 6.9%, simple_query_other 6.3% (unchanged). **Gaps left** (shares of tpcb session samples, macOS): dropping
+  `Prepared` 1.35% (Planned 47% of it: Plan nodes, `Level` rtable/HashMaps; Query 40%): fewer allocations in analyzer/planner output;
+  exec_init 6.9%: expr compile ~24% of it (`implementation_in`'s `PerThread` std Mutex is pthread on macOS, cheap futex on Linux, so less
+  there), `HeapScan::with` zeroes an 8 kB page Box per SeqScan (alloc_zeroed + memset ~5% of exec_init; the page copy overwrites it:
+  needs a storage change, uninit or reused buffer), memmove of `Node` returns ~8%, `Layout` hash maps per node ~5%; parse:
+  `Keyword::lookup` binary search memcmp ~0.9% of all session CPU (kwlookup.c uses a perfect hash); other(session): two clock reads per
+  statement (report_active/report_idle, as stock; slow gettimeofday on macOS, vDSO on Linux), `refresh_log` Log mutex + memo per
+  message, `FrontendMessage::decode` copies the query out of the body, a poll per message (`wait_readable`); `exec_cx` 0.5%
+  (ExecCx::new vectors, explain::plan_children walk). Linux after-numbers still needed (`bench.sh` + buckets tpcb:1/8).
 
 ### P5-89 COPY into a btree-indexed table: 1.35x on Linux
 - status: done (P5-93 Linux copyidx 1.13x <= 1.15x target; leftovers: CSV parse now ~ the btree share, pool per insert, mkscankey from values) (slice b done p5-89b 2026-12-19: WAL records into a reused buffer, needs_wal cached per session (generation-checked), HeldMap Vec, one page buffer per descent; macOS copy+btree server CPU 1.13x -> ~1.0x stock, WAL records unchanged; Linux copyidx re-check pending (lead's re-baseline); next: pool per insert, mkscankey from values), slice a done p5-89 2026-12-19: numeric_in fast path for plain decimals, held-map reuse per writing pool, Buffers::log copies in a Vec; Linux copyidx 1.31 -> 1.27x, plain COPY 1.07 -> 0.91-0.94x. Slice b done p5-89b 2026-12-19 (macOS only, needs a Linux linux-bench.sh ddl run): HeldMap, records into a reused buffer, descent page buffer reused; 2M-row COPY+btree server instructions -3.2%, user CPU -10%, ours/stock ~1.13 -> ~1.0x on macOS (see note))

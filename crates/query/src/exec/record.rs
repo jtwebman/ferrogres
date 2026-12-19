@@ -510,6 +510,10 @@ pub fn record_support(cat: &CatalogSnapshot, prosrc: &str) -> Option<types::Supp
 // ponytail: Vars inside sublinks are not checked.
 pub fn check_function_vars(io: &IoCx, q: &crate::nodes::Query) -> Result<()> {
     use crate::nodes::RteKind;
+    // (no function in FROM, nothing to check: no walk per statement)
+    if !(q.rtable.iter()).any(|r| matches!(r.kind, RteKind::Function { .. })) {
+        return Ok(());
+    }
     let name = |t| crate::analyze::format_type_be(io.cat, io.sp, t);
     for e in q.exprs() {
         for v in e.vars() {
