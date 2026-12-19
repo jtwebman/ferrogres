@@ -9,7 +9,6 @@
 //! keys (`= ANY`), skip scans, or cross-type redundancy checks.
 
 use super::*;
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub const BT_LESS: u16 = 1;
@@ -66,6 +65,40 @@ impl std::ops::Deref for Itup {
 /// [`BtScan::spare`] and how long (0: a TIDs-only scan's), its offset.
 type Match = (Tid, u16, u16, u16);
 
+/// The current page's matches still to return (a page is read into an
+/// empty one): a Vec and the next one's place.
+#[derive(Default)]
+struct Queue {
+    v: Vec<Match>,
+    pos: usize,
+}
+
+impl Queue {
+    #[inline]
+    fn push_back(&mut self, m: Match) {
+        self.v.push(m);
+    }
+
+    #[inline]
+    fn pop_front(&mut self) -> Option<Match> {
+        match self.v.get(self.pos) {
+            Some(&m) => {
+                self.pos += 1;
+                Some(m)
+            }
+            None => {
+                self.clear();
+                None
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.v.clear();
+        self.pos = 0;
+    }
+}
+
 /// An open scan. Iterating gives each matching heap TID with its index
 /// tuple (for index-only scans: [`deform`] it with [`BtIndex::atts`]).
 pub struct BtScan<'a> {
@@ -74,7 +107,7 @@ pub struct BtScan<'a> {
     keys: Vec<Key>,
     backward: bool,
     /// Matches of the current page (`so->currPos.items`).
-    buf: VecDeque<Match>,
+    buf: Queue,
     /// The item last returned, and those [`BtScan::kill_prior`] marked
     /// (`kill_prior_tuple`, `killedItems`), on page `cur`.
     last: Option<(u16, Tid)>,
@@ -261,7 +294,7 @@ impl<'a> BtScan<'a> {
             ix,
             keys: Vec::new(),
             backward,
-            buf: VecDeque::new(),
+            buf: Queue::default(),
             last: None,
             killed: Vec::new(),
             cur: P_NONE,
@@ -864,7 +897,7 @@ impl<'a> BtScan<'a> {
     }
 
     /// [`Self::readpage`]'s reading of the page: its matches into `buf`.
-    fn read_items(&self, p: &[u8], off: u16, buf: &mut VecDeque<Match>) -> Result<PageRead> {
+    fn read_items(&self, p: &[u8], off: u16, buf: &mut Queue) -> Result<PageRead> {
         let next = if self.backward {
             opaque_prev(p)
         } else {

@@ -361,11 +361,12 @@ pub(crate) fn write_meta(p: &mut [u8], m: &Meta) {
 
 // --- index tuples ---
 
-#[inline]
+#[inline(always)]
 pub(crate) fn read_tid(b: &[u8], at: usize) -> Tid {
+    let b: &[u8; 6] = b[at..at + 6].try_into().unwrap();
     (
-        (u16_at(b, at) as u32) << 16 | u16_at(b, at + 2) as u32,
-        u16_at(b, at + 4),
+        (u16::from_le_bytes([b[0], b[1]]) as u32) << 16 | u16::from_le_bytes([b[2], b[3]]) as u32,
+        u16::from_le_bytes([b[4], b[5]]),
     )
 }
 pub(crate) fn write_tid(b: &mut [u8], at: usize, (blk, off): Tid) {
