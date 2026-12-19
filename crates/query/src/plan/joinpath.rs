@@ -2451,6 +2451,9 @@ struct Solver<'s, 'a> {
     /// RHSs) and outer joins over its partitions, for parameterized paths
     /// (set with `joininfo`).
     kid_param: RefCell<Option<KidParam>>,
+    /// [`Solver::unneeded_width`] by relation set: the same for every
+    /// path of a join relation (stock computes it once in build_joinrel_tlist).
+    unneeded: RefCell<HashMap<BTreeSet<usize>, i32>>,
 }
 
 /// [`Solver::scansel_cache`]: (clause, outer side is left, btree family,
@@ -2499,6 +2502,9 @@ impl<'a> Solver<'_, 'a> {
     /// The relations outside `rels` that LATERAL references in them read
     /// (a path's `required_outer`).
     fn req(&self, rels: &BTreeSet<usize>) -> BTreeSet<usize> {
+        if self.lateral.is_empty() {
+            return BTreeSet::new();
+        }
         (rels.iter())
             .filter_map(|r| self.lateral.get(r))
             .flatten()
@@ -3993,6 +3999,9 @@ impl<'a> Solver<'_, 'a> {
         let Some(rt) = self.est.reltarget_cur else {
             return 0;
         };
+        if let Some(&w) = self.unneeded.borrow().get(rels) {
+            return w;
+        }
         let mut w = 0;
         for &r in rels {
             let (Some(atts), Some(relid)) = (rt.get(&r), self.est.rel_relid(LVL, r)) else {
@@ -4004,6 +4013,7 @@ impl<'a> Solver<'_, 'a> {
                 }
             }
         }
+        self.unneeded.borrow_mut().insert(rels.clone(), w);
         w
     }
 
@@ -8735,6 +8745,7 @@ impl Planner<'_, '_> {
                     pairs: &pairs,
                     nrtable: q.rtable.len(),
                     joininfo: RefCell::default(),
+                    unneeded: RefCell::default(),
                     ec_made: &ec_made,
                     sel_cache: RefCell::default(),
                     scansel_cache: RefCell::default(),
