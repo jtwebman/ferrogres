@@ -959,7 +959,11 @@ fn run_worker(
         preorder(&planned.plan, &mut all);
         (all.iter().map(|p| i.resolve(p)).collect(), i.take_all())
     });
-    let counts = session.stats.borrow().worker_counts();
+    let mut counts = session.stats.borrow().worker_counts();
+    if let Some(t) = session.temp_files.borrow().as_ref() {
+        let (r, w) = t.temp_blocks();
+        counts.temp = (r as i64, w as i64);
+    }
     (r, Some(Box::new(WorkerEnd { instr, counts })))
 }
 

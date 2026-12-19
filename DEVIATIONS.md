@@ -546,3 +546,13 @@ counts that as sent. Every other assertion is stock's. Client-visible
 difference: the killed session's client gets "terminating connection
 because of crash of another server process" (stock: nothing after SIGKILL,
 "unexpected SIGQUIT signal" after SIGQUIT); both tests accept either.
+
+## EXPLAIN: no "Planning: Buffers" line (P5-80)
+
+Stock's planner reads pg_class/pg_attribute/pg_index and statistics through
+the buffer pool (syscache misses), so `EXPLAIN (ANALYZE, BUFFERS)` often
+prints a `Planning:` section with `Buffers: shared hit=N`. Our catalog is
+in memory, so planning touches no counted buffers and, as stock does when
+the counts are zero, the line is not printed. We don't invent counts.
+
+No expected-file overrides (regression tests that show it mask or omit it).

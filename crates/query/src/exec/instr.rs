@@ -109,6 +109,8 @@ pub struct Instr {
     // ponytail: no dirtied/written/local/temp counts (storage keeps no
     // per-session ones); those print as 0.
     pub blocks: (i64, i64),
+    /// Temp blocks read and written under this node.
+    pub temp: (i64, i64),
     /// WAL records, full page images, bytes and image bytes written under
     /// this node (`walusage`, children included).
     pub wal: [i64; 4],
@@ -139,6 +141,8 @@ impl Instr {
         }
         self.blocks.0 += o.blocks.0;
         self.blocks.1 += o.blocks.1;
+        self.temp.0 += o.temp.0;
+        self.temp.1 += o.temp.1;
         for (a, b) in self.wal.iter_mut().zip(o.wal) {
             *a += b;
         }
@@ -329,6 +333,18 @@ impl ExecCx<'_> {
         (h + v.0, r + v.1)
     }
 
+    /// The session's temp blocks read and written so far.
+    pub(crate) fn temp_blocks(&self) -> (i64, i64) {
+        self.io.env.map_or((0, 0), |e| {
+            let (r, w) = e.session.temp_files.borrow().as_ref().map_or((0, 0), |t| {
+                let (r, w) = t.temp_blocks();
+                (r as i64, w as i64)
+            });
+            let x = e.session.stats.borrow().io_temp;
+            (r + x.0, w + x.1)
+        })
+    }
+
     /// The session's WAL usage so far (`pgWalUsage`) if WAL is counted,
     /// as [`Instr::wal`] keeps it.
     pub(crate) fn wal_usage(&self) -> Option<[i64; 4]> {
@@ -403,6 +419,7 @@ impl<'a> InstrNode {
         let prev = ins.cur.replace(self.key);
         let t = ins.timing.then(super::clock::now);
         let b0 = cx.blocks();
+        let t0 = cx.temp_blocks();
         let w0 = cx.wal_usage();
         let first = !std::mem::replace(&mut self.started, true);
         if first {
@@ -412,7 +429,10 @@ impl<'a> InstrNode {
         ins.cur.set(prev);
         let el = t.map_or(0.0, |t| super::clock::secs(super::clock::now() - t));
         let b1 = cx.blocks();
+        let t1 = cx.temp_blocks();
         ins.with(self.key, |i| {
+            i.temp.0 += (t1.0 - t0.0).max(0);
+            i.temp.1 += (t1.1 - t0.1).max(0);
             i.blocks.0 += (b1.0 - b0.0).max(0);
             i.blocks.1 += (b1.1 - b0.1).max(0);
             cx.add_wal(w0, i);

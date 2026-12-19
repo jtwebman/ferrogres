@@ -9859,6 +9859,19 @@ fn explainanalyze() {
     assert!(sum.statements > 50, "{sum:?}");
 }
 
+/// P5-80: `sql/explain_temp_buffers.sql` (EXPLAIN BUFFERS' temp read/written
+/// of a spilling sort and hash aggregate, per-worker HashAggregate lines
+/// under Gather Merge, the Planning section's Buffers line) through
+/// `difftest`: zero differences.
+#[test]
+fn explain_temp_buffers() {
+    difftest_file(
+        "explain_temp_buffers.sql",
+        include_str!("sql/explain_temp_buffers.sql"),
+        8,
+    );
+}
+
 /// P5-45: `sql/explain_subplan_loops.sql` (EXPLAIN ANALYZE loops of a
 /// nested loop's unparameterized inner side under a correlated SubPlan,
 /// which ours used to square) through `difftest`: zero differences.
