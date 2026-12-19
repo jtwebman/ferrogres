@@ -20,7 +20,7 @@ that isn't in this file is done.
   0.85-0.97 c=32 (P5-74: block reads = stock; the gap is ~2x user CPU per statement outside storage: P5-75);
   COPY plain 1.08x, with btree 1.57x (P5-72); create/drop macOS 0.96-1.03x after P5-73 (no Linux number: P5-76).
 - **Perf next, by impact:**
-  P5-72 (COPY with index, doing), P5-82 (IOS count), P5-79 (hash join probe per row, Q17), P5-81 (EXPLAIN ANALYZE overhead), P5-80 (EXPLAIN parity), P5-76 (DROP buffer scan, then create/drop on Linux), P5-77 (HashAgg
+  P5-82 (IOS count, doing), P5-79 (hash join probe per row, Q17), P5-81 (EXPLAIN ANALYZE overhead), P5-80 (EXPLAIN parity), P5-76 (DROP buffer scan, then create/drop on Linux), P5-77 (HashAgg
   leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
 - **Measurement scripts:** build/scratch/p570/ (tpcb stock/main/branch rotation, strace, per-function buckets) and
   build/scratch/p574/ (-S reads, strace, profiles); gitignored, main checkout only.
@@ -513,7 +513,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q13/Q17 serial+default before/after on Linux; per-worker row split like stock's; md5 = stock.
 
 ### P5-72 COPY into an indexed table (1.41-1.57x): btree inserts by leaf run
-- status: doing (p5-72)
+- status: done (p5-72 2026-12-19: btree insert was ~2.3x stock CPU per insert, spread thin (CSV parse and heap insert already = stock). WAL record assembled in one presized buffer with the item moved in, index tuple/scan key without regrowth, _bt_binsrch_insert append shortcut (last item first), no lock_timeout lookup for non-unique inserts, dedup keeps TIDs as bytes and works on the held leaf in place, TargetBlocks checked against a cluster-wide forget epoch (no mutex per insert), return_held_where early out. macOS SF1 lineitem COPY with btree on l_orderkey, checkpoints off, server CPU ours/stock 1.29 -> 1.18 (wall 1.08 -> 0.99). pg_waldump of a 50k-row COPY: all 51,610 Btree/Heap2 records = stock in order/type/size. 16 related stock tests green; crashtest + whole stock binary wait for the batch check; Linux -> P5-32d. Left: per-insert buffer-pool state (hash map alloc), repeated held-page lookups, rest of record assembly, descent after a full leaf copies pages (each 0.5-2%); stock writes 3 FPI_FOR_HINT for the new heap's FSM, we write none (pre-existing) -> P5-83)
 - deps: none
 - owns: crates/storage (nbtree insert), crates/query copy.rs
 - do: from P5-32c: COPY lineitem with btree on l_orderkey: 46% btree insert, 27% CSV parse. Stock inserts one index tuple at a time too, so first compare per-insert cost (re-profile with the +lse fix): leaf binary search, index tuple build allocations (P5-59: 5%), dedup passes (5%), WAL record assembly. Then consider keeping the leaf locked across consecutive inserts into the same rightmost leaf only if stock-identical WAL can be kept (one INSERT_LEAF per tuple).
@@ -581,6 +581,13 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: crates/query/src/exec (index-only scan), crates/storage nbtree scan / visibility map reads
 - do: from P5-71: serial `select count(*) from lineitem` by Index Only Scan 942 ms vs stock 382 ms under EXPLAIN ANALYZE (re-measure without ANALYZE, P5-81). Known from P5-55: VM read through the buffer pool per tuple (~8%, stock keeps the VM page pinned: IndexOnlyScanState ioss_VMBuffer), an encoding check per output column. Profile and fix.
 - done when: IOS count(*) on lineitem within ~1.1x stock (macOS), Buffers = stock.
+
+### P5-83 FPI_FOR_HINT records for a new heap's FSM pages (WAL parity)
+- status: todo
+- deps: none
+- owns: crates/storage (freespace.rs, hint-bit / MarkBufferDirtyHint WAL path)
+- do: from P5-72: a COPY of 50k rows into a fresh table: stock writes 3 FPI_FOR_HINT records for the heap's free space map, ours none (main too). Check freespace.c fsm_set_avail / MarkBufferDirtyHint with wal_log_hints/checksums off: why stock logs an FPI there (FSM pages modified as hints after a checkpoint) and match it.
+- done when: pg_waldump record list of that COPY = stock including FPI_FOR_HINT; a stock test.
 
 ### P5-78 one walk for prepare's extras (from P5-75)
 - status: done (p5-78 2026-12-19: functions collected inside the permission-marking walk and the post-rewrite gather (same orders), second SQL-function inlining pass dropped (query_rewrite inlines; recursive SQL functions no longer get one extra level, = stock), marking in analyze::analyze_stmt, perm gather/view check/RLS perms in plan::flatten_perms, whole-row nulling/subquery output pruning/const folding in plan::preprocess_query. macOS plan_timing prepare us: SELECT 5.64-6.00 -> 5.41-5.74, UPDATEs ~6.5 -> ~6.2, INSERT ~4.1 -> ~3.95; instr/statement UPDATE 121.5k -> 118.3k; 'prepare other' bucket ~1.3 -> ~0.25 us. 31 related stock tests green; whole stock binary waits for the batch check. Left: marking per RTE in the analyzer (~0.2 us, our UPDATE full-column tlists and join alias vars differ from stock); Linux bucket table goes into P5-32d (p570/buckets.sh plan regex updated))
@@ -777,6 +784,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-19 P5-72: COPY into an indexed table server CPU 1.29x -> 1.18x stock (macOS), btree WAL = stock; new P5-83.
 - 2026-12-19 P5-71: TPC-H Q13 1.83x -> 1.25x default / 1.04x serial, Q17 1.32x -> 1.20x (macOS); new P5-79..P5-82.
 - 2026-12-19 P5-78: prepare extras folded into analysis/planning, prepare 3-6% faster on macOS.
 - 2026-12-19 P5-75: per-statement executor startup/prepare caches (IndexInfo + btree descriptor per snapshot, per-thread cache shards, RelPerm bitsets); whole stock binary deferred to the batch check; new P5-78.
