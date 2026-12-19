@@ -117,14 +117,16 @@ pub(super) enum State {
         count: i64,
         sum: i64,
     },
-    Numeric(NumericAggState),
+    // (the larger states boxed: hashed aggregation keeps a state per group
+    // in one array, which stays small, as stock's 16-byte per-group data)
+    Numeric(Box<NumericAggState>),
     Float([f64; 3]),
-    Interval(types::datetime::timestamp::IntervalAggState),
+    Interval(Box<types::datetime::timestamp::IntervalAggState>),
     /// string_agg's buffer: every input after its delimiter, and the first
     /// delimiter's length (`cursor`), dropped at the end.
     Str(Option<(Vec<u8>, usize)>),
-    Arr(ArrayBuild),
-    Json(Option<super::jsonfuncs::AggState>),
+    Arr(Box<ArrayBuild>),
+    Json(Box<Option<super::jsonfuncs::AggState>>),
 }
 
 /// `ArrayBuildState` / `ArrayBuildStateArr`: the inputs so far (`None`
@@ -741,26 +743,26 @@ impl AggRun {
                 no_value: self.init.is_none(),
             },
             Trans::IntAvg => State::IntAvg { count: 0, sum: 0 },
-            Trans::Numeric { x2 } => State::Numeric(NumericAggState::new(x2)),
+            Trans::Numeric { x2 } => State::Numeric(Box::new(NumericAggState::new(x2))),
             Trans::Float => State::Float([0.0; 3]),
             Trans::IntervalAgg => State::Interval(Default::default()),
             Trans::StringAgg => State::Str(None),
-            Trans::ArrayAgg { .. } | Trans::RangeAgg { .. } => State::Arr(ArrayBuild::default()),
-            Trans::Json { .. } => State::Json(None),
+            Trans::ArrayAgg { .. } | Trans::RangeAgg { .. } => State::Arr(Default::default()),
+            Trans::Json { .. } => State::Json(Default::default()),
         }
     }
 
     /// `initialize_aggregate`'s copy of a by-reference initial value into
     /// the aggregate context: float8_accum's `{0,0,0}` (a 48-byte float8
     /// array), int2/int4_avg_accum's `{0,0}` (40 bytes of int8 array).
-    fn track_init(&self, m: &mut Aset, g: &mut TransMem) {
+    fn track_init(&self, m: &mut Aset, g: &mut Group) {
         let size = match (&self.trans, self.transref, &self.init) {
             (Trans::Float, ..) => 48,
             (Trans::IntAvg, ..) => 40,
             (Trans::Generic { .. }, Some(len), Some(d)) => datum_size(len, d, false),
             _ => return,
         };
-        g.c[0] = m.alloc(size);
+        g.more().mem.c[0] = m.alloc(size);
     }
 
     /// The allocations the transition function made for input `a` in the
@@ -770,14 +772,12 @@ impl AggRun {
     /// other `internal` states (array_agg of arrays, range_agg, the json
     /// aggregates, interval avg) and numeric's carry digit after 9999 inputs
     /// aren't counted.
-    fn track(
-        &self,
-        m: &mut Aset,
-        g: &mut TransMem,
-        st: &State,
-        a: &[Option<Datum>],
-        old: Option<Option<Datum>>,
-    ) {
+    fn track(&self, m: &mut Aset, g: &mut Group, a: &[Option<Datum>], old: Option<Option<Datum>>) {
+        let (st, more) = (g.state.as_ref().unwrap(), &mut g.more);
+        // (the group's chunks, made when one is first counted)
+        fn mem(more: &mut Option<Box<GroupMore>>) -> &mut TransMem {
+            &mut more.get_or_insert_default().mem
+        }
         // (a Finalize Agg's combine functions: not counted)
         if self.split == AggSplit::Final {
             return;
@@ -804,11 +804,12 @@ impl AggRun {
                         Some(n) => m.alloc(datum_size(len, n, from_input(n))),
                         None => Chunk::None,
                     };
-                    m.free(std::mem::replace(&mut g.c[0], c));
+                    m.free(std::mem::replace(&mut mem(more).c[0], c));
                 }
             }
             // varlena.c makeStringAggState, stringinfo.c enlargeStringInfo
             (Trans::StringAgg, State::Str(Some((buf, _)))) => {
+                let g = mem(more);
                 if g.c[0] == Chunk::None {
                     g.c[0] = m.alloc(24);
                     g.c[1] = m.alloc(1024);
@@ -832,6 +833,7 @@ impl AggRun {
                 },
                 State::Arr(b),
             ) => {
+                let g = mem(more);
                 if g.c[0] == Chunk::None {
                     g.c[0] = m.alloc(48);
                     g.c[1] = m.alloc(64);
@@ -855,6 +857,7 @@ impl AggRun {
             (Trans::Numeric { x2 }, _)
                 if self.argtype == typoid::NUMERIC || (*x2 && self.argtype == typoid::INT8) =>
             {
+                let g = mem(more);
                 if g.c[0] == Chunk::None {
                     g.c[0] = m.alloc(144);
                 }
@@ -886,7 +889,9 @@ impl AggRun {
                 }
             }
             // numeric.c makeInt128AggState (int8_avg_accum, int2/4_accum)
-            (Trans::Numeric { .. }, _) if g.c[0] == Chunk::None => g.c[0] = m.alloc(48),
+            (Trans::Numeric { .. }, _) if mem(more).c[0] == Chunk::None => {
+                mem(more).c[0] = m.alloc(48)
+            }
             _ => {}
         }
     }
@@ -1339,7 +1344,7 @@ impl AggRun {
                     items: Some(arr.items),
                 };
                 match &mut st.items {
-                    None => *st = o,
+                    None => **st = o,
                     Some(items) => {
                         if *arrays && (st.dims != o.dims || st.lbs != o.lbs) {
                             return Err(error!(
@@ -1447,7 +1452,7 @@ impl AggRun {
                 let items: Vec<Datum> = b.into_items().into_iter().flatten().collect();
                 super::rangefuncs::range_agg(cx.io.cat, *typ, *from_multi, &items)?
             }
-            (Final::Json, State::Json(s)) => super::jsonfuncs::agg_finish(s)?,
+            (Final::Json, State::Json(s)) => super::jsonfuncs::agg_finish(*s)?,
             _ => unreachable!("final function of another transition"),
         })
     }
@@ -1545,15 +1550,28 @@ fn no_partial() -> errors::PgError {
 #[derive(Default)]
 struct Group {
     state: Option<State>,
+    /// The rest, made when first needed (a group of hashed aggregation
+    /// stays small).
+    more: Option<Box<GroupMore>>,
+}
+
+#[derive(Default)]
+struct GroupMore {
     /// The last argument row (presorted DISTINCT).
     rows: Vec<Row>,
     /// The argument rows, when the aggregate sorts or de-duplicates its
     /// input (`sortstates`: a tuplesort bounded by `work_mem`), and how
     /// many.
-    sort: Option<Box<Tuplesort>>,
+    sort: Option<Tuplesort>,
     n: usize,
     /// Its transition state's chunks in hashed aggregation's memory.
     mem: TransMem,
+}
+
+impl Group {
+    fn more(&mut self) -> &mut GroupMore {
+        self.more.get_or_insert_default()
+    }
 }
 
 type SortKeys = Vec<(SortKey, Support)>;
@@ -1785,7 +1803,7 @@ impl<'a> AggNode {
                 let old = a.old_value(&mem, g);
                 a.advance(cx, g.state.as_mut().unwrap(), &v[..a.nargs])?;
                 if let Some(m) = mem.as_deref_mut() {
-                    a.track(m, &mut g.mem, g.state.as_ref().unwrap(), &v, old);
+                    a.track(m, g, &v, old);
                 }
                 continue;
             }
@@ -1798,18 +1816,18 @@ impl<'a> AggNode {
                 let old = a.old_value(&mem, g);
                 a.advance(cx, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
                 if let Some(m) = mem.as_deref_mut() {
-                    a.track(m, &mut g.mem, g.state.as_ref().unwrap(), &vals, old);
+                    a.track(m, g, &vals, old);
                 }
             } else if a.presorted {
                 // Presorted DISTINCT only skips repeats of the last input.
                 if a.distinct {
-                    if let Some(p) = g.rows.last()
+                    if let Some(p) = g.more.as_ref().and_then(|m| m.rows.last())
                         && compare(Some(cx), &a.order, p, &vals)? == Ordering::Equal
                     {
                         continue;
                     }
                     a.advance(cx, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
-                    g.rows = vec![vals];
+                    g.more().rows = vec![vals];
                 } else {
                     a.advance(cx, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
                 }
@@ -1828,14 +1846,15 @@ impl<'a> AggNode {
                 if a.ordered_set.is_some() && !hypothetical && vals[0].is_none() {
                     continue;
                 }
+                let g = g.more();
                 let sort = match &mut g.sort {
                     Some(s) => s,
-                    None => g.sort.insert(Box::new(Tuplesort::with_mem(
+                    None => g.sort.insert(Tuplesort::with_mem(
                         &a.order,
                         spill::work_mem(cx) as i64,
                         Spill::new(cx)?,
                         vals.len() == 1 && !hypothetical,
-                    ))),
+                    )),
                 };
                 sort.put(Some(cx), vals)?;
                 g.n += 1;
@@ -1999,16 +2018,18 @@ impl<'a> AggNode {
                     .iter()
                     .map(|e| e.eval(&out, cx, None))
                     .collect::<Result<_>>()?;
-                let mut sort = g.sort.map_or_else(|| Tuplesort::new(&a.order), |s| *s);
+                let (sort, n) = g.more.map_or((None, 0), |m| (m.sort, m.n));
+                let mut sort = sort.unwrap_or_else(|| Tuplesort::new(&a.order));
                 sort.perform(Some(cx))?;
-                let v = a.finish_ordered_set(*kind, &mut || sort.next(Some(cx)), g.n, &d, cx)?;
+                let v = a.finish_ordered_set(*kind, &mut || sort.next(Some(cx)), n, &d, cx)?;
                 out.push(v);
                 continue;
             }
             let mut state = g.state.unwrap();
             if !a.order.is_empty() && !a.presorted {
                 // process_ordered_aggregate_{single,multi}
-                let mut sort = g.sort.map_or_else(|| Tuplesort::new(&a.order), |s| *s);
+                let sort = g.more.and_then(|m| m.sort);
+                let mut sort = sort.unwrap_or_else(|| Tuplesort::new(&a.order));
                 sort.perform(Some(cx))?;
                 let mut prev: Option<Row> = None;
                 while let Some(r) = sort.next(Some(cx))? {
@@ -2196,7 +2217,7 @@ impl<'a> AggNode {
                                     state: Some(a.new_state()),
                                     ..Default::default()
                                 };
-                                a.track_init(&mut aset, &mut g.mem);
+                                a.track_init(&mut aset, &mut g);
                                 gs.states.push(g);
                             }
                             gs.first.push(r.clone());

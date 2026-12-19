@@ -91,7 +91,10 @@ fn zero_bytes(x: u64) -> u64 {
 fn find(h: &[u8], n: &[u8]) -> Option<usize> {
     let k = n.len();
     let ends = h.len().checked_sub(k)? + 1;
-    let (f, l) = (u64::from_ne_bytes([n[0]; 8]), u64::from_ne_bytes([n[k - 1]; 8]));
+    let (f, l) = (
+        u64::from_ne_bytes([n[0]; 8]),
+        u64::from_ne_bytes([n[k - 1]; 8]),
+    );
     let word = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().unwrap());
     let mut i = 0;
     while i + 8 <= ends {
@@ -451,15 +454,45 @@ mod tests {
     #[test]
     fn literals_match_text() {
         let texts = [
-            "", "a", "ab", "aab", "abab", "special requests", "xspecialyrequestsz",
-            "requests special", "specialrequests", "spec ial requests", "ééa", "aéé",
+            "",
+            "a",
+            "ab",
+            "aab",
+            "abab",
+            "special requests",
+            "xspecialyrequestsz",
+            "requests special",
+            "specialrequests",
+            "spec ial requests",
+            "ééa",
+            "aéé",
             "carefully final deposits detect slyly agai",
             "special special special requests requests special",
         ];
         let pats = [
-            "%", "%%", "a", "a%", "%a", "%a%", "a%b", "%a%b%", "ab%ab", "%ab%ab%", "%special%requests%",
-            "special%", "%requests", "%é%", "é%a", "%éa", "%%a%%b%%", "a%%", "%b%a", "aab", "%x%",
-            "%s%s%s%s%s%s%", "%requests%special%",
+            "%",
+            "%%",
+            "a",
+            "a%",
+            "%a",
+            "%a%",
+            "a%b",
+            "%a%b%",
+            "ab%ab",
+            "%ab%ab%",
+            "%special%requests%",
+            "special%",
+            "%requests",
+            "%é%",
+            "é%a",
+            "%éa",
+            "%%a%%b%%",
+            "a%%",
+            "%b%a",
+            "aab",
+            "%x%",
+            "%s%s%s%s%s%s%",
+            "%requests%special%",
         ];
         for t in texts {
             for p in pats {
