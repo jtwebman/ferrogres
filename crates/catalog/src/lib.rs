@@ -304,10 +304,17 @@ fn by_name_split<'a, R>(
     key: u64,
     is: impl Fn(&&'a R) -> bool,
 ) -> Option<&'a R> {
+    // Every row's key is indexed: a key in neither part means no such row
+    // (a miss, e.g. pg_catalog first on the search path, scanned all rows).
+    let mut seen = false;
     [(&rows.user, &ix.1), (&rows.sys, &ix.0)]
         .into_iter()
-        .find_map(|(r, ix)| ix.get(&key).map(|&i| &r[i]).filter(&is))
-        .or_else(|| rows.iter().rfind(&is))
+        .find_map(|(r, ix)| {
+            let row = &r[*ix.get(&key)?];
+            seen = true;
+            Some(row).filter(&is)
+        })
+        .or_else(|| seen.then(|| rows.iter().rfind(&is)).flatten())
 }
 
 fn name_key(name: &str, nsp: Oid) -> u64 {
