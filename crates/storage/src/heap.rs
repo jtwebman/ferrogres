@@ -449,7 +449,107 @@ impl<D: AsRef<[u8]>> HeapTuple<D> {
     /// `pos`: where earlier calls on this tuple got to, so the columns
     /// aren't walked again (reset it for each tuple).
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub fn deform_some(
+        &self,
+        c: &Cluster,
+        toast: &dyn crate::toast::ToastRels,
+        desc: &[Attr],
+        need: Option<&[bool]>,
+        convert: bool,
+        out: &mut Vec<Option<Datum>>,
+        mut pos: Option<&mut DeformPos>,
+    ) -> Result<()> {
+        if let (Some(n), Some(p)) = (need, pos.as_deref_mut())
+            && !(convert && self.rel.is_some())
+            && self.deform_lean(desc, n, out, p)
+        {
+            return Ok(());
+        }
+        self.deform_some_general(c, toast, desc, need, convert, out, pos)
+    }
+
+    /// [`Self::deform_some`]'s first call on a tuple without NULLs that
+    /// has every column `need` reaches, whose columns past the fixed-width
+    /// prefix (attcacheoff, [`Self::begin`]) up to the last wanted are
+    /// fixed-width or short varlena: one tight walk, no per-call staging
+    /// (`slot_deform_heap_tuple`'s `!hasnulls` path). `false`: nothing
+    /// usable done (another shape, a long or TOASTed value, a bounds
+    /// problem), take the general path, which redoes it all.
+    // matches src/backend/executor/execTuples.c slot_deform_heap_tuple
+    #[inline(never)]
+    fn deform_lean(
+        &self,
+        desc: &[Attr],
+        need: &[bool],
+        out: &mut [Option<Datum>],
+        p: &mut DeformPos,
+    ) -> bool {
+        let end = need.len();
+        let Some((nfix, fixend)) = p.fixed else {
+            return false;
+        };
+        if self.infomask & HEAP_HASNULL != 0
+            || p.valid != 0
+            || !p.prefix
+            || p.cols.len() != desc.len()
+            || out.len() != desc.len()
+            || end > desc.len()
+            || self.natts() < end.max(nfix)
+        {
+            return false;
+        }
+        let Some(tp) = self.data.as_ref().get(self.hoff as usize..) else {
+            return false;
+        };
+        let (cols, starts) = (&p.cols[..end], &mut p.starts[..end]);
+        let (need, out) = (&need[..end], &mut out[..end]);
+        let fix = nfix.min(end);
+        for i in 0..fix {
+            if need[i] {
+                match lean_fixed(tp, starts[i] as usize, cols[i]) {
+                    Some(d) => out[i] = Some(d),
+                    None => return false,
+                }
+            }
+        }
+        let mut off = fixend;
+        for i in fix..end {
+            let a = cols[i];
+            let (start, len) = if a.len > 0 {
+                let m = a.mask as usize;
+                ((off + m) & !m, a.len as usize)
+            } else {
+                // a 1-byte header (not a TOAST pointer's 0x01)
+                match tp.get(off) {
+                    Some(&h) if a.len == -1 && h & 1 != 0 && h != 0x01 => (off, (h >> 1) as usize),
+                    _ => return false,
+                }
+            };
+            starts[i] = start as u32;
+            off = start + len;
+            if need[i] {
+                let d = match a.len > 0 {
+                    true => lean_fixed(tp, start, a),
+                    false => tp.get(start + 1..off).map(Datum::from_slice),
+                };
+                match d {
+                    Some(d) => out[i] = Some(d),
+                    None => return false,
+                }
+            }
+        }
+        (p.valid, p.next) = match end > nfix {
+            true => (end, off),
+            false => (nfix, fixend),
+        };
+        true
+    }
+
+    /// [`Self::deform_some`] in general.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn deform_some_general(
         &self,
         c: &Cluster,
         toast: &dyn crate::toast::ToastRels,
@@ -886,6 +986,22 @@ impl Col {
             byval: a.byval,
         }
     }
+}
+
+/// A fixed-width column's value at `start` (`fetchatt`), `None` out of
+/// bounds or an odd by-value width ([`HeapTuple::deform_lean`]).
+#[inline(always)]
+fn lean_fixed(tp: &[u8], start: usize, a: Col) -> Option<Datum> {
+    let b = tp.get(start..start + a.len as usize)?;
+    if !a.byval {
+        return Some(Datum::from_slice(b));
+    }
+    Some(Datum::ByVal(match *b {
+        [x] => x as u64,
+        [x, y] => u16::from_le_bytes([x, y]) as u64,
+        [x, y, z, w] => u32::from_le_bytes([x, y, z, w]) as u64,
+        [..] => u64::from_le_bytes(b.try_into().ok()?),
+    }))
 }
 
 /// [`HeapTuple::deform_some`]'s encoding conversion (out of its way).
@@ -2453,6 +2569,85 @@ mod tests {
                     .for_each(|&i| assert_eq!(out[i], vals[i], "column {i}"));
             }
         }
+    }
+
+    /// The lean deform gives what the general path does: the same values,
+    /// and the same walk state for later stages, over tuples with and
+    /// without NULLs, long values, fewer attributes than the descriptor
+    /// (a column added later), and needs ending in the fixed prefix or
+    /// past it; and it is taken for the common shape.
+    #[test]
+    fn lean_deform_matches_general() {
+        let num = |s: &str| Some(Datum::from_bytes(s.as_bytes()));
+        let d = vec![
+            att("a", 23, 4, true, b'i', b'p'),
+            att("b", 20, 8, true, b'd', b'p'),
+            att("c", 21, 2, true, b's', b'p'),
+            att("n1", 1700, -1, false, b'i', b'm'),
+            att("ch", 1042, -1, false, b'i', b'x'),
+            att("dt", 1082, 4, true, b'i', b'p'),
+            att("f8", 701, 8, true, b'd', b'p'),
+            att("nm", 19, 64, false, b'c', b'p'),
+            att("t", 25, -1, false, b'i', b'x'),
+            att("bo", 16, 1, true, b'c', b'p'),
+        ];
+        let row = |t: Option<Datum>| {
+            vec![
+                Some(Datum::from_i32(-7)),
+                Some(Datum::from_i64(1 << 40)),
+                Some(Datum::from_i16(3)),
+                num("12.50"),
+                num("R"),
+                Some(Datum::from_i32(9000)),
+                Some(Datum::from_i64(0x4024_0000_0000_0000)),
+                Some(Datum::from_bytes(types::namein("abc"))),
+                t,
+                Some(Datum::from_bool(true)),
+            ]
+        };
+        let mut nulls = row(num("x"));
+        nulls[4] = None;
+        let short = row(num("hello"));
+        let rows = [
+            (d.len(), short.clone()),
+            (d.len(), row(Some(Datum::from_bytes(vec![b'y'; 300])))),
+            (d.len(), nulls),
+            (d.len(), short.clone()),
+            (6, short[..6].to_vec()),
+            (d.len(), row(num(""))),
+        ];
+        let needs: [&[usize]; 6] = [&[5], &[1], &[0, 2], &[3, 6], &[8], &[4, 9]];
+        let (mut pl, mut pg) = (DeformPos::default(), DeformPos::default());
+        let (mut ol, mut og) = (Vec::new(), Vec::new());
+        let mut lean = 0;
+        for _ in 0..2 {
+            for (natts, vals) in &rows {
+                let t = tuple(form_tuple(&d[..*natts], vals).unwrap());
+                for stage in needs {
+                    let mut need = vec![false; stage.iter().max().unwrap() + 1];
+                    stage.iter().for_each(|&i| need[i] = true);
+                    let general = |out: &mut Vec<_>, p: &mut DeformPos| {
+                        t.deform_into(&d, Some(&need), &mut |_| unreachable!(), out, Some(p))
+                            .unwrap()
+                    };
+                    pl.reset();
+                    pg.reset();
+                    if t.deform_lean(&d, &need, &mut ol, &mut pl) {
+                        lean += 1;
+                    } else {
+                        general(&mut ol, &mut pl);
+                    }
+                    general(&mut og, &mut pg);
+                    for &i in stage.iter().filter(|&&i| i < *natts) {
+                        assert_eq!(ol[i], vals[i], "column {i}");
+                        assert_eq!(og[i], vals[i], "column {i}");
+                    }
+                    assert_eq!((pl.valid, pl.next), (pg.valid, pg.next));
+                    assert_eq!(pl.starts[..pl.valid], pg.starts[..pg.valid]);
+                }
+            }
+        }
+        assert!(lean >= 40, "lean path taken {lean} times");
     }
 
     /// Byte layout of `first_row`, as heap_fill_tuple writes it.
