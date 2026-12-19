@@ -4323,7 +4323,16 @@ impl<'a> Ex<'a> {
                 } => Some((*method, *space_type, *kb)),
                 _ => None,
             };
-            if !(verbose && ran) && sort.is_none() {
+            // show_hashagg_info: workers that did nothing show nothing
+            let hashagg = match w.extra {
+                Extra::HashAgg {
+                    batches,
+                    kb,
+                    disk_kb,
+                } if kb > 0 && self.opts.analyze => Some((batches, kb, disk_kb)),
+                _ => None,
+            };
+            if !(verbose && ran) && sort.is_none() && hashagg.is_none() {
                 continue;
             }
             self.out.open_group("Worker", None, true);
@@ -4355,6 +4364,21 @@ impl<'a> Ex<'a> {
                     }
                     self.out.float("Actual Rows", None, rows, 2);
                     self.out.float("Actual Loops", None, nl, 0);
+                }
+            }
+            if let Some((batches, kb, disk_kb)) = hashagg {
+                if text {
+                    self.out.indent_text();
+                    let mut l = format!("Batches: {batches}  Memory Usage: {kb}kB");
+                    if batches > 1 {
+                        l.push_str(&format!("  Disk Usage: {disk_kb}kB"));
+                    }
+                    self.out.buf.push_str(&l);
+                    self.out.buf.push('\n');
+                } else {
+                    self.out.integer("HashAgg Batches", None, batches as i64);
+                    self.out.integer("Peak Memory Usage", Some("kB"), kb as i64);
+                    self.out.integer("Disk Usage", Some("kB"), disk_kb as i64);
                 }
             }
             if let Some((method, space_type, kb)) = sort {

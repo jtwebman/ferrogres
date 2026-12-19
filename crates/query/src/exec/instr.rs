@@ -336,10 +336,12 @@ impl ExecCx<'_> {
     /// The session's temp blocks read and written so far.
     pub(crate) fn temp_blocks(&self) -> (i64, i64) {
         self.io.env.map_or((0, 0), |e| {
-            e.session.temp_files.borrow().as_ref().map_or((0, 0), |t| {
+            let (r, w) = e.session.temp_files.borrow().as_ref().map_or((0, 0), |t| {
                 let (r, w) = t.temp_blocks();
                 (r as i64, w as i64)
-            })
+            });
+            let x = e.session.stats.borrow().io_temp;
+            (r + x.0, w + x.1)
         })
     }
 

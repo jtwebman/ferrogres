@@ -1013,6 +1013,9 @@ pub struct Local {
     /// were reset, and not yet flushed to the shared counts.
     pub io_hits: i64,
     pub io_reads: i64,
+    /// Temp blocks (read, written) parallel workers counted: part of the
+    /// leader's `pgBufferUsage` once they end.
+    pub io_temp: (i64, i64),
     io_pend: (i64, i64),
     /// What `pg_stat_get_backend_io`/`_wal` count from (the cluster's
     /// counts when first asked or reset), and the reset time (0: never).
@@ -1041,6 +1044,8 @@ pub struct Local {
 pub struct WorkerCounts {
     tabs: Vec<(Oid, TabCounts)>,
     io: (i64, i64),
+    /// Temp blocks read and written (the caller fills it in).
+    pub temp: (i64, i64),
 }
 
 impl Local {
@@ -1080,6 +1085,7 @@ impl Local {
         WorkerCounts {
             tabs: self.tabs.iter().map(|(r, t)| (*r, t.counts)).collect(),
             io: (self.io_hits, self.io_reads),
+            temp: (0, 0),
         }
     }
 
@@ -1097,6 +1103,8 @@ impl Local {
         }
         self.io_hits += w.io.0;
         self.io_reads += w.io.1;
+        self.io_temp.0 += w.temp.0;
+        self.io_temp.1 += w.temp.1;
         self.io_pend.0 += w.io.0;
         self.io_pend.1 += w.io.1;
     }
