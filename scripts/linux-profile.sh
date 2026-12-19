@@ -33,8 +33,10 @@ if [ "${FERRO_PROFILE_SERVER:-ours}" = stock ]; then
 else
   # RUSTFLAGS replaces .cargo/config.toml rustflags, so repeat +lse here (else every atomic is an outlined call
   # and profiles overstate atomics; benchmark builds already get +lse from the config)
-  RUSTFLAGS="-Cforce-frame-pointers=yes -Ctarget-feature=+lse" cargo build -q --profile profiling -p server
-  export FERRO_BIN="$root/target/profiling/ferrogres"
+  # (FERRO_PROFILE_BIN: an already built binary instead, e.g. a base build to compare with)
+  if [ -n "${FERRO_PROFILE_BIN:-}" ]; then export FERRO_BIN="$FERRO_PROFILE_BIN"; else
+    RUSTFLAGS="-Cforce-frame-pointers=yes -Ctarget-feature=+lse" cargo build -q --profile profiling -p server
+    export FERRO_BIN="$root/target/profiling/ferrogres"; fi
   "$root/scripts/ferro-server.sh" start $port > /dev/null
   pid=$(cat "$build/ferro-bench-$port.pid")
   trap '"$root/scripts/ferro-server.sh" stop $port' EXIT

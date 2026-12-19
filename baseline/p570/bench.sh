@@ -2,7 +2,7 @@
 # P5-70: tpcb CPU per transaction, stock / base / branch taking turns (rotating order), one data dir for base+branch.
 # CPU: stock = postmaster cutime+cstime (exited backends) + live children's utime+stime; ours = process utime+stime.
 # Needs build/ferro-base (base binary) in the volume; branch = target/release/ferrogres built here.
-# Usage (container): sh /src/baseline/p570/bench.sh [rounds] [secs] [modes]
+# Usage (container): sh /src/baseline/p570/bench.sh [rounds] [secs] [modes]   (env BENCH_ARGS: extra pgbench args, e.g. -S)
 set -eu
 rounds=${1:-5}; secs=${2:-10}; modes=${3:-"1 8"}
 root=/work/ferrogres; build=$root/build; bin=$build/pg-install/bin
@@ -19,7 +19,7 @@ cpu() {
       awk -v t="$tck" '$1=="C" {s+=$2+$3; next} {s+=$16+$17} END {print s*1000000/t}'
   else awk -v t="$tck" '{print ($14+$15)*1000000/t}' "/proc/$(cat "$build/ferro-bench-54392.pid")/stat"; fi; }
 run() {  # run who port clients -> "tps us/xact"
-  c0=$(cpu "$1"); out=$("$bin/pgbench" -n -c "$3" -j "$3" -T "$secs" -h "$build/sock" -p "$2" -U postgres bench 2>/dev/null); sleep 1; c1=$(cpu "$1")
+  c0=$(cpu "$1"); out=$("$bin/pgbench" -n ${BENCH_ARGS:-} -c "$3" -j "$3" -T "$secs" -h "$build/sock" -p "$2" -U postgres bench 2>/dev/null); sleep 1; c1=$(cpu "$1")
   n=$(echo "$out" | sed -n 's/^number of transactions actually processed: //p')
   echo "$(echo "$out" | sed -n 's/^tps = \([0-9.]*\).*/\1/p' | cut -d. -f1) $(echo "$c0 $c1 $n" | awk '{printf "%.0f", ($2-$1)/$3}')"; }
 for c in $modes; do
