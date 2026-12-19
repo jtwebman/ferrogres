@@ -1758,7 +1758,7 @@ fn same_member(a: &Expr, b: &Expr) -> bool {
 /// path's relation: the members of its equivalence class there).
 #[derive(Clone, Debug, PartialEq)]
 struct Pk {
-    vars: Vec<VarKey>,
+    vars: Rc<[VarKey]>,
     opfamily: Oid,
     coll: Oid,
     reverse: bool,
@@ -2451,11 +2451,16 @@ struct Solver<'s, 'a> {
     /// RHSs) and outer joins over its partitions, for parameterized paths
     /// (set with `joininfo`).
     kid_param: RefCell<Option<KidParam>>,
+    /// [`Solver::unneeded_width`] by relation set: the same for every
+    /// path of a join relation (stock computes it once in build_joinrel_tlist).
+    /// (keyed by the range table indexes' bits; sets with one >= 64 are
+    /// not cached)
+    unneeded: RefCell<HashMap<u64, i32>>,
 }
 
-/// [`Solver::scansel_cache`]: (clause, outer side is left, btree family,
-/// descending, nulls first, join type) to the fractions.
-type ScanselCache = RefCell<HashMap<(usize, bool, (Oid, bool, bool), u8), (f64, f64, f64, f64)>>;
+/// [`Solver::scansel_cache`]: (clause, (btree family, descending, nulls
+/// first)) to its left then right side's fractions.
+type ScanselCache = RefCell<HashMap<(usize, (Oid, bool, bool)), (f64, f64, f64, f64)>>;
 
 impl<'a> Solver<'_, 'a> {
     /// [`add_path`] into a relation's (not partial) path list.
@@ -2499,6 +2504,9 @@ impl<'a> Solver<'_, 'a> {
     /// The relations outside `rels` that LATERAL references in them read
     /// (a path's `required_outer`).
     fn req(&self, rels: &BTreeSet<usize>) -> BTreeSet<usize> {
+        if self.lateral.is_empty() {
+            return BTreeSet::new();
+        }
         (rels.iter())
             .filter_map(|r| self.lateral.get(r))
             .flatten()
@@ -2762,7 +2770,9 @@ impl<'a> Solver<'_, 'a> {
         let keys = outer
             .iter()
             .map(|pk| Pk {
-                vars: self.closure(&pk.vars, Some(s.jrels), pk.opfamily, pk.coll),
+                vars: self
+                    .closure(&pk.vars, Some(s.jrels), pk.opfamily, pk.coll)
+                    .into(),
                 ..pk.clone()
             })
             .collect();
@@ -2812,7 +2822,7 @@ impl<'a> Solver<'_, 'a> {
         for &(c, left) in mcs {
             let (m, o, _) = self.sides(c, left);
             let pk = Pk {
-                vars: self.closure(&[o], Some(s.orels), m.family, m.coll),
+                vars: self.closure(&[o], Some(s.orels), m.family, m.coll).into(),
                 opfamily: m.family,
                 coll: m.coll,
                 reverse: false,
@@ -2899,7 +2909,7 @@ impl<'a> Solver<'_, 'a> {
             }
             let Some(op) = opk else { break };
             let pk = Pk {
-                vars: self.closure(&[i], Some(s.irels), m.family, m.coll),
+                vars: self.closure(&[i], Some(s.irels), m.family, m.coll).into(),
                 opfamily: op.opfamily,
                 coll: op.coll,
                 reverse: op.reverse,
@@ -3993,6 +4003,12 @@ impl<'a> Solver<'_, 'a> {
         let Some(rt) = self.est.reltarget_cur else {
             return 0;
         };
+        let key = rels
+            .iter()
+            .try_fold(0u64, |m, &r| (r < 64).then(|| m | 1 << r));
+        if let Some(w) = key.and_then(|k| self.unneeded.borrow().get(&k).copied()) {
+            return w;
+        }
         let mut w = 0;
         for &r in rels {
             let (Some(atts), Some(relid)) = (rt.get(&r), self.est.rel_relid(LVL, r)) else {
@@ -4003,6 +4019,9 @@ impl<'a> Solver<'_, 'a> {
                     w += self.est.cols_width(LVL, r, relid, &[a]);
                 }
             }
+        }
+        if let Some(k) = key {
+            self.unneeded.borrow_mut().insert(k, w);
         }
         w
     }
@@ -4195,24 +4214,28 @@ impl<'a> Solver<'_, 'a> {
                 (pk.opfamily, pk.reverse, pk.nulls_first)
             });
             let first = mcs.first();
-            let key = (
-                first.map_or(NO_CLAUSE, |m| m.0),
-                first.is_some_and(|m| m.1),
-                strategy,
-                s.jointype as u8,
-            );
+            let key = (first.map_or(NO_CLAUSE, |m| m.0), strategy);
+            // (cached by clause and order like stock's RestrictInfo
+            // scansel_cache; the side and join type only pick from it)
             let cached = self.scansel_cache.borrow().get(&key).copied();
-            cached.unwrap_or_else(|| {
-                let v = self.est.merge_scansel(
-                    first.map(|m| &self.clauses[m.0]),
-                    key.1,
-                    strategy,
-                    s.jointype,
-                    LVL,
-                );
+            let (ls, le, rs, re) = cached.unwrap_or_else(|| {
+                let clause = first.map(|m| &self.clauses[m.0]);
+                let v = (self.est).merge_scansel(clause, true, strategy, JoinType::Inner, LVL);
                 self.scansel_cache.borrow_mut().insert(key, v);
                 v
-            })
+            });
+            // matches Estimator::merge_scansel's orientation
+            let mut sel = match first.is_none_or(|m| m.1) {
+                true => (ls, le, rs, re),
+                false => (rs, re, ls, le),
+            };
+            match s.jointype {
+                JoinType::Full => sel = (0.0, 1.0, 0.0, 1.0),
+                JoinType::Left | JoinType::Anti => (sel.0, sel.1) = (0.0, 1.0),
+                JoinType::Right | JoinType::RightAnti => (sel.2, sel.3) = (0.0, 1.0),
+                _ => {}
+            }
+            sel
         };
         let sel = self.clause_sels(mcs.iter().map(|m| m.0));
         let (bare, matest, mat_cheaper) = self
@@ -5222,7 +5245,7 @@ impl<'a> Solver<'_, 'a> {
                             .iter()
                             .map_while(|pk| {
                                 Some(Pk {
-                                    vars: vec![self.members.find(&pk.expr)?],
+                                    vars: [self.members.find(&pk.expr)?].into(),
                                     opfamily: pk.opfamily,
                                     coll: pk.collation,
                                     reverse: pk.reverse,
@@ -6638,7 +6661,7 @@ impl<'a> Solver<'_, 'a> {
                     continue;
                 }
                 let pk = Pk {
-                    vars,
+                    vars: vars.into(),
                     opfamily: ec.family(),
                     coll: ec.coll,
                     reverse: false,
@@ -6657,7 +6680,7 @@ impl<'a> Solver<'_, 'a> {
                     _ => continue,
                 };
                 let pk = Pk {
-                    vars: self.closure(&[side], Some(jrels), m.family, m.coll),
+                    vars: self.closure(&[side], Some(jrels), m.family, m.coll).into(),
                     opfamily: m.family,
                     coll: m.coll,
                     reverse: false,
@@ -7279,9 +7302,10 @@ impl<'a> Solver<'_, 'a> {
                         let family = f.expect("btree");
                         let m = self.members.find(v);
                         Pk {
-                            vars: m.map_or(Vec::new(), |m| {
+                            vars: (m.map_or(Vec::new(), |m| {
                                 self.closure(&[m], Some(&x.relids), family, *c)
-                            }),
+                            }))
+                            .into(),
                             opfamily: family,
                             coll: *c,
                             reverse: false,
@@ -8735,6 +8759,7 @@ impl Planner<'_, '_> {
                     pairs: &pairs,
                     nrtable: q.rtable.len(),
                     joininfo: RefCell::default(),
+                    unneeded: RefCell::default(),
                     ec_made: &ec_made,
                     sel_cache: RefCell::default(),
                     scansel_cache: RefCell::default(),
@@ -8753,7 +8778,7 @@ impl Planner<'_, '_> {
                     .map(|pk| {
                         let k = members.find(&pk.expr)?;
                         Some(Pk {
-                            vars: solver.closure(&[k], None, pk.opfamily, pk.collation),
+                            vars: solver.closure(&[k], None, pk.opfamily, pk.collation).into(),
                             opfamily: pk.opfamily,
                             coll: pk.collation,
                             reverse: pk.reverse,
@@ -8768,7 +8793,7 @@ impl Planner<'_, '_> {
                         .map(|pk| {
                             let k = members.find(&pk.expr)?;
                             Some(Pk {
-                                vars: solver.closure(&[k], None, pk.opfamily, pk.collation),
+                                vars: solver.closure(&[k], None, pk.opfamily, pk.collation).into(),
                                 opfamily: pk.opfamily,
                                 coll: pk.collation,
                                 reverse: pk.reverse,
@@ -9789,7 +9814,7 @@ pub(super) fn with_phvs(
 /// matches pathkeys.c pathkey_is_redundant: a key on a class an earlier
 /// key has sorts nothing more.
 fn drop_redundant(pks: &mut Vec<Pk>) {
-    let mut seen: Vec<Vec<VarKey>> = Vec::new();
+    let mut seen: Vec<Rc<[VarKey]>> = Vec::new();
     pks.retain(|p| {
         let new = !seen.contains(&p.vars);
         seen.push(p.vars.clone());

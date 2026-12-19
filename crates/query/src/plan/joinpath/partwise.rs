@@ -884,6 +884,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             pairs: self.pairs,
             nrtable: self.nrtable,
             joininfo: RefCell::default(),
+            unneeded: RefCell::default(),
             ec_made: self.ec_made,
             sel_cache: RefCell::default(),
             scansel_cache: RefCell::default(),
