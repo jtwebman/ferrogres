@@ -1,0 +1,11 @@
+P5-88c: per-statement profiles on macOS (no perf): xctrace's CPU Profiler (on-CPU samples with backtraces).
+
+  xcrun xctrace record --template 'CPU Profiler' --attach <server pid> --time-limit 20s --output t.trace
+  xcrun xctrace export --input t.trace --xpath '/trace-toc/run[@number="1"]/data/table[@schema="cpu-profile"]' > t.xml
+  (cd dm && cargo build -q --release --offline)   # rustc-demangle from the registry: v0 symbol names
+  COUNT=1 perl xtfold.pl < t.xml | dm/target/release/dm > t.folded   # session threads, root..leaf TAB-separated, sample counts
+  DRILL="exec_init simple_query_other other(session)" perl bkfold.pl t.folded <xacts>   # buckets.sh's buckets, samples per 1000 xacts
+  ROOT='modify::start_rows$' TOP=40 SELF=20 DRILL='regex' perl fsfold.pl t.folded 0.001   # inclusive/self/children under ROOT (raw counts)
+
+Use COUNT=1 (sample counts); the cycle weights xctrace exports skew. Delete t.trace/t.xml after: they hold the shell environment.
+Instruction counts: /usr/bin/time -l on the server, fixed pgbench -t, the data dir cloned fresh (cp -cR) from a vacuumed snapshot per run.
