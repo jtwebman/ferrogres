@@ -2453,12 +2453,14 @@ struct Solver<'s, 'a> {
     kid_param: RefCell<Option<KidParam>>,
     /// [`Solver::unneeded_width`] by relation set: the same for every
     /// path of a join relation (stock computes it once in build_joinrel_tlist).
-    unneeded: RefCell<HashMap<BTreeSet<usize>, i32>>,
+    /// (keyed by the range table indexes' bits; sets with one >= 64 are
+    /// not cached)
+    unneeded: RefCell<HashMap<u64, i32>>,
 }
 
-/// [`Solver::scansel_cache`]: (clause, outer side is left, btree family,
-/// descending, nulls first, join type) to the fractions.
-type ScanselCache = RefCell<HashMap<(usize, bool, (Oid, bool, bool), u8), (f64, f64, f64, f64)>>;
+/// [`Solver::scansel_cache`]: (clause, (btree family, descending, nulls
+/// first)) to its left then right side's fractions.
+type ScanselCache = RefCell<HashMap<(usize, (Oid, bool, bool)), (f64, f64, f64, f64)>>;
 
 impl<'a> Solver<'_, 'a> {
     /// [`add_path`] into a relation's (not partial) path list.
@@ -4001,7 +4003,10 @@ impl<'a> Solver<'_, 'a> {
         let Some(rt) = self.est.reltarget_cur else {
             return 0;
         };
-        if let Some(&w) = self.unneeded.borrow().get(rels) {
+        let key = rels
+            .iter()
+            .try_fold(0u64, |m, &r| (r < 64).then(|| m | 1 << r));
+        if let Some(w) = key.and_then(|k| self.unneeded.borrow().get(&k).copied()) {
             return w;
         }
         let mut w = 0;
@@ -4015,7 +4020,9 @@ impl<'a> Solver<'_, 'a> {
                 }
             }
         }
-        self.unneeded.borrow_mut().insert(rels.clone(), w);
+        if let Some(k) = key {
+            self.unneeded.borrow_mut().insert(k, w);
+        }
         w
     }
 
@@ -4207,24 +4214,28 @@ impl<'a> Solver<'_, 'a> {
                 (pk.opfamily, pk.reverse, pk.nulls_first)
             });
             let first = mcs.first();
-            let key = (
-                first.map_or(NO_CLAUSE, |m| m.0),
-                first.is_some_and(|m| m.1),
-                strategy,
-                s.jointype as u8,
-            );
+            let key = (first.map_or(NO_CLAUSE, |m| m.0), strategy);
+            // (cached by clause and order like stock's RestrictInfo
+            // scansel_cache; the side and join type only pick from it)
             let cached = self.scansel_cache.borrow().get(&key).copied();
-            cached.unwrap_or_else(|| {
-                let v = self.est.merge_scansel(
-                    first.map(|m| &self.clauses[m.0]),
-                    key.1,
-                    strategy,
-                    s.jointype,
-                    LVL,
-                );
+            let (ls, le, rs, re) = cached.unwrap_or_else(|| {
+                let clause = first.map(|m| &self.clauses[m.0]);
+                let v = (self.est).merge_scansel(clause, true, strategy, JoinType::Inner, LVL);
                 self.scansel_cache.borrow_mut().insert(key, v);
                 v
-            })
+            });
+            // matches Estimator::merge_scansel's orientation
+            let mut sel = match first.is_none_or(|m| m.1) {
+                true => (ls, le, rs, re),
+                false => (rs, re, ls, le),
+            };
+            match s.jointype {
+                JoinType::Full => sel = (0.0, 1.0, 0.0, 1.0),
+                JoinType::Left | JoinType::Anti => (sel.0, sel.1) = (0.0, 1.0),
+                JoinType::Right | JoinType::RightAnti => (sel.2, sel.3) = (0.0, 1.0),
+                _ => {}
+            }
+            sel
         };
         let sel = self.clause_sels(mcs.iter().map(|m| m.0));
         let (bare, matest, mat_cheaper) = self
