@@ -12,7 +12,8 @@ that isn't in this file is done.
 
 - **Phase:** 5, speed (owner: functionality first, then perf to 1.0x stock judged on Linux, then the soak run P9-11).
 - **Resumed 2026-12-19:** P5-75 and P5-71 agents restarted in their existing worktrees (paused 2026-12-18).
-- **Last batch check** (after P5-87b, 3528af13, 2026-12-19, 10 merges since the last): stock 578 + 1 ignored, regress 243/243,
+- **Last batch check** (after P5-96, 6fb3c9b2 + fix 2026-12-19, 10 merges since the last): first run caught a P5-88c regression
+  (check_function_vars early out skipped views/CTEs: stock test datum_panics), fixed; rerun stock 580 + 1 ignored, regress 243/243,
   isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66; crashtest 20/20. TAP 25,277/25,485 (`tests/tap-passcount.txt`;
   not re-saved since 100_bugs / 038 were fixed: a full `tap.sh --save` is due).
 - **Linux ratios** (P5-32c + later): TPC-H SF1 serial 1.17x, default 1.19x (Q13 1.93 / Q17 1.74 default: P5-71);
@@ -819,6 +820,13 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: baseline/, README.md (Speed)
 - do: owner 2026-12-19: the Mac numbers guide the work; publishable numbers come from a dedicated cloud VM (DigitalOcean droplet; owner creates it, nothing that costs money without asking). Same scripts (linux-bench.sh, baseline/p570/) on a quiet x86_64 and/or arm64 droplet with local NVMe: TPC-H SF1 (maybe SF10), pgbench at several scales and client counts (tps is meaningful there, unlike on the Mac), COPY, DDL; stock built the same way. Write a "cloud run" section in parity.md and the README.
 - done when: README Speed table shows the droplet numbers with the machine spec.
+
+### P5-100 Linux re-baseline after P5-88c..P5-97 (quiet host, run alone)
+- status: doing (p5-100)
+- deps: none
+- owns: baseline/, README.md (Speed table), BACKLOG.md
+- do: same method as P5-93 (baseline/parity.md "P5-93" section; baseline/p570/ scripts; linux-bench.sh's CPU column now fair, P5-90; FERRO_PROFILE_MODE=threads exists). Covers P5-88c, P5-92a/b, P5-36g/h, P5-83, P5-94, P5-85, P5-97, P5-96. New "P5-100" section at the top of parity.md with P5-93's ratios alongside; README Speed table; gaps attached to open tasks (P5-36, P5-87, P5-88, P5-92, P5-99) or new ones named P5-NEW-p5-100.
+- done when: parity.md section written, README updated, every benchmark above 1.05x has an open task.
 
 ## Phase 6 — Threads, embedded library, WASM
 
