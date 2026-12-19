@@ -2240,6 +2240,23 @@ pub(crate) fn walk_lateral(sq: &Query, f: &mut dyn FnMut(&Expr, u32) -> bool) {
     }
 }
 
+/// subquery_planner's preprocessing of rewritten statement `q` (and the
+/// queries nested in it) before [`plan_with`]: whole-row references under
+/// outer joins (`pullup_replace_vars`), unused subquery outputs, then
+/// constant folding (`eval_const_expressions`; with `bound`, a custom
+/// plan's Param values).
+pub(crate) fn preprocess_query(
+    cat: &CatalogSnapshot,
+    cx: &crate::exec::ExecCx,
+    q: &mut Query,
+    bound: Option<&[Option<types::Datum>]>,
+) -> Result<()> {
+    // (before folding makes a zero-column whole row a constant)
+    null_whole_rows(cat, q);
+    prune_subquery_outputs(cat, q);
+    clauses::fold_query(cx, q, bound)
+}
+
 /// [`remove_unused_subquery_outputs`] over `q` and the queries nested in
 /// it, before constant folding (an unused `1/0` must not raise an error).
 pub(crate) fn prune_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {

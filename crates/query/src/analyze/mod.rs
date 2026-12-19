@@ -930,6 +930,20 @@ pub fn analyze(cx: &Cx, stmt: &Stmt) -> Result<Query> {
     analyze_in(ParseState::new(cx), stmt)
 }
 
+/// `parse_analyze` of a statement to run: [`analyze`], with the
+/// permissions each relation entry needs recorded on it (stock's analyzer
+/// does that as it builds them: `addRTEPermissionInfo`) and the functions
+/// called collected into `funcs`, in the same walk ([`crate::aclchk::mark_with_funcs`]).
+pub(crate) fn analyze_stmt(
+    cx: &Cx,
+    stmt: &Stmt,
+    funcs: &mut crate::aclchk::Perms,
+) -> Result<Query> {
+    let mut q = analyze(cx, stmt)?;
+    crate::aclchk::mark_with_funcs(cx.cat, &mut q, Some(stmt), funcs);
+    Ok(q)
+}
+
 /// [`analyze`] in a parse state set up by the caller (a rule action's,
 /// holding OLD and NEW).
 pub(crate) fn analyze_in(ps: ParseState, stmt: &Stmt) -> Result<Query> {

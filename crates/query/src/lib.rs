@@ -1364,7 +1364,9 @@ pub(crate) fn prepare_full(
         opened: Default::default(),
     };
     // (boxed: the rewriter and planner pass it on by value)
-    let mut query = Box::new(analyze::analyze(&cx, &stmt.stmt)?);
+    let mut perms = aclchk::Perms::default();
+    // (the functions before inlining hides some calls)
+    let query = Box::new(analyze::analyze_stmt(&cx, &stmt.stmt, &mut perms)?);
     // parse_analyze: JumbleQuery, then post_parse_analyze_hook
     let span = (stmt.stmt_location, stmt.stmt_len);
     let query_id = modules::analyzed(&io_cx(ctx), sql, span, &query)?;
@@ -1398,9 +1400,6 @@ pub(crate) fn prepare_full(
         pp.check(&cx, &query)?;
     }
     let warnings = cx.take_warnings();
-    let mut perms = aclchk::Perms::default();
-    // (the functions before inlining hides some calls)
-    aclchk::mark_with_funcs(ctx.catalog, &mut query, Some(&stmt.stmt), &mut perms);
     lockcmds::lock_query(ctx, &query, Some(&cx))?;
     let orig_cmd = query.command_type;
     let rls = rowsecurity::RlsEnv::of(ctx.guc, ctx.role);
@@ -1448,13 +1447,7 @@ pub(crate) fn prepare_full(
         // (a deferred error plans the unfolded query: fold a copy then)
         let mut spare = defer.then(|| query.clone());
         let folded = spare.as_mut().unwrap_or(&mut query);
-        // (before folding makes a zero-column whole row a constant)
-        plan::null_whole_rows(ctx.catalog, folded);
-        plan::prune_subquery_outputs(ctx.catalog, folded);
-        let folded_ok = match bound {
-            Some(b) => plan::clauses::fold_query_bound(&fold_cx, folded, b),
-            None => plan::clauses::fold_query(&fold_cx, folded),
-        };
+        let folded_ok = plan::preprocess_query(ctx.catalog, &fold_cx, folded, bound);
         // (the unfolded query of a deferred error wasn't nulled)
         let nulled = folded_ok.is_ok();
         match (folded_ok, spare) {
