@@ -269,7 +269,7 @@ impl<'a> Redo<'a> {
 
     /// `DropRelationBuffers` for every fork, then the files go.
     fn drop_rel(&mut self, rel: RelFileLocator) -> Result<()> {
-        self.pool.forget(rel);
+        self.pool.forget(self.smgr, rel);
         self.smgr.unlink(&rel)
     }
 
