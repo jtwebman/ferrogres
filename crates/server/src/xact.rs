@@ -314,6 +314,11 @@ impl Xact {
         self.tx.as_ref().ok_or_else(no_tx)
     }
 
+    /// [`Self::tx`] without building the error (per protocol message).
+    pub fn tx_opt(&self) -> Option<&Transaction> {
+        self.tx.as_ref()
+    }
+
     /// `GetTransactionSnapshot`: a new snapshot for each statement, or the
     /// transaction's first one (with the current command id) if
     /// `xact_snapshot` (REPEATABLE READ, SERIALIZABLE). `serializable`

@@ -1613,7 +1613,7 @@ fn set_log_query(log: &crate::elog::Log, q: &str) {
 /// per session, the application name and the transaction ids.
 pub(crate) fn refresh_log(sess: &Session, new_command: bool) {
     let g = &sess.guc;
-    let xid = sess.xact.tx().ok().and_then(|t| t.top_xid_if_any());
+    let xid = sess.xact.tx_opt().and_then(|t| t.top_xid_if_any());
     let idle = sess.xact.status() == wire::TransactionStatus::Idle;
     // xact.c StartTransaction (VirtualXactLockTableInsert): a transaction's
     // first command takes the next local xid; report_idle gives it up.
