@@ -305,7 +305,7 @@ pub fn mark_stored(cat: &CatalogSnapshot, q: &mut Query, check_as: Oid) {
             .map(|t| t.resno)
             .collect()
     });
-    mark_query(cat, q, inserted.as_ref(), check_as);
+    mark_query(cat, q, inserted.as_ref(), check_as, None);
 }
 
 /// The permissions rewritten query `q` needs (marked by [`mark`] before
@@ -321,7 +321,7 @@ pub fn perms_of(q: &Query) -> Perms {
 /// [`mark_stored`] for the sublinks of a stored expression (a rule's
 /// qualification).
 pub fn mark_sublinks(cat: &CatalogSnapshot, e: &mut Expr, check_as: Oid) {
-    crate::rewrite::sublinks_mut(e, &mut |s| mark_query(cat, s, None, check_as));
+    crate::rewrite::sublinks_mut(e, &mut |s| mark_query(cat, s, None, check_as, None));
 }
 
 /// Every relation permission recorded in `q` and the queries nested in it
@@ -354,6 +354,20 @@ pub fn gather(q: &Query, out: &mut Perms) {
 /// `markVarForSelectPriv`, the analyzer's target perms), checked as the
 /// current user.
 pub fn mark(cat: &CatalogSnapshot, q: &mut Query, stmt: Option<&Stmt>) {
+    mark_ex(cat, q, stmt, None);
+}
+
+/// [`mark`], and [`collect_funcs`] into `funcs` in the same walk.
+pub fn mark_with_funcs(
+    cat: &CatalogSnapshot,
+    q: &mut Query,
+    stmt: Option<&Stmt>,
+    funcs: &mut Perms,
+) {
+    mark_ex(cat, q, stmt, Some(funcs));
+}
+
+fn mark_ex(cat: &CatalogSnapshot, q: &mut Query, stmt: Option<&Stmt>, funcs: Option<&mut Perms>) {
     if let Some(Stmt::Select(s)) = stmt {
         q.locked = crate::rowsecurity::locked_rels(q, &s.locking_clause);
         q.row_marks = crate::rowsecurity::row_marks(q, &s.locking_clause);
@@ -387,43 +401,85 @@ pub fn mark(cat: &CatalogSnapshot, q: &mut Query, stmt: Option<&Stmt>) {
         }
         _ => None,
     };
-    mark_query(cat, q, inserted.as_ref(), 0);
+    mark_query(cat, q, inserted.as_ref(), 0, funcs);
 }
 
 /// Functions in `q` that [`collect`] hasn't seen (after inlining), and
 /// the relations its regclass constants name.
 pub fn collect_funcs(q: &Query, p: &mut Perms) {
     walk_query(q, 0, &mut |e, _| {
-        let f = match e {
-            // matches src/backend/optimizer/plan/setrefs.c fix_expr_common:
-            // a regclass Const goes into relationOids, so dropping that
-            // relation invalidates the plan (plancache.c PlanCacheRelCallback)
-            Expr::Const(c) if c.consttype == crate::exec::typeio::oid::REGCLASS => {
-                if let Some(oid) = c.value.as_ref().map(|d| d.as_oid())
-                    && !p.const_rels.contains(&oid)
-                {
-                    p.const_rels.push(oid);
-                }
-                return true;
-            }
-            Expr::Func(f) => (f.funcid, false),
-            Expr::Op(o) => (o.opfuncid, false),
-            Expr::ScalarArrayOp(o) => (o.opfuncid, false),
-            Expr::Aggref(a) => (a.aggfnoid, true),
-            Expr::WindowFunc(w) => (w.winfnoid, false),
-            Expr::CoerceToDomain(d) => {
-                if !p.domains.contains(&d.resulttype) {
-                    p.domains.push(d.resulttype);
-                }
-                return true;
-            }
-            _ => return true,
-        };
-        if !p.funcs.contains(&f) {
-            p.funcs.push(f);
-        }
+        note_func(e, p);
         true
     });
+}
+
+/// [`collect_funcs`]' part for one node.
+fn note_func(e: &Expr, p: &mut Perms) {
+    let f = match e {
+        // matches src/backend/optimizer/plan/setrefs.c fix_expr_common:
+        // a regclass Const goes into relationOids, so dropping that
+        // relation invalidates the plan (plancache.c PlanCacheRelCallback)
+        Expr::Const(c) if c.consttype == crate::exec::typeio::oid::REGCLASS => {
+            if let Some(oid) = c.value.as_ref().map(|d| d.as_oid())
+                && !p.const_rels.contains(&oid)
+            {
+                p.const_rels.push(oid);
+            }
+            return;
+        }
+        Expr::Func(f) => (f.funcid, false),
+        Expr::Op(o) => (o.opfuncid, false),
+        Expr::ScalarArrayOp(o) => (o.opfuncid, false),
+        Expr::Aggref(a) => (a.aggfnoid, true),
+        Expr::WindowFunc(w) => (w.winfnoid, false),
+        Expr::CoerceToDomain(d) => {
+            if !p.domains.contains(&d.resulttype) {
+                p.domains.push(d.resulttype);
+            }
+            return;
+        }
+        _ => return,
+    };
+    if !p.funcs.contains(&f) {
+        p.funcs.push(f);
+    }
+}
+
+/// [`gather`] into `rels` and [`collect_funcs`] into `p` in one walk of
+/// rewritten query `q`, each in its own order.
+pub fn gather_with_funcs(q: &Query, rels: &mut Vec<RelPerm>, p: &mut Perms) {
+    // `rels` of the sublinks gather finds (`top`), else thrown away; funcs
+    // in walk_expr's order
+    fn expr(e: &Expr, top: bool, rels: &mut Vec<RelPerm>, p: &mut Perms) {
+        errors::check_stack_depth_unwind();
+        note_func(e, p);
+        let top = if let Expr::SubLink(s) = e {
+            match top {
+                true => gather_with_funcs(&s.subselect, rels, p),
+                false => gather_with_funcs(&s.subselect, &mut Vec::new(), p),
+            }
+            false
+        } else {
+            top
+        };
+        e.for_each_child(|c| expr(c, top, rels, p));
+    }
+    errors::check_stack_depth_unwind();
+    // (gather: the range table's, then the WITH items', then the sublinks')
+    let mut sub = Vec::new();
+    q.for_each_expr(|e| expr(e, true, &mut sub, p));
+    for rte in &q.rtable {
+        if let Some(r) = &rte.perm {
+            rels.push((**r).clone());
+        }
+        if let RteKind::Subquery(sq) = &rte.kind {
+            gather_with_funcs(sq, rels, p);
+        }
+    }
+    for c in &q.cte_list {
+        gather_with_funcs(&c.query, rels, p);
+    }
+    rels.append(&mut sub);
 }
 
 /// EXECUTE on the functions `e` calls (`ExecInitFunc`), for expressions
@@ -485,7 +541,15 @@ fn merge_perms(q: &Query) -> u64 {
         .fold(0, |a, b| a | b)
 }
 
-fn mark_query(cat: &CatalogSnapshot, q: &mut Query, inserted: Option<&Cols>, check_as: Oid) {
+/// With `funcs`, also [`collect_funcs`] (in walk_query's order: the
+/// expression walk below goes into the sublinks).
+fn mark_query(
+    cat: &CatalogSnapshot,
+    q: &mut Query,
+    inserted: Option<&Cols>,
+    check_as: Oid,
+    mut funcs: Option<&mut Perms>,
+) {
     let mut rels: Vec<Option<RelPerm>> = q
         .rtable
         .iter()
@@ -571,8 +635,18 @@ fn mark_query(cat: &CatalogSnapshot, q: &mut Query, inserted: Option<&Cols>, che
     {
         r.inserted = ins.clone();
     }
-    fn mark(q: &Query, rels: &mut [Option<RelPerm>], e: &Expr, depth: u32) {
+    // (the join alias Vars' expressions are marked, not walked for funcs)
+    fn mark(
+        q: &Query,
+        rels: &mut [Option<RelPerm>],
+        e: &Expr,
+        depth: u32,
+        mut funcs: Option<&mut Perms>,
+    ) {
         walk_expr(e, depth, &mut |e, d| {
+            if let Some(p) = funcs.as_deref_mut() {
+                note_func(e, p);
+            }
             if let Expr::Var(v) = e
                 && v.varlevelsup == d
                 && v.varno >= 1
@@ -588,7 +662,7 @@ fn mark_query(cat: &CatalogSnapshot, q: &mut Query, inserted: Option<&Cols>, che
                     }
                     RteKind::Join { aliasvars, .. } => {
                         if let Some(a) = aliasvars.get((v.varattno as usize).wrapping_sub(1)) {
-                            mark(q, rels, a, d);
+                            mark(q, rels, a, d, None);
                         }
                     }
                     _ => {}
@@ -597,11 +671,12 @@ fn mark_query(cat: &CatalogSnapshot, q: &mut Query, inserted: Option<&Cols>, che
             true
         });
     }
-    // (the target list's expressions come first)
+    // (the target list's expressions come first; the skipped ones are
+    // plain Vars)
     let mut i = 0;
     q.for_each_expr(|e| {
         if !skip.get(i).copied().unwrap_or(false) {
-            mark(q, &mut rels, e, 0);
+            mark(q, &mut rels, e, 0, funcs.as_deref_mut());
         }
         i += 1;
     });
@@ -621,14 +696,15 @@ fn mark_query(cat: &CatalogSnapshot, q: &mut Query, inserted: Option<&Cols>, che
     // Nested queries have relations of their own.
     for rte in &mut q.rtable {
         if let RteKind::Subquery(sq) = &mut rte.kind {
-            mark_query(cat, sq, None, check_as);
+            mark_query(cat, sq, None, check_as, funcs.as_deref_mut());
         }
     }
     for c in &mut q.cte_list {
-        mark_query(cat, &mut c.query, None, check_as);
+        mark_query(cat, &mut c.query, None, check_as, funcs.as_deref_mut());
     }
+    // (their functions were collected by the walk above)
     q.for_each_expr_mut(|e| {
-        crate::rewrite::sublinks_mut(e, &mut |s| mark_query(cat, s, None, check_as));
+        crate::rewrite::sublinks_mut(e, &mut |s| mark_query(cat, s, None, check_as, None));
     });
 }
 

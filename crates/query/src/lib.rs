@@ -1364,7 +1364,9 @@ pub(crate) fn prepare_full(
         opened: Default::default(),
     };
     // (boxed: the rewriter and planner pass it on by value)
-    let mut query = Box::new(analyze::analyze(&cx, &stmt.stmt)?);
+    let mut perms = aclchk::Perms::default();
+    // (the functions before inlining hides some calls)
+    let query = Box::new(analyze::analyze_stmt(&cx, &stmt.stmt, &mut perms)?);
     // parse_analyze: JumbleQuery, then post_parse_analyze_hook
     let span = (stmt.stmt_location, stmt.stmt_len);
     let query_id = modules::analyzed(&io_cx(ctx), sql, span, &query)?;
@@ -1398,11 +1400,7 @@ pub(crate) fn prepare_full(
         pp.check(&cx, &query)?;
     }
     let warnings = cx.take_warnings();
-    aclchk::mark(ctx.catalog, &mut query, Some(&stmt.stmt));
     lockcmds::lock_query(ctx, &query, Some(&cx))?;
-    let mut perms = aclchk::Perms::default();
-    // (before inlining hides some calls)
-    aclchk::collect_funcs(&query, &mut perms);
     let orig_cmd = query.command_type;
     let rls = rowsecurity::RlsEnv::of(ctx.guc, ctx.role);
     let (queries, tag) =
@@ -1434,35 +1432,16 @@ pub(crate) fn prepare_full(
     env.fdw = pcx.clone();
     let mut plan_error = None;
     let mut rls_used = false;
+    // (query_rewrite inlined the SQL functions)
     let mut plan_one = |mut query: Box<Query>| -> Result<(Box<Query>, plan::Planned)> {
-        inline::inline_query(
-            ctx.catalog,
-            ctx.search_path,
-            ctx.dt,
-            Some(ctx.role),
-            &mut query,
-        )?;
-        let mut mine = aclchk::Perms::default();
-        aclchk::gather(&query, &mut mine);
-        // subquery_planner checks the views first thing (stock plans at
-        // Bind: [`check_view_permissions`] there)
-        if !defer {
-            aclchk::check(ctx, &views_of(ctx.catalog, &mine))?;
-        }
-        perms.rels.append(&mut mine.rels);
-        aclchk::collect_funcs(&query, &mut perms);
-        perms.rels.extend(std::mem::take(&mut query.rls_perms));
+        // (stock plans at Bind: [`check_view_permissions`] there)
+        let check_views = (!defer).then_some((ctx.role, ctx.superuser));
+        plan::flatten_perms(ctx.catalog, &mut query, &mut perms, check_views)?;
         rls_used |= query.has_row_security;
         // (a deferred error plans the unfolded query: fold a copy then)
         let mut spare = defer.then(|| query.clone());
         let folded = spare.as_mut().unwrap_or(&mut query);
-        // (before folding makes a zero-column whole row a constant)
-        plan::null_whole_rows(ctx.catalog, folded);
-        plan::prune_subquery_outputs(ctx.catalog, folded);
-        let folded_ok = match bound {
-            Some(b) => plan::clauses::fold_query_bound(&fold_cx, folded, b),
-            None => plan::clauses::fold_query(&fold_cx, folded),
-        };
+        let folded_ok = plan::preprocess_query(ctx.catalog, &fold_cx, folded, bound);
         // (the unfolded query of a deferred error wasn't nulled)
         let nulled = folded_ok.is_ok();
         match (folded_ok, spare) {
@@ -1684,14 +1663,14 @@ pub fn check_permissions(p: &Prepared, ctx: &QueryCtx) -> Result<()> {
 /// (`subquery_planner`: selectivity estimation reads the tables under them
 /// as their owner), which stock does at Bind for every statement.
 pub fn check_view_permissions(p: &Prepared, ctx: &QueryCtx) -> Result<()> {
-    aclchk::check(ctx, &views_of(ctx.catalog, &p.perms))
+    aclchk::check(ctx, &views_of(ctx.catalog, &p.perms.rels))
 }
 
 /// The view entries of `p` (not ON CONFLICT's EXCLUDED, a composite type
 /// entry in stock).
-fn views_of(cat: &catalog::CatalogSnapshot, p: &aclchk::Perms) -> aclchk::Perms {
+pub(crate) fn views_of(cat: &catalog::CatalogSnapshot, rels: &[aclchk::RelPerm]) -> aclchk::Perms {
     aclchk::Perms {
-        rels: (p.rels.iter())
+        rels: (rels.iter())
             .filter(|r| !r.excluded && cat.rel(r.relid).is_some_and(|c| c.relkind == b'v'))
             .cloned()
             .collect(),

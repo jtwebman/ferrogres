@@ -31,19 +31,25 @@ const BOOLEAN_NOT_EQUAL_OPERATOR: Oid = 85;
 const RECORDOID: Oid = 2249;
 const CSTRINGOID: Oid = crate::exec::typeio::oid::CSTRING;
 
-/// Fold every expression of `q` and of the queries nested in it.
-pub(crate) fn fold_query(cx: &ExecCx, q: &mut Query) -> Result<()> {
+/// Fold every expression of `q` and of the queries nested in it; with
+/// `bound`, the external Params are replaced by those constants (a custom
+/// plan of a prepared statement: `PARAM_FLAG_CONST`).
+pub(crate) fn fold_query(
+    cx: &ExecCx,
+    q: &mut Query,
+    bound: Option<&[Option<Datum>]>,
+) -> Result<()> {
     Ece {
         cx,
         case_val: None,
-        bound: None,
+        bound,
         notnull: HashSet::default(),
         split: false,
     }
     .query(q)
 }
 
-/// [`fold_query`] (or [`fold_query_bound`]) again after the planner pulled
+/// [`fold_query`] again after the planner pulled
 /// up subqueries into `q` (subquery_planner's `preprocess_expression`
 /// follows `pull_up_subqueries`). Each WHERE / ON conjunct folds on its
 /// own: in stock a pulled-up subquery's WHERE is still its own FromExpr
@@ -73,19 +79,6 @@ pub(crate) fn fold_expr(cx: &ExecCx, e: Expr) -> Result<Expr> {
         split: false,
     }
     .fold(e)
-}
-
-/// [`fold_query`] with the external Params replaced by the constants
-/// `bound` (a custom plan of a prepared statement: `PARAM_FLAG_CONST`).
-pub(crate) fn fold_query_bound(cx: &ExecCx, q: &mut Query, bound: &[Option<Datum>]) -> Result<()> {
-    Ece {
-        cx,
-        case_val: None,
-        bound: Some(bound),
-        notnull: HashSet::default(),
-        split: false,
-    }
-    .query(q)
 }
 
 struct Ece<'a, 'b> {
