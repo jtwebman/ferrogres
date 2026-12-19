@@ -619,7 +619,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q17 within ~1.15x stock on Linux serial and default (scripts/linux-check.sh bench with FERRO_BENCH="tpch 3 17"), md5 = stock.
 
 ### P5-87 TPC-H residue on Linux (Q10, Q15, Q7, Q2, Q1, Q12, Q18, Q21)
-- status: todo (slice a done p5-87a 2026-12-19: Q1 Linux serial 1.30 -> 1.04-1.13x, default 1.27 -> 1.07-1.13x, macOS 0.89x; numeric +,-,* chained unpacked (ExprState::Num, SmallNum), sum/avg in an i128; next: Q10, Q15, Q7, Q2 and Q1's agg overhead)
+- status: doing (p5-87b, slice b: Q10, Q15), slice a done p5-87a 2026-12-19: Q1 Linux serial 1.30 -> 1.04-1.13x, default 1.27 -> 1.07-1.13x, macOS 0.89x; numeric +,-,* chained unpacked (ExprState::Num, SmallNum), sum/avg in an i128; next: Q10, Q15, Q7, Q2 and Q1's agg overhead)
 - deps: P5-86 (shares the scan/hash paths)
 - owns: crates/query/src/exec
 - do: from P5-32d: serial Q10 1.37, Q15 1.32, Q12 1.23, Q18 1.23, Q19 1.23, Q21 1.17, Q1 1.18 (largest: 0.42 s of the 1.52 s total serial gap); default Q7 1.32, Q2 1.31, Q10 1.36, Q8 1.28, Q11 1.38 (50 ms). Profile each on Linux (`FERRO_PROFILE=tpch:10:serial ...`) against stock's perf of the same query; split into one task per query where the causes differ. Q1 first (biggest absolute): per-row numeric/agg transition cost.
@@ -700,7 +700,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: linux-bench.sh tpcb c=1 CPU ratio within 0.05 of baseline/p570/bench.sh's.
 
 ### P5-91 EXPLAIN: an Agg whose aggregates were all dropped shows `Group`, stock `GroupAggregate`
-- status: todo
+- status: doing (p5-91)
 - deps: none
 - owns: crates/query/src/plan (agg removal), crates/query/src/explain
 - do: from P5-77a: `explain select count(*) from (select o_custkey, count(o_orderkey) from orders group by o_custkey) s` (TPC-H orders) prints `Group` where stock prints `GroupAggregate` (stock keeps an Agg node with no aggregates when the subquery's unused aggregate columns are removed: remove_unused_subquery_outputs; it does not turn it into a Group node). Match stock's node and its EXPLAIN text; check the HashAggregate variant too.
