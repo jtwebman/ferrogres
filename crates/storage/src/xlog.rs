@@ -319,10 +319,18 @@ pub fn assemble_counted(
     compression: u8,
     usage: &mut WalUsage,
 ) -> Vec<u8> {
-    let mut hdr: Vec<u8> = vec![0; RECORD_HEADER];
+    // Room for the headers (at most 27 bytes a block, 8 for origin and
+    // main data's) and the data: no regrowth unless an image is taken.
+    let cap = RECORD_HEADER
+        + rec.blocks.iter().map(|b| 27 + b.data.len()).sum::<usize>()
+        + 8
+        + rec.main.len();
+    let mut hdr: Vec<u8> = Vec::with_capacity(cap);
+    hdr.resize(RECORD_HEADER, 0);
     // The data after the headers, copied once at the end: slices of the
     // pages and block data, or compressed images (`Err(i)`: `images[i]`).
-    let mut payload: Vec<std::result::Result<&[u8], usize>> = Vec::new();
+    let mut payload: Vec<std::result::Result<&[u8], usize>> =
+        Vec::with_capacity(3 * rec.blocks.len() + 1);
     let mut images: Vec<Vec<u8>> = Vec::new();
     let mut prev_rel: Option<RelFileLocator> = None;
     for (b, page) in rec.blocks.iter().zip(pages) {

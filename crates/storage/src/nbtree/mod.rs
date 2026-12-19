@@ -465,22 +465,35 @@ pub fn form_tuple(atts: &[Attr], values: &[Option<Datum>], tid: Tid) -> Result<V
     }
     let hasnull = values.iter().any(Option::is_none);
     let hoff = if hasnull { 16 } else { 8 };
-    let mut raw = Vec::new();
-    for (a, v) in atts.iter().zip(values) {
-        let big = v.as_ref().filter(|v| {
+    fn big<'v>(a: &Attr, v: &'v Option<Datum>) -> Option<&'v Datum> {
+        v.as_ref().filter(|v| {
             a.len == -1
                 && matches!(a.storage, b'x' | b'm')
                 && v.as_bytes().len() + 4 > TOAST_INDEX_TARGET
-        });
-        // ponytail: always lz4 (default_toast_compression's default); stock
-        // uses the column's attcompression or the session's
-        // default_toast_compression (it reads either back).
-        raw.push(match big {
-            Some(v) => crate::toast::compress_datum(v.as_bytes(), b'l')?,
-            None => None,
-        });
+        })
     }
-    let mut t = vec![0u8; hoff];
+    let mut raw = Vec::new();
+    if atts.iter().zip(values).any(|(a, v)| big(a, v).is_some()) {
+        for (a, v) in atts.iter().zip(values) {
+            // ponytail: always lz4 (default_toast_compression's default); stock
+            // uses the column's attcompression or the session's
+            // default_toast_compression (it reads either back).
+            raw.push(match big(a, v) {
+                Some(v) => crate::toast::compress_datum(v.as_bytes(), b'l')?,
+                None => None,
+            });
+        }
+    }
+    // room for the data as laid out (alignment padding, varlena headers)
+    let room = (atts.iter().zip(values))
+        .map(|(a, v)| match v {
+            None => 0,
+            Some(_) if a.len > 0 => a.len as usize + 7,
+            Some(v) => v.bytes().map_or(8, <[u8]>::len) + 7,
+        })
+        .sum::<usize>();
+    let mut t = Vec::with_capacity(maxalign(hoff + room));
+    t.resize(hoff, 0);
     let mask = crate::heap::fill_data(atts, values, &raw, &mut t, hasnull.then_some(ITUP_HDR))?;
     let size = maxalign(t.len());
     t.resize(size, 0);
@@ -1081,9 +1094,20 @@ pub fn mkscankey(ix: &BtIndex, t: &[u8], allequalimage: bool) -> Result<ScanInse
         allequalimage,
         anynullkeys,
         fast: key_fast(ix),
-        inline: Vec::new(),
+        inline: Vec::with_capacity(n),
     };
-    key.prepare(ix, &cache_offsets(&ix.atts));
+    // (cache_offsets of the key columns, on the stack)
+    let mut offs = [0usize; INDEX_MAX_KEYS];
+    let mut nfixed = 0;
+    let mut off = 0;
+    for (a, o) in ix.atts.iter().take(n).take_while(|a| a.len > 0).zip(&mut offs) {
+        let mask = crate::heap::alignby(a.align) - 1;
+        off = (off + mask) & !mask;
+        *o = off;
+        off += a.len as usize;
+        nfixed += 1;
+    }
+    key.prepare(ix, &offs[..nfixed]);
     Ok(key)
 }
 
@@ -1307,6 +1331,7 @@ impl Rel<'_> {
     ) -> Result<()> {
         let mut r = crate::xlog::Record::new(crate::xlog::RM_BTREE_ID, info, self.xid);
         r.main = main;
+        r.blocks.reserve_exact(blocks.len());
         for (id, blk, flags, data) in blocks {
             *r.block(id, self.ix.loc, Fork::Main, blk, flags) = data;
         }

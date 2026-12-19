@@ -574,6 +574,16 @@ impl Rel<'_> {
             return Ok(low);
         }
         if !st.bounds_valid {
+            // An append (ascending keys: serials, timestamps, COPY of
+            // sorted data) goes after the last item: one compare instead of
+            // the search, with the bounds the search would leave (no item
+            // equal, so no posting list split).
+            if compare(ix, &st.key, p, high)? >= 1 {
+                st.low = high + 1;
+                st.stricthigh = high + 1;
+                st.bounds_valid = true;
+                return Ok(high + 1);
+            }
             high += 1;
         }
         let mut stricthigh = high;
@@ -1004,23 +1014,27 @@ impl Rel<'_> {
         }
         // xl_btree_insert {offnum}; the new item (or postingoff and the
         // original item) on the page's block.
-        let mut main = Vec::new();
-        main.u16(newitemoff);
-        let mut data = Vec::new();
-        let info = match (&origitup, cbuf) {
+        let main = newitemoff.to_le_bytes().to_vec();
+        let (info, data) = match (origitup, cbuf) {
             (Some(o), _) => {
+                let mut data = Vec::with_capacity(2 + tuple_size(&o));
                 data.u16(postingoff as u16);
-                data.extend_from_slice(&o[..tuple_size(o)]);
-                XLOG_BTREE_INSERT_POST
+                data.extend_from_slice(&o[..tuple_size(&o)]);
+                (XLOG_BTREE_INSERT_POST, data)
             }
-            (None, None) => XLOG_BTREE_INSERT_LEAF,
-            (None, Some(_)) if meta.is_some() => XLOG_BTREE_INSERT_META,
-            (None, Some(_)) => XLOG_BTREE_INSERT_UPPER,
+            (None, c) => {
+                let info = match c {
+                    None => XLOG_BTREE_INSERT_LEAF,
+                    Some(_) if meta.is_some() => XLOG_BTREE_INSERT_META,
+                    Some(_) => XLOG_BTREE_INSERT_UPPER,
+                };
+                // (the item itself is the data: no copy)
+                itup.truncate(tuple_size(&itup));
+                (info, itup)
+            }
         };
-        if origitup.is_none() {
-            data.extend_from_slice(&itup[..tuple_size(&itup)]);
-        }
-        let mut blocks = vec![(0, blk, REGBUF_STANDARD | force, data)];
+        let mut blocks = Vec::with_capacity(3);
+        blocks.push((0, blk, REGBUF_STANDARD | force, data));
         if let (Some(c), Some(f)) = (cbuf, cforce) {
             blocks.push((1, c, REGBUF_STANDARD | f, Vec::new()));
         }
