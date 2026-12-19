@@ -1273,6 +1273,7 @@ fn startup(
     cluster.startup_logical_decoding(wal_level);
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
     cluster.set_io_workers(io_workers(guc));
+    cluster.set_wal_log_hints(guc.bool("wal_log_hints"));
     cluster.syncrep.set_config(walsender::sync_rep_config(guc));
     // ponytail: the fd cache is per process, not per session; set after
     // recovery, which runs with the default

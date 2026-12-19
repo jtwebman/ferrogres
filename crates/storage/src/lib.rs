@@ -729,6 +729,16 @@ impl Cluster {
         self.control.data_checksum_version > 0
     }
 
+    /// `XLogHintBitIsNeeded()`: checksums or `wal_log_hints`.
+    pub fn log_hints(&self) -> bool {
+        self.buffers.log_hints()
+    }
+
+    /// `wal_log_hints` ([`bufmgr::Buffers::set_wal_log_hints`]).
+    pub fn set_wal_log_hints(&self, on: bool) {
+        self.buffers.set_wal_log_hints(on)
+    }
+
     /// The relation map of a database, or the shared one for `None`.
     pub fn relmap(&self, db: Option<Db>) -> Result<std::sync::Arc<relmap::RelMap>> {
         relmap::RelMap::cached(&self.smgr, &relmap::dir(db))

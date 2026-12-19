@@ -20547,6 +20547,110 @@ fn wal_records_match_stock() {
     assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
 }
 
+/// P5-83: a COPY into a fresh table extends its free space map, and the
+/// first hint change of each new FSM page since the checkpoint logs its
+/// image (`FPI_FOR_HINT`, `MarkBufferDirtyHint`) when hint bits need WAL
+/// (`XLogHintBitIsNeeded`: data checksums or `wal_log_hints`); a second
+/// COPY (pages dirty already) and an unlogged table log none. The records
+/// (rmgr, lengths, type, an image's fork and block) are stock's with
+/// checksums on, off (no `FPI_FOR_HINT` at all), and off with
+/// `wal_log_hints`.
+#[test]
+fn copy_fsm_hint_wal_match_stock() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let rows: String = (1..=50_000).map(|i| format!("{i}\trow {i}\n")).collect();
+    let modes = ["checksums", "off", "wal_log_hints"];
+    let mut dumps = [Vec::new(), Vec::new()];
+    for mode in modes {
+        for (k, (s, is_stock)) in [(&mut stock, true), (&mut ours, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let file = s.dir.join("rows.tsv");
+            std::fs::write(&file, &rows).unwrap();
+            let data = s.dir.join("data");
+            if mode == "off" {
+                let st = Command::new(bin.join("pg_checksums"))
+                    .arg("-D")
+                    .arg(&data)
+                    .arg("--disable")
+                    .output_l()
+                    .unwrap();
+                assert!(st.status.success(), "{st:?}");
+            }
+            if mode != "checksums" {
+                restart(&bin, s, is_stock);
+            }
+            let hints = if mode == "wal_log_hints" { "on" } else { "off" };
+            let out = s.psql(&[
+                "-c",
+                // (the COPY's segments stay for pg_waldump)
+                "alter system set wal_keep_size = '1GB'",
+                "-c",
+                &format!("alter system set wal_log_hints = {hints}"),
+                "-c",
+                "drop table if exists c, u",
+                "-c",
+                "create table c (a int, b text) with (autovacuum_enabled = off)",
+                "-c",
+                "create index on c (a)",
+                "-c",
+                "create unlogged table u (a int, b text)",
+            ]);
+            assert!(!out.contains("ERROR"), "{out}");
+            stop(&bin, s);
+            restart(&bin, s, is_stock);
+            let start = controldata(&bin, &data, "Latest checkpoint location");
+            let copy = |t: &str| format!("copy {t} from '{}'", file.display());
+            let out = s.psql(&["-c", &copy("c"), "-c", &copy("c"), "-c", &copy("u")]);
+            assert!(!out.contains("ERROR"), "{out}");
+            stop(&bin, s);
+            std::fs::remove_file(&file).unwrap();
+            // ponytail: what stock's catalog reads do to catalog pages
+            // (hint bits, pruning; ours read catalog snapshots) is left out
+            let catalog = |l: &str| {
+                let rel = l
+                    .split(" rel ")
+                    .nth(1)
+                    .and_then(|r| r.split([' ', '/']).nth(2));
+                rel.and_then(|r| r.parse::<u32>().ok())
+                    .is_some_and(|r| r < 16384)
+            };
+            let records: String = (waldump(&bin, &data, &start).lines())
+                .filter(|l| !l.contains("desc: RUNNING_XACTS"))
+                .filter(|l| {
+                    !((l.contains("FPI_FOR_HINT") || l.contains("PRUNE_ON_ACCESS")) && catalog(l))
+                })
+                .map(|l| {
+                    let rmgr = l.split_whitespace().nth(1).unwrap_or("");
+                    let lens = (l.split("(rec/tot):").nth(1))
+                        .and_then(|r| r.split(',').next())
+                        .unwrap_or("")
+                        .replace(' ', "");
+                    let desc = l.split("desc: ").nth(1).unwrap_or("");
+                    let kind = desc.split_whitespace().next().unwrap_or("");
+                    let blk = match kind.starts_with("FPI") {
+                        true => (l.split(" fork ").nth(1)).map_or("main", |r| r.trim_end()),
+                        false => "",
+                    };
+                    format!("{rmgr} {lens} {kind} {blk}\n")
+                })
+                .collect();
+            dumps[k].push(records);
+        }
+    }
+    for (i, mode) in modes.into_iter().enumerate() {
+        let (want, got) = (&dumps[0][i], &dumps[1][i]);
+        let fsm = want.matches("FPI_FOR_HINT fsm").count();
+        assert_eq!(fsm, if mode == "off" { 0 } else { 3 }, "{mode}: {want}");
+        assert!(want == got, "{mode}: {}", first_diff(want, got));
+    }
+}
+
 /// P5-15: `sql/wal_stats.sql`: pg_stat_wal's full page image counts and
 /// the per-node WAL lines of EXPLAIN (ANALYZE, WAL) are stock's.
 #[test]

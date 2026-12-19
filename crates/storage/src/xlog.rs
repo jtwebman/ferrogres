@@ -1435,7 +1435,8 @@ impl Wal {
             for v in [p[2], p[3], p[4], p[5], p[6], p[0]] {
                 r.main.u32(v);
             }
-            r.main.u8(p[1] as u8).u8(p[7] as u8);
+            // (sizeof: padded to the int alignment)
+            r.main.u8(p[1] as u8).u8(p[7] as u8).u8(0).u8(0);
             self.insert_simple(smgr, &r)?;
             self.flush(smgr)?;
         }

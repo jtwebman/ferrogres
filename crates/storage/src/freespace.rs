@@ -4,7 +4,8 @@
 //! slots, the leaves of the bottom level one per heap block.
 //!
 //! Like stock, FSM changes are hints: not WAL-logged but through
-//! `MarkBufferDirtyHint` (with checksums, `FPI_FOR_HINT` images), except
+//! `MarkBufferDirtyHint` (with checksums or `wal_log_hints`, `FPI_FOR_HINT`
+//! images), except
 //! the image of the last page a truncation keeps
 //! (`FreeSpaceMapPrepareTruncateRel`'s `log_newpage_buffer`).
 //! Callers hold the page pool's lock.
@@ -534,14 +535,14 @@ pub fn prepare_truncate(
         if blk >= pool.nblocks(&c.smgr, rel, Fork::Fsm)? {
             return Ok(None);
         }
-        // MarkBufferDirty + log_newpage_buffer (checksums on): logged
+        // MarkBufferDirty + log_newpage_buffer (XLogHintBitIsNeeded): logged
         // as an image when the pool lock goes.
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Fsm, blk)?;
         if page::is_new(&p[..]) {
             page::init(&mut p[..], 0);
         }
         truncate_avail(&mut p[..], slot);
-        if !c.checksums() {
+        if !c.log_hints() {
             pool.skip_wal(rel, Fork::Fsm, blk);
         }
         Ok(Some(blk + 1))

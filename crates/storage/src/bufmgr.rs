@@ -270,6 +270,8 @@ pub struct Buffers {
     control: Vec<u8>,
     shut_down: bool,
     checksums: bool,
+    /// `XLogHintBitIsNeeded()`: data checksums or `wal_log_hints`.
+    log_hints: AtomicBool,
     pub(crate) wal_settings: xlog::WalSettings,
     /// What the WAL wakes after each flush (the walsenders).
     pub(crate) wakeup: Arc<crate::slot::WalSndWakeup>,
@@ -2904,6 +2906,7 @@ impl Buffers {
             control: control.raw.clone(),
             shut_down: control.state == crate::control::DbState::Shutdowned,
             checksums: control.data_checksum_version > 0,
+            log_hints: (control.data_checksum_version > 0).into(),
             wal_settings: Default::default(),
             wakeup: Default::default(),
             recovery: Default::default(),
@@ -2918,6 +2921,19 @@ impl Buffers {
     /// backend.
     pub fn set_io_workers(&self, n: usize) {
         self.aio.set(n)
+    }
+
+    /// `wal_log_hints` (at startup): hint changes are WAL-logged with it
+    /// or checksums ([`Self::log_hints`]).
+    pub fn set_wal_log_hints(&self, on: bool) {
+        self.log_hints
+            .store(self.checksums || on, Ordering::Relaxed);
+    }
+
+    /// `XLogHintBitIsNeeded()`: a hint change's first since the checkpoint
+    /// logs the page (`FPI_FOR_HINT`).
+    pub fn log_hints(&self) -> bool {
+        self.log_hints.load(Ordering::Relaxed)
     }
 
     /// Whether read streams read asynchronously ([`Self::start_reads`]).
@@ -3890,14 +3906,14 @@ impl Buffers {
     /// need WAL in a folder not shut down cleanly and not recovered yet
     /// (no WAL to write: [`Self::with_wal`]) leaves the page clean.
     fn no_hint_wal(&self, sh: &Shared, tag: Tag) -> bool {
-        sh.checksums
+        self.log_hints()
             && (!self.shut_down || self.recovery.load(Ordering::SeqCst))
             && !self.wal_open()
             && sh.needs_wal(&self.smgr, tag.0, tag.1)
     }
 
     /// `MarkBufferDirtyHint`'s WAL for a page just dirtied by a hint: with
-    /// checksums, a logged relation's first change since the checkpoint
+    /// checksums or `wal_log_hints`, a logged relation's first change since the checkpoint
     /// logs its image (`XLogSaveBufferForHint`, `FPI_FOR_HINT`) and stamps
     /// its LSN. Whether it logged.
     // matches src/backend/access/transam/xloginsert.c XLogSaveBufferForHint
@@ -3909,7 +3925,7 @@ impl Buffers {
         std: bool,
         p: &mut [u8; BLCKSZ],
     ) -> Result<bool> {
-        if !sh.checksums || !sh.needs_wal(&self.smgr, tag.0, tag.1) {
+        if !self.log_hints() || !sh.needs_wal(&self.smgr, tag.0, tag.1) {
             return Ok(false);
         }
         let mut r = Record::new(xlog::RM_XLOG_ID, xlog::XLOG_FPI_FOR_HINT, 0);
