@@ -468,6 +468,16 @@ type Derived = std::sync::Arc<dyn std::any::Any + Send + Sync>;
 /// backend too). Threads whose ids hash alike share a shard.
 pub(crate) struct PerThread<K, V>(std::sync::OnceLock<Box<[Shard<K, V>]>>);
 
+thread_local! {
+    /// This thread's [`PerThread`] shard number, worked out once (not a
+    /// `thread::current()` handle per lookup): the top bits of an FxHash of
+    /// the sequential thread id spread like Fibonacci hashing.
+    static THREAD_SHARD: usize = {
+        use std::hash::BuildHasher;
+        (FastHash::default().hash_one(std::thread::current().id()) >> 59) as usize
+    };
+}
+
 #[repr(align(128))]
 struct Shard<K, V>(std::sync::Mutex<HashMap<K, V, FastHash>>);
 
@@ -475,16 +485,12 @@ impl<K: Hash + Eq, V: Clone> PerThread<K, V> {
     const SHARDS: usize = 32;
 
     fn shard(&self) -> &std::sync::Mutex<HashMap<K, V, FastHash>> {
-        use std::hash::BuildHasher;
-        // (FxHash of the sequential thread ids: top bits spread like
-        // Fibonacci hashing)
-        let h = FastHash::default().hash_one(std::thread::current().id());
         let shards = self.0.get_or_init(|| {
             (0..Self::SHARDS)
                 .map(|_| Shard(Default::default()))
                 .collect()
         });
-        &shards[(h >> 59) as usize % Self::SHARDS].0
+        &shards[THREAD_SHARD.with(|s| *s) % Self::SHARDS].0
     }
 
     pub(crate) fn get(&self, k: &K) -> Option<V> {
@@ -1829,6 +1835,14 @@ impl CatalogSnapshot {
     /// dropped columns included (old tuples still hold them).
     pub fn tuple_desc(&self, relid: Oid) -> Vec<Attr> {
         self.columns(relid).iter().map(|a| a.attr()).collect()
+    }
+
+    /// [`Self::tuple_desc`] built once per snapshot (relcache's `rd_att`):
+    /// executor startup asks for it per statement.
+    pub fn tuple_desc_shared(&self, relid: Oid) -> std::sync::Arc<[Attr]> {
+        struct Desc(std::sync::Arc<[Attr]>);
+        let d = self.rel_derived(relid, || Ok(Desc(self.tuple_desc(relid).into())));
+        d.map_or_else(|_| self.tuple_desc(relid).into(), |d| d.0.clone())
     }
 
     // --- syscache lookups ---

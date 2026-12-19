@@ -689,6 +689,30 @@ impl Drop for Returned {
 /// place ([`Node::probe_int4`]).
 pub type Keep<'k> = dyn FnMut(&[Option<Datum>], Option<i32>) -> Result<bool> + 'k;
 
+/// A table's first `n` columns' storage descriptor, shared with the
+/// catalog snapshot's ([`catalog::CatalogSnapshot::tuple_desc_shared`]:
+/// no column name copied per statement).
+#[derive(Clone)]
+pub struct Desc {
+    all: std::sync::Arc<[Attr]>,
+    n: usize,
+}
+
+impl Desc {
+    pub fn new(cat: &catalog::CatalogSnapshot, relid: Oid, n: usize) -> Desc {
+        let all = cat.tuple_desc_shared(relid);
+        let n = n.min(all.len());
+        Desc { all, n }
+    }
+}
+
+impl std::ops::Deref for Desc {
+    type Target = [Attr];
+    fn deref(&self) -> &[Attr] {
+        &self.all[..self.n]
+    }
+}
+
 /// A plan node's run-time state (`PlanState`).
 pub enum Node {
     Result {
@@ -702,7 +726,7 @@ pub enum Node {
     SeqScan {
         scan: Box<HeapScan<'static>>,
         relid: Oid,
-        desc: Vec<Attr>,
+        desc: Desc,
         cols: Vec<i16>,
         /// How many of `cols` the row returns; the others only the quals
         /// read (`Plan::SeqScan::qual_only`): NULL in the row.
@@ -1509,7 +1533,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         } => {
             let maxatt = cols.iter().copied().max().unwrap_or(0).max(0) as usize;
             let attrs = cat.columns(*relid);
-            let desc: Vec<Attr> = attrs[..maxatt].iter().map(|a| a.attr()).collect();
+            let desc = Desc::new(cat, *relid, maxatt);
             let missing = attrs[..maxatt].iter().map(|a| a.missing_value()).collect();
             let loc = cat.locator(cx.cluster, *relid)?;
             let convert = storage::dbenc::converts(cx.cluster, loc.db);

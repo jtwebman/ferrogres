@@ -2266,6 +2266,11 @@ impl Transaction {
         std::mem::take(&mut *self.notices.borrow_mut())
     }
 
+    /// Whether [`Self::take_notices`] has anything.
+    pub fn has_notices(&self) -> bool {
+        !self.notices.borrow().is_empty()
+    }
+
     /// Queue a WARNING for the session ([`Self::take_notices`]).
     pub fn notice(&self, e: PgError) {
         self.notices.borrow_mut().push(e);

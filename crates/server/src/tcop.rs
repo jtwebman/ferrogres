@@ -766,13 +766,24 @@ impl Session {
     /// lets through. Err: one has no equivalent in the client encoding (the
     /// rest are dropped, as the statement fails).
     pub fn send_notices(&mut self, out: &mut Vec<u8>) -> Result<(), PgError> {
+        // (storage's: pages read damaged)
+        let damaged = self.flags.io.get().map(|io| io.take_damaged());
+        // (several calls per statement: most find nothing queued)
+        if damaged
+            .as_ref()
+            .is_none_or(|(n, f)| n.is_empty() && f.is_empty())
+            && self.notices.is_empty()
+            && self.query.notices.borrow().is_empty()
+            && !self.xact.has_queued()
+            && !self.guc.has_messages()
+        {
+            return Ok(());
+        }
         for e in self.xact.take_log() {
             self.log.log(&e);
         }
         let mut all = std::mem::take(&mut self.notices);
-        // (storage's: pages read damaged)
-        if let Some(io) = self.flags.io.get() {
-            let (mut n, failures) = io.take_damaged();
+        if let Some((mut n, failures)) = damaged {
             all.append(&mut n);
             if let Some(h) = &self.query.stats_hub {
                 for (db, k) in failures {
@@ -1442,8 +1453,15 @@ impl Session {
             self.dt = Some((changes, dt));
         }
         let dt = &mut self.dt.as_mut().unwrap().1;
-        // (a fresh sink: a clone kept elsewhere has the last one)
-        dt.warnings = Default::default();
+        // (a fresh sink: a clone kept elsewhere has the last one; an
+        // unshared one is just emptied, no allocation per statement)
+        match Arc::get_mut(&mut dt.warnings) {
+            Some(w) => {
+                w.clear_poison();
+                w.get_mut().unwrap_or_else(|e| e.into_inner()).clear()
+            }
+            None => dt.warnings = Default::default(),
+        }
         dt.case_mode = self.catalog.case_mode(100);
         dt.encoding = self.catalog.encoding();
         errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);

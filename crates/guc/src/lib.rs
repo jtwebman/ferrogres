@@ -1767,6 +1767,11 @@ impl Guc {
         std::mem::take(&mut self.messages)
     }
 
+    /// Whether [`Self::take_messages`] has anything.
+    pub fn has_messages(&self) -> bool {
+        !self.messages.is_empty()
+    }
+
     /// The backend-start part of `InitPostgres` (InitializeSessionUserId,
     /// process_startup_options, CheckMyDatabase): the startup packet's
     /// options, the database encoding, then who we are. Errors should be
