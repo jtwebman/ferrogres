@@ -576,7 +576,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: EXPLAIN ANALYZE overhead on Q13 and a 6M-row seq scan within ~1.3x of stock's overhead.
 
 ### P5-85 EXPLAIN ANALYZE per-row instrumentation leftovers
-- status: todo
+- status: doing (p5-85)
 - deps: P5-81
 - owns: crates/query/src/exec/instr.rs (+ call sites)
 - do: from P5-79: the instr wrapper hides Node::next_probe from a hash join's outer seq scan under EXPLAIN ANALYZE (count dropped rows in instr so the speedup shows, counts = stock). From P5-81: IOS count(*) on lineitem: ANALYZE overhead 175 ms vs stock 106, TIMING OFF 91 vs 23. InstrNode::next does a stats-map lookup, two block snapshots and Instr adds per node per row; keep the counters in the node (as stock's Instrumentation struct in PlanState) and take buffer snapshots only with BUFFERS on, flush at end/drop. Check a plain 6M-row seq scan too; Linux check of the non-macOS clock path.
