@@ -7,6 +7,7 @@ pub mod agg;
 pub mod amutils;
 pub mod arrayfuncs;
 pub mod backupfuncs;
+pub mod clock;
 pub mod dbsizefuncs;
 pub mod expr;
 pub mod fdwfuncs;

@@ -20,7 +20,7 @@ use super::{ExecCx, MergeAppend, Node, Row, init, sort_fns};
 use crate::nodes::Plan;
 use errors::{Msg as ErrMsg, PgError, Result, error, sqlstate};
 use std::cell::RefCell;
-use std::collections::{VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};

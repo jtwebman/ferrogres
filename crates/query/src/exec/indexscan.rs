@@ -128,6 +128,7 @@ impl HeapCols {
             returned: Default::default(),
             hits: Default::default(),
             reads: Default::default(),
+            vm_pins: cx.instr.as_ref().map(|i| i.vm_pins.clone()),
         });
     }
 
@@ -167,9 +168,13 @@ impl HeapCols {
         match (pinned, &self.pend) {
             (None, _) => {}
             // (counted at once under EXPLAIN ANALYZE: Buffers per node)
-            (Some(hit), Some(p)) if cx.instr.is_none() => {
+            (Some(hit), Some(p)) => {
                 let c = if hit { &p.hits } else { &p.reads };
                 c.set(c.get() + 1);
+                if let Some(v) = &p.vm_pins {
+                    let (h, r) = v.get();
+                    v.set((h + hit as i64, r + !hit as i64));
+                }
             }
             (Some(hit), _) => cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32)),
         }
@@ -279,11 +284,17 @@ struct Pending {
     returned: std::cell::Cell<crate::pgstat::Counter>,
     hits: std::cell::Cell<u32>,
     reads: std::cell::Cell<u32>,
+    /// Under EXPLAIN ANALYZE: the pins as the nodes' Buffers see them.
+    vm_pins: Option<std::rc::Rc<std::cell::Cell<(i64, i64)>>>,
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
         let (n, h, r) = (self.returned.get(), self.hits.get(), self.reads.get());
+        if let Some(v) = &self.vm_pins {
+            let (a, b) = v.get();
+            v.set((a - h as i64, b - r as i64));
+        }
         if n + (h + r) as crate::pgstat::Counter > 0
             && let Some(s) = &self.stats
             && let Ok(mut s) = s.try_borrow_mut()
