@@ -626,11 +626,26 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: every query above <= 1.15x on Linux, or an open task with its profile.
 
 ### P5-88 per-statement overhead outside the planner (executor startup, session code, rewrite)
-- status: doing (p5-88a)
+- status: todo (slice a done p5-88a 2026-12-19: rewrite fast path, prune_opt not a bug; next slice b: exec_init + session code hot spots below, then Linux after-numbers)
 - deps: none
 - owns: crates/query/src/exec/init, crates/query/src/rewrite, crates/server/src/session.rs
 - do: from P5-32d tpcb buckets (us/xact stock -> ours, Linux): exec_init 4.6 -> 10.5 (c=1) / 6.5 -> 15.0 (c=8); rewrite 0.5 -> 3.4 / 1.2 -> 4.4 (a no-op rewrite on plain tables); simple_query_other 2.7 -> 8.9 / 5.3 -> 16.5 plus prepare_other + other(session) 3.3 -> 10.9 / 5.0 -> 17.6. Also select-only c=1 profile: `vacuumlazy::prune_opt_then` 6.9% on the read path (stock's heap_page_prune_opt only prunes when the page's prune hint says so and it is nearly full; check ours does not enter prune_and_freeze per fetch), `Session::hot` 0.6%, `rel_by_name` 1.2%. Use build/scratch-style buckets (`baseline/p570/buckets.sh`, LEAF=1 DRILL="exec_init rewrite simple_query_other").
 - done when: those buckets within ~1.3x of stock on tpcb c=1 and c=8 (Linux), select-only CPU/statement c=1 <= 1.3x.
+- slice a (p5-88a, 2026-12-19): **prune_opt is not a per-fetch bug**: pageinspect on macOS after 15 s of tpcb showed 1562 accounts pages with a
+  prune hint; 349k select-only fetches later 185 were left (= 1562·e^(-349k/164k), each page pruned once on first touch, hint cleared).
+  The Linux 6.9% is first-touch pruning of the pages the earlier tpcb rounds in the same `bench` db left dirty; stock's heap_page_prune_opt
+  does the same work. Profile select-only on a vacuumed db (or after one warm-up pass) to compare. **Rewrite fast path landed**:
+  `query_rewrite` skips fire_rir_rules/inline_srfs/RLS for a query with no WITH, no views/subqueries/functions in FROM, no
+  row-security tables and no sublinks (one walk instead of three; every tpcb statement takes it); target name no longer cloned. Bucket caveat:
+  `query::rewrite::` also matches rewrite helpers the analyzer/planner call (`sublinks_mut` from `plan::clauses::Ece`, `aclchk::mark_query`,
+  `returning_extras`), and our rewrite does SQL-function inlining that stock counts in plan, so 3.4 us was never all rewrite. Not done:
+  exec_init (diffuse, macOS drill per xact: expr compile ~35%, `IndexKeys::new` catalog lookups ~15%, `modify::target` ~10% incl. an attname
+  String clone per column in `PgAttribute::attr`, memmove of big node structs ~12%, `PerThread` (rel_derived) mutex ~7%);
+  simple_query_other (macOS: dropping `Prepared` = Query+Plan trees 1.7 us/xact, ~22% of the bucket; `send_notices` 0.6, 3 calls/statement
+  each draining several queues; AST drops 0.4). On macOS the sampled session CPU is already at stock's (tpcb 75-95 vs 98 us/xact, `sample`
+  1 ms, session threads only), so the Linux gap needs Linux drills. No Linux after-numbers: the shared volume was in use by another agent;
+  my one Linux tpcb c=1 bucket run (exec_init 11.3, simple_query_other 13.8, other(session) 9.0, rewrite 3.4 us/xact) may have been built
+  from a clobbered tree, read it as "before".
 
 ### P5-89 COPY into a btree-indexed table: 1.35x on Linux
 - status: doing (p5-89)
