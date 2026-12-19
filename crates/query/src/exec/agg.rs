@@ -1587,6 +1587,289 @@ struct Groups {
     states: Vec<Group>,
 }
 
+/// Hashed aggregation's state across its passes: the tables (a pass
+/// resets them, keeping the size they grew to: ResetTupleHashTable), the
+/// memory limits, the spilled batches still to read.
+// matches src/backend/executor/nodeAgg.c lookup_hash_entries,
+// hash_agg_check_limits, hash_agg_enter_spill_mode,
+// hashagg_spill_tuple, hashagg_finish_initial_spills,
+// hashagg_spill_finish, agg_refill_hash_table, hash_agg_update_metrics
+struct HashRun {
+    hash_mem: f64,
+    spill: Option<Spill>,
+    entrysize: f64,
+    mem_limit: f64,
+    ngroups_limit: f64,
+    tables: Vec<SimpleHash>,
+    meta: Meta,
+    batches: Vec<Batch>,
+    /// The batch the pass reads (none: the input).
+    source: Option<Batch>,
+    /// hash_tapeset
+    lset: LogSet,
+    started: bool,
+}
+
+/// One pass's groups, by set, and the order they come out in
+/// (`agg_retrieve_hash_table_in_memory`: set by set, each table in
+/// stock's order).
+struct HashPass {
+    groups: Vec<Groups>,
+    order: Vec<(usize, Vec<usize>)>,
+    at: (usize, usize),
+}
+
+impl HashPass {
+    fn next(&mut self) -> Option<(usize, usize)> {
+        while let Some((set, gs)) = self.order.get(self.at.0) {
+            if let Some(&g) = gs.get(self.at.1) {
+                self.at.1 += 1;
+                return Some((*set, g));
+            }
+            self.at = (self.at.0 + 1, 0);
+        }
+        None
+    }
+}
+
+/// A hashed Agg node's output in progress.
+pub(super) struct HashOut {
+    run: HashRun,
+    st: HashStats,
+    pass: Option<HashPass>,
+}
+
+impl HashRun {
+    fn new(cx: &ExecCx, hp: &HashPlan, st: &mut HashStats) -> Result<HashRun> {
+        let cp =
+            (cx.io.env.as_ref()).map_or_else(Params::default, |e| Params::from_guc(&e.guc.guc()));
+        let hash_mem = cp.hash_mem();
+        let spill = Spill::new(cx)?;
+        st.batches = st.batches.max(1);
+        // ExecInitAgg: the limits for all the sets' planned groups
+        // together, from the planner's entry size
+        let entrysize = hp.entry as f64;
+        let total: f64 = hp.sets.iter().map(|h| h.groups).sum();
+        let (mem_limit, ngroups_limit) = if hp.entry > 0 {
+            set_limits(hash_mem, entrysize, total, 0)
+        } else {
+            let m = if hp.planned > 0 {
+                limit_for(hash_mem, hp.planned as usize)
+            } else {
+                hash_mem
+            };
+            (m, f64::INFINITY)
+        };
+        // build_hash_tables: each set's table sized for its planned groups
+        // in its share of the memory (hash_choose_num_buckets)
+        let guess = if entrysize > 0.0 {
+            entrysize
+        } else {
+            (TUPLE_HASH_ENTRY + 48) as f64
+        };
+        let cap = (mem_limit / hp.sets.len() as f64 / guess / 2.0).max(1.0) as u32;
+        let tables: Vec<SimpleHash> = (hp.sets.iter())
+            .map(|h| SimpleHash::new(h.nbuckets.min(cap)))
+            .collect();
+        let meta = Meta::new(&tables, &hp.sets);
+        Ok(HashRun {
+            hash_mem,
+            spill,
+            entrysize,
+            mem_limit,
+            ngroups_limit,
+            tables,
+            meta,
+            batches: Vec::new(),
+            source: None,
+            lset: LogSet::preallocating(),
+            started: false,
+        })
+    }
+
+    /// The next pass: the first over `input`'s rows (the sets' tables
+    /// filled together, one memory limit for all, rows of groups not in
+    /// them spilled per set), then one per spilled batch, newest first,
+    /// each of one set. `None`: no batch left.
+    fn pass<'a>(
+        &mut self,
+        node: &AggNode,
+        cx: &ExecCx<'a>,
+        hp: &HashPlan,
+        input: &mut dyn FnMut(Option<Row>) -> Result<Option<Row>>,
+        st: &mut HashStats,
+    ) -> Result<Option<HashPass>> {
+        if self.started {
+            let Some(b) = self.batches.pop() else {
+                return Ok(None);
+            };
+            (self.mem_limit, self.ngroups_limit) =
+                set_limits(self.hash_mem, self.entrysize, b.input_card, b.used_bits);
+            inject(cx, "hash-aggregate-process-batch")?;
+            self.source = Some(b);
+        }
+        self.started = true;
+        let hash_mem = self.hash_mem;
+        // the tables this pass fills: every set's, or the batch's set's
+        let active: Vec<usize> = match &self.source {
+            None => (0..hp.sets.len()).collect(),
+            Some(b) => vec![b.set],
+        };
+        self.tables.iter_mut().for_each(SimpleHash::reset);
+        // each set's groups by number
+        let mut groups: Vec<Groups> = hp.sets.iter().map(|_| Groups::default()).collect();
+        let naggs = node.aggs.len();
+        // hash_tuplescxt
+        let block = work_block_size(spill::work_mem(cx));
+        let mut bump = Bump::new(block);
+        // hashcontext's per-tuple memory: by-reference transition
+        // states (ReScanExprContext each pass)
+        let mut aset = Aset::new(block);
+        let mut ngroups = 0;
+        let mut spill_mode = false;
+        let mut outs: Vec<Option<HashSpill>> = hp.sets.iter().map(|_| None).collect();
+        let (used_bits, card) =
+            (self.source.as_ref()).map_or((0, 0.0), |b| (b.used_bits, b.input_card));
+        let mut prev = None;
+        loop {
+            cx.check_cancel()?;
+            let (stored, r) = match &mut self.source {
+                None => match input(prev.take())? {
+                    Some(r) => (None, r),
+                    None => break,
+                },
+                Some(b) => match spill::read_row::<4>(&mut b.file)? {
+                    Some((h, r)) => {
+                        b.lt.read(&mut self.lset, 4 + node.spill_len(&r));
+                        (Some(u32::from_le_bytes(h)), r)
+                    }
+                    None => {
+                        // the read that finds the end
+                        b.lt.read(&mut self.lset, 4);
+                        break;
+                    }
+                },
+            };
+            for &set in &active {
+                let keys = &hp.sets[set].keys;
+                let h = match stored {
+                    Some(h) => h,
+                    None => keys.hash(&r)?,
+                };
+                let gs = &mut groups[set];
+                let int4 = keys.int4_key(&r);
+                let eq = |gs: &Groups, g: usize| match int4 {
+                    Some(k) => Ok(gs.int4[g] == k),
+                    None => keys.equal(&gs.first[g], &r),
+                };
+                let table = &mut self.tables[set];
+                let g = if spill_mode {
+                    table.lookup(h, |g| eq(gs, g))?
+                } else {
+                    let size = table.buckets();
+                    let (g, found) = table.insert(h, gs.first.len(), |g| eq(gs, g))?;
+                    if table.buckets() != size {
+                        self.meta.grow(set, table.buckets());
+                    }
+                    if !found {
+                        bump.alloc(node.entry_bytes(keys, &r));
+                        ngroups += 1;
+                        // hash_agg_check_limits
+                        let meta = self.meta.allocated();
+                        let forced = ngroups >= 1000 && attached(cx, "hash-aggregate-spill-1000");
+                        if forced {
+                            inject(cx, "hash-aggregate-spill-1000")?;
+                        }
+                        spill_mode = self.spill.is_some()
+                            && (forced
+                                || meta + bump.allocated + aset.allocated as f64 > self.mem_limit
+                                || ngroups as f64 > self.ngroups_limit);
+                        if spill_mode {
+                            inject(cx, "hash-aggregate-enter-spill-mode")?;
+                        }
+                        // initialize_aggregate: initial values copied in
+                        for a in &node.aggs {
+                            let mut g = Group {
+                                state: Some(a.new_state()),
+                                ..Default::default()
+                            };
+                            a.track_init(&mut aset, &mut g);
+                            gs.states.push(g);
+                        }
+                        gs.first.push(r.clone());
+                        gs.int4.push(int4.unwrap_or(0));
+                    }
+                    Some(g)
+                };
+                match g {
+                    Some(g) => {
+                        let states = &mut groups[set].states[g * naggs..(g + 1) * naggs];
+                        node.advance(states, &r, cx, Some(&mut aset))?
+                    }
+                    None => {
+                        let out = match &mut outs[set] {
+                            Some(o) => o,
+                            None => {
+                                let (mut np, mut bits) = match &self.source {
+                                    None => choose_num_partitions(
+                                        hash_mem,
+                                        hp.sets[set].groups,
+                                        self.entrysize,
+                                        0,
+                                    ),
+                                    Some(_) => choose_num_partitions(
+                                        hash_mem,
+                                        card,
+                                        self.entrysize,
+                                        used_bits,
+                                    ),
+                                };
+                                if attached(cx, "hash-aggregate-single-partition") {
+                                    (np, bits) = (1, 0);
+                                    inject(cx, "hash-aggregate-single-partition")?;
+                                }
+                                let sp = self.spill.as_ref().unwrap();
+                                outs[set].insert(HashSpill::new(sp, np, bits, used_bits)?)
+                            }
+                        };
+                        out.put(&mut self.lset, h, &r, node.spill_len(&r))?;
+                    }
+                }
+            }
+            if stored.is_none() {
+                prev = Some(r);
+            }
+        }
+        // hash_agg_update_metrics
+        let npart: usize = outs.iter().flatten().map(|o| o.parts.len()).sum();
+        let meta = self.meta.allocated();
+        let buffers = BUF * (npart + self.source.is_some() as usize) as f64;
+        st.mem_peak = st
+            .mem_peak
+            .max((meta + bump.allocated + aset.allocated as f64 + buffers) as u64);
+        let disk = self.lset.blocks();
+        st.disk_kb = st.disk_kb.max(disk * (BLCKSZ as u64 / 1024));
+        if ngroups > 0 {
+            self.entrysize = TUPLE_HASH_ENTRY as f64 + aset.allocated as f64 / ngroups as f64;
+        }
+        // the batch read is done (LogicalTapeClose)
+        drop(self.source.take());
+        for (set, o) in outs.into_iter().enumerate() {
+            if let Some(o) = o {
+                st.batches += o.finish(&mut self.lset, &mut self.batches, set)?;
+            }
+        }
+        let order = (active.iter())
+            .map(|&set| (set, self.tables[set].order()))
+            .collect();
+        Ok(Some(HashPass {
+            groups,
+            order,
+            at: (0, 0),
+        }))
+    }
+}
+
 /// One hashed grouping set (`AggStatePerHash`): its keys, initial table
 /// size, the planner's group estimate and its key columns.
 pub(super) struct Hashed {
@@ -1673,6 +1956,8 @@ pub struct AggNode {
     /// Hashed aggregation's (and grouping sets') result rows, and the
     /// next one to return.
     pub(super) out: Option<(Tuplestore, usize)>,
+    /// Hashed aggregation's output in progress (not grouping sets).
+    pub(super) hashed: Option<Box<HashOut>>,
     pub(super) aggs: Vec<AggRun>,
     /// Per aggregate: the earlier one whose transition state it shares.
     pub(super) share: Vec<Option<usize>>,
@@ -2079,14 +2364,7 @@ impl<'a> AggNode {
     }
 
     /// Every group of the hashed sets over `input`'s rows to `emit`, with
-    /// its set (`agg_fill_hash_table`: the sets' tables filled together,
-    /// one memory limit for all, rows of groups not in them spilled per
-    /// set; then `agg_refill_hash_table` for each spilled batch, newest
-    /// first, each of one set; each pass emitting its tables in order).
-    // matches src/backend/executor/nodeAgg.c lookup_hash_entries,
-    // hash_agg_check_limits, hash_agg_enter_spill_mode,
-    // hashagg_spill_tuple, hashagg_finish_initial_spills,
-    // hashagg_spill_finish, agg_refill_hash_table, hash_agg_update_metrics
+    /// its set: [`HashRun`]'s passes one after another.
     fn hash_groups(
         &self,
         cx: &ExecCx<'a>,
@@ -2096,238 +2374,81 @@ impl<'a> AggNode {
         st: &mut HashStats,
         emit: &mut dyn FnMut(usize, Row, &mut [Group]) -> Result<()>,
     ) -> Result<()> {
-        let cp =
-            (cx.io.env.as_ref()).map_or_else(Params::default, |e| Params::from_guc(&e.guc.guc()));
-        let hash_mem = cp.hash_mem();
-        let spill = Spill::new(cx)?;
-        st.batches = st.batches.max(1);
-        // ExecInitAgg: the limits for all the sets' planned groups
-        // together, from the planner's entry size
-        let mut entrysize = hp.entry as f64;
-        let total: f64 = hp.sets.iter().map(|h| h.groups).sum();
-        let (mut mem_limit, mut ngroups_limit) = if hp.entry > 0 {
-            set_limits(hash_mem, entrysize, total, 0)
-        } else {
-            let m = if hp.planned > 0 {
-                limit_for(hash_mem, hp.planned as usize)
-            } else {
-                hash_mem
-            };
-            (m, f64::INFINITY)
-        };
-        // build_hash_tables: each set's table sized for its planned groups
-        // in its share of the memory (hash_choose_num_buckets); a pass
-        // resets them, keeping the size they grew to (ResetTupleHashTable)
-        let guess = if entrysize > 0.0 {
-            entrysize
-        } else {
-            (TUPLE_HASH_ENTRY + 48) as f64
-        };
-        let cap = (mem_limit / hp.sets.len() as f64 / guess / 2.0).max(1.0) as u32;
-        let mut tables: Vec<SimpleHash> = (hp.sets.iter())
-            .map(|h| SimpleHash::new(h.nbuckets.min(cap)))
-            .collect();
-        let mut meta = Meta::new(&tables, &hp.sets);
-        let mut batches: Vec<Batch> = Vec::new();
-        let mut source: Option<Batch> = None;
-        // hash_tapeset
-        let mut lset = LogSet::preallocating();
-        loop {
-            // the tables this pass fills: every set's, or the batch's set's
-            let active: Vec<usize> = match &source {
-                None => (0..hp.sets.len()).collect(),
-                Some(b) => vec![b.set],
-            };
-            tables.iter_mut().for_each(SimpleHash::reset);
-            // each set's groups by number
-            let mut groups: Vec<Groups> = hp.sets.iter().map(|_| Groups::default()).collect();
-            let naggs = self.aggs.len();
-            // hash_tuplescxt
-            let block = work_block_size(spill::work_mem(cx));
-            let mut bump = Bump::new(block);
-            // hashcontext's per-tuple memory: by-reference transition
-            // states (ReScanExprContext each pass)
-            let mut aset = Aset::new(block);
-            let mut ngroups = 0;
-            let mut spill_mode = false;
-            let mut outs: Vec<Option<HashSpill>> = hp.sets.iter().map(|_| None).collect();
-            let (used_bits, card) = source
-                .as_ref()
-                .map_or((0, 0.0), |b| (b.used_bits, b.input_card));
-            let mut prev = None;
-            loop {
-                cx.check_cancel()?;
-                let (stored, r) = match &mut source {
-                    None => match input(prev.take())? {
-                        Some(r) => (None, r),
-                        None => break,
-                    },
-                    Some(b) => match spill::read_row::<4>(&mut b.file)? {
-                        Some((h, r)) => {
-                            b.lt.read(&mut lset, 4 + self.spill_len(&r));
-                            (Some(u32::from_le_bytes(h)), r)
-                        }
-                        None => {
-                            // the read that finds the end
-                            b.lt.read(&mut lset, 4);
-                            break;
-                        }
-                    },
-                };
-                for &set in &active {
-                    let keys = &hp.sets[set].keys;
-                    let h = match stored {
-                        Some(h) => h,
-                        None => keys.hash(&r)?,
-                    };
-                    let gs = &mut groups[set];
-                    let int4 = keys.int4_key(&r);
-                    let eq = |gs: &Groups, g: usize| match int4 {
-                        Some(k) => Ok(gs.int4[g] == k),
-                        None => keys.equal(&gs.first[g], &r),
-                    };
-                    let g = if spill_mode {
-                        tables[set].lookup(h, |g| eq(gs, g))?
-                    } else {
-                        let size = tables[set].buckets();
-                        let (g, found) = tables[set].insert(h, gs.first.len(), |g| eq(gs, g))?;
-                        if tables[set].buckets() != size {
-                            meta.grow(set, tables[set].buckets());
-                        }
-                        if !found {
-                            bump.alloc(self.entry_bytes(keys, &r));
-                            ngroups += 1;
-                            // hash_agg_check_limits
-                            let meta = meta.allocated();
-                            let forced =
-                                ngroups >= 1000 && attached(cx, "hash-aggregate-spill-1000");
-                            if forced {
-                                inject(cx, "hash-aggregate-spill-1000")?;
-                            }
-                            spill_mode = spill.is_some()
-                                && (forced
-                                    || meta + bump.allocated + aset.allocated as f64 > mem_limit
-                                    || ngroups as f64 > ngroups_limit);
-                            if spill_mode {
-                                inject(cx, "hash-aggregate-enter-spill-mode")?;
-                            }
-                            // initialize_aggregate: initial values copied in
-                            for a in &self.aggs {
-                                let mut g = Group {
-                                    state: Some(a.new_state()),
-                                    ..Default::default()
-                                };
-                                a.track_init(&mut aset, &mut g);
-                                gs.states.push(g);
-                            }
-                            gs.first.push(r.clone());
-                            gs.int4.push(int4.unwrap_or(0));
-                        }
-                        Some(g)
-                    };
-                    match g {
-                        Some(g) => {
-                            let states = &mut groups[set].states[g * naggs..(g + 1) * naggs];
-                            self.advance(states, &r, cx, Some(&mut aset))?
-                        }
-                        None => {
-                            let out = match &mut outs[set] {
-                                Some(o) => o,
-                                None => {
-                                    let (mut np, mut bits) = match &source {
-                                        None => choose_num_partitions(
-                                            hash_mem,
-                                            hp.sets[set].groups,
-                                            entrysize,
-                                            0,
-                                        ),
-                                        Some(_) => choose_num_partitions(
-                                            hash_mem, card, entrysize, used_bits,
-                                        ),
-                                    };
-                                    if attached(cx, "hash-aggregate-single-partition") {
-                                        (np, bits) = (1, 0);
-                                        inject(cx, "hash-aggregate-single-partition")?;
-                                    }
-                                    let sp = spill.as_ref().unwrap();
-                                    outs[set].insert(HashSpill::new(sp, np, bits, used_bits)?)
-                                }
-                            };
-                            out.put(&mut lset, h, &r, self.spill_len(&r))?;
-                        }
-                    }
-                }
-                if stored.is_none() {
-                    prev = Some(r);
-                }
+        let naggs = self.aggs.len();
+        let mut run = HashRun::new(cx, hp, st)?;
+        while let Some(mut p) = run.pass(self, cx, hp, input, st)? {
+            while let Some((set, g)) = p.next() {
+                let gs = &mut p.groups[set];
+                let first = std::mem::take(&mut gs.first[g]);
+                emit(set, first, &mut gs.states[g * naggs..(g + 1) * naggs])?;
             }
-            // hash_agg_update_metrics
-            let npart: usize = outs.iter().flatten().map(|o| o.parts.len()).sum();
-            let meta = meta.allocated();
-            let buffers = BUF * (npart + source.is_some() as usize) as f64;
-            st.mem_peak = st
-                .mem_peak
-                .max((meta + bump.allocated + aset.allocated as f64 + buffers) as u64);
-            let disk = lset.blocks();
-            st.disk_kb = st.disk_kb.max(disk * (BLCKSZ as u64 / 1024));
-            if ngroups > 0 {
-                entrysize = TUPLE_HASH_ENTRY as f64 + aset.allocated as f64 / ngroups as f64;
-            }
-            // the batch read is done (LogicalTapeClose)
-            drop(source.take());
-            for (set, o) in outs.into_iter().enumerate() {
-                if let Some(o) = o {
-                    st.batches += o.finish(&mut lset, &mut batches, set)?;
-                }
-            }
-            // agg_retrieve_hash_table_in_memory
-            for &set in &active {
-                let gs = &mut groups[set];
-                for g in tables[set].order() {
-                    let first = std::mem::take(&mut gs.first[g]);
-                    emit(set, first, &mut gs.states[g * naggs..(g + 1) * naggs])?;
-                }
-            }
-            let Some(b) = batches.pop() else {
-                return Ok(());
-            };
-            (mem_limit, ngroups_limit) = set_limits(hash_mem, entrysize, b.input_card, b.used_bits);
-            inject(cx, "hash-aggregate-process-batch")?;
-            source = Some(b);
         }
+        Ok(())
     }
 
-    /// `agg_fill_hash_table` + `agg_retrieve_hash_table`.
-    fn fill_hash_table(&mut self, cx: &ExecCx<'a>) -> Result<Tuplestore> {
-        let mut out = Tuplestore::new(cx)?;
-        let mut st = HashStats::default();
-        // (the child is read from inside: take it out of `self`)
-        let mut child = std::mem::replace(
-            &mut self.child,
-            Node::Append {
-                children: Vec::new(),
-                cur: 0,
-                begin: Vec::new(),
-            },
-        );
-        let r = self.hash_groups(
-            cx,
-            self.hash.as_ref().unwrap(),
-            &mut |prev| {
-                if let Some(r) = prev {
-                    child.recycle(r);
-                }
-                child.next(cx)
-            },
-            &mut st,
-            &mut |_, first, states| {
-                out.put(self.finish_all(cx, first, states.iter_mut().map(std::mem::take))?)
-            },
-        );
-        self.child = child;
-        r?;
-        st.report(cx);
-        Ok(out)
+    /// `agg_retrieve_hash_table`: the next group of the pass in memory;
+    /// when it's done, the next pass (the input's, `agg_fill_hash_table`,
+    /// then each spilled batch's, `agg_refill_hash_table`). Rows are
+    /// finished as they are returned, not stored.
+    fn next_hashed(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        let naggs = self.aggs.len();
+        let mut h = match self.hashed.take() {
+            Some(h) => h,
+            None => {
+                let mut st = HashStats::default();
+                let run = HashRun::new(cx, self.hash.as_ref().unwrap(), &mut st)?;
+                Box::new(HashOut {
+                    run,
+                    st,
+                    pass: None,
+                })
+            }
+        };
+        let r = loop {
+            let HashOut { run, st, pass } = &mut *h;
+            if let Some(p) = pass
+                && let Some((set, g)) = p.next()
+            {
+                let gs = &mut p.groups[set];
+                let first = std::mem::take(&mut gs.first[g]);
+                let states = gs.states[g * naggs..(g + 1) * naggs].iter_mut();
+                break self
+                    .finish_all(cx, first, states.map(std::mem::take))
+                    .map(Some);
+            }
+            // (the done pass's groups freed before the next pass)
+            *pass = None;
+            // (the child is read from inside: take it out of `self`)
+            let mut child = std::mem::replace(
+                &mut self.child,
+                Node::Append {
+                    children: Vec::new(),
+                    cur: 0,
+                    begin: Vec::new(),
+                },
+            );
+            let p = run.pass(
+                self,
+                cx,
+                self.hash.as_ref().unwrap(),
+                &mut |prev| {
+                    if let Some(r) = prev {
+                        child.recycle(r);
+                    }
+                    child.next(cx)
+                },
+                st,
+            );
+            self.child = child;
+            st.report(cx);
+            match p {
+                Ok(Some(p)) => *pass = Some(p),
+                Ok(None) => break Ok(None),
+                Err(e) => break Err(e),
+            }
+        };
+        self.hashed = Some(h);
+        r
     }
 
     /// `ExecReScanAgg` of plain and sorted aggregation: the input starts
@@ -2342,14 +2463,12 @@ impl<'a> AggNode {
     }
 
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
-        if self.sets.is_some() || self.hash.is_some() {
+        if self.sets.is_none() && self.hash.is_some() {
+            return self.next_hashed(cx);
+        }
+        if self.sets.is_some() {
             if self.out.is_none() {
-                let rows = if self.sets.is_some() {
-                    self.run_sets(cx)?
-                } else {
-                    self.fill_hash_table(cx)?
-                };
-                self.out = Some((rows, 0));
+                self.out = Some((self.run_sets(cx)?, 0));
             }
             let (rows, next) = self.out.as_mut().unwrap();
             *next += 1;
