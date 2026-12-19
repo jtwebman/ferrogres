@@ -4287,7 +4287,7 @@ pub(crate) fn create_table_as(
         let (p, vals) = crate::preparecmds::plan_execute(cx.sql, e, ctx)?;
         executed = Some((p.plan.clone(), vals));
         hook_stmt = (p.source.clone(), p.stmt_span, p.query_id, p.generic.get());
-        p.query.clone()
+        (*p.query).clone()
     } else {
         let mut q = analyze_query(cx, query)?;
         hook_stmt.2 = crate::modules::analyzed(&crate::io_cx(ctx), cx.sql, (0, 0), &q)?;

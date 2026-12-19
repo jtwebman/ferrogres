@@ -1327,7 +1327,7 @@ impl<'a> Spi<'a> {
             })
             .collect();
         let p = crate::Prepared {
-            query: query.clone(),
+            query: Box::new(query.clone()),
             plan: planned.clone(),
             perms: perms.clone(),
             columns: Some(columns),

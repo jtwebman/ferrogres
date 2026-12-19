@@ -1033,7 +1033,8 @@ pub struct QueryResult {
 /// An analyzed and planned statement.
 #[derive(Clone, Debug)]
 pub struct Prepared {
-    pub query: Query,
+    /// (boxed: analysis and rewrite pass it on in its box)
+    pub query: Box<Query>,
     pub plan: plan::Planned,
     /// What the statement needs permission for (checked at execution).
     perms: aclchk::Perms,
@@ -1083,7 +1084,7 @@ impl Prepared {
     ) -> Prepared {
         Prepared {
             perms: aclchk::perms_of(&query),
-            query,
+            query: Box::new(query),
             plan,
             columns: None,
             notices: Default::default(),
@@ -1108,7 +1109,7 @@ impl Prepared {
     /// that took up committed DDL restarts the statement, P2-42).
     pub(crate) fn lock(&self, ctx: &QueryCtx) -> Result<()> {
         let rules = self.rules.before.iter().chain(&self.rules.after);
-        for q in std::iter::once(&self.query).chain(rules.map(|r| &r.0)) {
+        for q in std::iter::once(&*self.query).chain(rules.map(|r| &r.0)) {
             lockcmds::lock_query(ctx, q, None)?;
         }
         Ok(())
@@ -1551,7 +1552,7 @@ pub(crate) fn prepare_full(
             .collect()
     });
     Ok(Prepared {
-        query: *query,
+        query,
         plan,
         perms,
         columns,
