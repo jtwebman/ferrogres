@@ -185,7 +185,14 @@ pub struct IndexFetch {
 type SnapKey = (TransactionId, TransactionId, CommandId, usize, usize, bool);
 
 fn snap_key(s: &crate::xact::Snapshot) -> SnapKey {
-    (s.xmin, s.xmax, s.curcid, s.xip.len(), s.subxip.len(), s.suboverflowed)
+    (
+        s.xmin,
+        s.xmax,
+        s.curcid,
+        s.xip.len(),
+        s.subxip.len(),
+        s.suboverflowed,
+    )
 }
 
 /// At which fetch from one pinned block [`IndexFetch::hot_search_in_place`]
@@ -262,7 +269,8 @@ impl IndexFetch {
     /// [`Self::hot_search`] read in place (`heap_hot_search_buffer` on the
     /// pinned buffer, the slot pointing into it): the tuple `tid` points
     /// at, if `visible` accepts it, handed to `f` under the frame's share
-    /// lock. `None` when this can't decide and the caller must take the
+    /// lock (or, from the block's [`COPY_AT`]th fetch under `snapshot`, read
+    /// from a copy of the page). `None` when this can't decide and the caller must take the
     /// copying path: `tid` not on the pinned block, a redirect, a HOT chain
     /// to walk, `visible` would set hints (`None`), the tuple has TOAST
     /// pointers (`f` may read other buffers) or doesn't parse. `visible`
