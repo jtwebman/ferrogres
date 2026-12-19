@@ -477,6 +477,13 @@ impl Datum {
     }
 }
 
+/// [`Datum::from_slice`] (for generic packers such as numeric's).
+impl From<&[u8]> for Datum {
+    fn from(b: &[u8]) -> Datum {
+        Datum::from_slice(b)
+    }
+}
+
 /// Session settings that change output text.
 #[derive(Clone, Copy, Debug)]
 pub struct OutputConfig {
@@ -1050,12 +1057,5 @@ mod tests {
             };
             assert_eq!(h(&d), h(&Datum::from_bytes(b)));
         }
-    }
-}
-
-/// [`Datum::from_slice`] (for generic packers such as numeric's).
-impl From<&[u8]> for Datum {
-    fn from(b: &[u8]) -> Datum {
-        Datum::from_slice(b)
     }
 }

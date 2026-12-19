@@ -528,7 +528,10 @@ pub struct SessionIo {
 }
 
 #[derive(Default)]
-struct Spare(Mutex<(TagMap<Tag, Held>, TagMap<Tag, Option<Page>>)>);
+struct Spare(Mutex<SpareMaps>);
+
+/// [`Pool`]'s `held` and `touched`.
+type SpareMaps = (TagMap<Tag, Held>, TagMap<Tag, Option<Page>>);
 
 impl std::fmt::Debug for Spare {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
