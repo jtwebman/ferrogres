@@ -2480,12 +2480,13 @@ impl<'a> Node {
         }
     }
 
-    /// The next row (`ExecProcNode`). A seq scan, the usual per-row
-    /// source, runs outside [`Self::next_node`]'s big frame.
+    /// The next row (`ExecProcNode`). Seq and index scans, the usual
+    /// per-row sources, run outside [`Self::next_node`]'s big frame.
     #[inline]
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         match self {
             Node::SeqScan { .. } => self.seq_next(cx),
+            Node::IndexScan(n) => n.next(cx),
             _ => self.next_node(cx),
         }
     }

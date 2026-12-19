@@ -1028,6 +1028,7 @@ impl<'a> IndexScanNode {
         self.last.map(|t| (self.heap.relid, t))
     }
 
+    #[inline(never)]
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         let id = self.indexid;
         if let Some(g) = &mut self.gist {
