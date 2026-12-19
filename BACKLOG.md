@@ -20,7 +20,7 @@ that isn't in this file is done.
   0.85-0.97 c=32 (P5-74: block reads = stock; the gap is ~2x user CPU per statement outside storage: P5-75);
   COPY plain 1.08x, with btree 1.57x (P5-72); create/drop macOS 0.96-1.03x after P5-73 (no Linux number: P5-76).
 - **Perf next, by impact:**
-  P5-84 (IOS returning columns, doing), P5-77 (HashAgg insert path for Q13 + spill leftovers), P5-85 (ANALYZE per-row leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
+  P5-77 (HashAgg insert path for Q13 + spill leftovers), P5-85 (ANALYZE per-row leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
 - **Measurement scripts:** build/scratch/p570/ (tpcb stock/main/branch rotation, strace, per-function buckets) and
   build/scratch/p574/ (-S reads, strace, profiles); gitignored, main checkout only.
 - **Machine rules:** at most 2 agents; only one while a batch check or whole-stock run is going (memory);
@@ -589,7 +589,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: IOS count(*) on lineitem within ~1.1x stock (macOS), Buffers = stock.
 
 ### P5-84 index-only scans returning columns ~1.8x stock
-- status: doing (p5-84)
+- status: done (p5-84 2026-12-19: sum/avg(int8) state as i128 (Int128AggState), plain ungrouped aggregates read the child's rows without the Result copy (not under EXPLAIN ANALYZE, where the IOS reports through it), sum(int2/int4) in place, plain column args read in the row, strict one-arg builtins read in place, row buffers recycled; fixed-width by-value index columns at precomputed offsets, posting tuples copied without TIDs (_bt_setuppostingitems), no-key scans skip checks, _bt_readpage first/last precheck, second VM read per leaf copies bits under one lock. macOS serial IOS ours/stock: sum(l_orderkey) 252 -> 128 (stock 134), sum(l_suppkey::int8) 475 -> 196 (246), count(*) where l_partkey < 100000 144 -> 94 (116), count(*) 243 -> 172 (232). Node Buffers = stock. 25 related stock tests green. Left: Result skip only for plain aggs (grouped/hashed still copy), inline sum only for a bare column)
 - deps: P5-82
 - owns: crates/query/src/exec (indexscan IOS, agg/expr per row), crates/storage nbtree scan (leaf read)
 - do: from P5-82: sum(l_orderkey) by IOS 245 ms vs stock 137, sum(l_suppkey::int8) 479 vs 252, count(*) with an index key check 1.27x. Spread: per-row aggregate/expression work, posting-list tuples copied when a leaf is read (~17%), in random-order scans a read lock per row to read the VM byte (stock reads it unlocked: batch VM reads per leaf instead).
@@ -797,6 +797,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-19 P5-84: index-only scans with columns ~1.8x -> 0.8-0.96x stock (macOS); int128 int8 sums, no Result copy under plain aggs.
 - 2026-12-19 P5-80: EXPLAIN per-worker HashAggregate lines and temp read/written = stock; no Planning Buffers line (DEVIATIONS.md).
 - 2026-12-19 P5-79: Q17 1.18x -> 0.93x stock, Q13 default 1.25x -> 1.09x (macOS): hash join probes the scan's key before building the row.
 - 2026-12-19 P5-81: EXPLAIN ANALYZE overhead: Q13 +276 -> +7 ms (stock +30) on macOS; new P5-85.
