@@ -32,7 +32,7 @@ const BTEQUALIMAGE_PROC: i16 = 4;
 pub(super) struct Setup {
     /// The aggregates (in the target list's then HAVING's order, each
     /// once: the Finalize Agg's order) and the relations each reads.
-    aggs: Vec<(Aggref, BTreeSet<usize>)>,
+    aggs: Vec<(Aggref, Relids)>,
     /// Plain Vars of the target list and HAVING outside aggregates.
     tlist_vars: Vec<(usize, i16)>,
     /// The GROUP BY keys: Var, clause, its equivalence class.
@@ -40,7 +40,7 @@ pub(super) struct Setup {
     /// Every column used above its scan, in reltarget order, with what
     /// needs it: the upper query (`true`) and the relations of the clauses
     /// and classes reading it.
-    cols: Vec<(Var, bool, BTreeSet<usize>)>,
+    cols: Vec<(Var, bool, Relids)>,
     min_group_size: f64,
     /// The target list and HAVING are parallel safe (the grouped
     /// relations' `consider_parallel`).
@@ -112,14 +112,14 @@ pub(super) struct Grouped {
     rows: f64,
     pub(super) paths: Vec<Path>,
     partial: Vec<Path>,
-    at: BTreeSet<usize>,
+    at: Relids,
 }
 
 /// The aggregate setup of the query `p` plans, if eager aggregation applies.
 pub(super) fn setup(
     p: &Planner,
     clauses: &[Expr],
-    scopes: [&HashMap<usize, BTreeSet<usize>>; 2],
+    scopes: [&HashMap<usize, Relids>; 2],
     info: &EcInfo,
     members: &mut Members,
     srels: &[usize],
@@ -150,7 +150,7 @@ pub(super) fn setup(
     let upper: Vec<&Expr> = (q.target_list.iter().map(|t| &t.expr))
         .chain(&q.having_qual)
         .collect();
-    let mut aggs: Vec<(Aggref, BTreeSet<usize>)> = Vec::new();
+    let mut aggs: Vec<(Aggref, Relids)> = Vec::new();
     let mut tlist_vars: Vec<(usize, i16)> = Vec::new();
     let mut ok = true;
     for e in &upper {
@@ -179,8 +179,8 @@ pub(super) fn setup(
             ok
         });
     }
-    let all: BTreeSet<usize> = srels.iter().copied().collect();
-    let agg_rels: BTreeSet<usize> = aggs.iter().flat_map(|a| a.1.clone()).collect();
+    let all: Relids = srels.iter().copied().collect();
+    let agg_rels: Relids = aggs.iter().flat_map(|a| a.1.clone()).collect();
     if !ok || aggs.is_empty() || all.is_subset(&agg_rels) {
         return None;
     }
@@ -211,8 +211,8 @@ pub(super) fn setup(
     }
     // attr_needed: the upper query's columns, then the clauses' and
     // classes' (build_base_rel_tlists, distribute_qual_to_rels)
-    let mut cols: Vec<(Var, bool, BTreeSet<usize>)> = Vec::new();
-    let mut need = |v: &Var, upper: bool, by: &BTreeSet<usize>| {
+    let mut cols: Vec<(Var, bool, Relids)> = Vec::new();
+    let mut need = |v: &Var, upper: bool, by: &Relids| {
         if v.varlevelsup != 0 || v.varattno == 0 {
             return;
         }
@@ -229,7 +229,7 @@ pub(super) fn setup(
     };
     for e in &upper {
         for v in e.vars() {
-            need(v, true, &BTreeSet::new());
+            need(v, true, &Relids::new());
         }
     }
     // (an outer join clause's at its join's scope, as attr_needed)
@@ -279,7 +279,7 @@ impl Setup {
             _ => None,
         };
         let rel = |r: usize| kd.fwd(r, 0).0;
-        let rels = |rs: &BTreeSet<usize>| rs.iter().map(|&r| rel(r)).collect();
+        let rels = |rs: &Relids| rs.iter().map(|&r| rel(r)).collect();
         Some(Setup {
             aggs: (self.aggs.iter())
                 .map(
@@ -354,14 +354,14 @@ impl Solver<'_, '_> {
     pub(super) fn agg_info(
         &self,
         st: &Setup,
-        relids: &BTreeSet<usize>,
+        relids: &Relids,
         order: &[usize],
         rows: f64,
         ojs: &[Sj],
         semis: &[(usize, &SemiJoin, Mask)],
     ) -> Option<AggInfo> {
         // (a child relation's: as its parent's)
-        let prels: BTreeSet<usize> = match self.kid {
+        let prels: Relids = match self.kid {
             Some(kd) => relids.iter().map(|&r| kd.to_parent_rel(r)).collect(),
             None => relids.clone(),
         };
@@ -375,7 +375,7 @@ impl Solver<'_, '_> {
         }
         // no semi / anti join's RHS without its LHS
         for (_, sj, _) in semis {
-            let mut rhs = BTreeSet::new();
+            let mut rhs = Relids::new();
             problem_rels(&sj.right, &mut rhs);
             if !rhs.is_disjoint(&prels) && !sj.lhs.is_subset(&prels) {
                 return None;
@@ -528,7 +528,7 @@ impl Solver<'_, '_> {
         if self.is_dummy(paths) {
             return None;
         }
-        let relids = BTreeSet::from([r]);
+        let relids = Relids::from([r]);
         let rows = cheapest(paths).est.rows;
         let info = self.agg_info(st, &relids, &[r], rows, ojs, semis)?;
         if !info.useful {
@@ -804,7 +804,7 @@ impl Solver<'_, '_> {
                     rels[*b].rows,
                     &self.exprs(on),
                     &self.exprs(restrict),
-                    &BTreeSet::new(),
+                    &Default::default(),
                     0.0,
                     LVL,
                 ),
@@ -814,7 +814,7 @@ impl Solver<'_, '_> {
                     rels[*b].rows,
                     &self.exprs(restrict),
                     &[],
-                    &rels[*b].relids,
+                    &bset(&rels[*b].relids),
                     rels[*b].rows,
                     LVL,
                 ),
@@ -881,7 +881,7 @@ impl Solver<'_, '_> {
         type Side<'p> = (
             JoinType,
             &'p [Path],
-            &'p BTreeSet<usize>,
+            &'p Relids,
             bool,
             &'p [usize],
             &'p [usize],
@@ -938,7 +938,7 @@ impl Solver<'_, '_> {
                     };
                     let q = self.exprs(quals);
                     self.est
-                        .join_factors(jointype, &q, &[], urels, urows, inner_rows, LVL)
+                        .join_factors(jointype, &q, &[], &bset(urels), urows, inner_rows, LVL)
                 }
                 _ => None,
             };

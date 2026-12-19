@@ -22,7 +22,7 @@ pub(super) type JoinInfo = Vec<(usize, Option<usize>)>;
 
 /// One side's candidate path for a parameterized join: the path, its
 /// required outer relations and the clauses it enforces.
-type Cand<'p> = (&'p Path, &'p BTreeSet<usize>, &'p BTreeSet<usize>);
+type Cand<'p> = (&'p Path, &'p Relids, &'p Relids);
 
 impl<'a> Solver<'_, 'a> {
     /// `join_clause_is_movable_into(c, x, x ∪ o)`. ponytail: no
@@ -32,8 +32,8 @@ impl<'a> Solver<'_, 'a> {
     pub(super) fn movable(
         &self,
         (c, on): (usize, Option<usize>),
-        x: &BTreeSet<usize>,
-        o: &BTreeSet<usize>,
+        x: &Relids,
+        o: &Relids,
         sjs: &[Sj],
     ) -> bool {
         let e = &self.clauses[c];
@@ -73,7 +73,7 @@ impl<'a> Solver<'_, 'a> {
     pub(super) fn base_ppaths(
         &self,
         r: usize,
-        prels: &BTreeSet<usize>,
+        prels: &Relids,
         sjs: &[Sj],
         unparam: &[Path],
     ) -> Vec<PPath> {
@@ -82,9 +82,9 @@ impl<'a> Solver<'_, 'a> {
         let ji: Vec<(usize, Option<usize>)> = (ji.iter().flatten().copied())
             .chain(self.semi_on.borrow().iter().map(|&c| (c, None)))
             .collect();
-        let rset = BTreeSet::from([r]);
-        let mut cands: Vec<BTreeSet<usize>> = Vec::new();
-        let push = |cands: &mut Vec<BTreeSet<usize>>, v: BTreeSet<usize>| {
+        let rset = Relids::from([r]);
+        let mut cands: Vec<Relids> = Vec::new();
+        let push = |cands: &mut Vec<Relids>, v: Relids| {
             if !v.is_empty() && v.is_subset(prels) && !v.contains(&r) && !cands.contains(&v) {
                 cands.push(v);
             }
@@ -149,12 +149,7 @@ impl<'a> Solver<'_, 'a> {
     /// `param_source_rels` of join relation `jrels` in a problem with
     /// relations `prels`: a LEFT join with part of its RHS here and none
     /// of its LHS lets this join need the relations outside its RHS.
-    pub(super) fn param_source(
-        &self,
-        jrels: &BTreeSet<usize>,
-        prels: &BTreeSet<usize>,
-        sjs: &[Sj],
-    ) -> BTreeSet<usize> {
+    pub(super) fn param_source(&self, jrels: &Relids, prels: &Relids, sjs: &[Sj]) -> Relids {
         // (and its residual LATERAL references: no path of it is
         // without them)
         let mut out = self.req(jrels);
@@ -182,7 +177,7 @@ impl<'a> Solver<'_, 'a> {
         s: &JoinSides,
         op: &[PPath],
         ip: &[PPath],
-        src: &BTreeSet<usize>,
+        src: &Relids,
         sjs: &[Sj],
     ) {
         // (an outer side reading the inner one LATERAL: no nested loop,
@@ -198,12 +193,12 @@ impl<'a> Solver<'_, 'a> {
             return;
         }
         let cp = self.est.cp;
-        let none = BTreeSet::new();
+        let none = Relids::new();
         let ci = cheapest(s.inner);
         // match_unsorted_outer (no nested loop does RIGHT)
         if s.jointype != JoinType::Right {
             let pps = self.param_paths(s);
-            let pp_paths: Vec<(Path, BTreeSet<usize>, BTreeSet<usize>)> = (pps.iter())
+            let pp_paths: Vec<(Path, Relids, Relids)> = (pps.iter())
                 .map(|(r, req, pp)| {
                     let p = Path {
                         par_unsafe: false,
@@ -287,7 +282,7 @@ impl<'a> Solver<'_, 'a> {
                     {
                         continue;
                     }
-                    let required: BTreeSet<usize> = oreq | ireq;
+                    let required: Relids = oreq | ireq;
                     if required.is_disjoint(src) {
                         continue;
                     }
@@ -348,14 +343,14 @@ impl<'a> Solver<'_, 'a> {
         (i, ireq, iser): Cand,
         mat: Option<Est>,
         pathkeys: &[Pk],
-        src: &BTreeSet<usize>,
+        src: &Relids,
         sjs: &[Sj],
     ) {
         let cp = self.est.cp;
         // calc_nestloop_required_outer (a LATERAL inner side's paths
         // need its references)
         let ireq = &(ireq | &self.req(s.irels));
-        let required: BTreeSet<usize> = &(oreq | ireq) - s.orels;
+        let required: Relids = &(oreq | ireq) - s.orels;
         // allow_star_schema_join: the outer side gives part of the inner
         // side's parameters
         let star = !ireq.is_disjoint(s.orels) && !ireq.is_subset(s.orels);
@@ -409,7 +404,7 @@ impl<'a> Solver<'_, 'a> {
             pathkeys.to_vec(),
             &required,
         );
-        let serials = || -> Rc<BTreeSet<usize>> {
+        let serials = || -> Rc<Relids> {
             Rc::new(
                 (oser.iter().chain(iser).chain(&rest).chain(s.filter))
                     .chain(&pcl)
@@ -468,7 +463,7 @@ impl<'a> Solver<'_, 'a> {
         pcl: &[usize],
         (est, disabled): (Est, u32),
         pathkeys: Vec<Pk>,
-        req: &BTreeSet<usize>,
+        req: &Relids,
     ) -> Path {
         let used: Vec<usize> = conds.iter().map(|h| h.0).collect();
         let disabled = disabled + self.advice_off(s, &method, o, i);
@@ -510,8 +505,8 @@ impl<'a> Solver<'_, 'a> {
     fn pclauses(
         &self,
         s: &JoinSides,
-        (oreq, ireq): (&BTreeSet<usize>, &BTreeSet<usize>),
-        required: &BTreeSet<usize>,
+        (oreq, ireq): (&Relids, &Relids),
+        required: &Relids,
         sjs: &[Sj],
     ) -> Vec<usize> {
         let into_outer =
@@ -571,7 +566,7 @@ impl<'a> Solver<'_, 'a> {
 
     /// Class-made clause `c` made here unless a join or another
     /// parameterized join made it before: the member of `required` first.
-    fn made(&self, c: usize, required: &BTreeSet<usize>) {
+    fn made(&self, c: usize, required: &Relids) {
         let mut m = self.ec_made.borrow_mut();
         if !m.joins.contains(&c) && !m.first.contains_key(&c) && !m.index.contains_key(&c) {
             m.first.insert(c, required.clone());
@@ -591,12 +586,11 @@ impl<'a> Solver<'_, 'a> {
         i: &Path,
         rest: &[usize],
         pcl: &[usize],
-        required: &BTreeSet<usize>,
+        required: &Relids,
     ) -> f64 {
         if let Some((_, n)) = out.ppi.iter().find(|(r, _)| r == required) {
             return *n;
         }
-        let none = BTreeSet::new();
         let n = match s.jointype {
             JoinType::Inner => {
                 let all: Vec<&Expr> = (self.exprs(rest).into_iter())
@@ -614,7 +608,7 @@ impl<'a> Solver<'_, 'a> {
                     i.est.rows,
                     &self.exprs(rest),
                     &pushed,
-                    &none,
+                    &Default::default(),
                     0.0,
                     LVL,
                 )
