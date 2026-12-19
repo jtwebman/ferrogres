@@ -95,6 +95,9 @@ pub struct BtScan<'a> {
     descents: u32,
     /// [`BtScan::tids_only`]: every match gets an empty tuple.
     tids_only: bool,
+    /// Where the last match's tuple is in [`Self::spare`], and how long
+    /// ([`Self::last_tuple`]).
+    last_at: (u16, u16),
     /// [`crate::bufmgr::Buffers::tids_recycled`] as of before the page
     /// the matches in `buf` come from was read ([`BtScan::tids_stable`]).
     recycled: u64,
@@ -270,6 +273,7 @@ impl<'a> BtScan<'a> {
             par: None,
             descents: 0,
             tids_only: false,
+            last_at: (0, 0),
             recycled: 0,
             vals: Default::default(),
             pages: Default::default(),
@@ -1089,8 +1093,15 @@ impl<'a> BtScan<'a> {
     }
 
     /// Return match `m`.
-    fn give(&mut self, (tid, at, len, off): Match) -> (Tid, Itup) {
+    fn give(&mut self, m: Match) -> Match {
+        let (tid, at, len, off) = m;
         self.last = Some((off, tid));
+        self.last_at = (at, len);
+        m
+    }
+
+    /// Match `m`'s heap TID and index tuple.
+    fn itup(&mut self, (tid, at, len, _): Match) -> (Tid, Itup) {
         let t = match len {
             0 => Itup::default(),
             _ => Itup {
@@ -1102,7 +1113,22 @@ impl<'a> BtScan<'a> {
         (tid, t)
     }
 
-    fn step(&mut self) -> Result<Option<(Tid, Itup)>> {
+    /// The next match's heap TID, its index tuple left in place for
+    /// [`Self::last_tuple`] (no handle on the page copy per match).
+    pub fn next_tid(&mut self) -> Option<Result<Tid>> {
+        Some(self.next_match()?.map(|m| m.0))
+    }
+
+    /// The index tuple of the match [`Self::next_tid`] returned last.
+    pub fn last_tuple(&mut self) -> &[u8] {
+        let (at, len) = self.last_at;
+        match self.spare.get_mut() {
+            Some(p) if len > 0 => &p[at as usize..][..len as usize],
+            _ => &[],
+        }
+    }
+
+    fn step(&mut self) -> Result<Option<Match>> {
         if self.par.is_some() {
             return self.parallel_step();
         }
@@ -1128,7 +1154,7 @@ impl<'a> BtScan<'a> {
 impl BtScan<'_> {
     /// [`Self::step`] of a parallel scan: the matches of the pages this
     /// participant seized, a page at a time.
-    fn parallel_step(&mut self) -> Result<Option<(Tid, Itup)>> {
+    fn parallel_step(&mut self) -> Result<Option<Match>> {
         loop {
             if let Some(m) = self.buf.pop_front() {
                 return Ok(Some(self.give(m)));
@@ -1200,6 +1226,13 @@ impl Iterator for BtScan<'_> {
     type Item = Result<(Tid, Itup)>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        Some(self.next_match()?.map(|m| self.itup(m)))
+    }
+}
+
+impl BtScan<'_> {
+    /// [`Self::step`], ending the scan on an error.
+    fn next_match(&mut self) -> Option<Result<Match>> {
         match self.step() {
             Ok(v) => v.map(Ok),
             Err(e) => {

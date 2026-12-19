@@ -1193,7 +1193,7 @@ impl<'a> IndexScanNode {
                     None => scan,
                 });
             }
-            let r = self.cur.as_mut().unwrap().next();
+            let r = self.cur.as_mut().unwrap().next_tid();
             let (hits, reads) = self.cur.as_mut().unwrap().take_pages();
             if hits + reads > 0 {
                 cx.stat(|s, _| s.count_blocks(id, hits, reads));
@@ -1217,7 +1217,7 @@ impl<'a> IndexScanNode {
                 }
                 continue;
             };
-            let (tid, itup) = r?;
+            let tid = r?;
             // IndexOnlyNext: the VM bit read first, then whether the TID
             // may have been recycled since the leaf was read
             let cur = self.cur.as_ref().unwrap();
@@ -1229,7 +1229,9 @@ impl<'a> IndexScanNode {
                     self.heap.count_returned();
                     self.heap.lock_page(cx, tid.0);
                     let spare = std::mem::take(&mut *self.heap.spare.borrow_mut());
-                    (ic.row(&self.keys.as_ref().unwrap().bt, &itup, spare)?, tid)
+                    // (the index tuple read in the scan's copy of the leaf)
+                    let itup = self.cur.as_mut().unwrap().last_tuple();
+                    (ic.row(&self.keys.as_ref().unwrap().bt, itup, spare)?, tid)
                 }
                 _ => {
                     let fetched = self.heap.fetch(cx, tid);
