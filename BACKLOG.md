@@ -791,7 +791,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q8 planning within ~1.5x stock on Linux, plans unchanged.
 
 ### P5-97 EXPLAIN Buffers read count in parallel plans above stock
-- status: todo
+- status: doing (p5-97)
 - deps: none
 - owns: crates/query/src/exec (instr), crates/storage/src/bufmgr.rs (read counting)
 - do: from P5-94: default-mode Q8 `Buffers: shared hit=154k read=134k` ours vs stock hit=188k read=99k (same total; serial both ~94k read, and our real read syscalls in parallel ~92k). Find which reads get counted twice or as reads instead of hits (another participant's I/O in progress? a frame mapped by someone else after our victim pick in `Shared::alloc`?) and match stock's counting.
