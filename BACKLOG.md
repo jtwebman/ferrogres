@@ -12,8 +12,8 @@ that isn't in this file is done.
 
 - **Phase:** 5, speed (owner: functionality first, then perf to 1.0x stock judged on Linux, then the soak run P9-11).
 - **Resumed 2026-12-19:** P5-75 and P5-71 agents restarted in their existing worktrees (paused 2026-12-18).
-- **Last batch check** (P5-68 merge b025dda2, 2026-12-18): stock 576 + 1 ignored, regress 243/243, isolation 139/139,
-  contrib 197/197, modules 8/8, ecpg 66/66; crashtest 20/20 on P5-74 and P5-70. TAP 25,277/25,485 (`tests/tap-passcount.txt`;
+- **Last batch check** (after P5-84, 6a8e4ddb, 2026-12-19, 10 merges since the last): stock 577 + 1 ignored, regress 243/243,
+  isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66; crashtest 20/20. TAP 25,277/25,485 (`tests/tap-passcount.txt`;
   not re-saved since 100_bugs / 038 were fixed: a full `tap.sh --save` is due).
 - **Linux ratios** (P5-32c + later): TPC-H SF1 serial 1.17x, default 1.19x (Q13 1.93 / Q17 1.74 default: P5-71);
   tpcb CPU/xact ~1.05x c=1, ~1.16x c=8 (P5-70 re-measure); select-only ours/stock tps ~0.91 c=1, 0.65-0.72 c=8,
