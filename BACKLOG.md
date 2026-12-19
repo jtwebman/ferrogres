@@ -740,7 +740,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - note (P5-93 2026-12-19, Linux): copyidx 1.35 -> **1.13** (stock 7.61 s, ours 8.62 s, best of 5; plain COPY 1.02): the done-when holds on this measurement. Profile now: `copy_from` -> `insert_entries_of` 39.1%, `CopyReader::next` 35.0% (self 7.6, `attrs_csv` 7.1, `read_line` 6.6), `insert_multi` 20.8%; top self `HeldMap::find` 4.2%, `fill_data` 3.5%. CSV parsing is as large as the btree part; further gain is in the reader.
 
 ### P5-90 linux-bench.sh CPU/xact column counts only stock's backends
-- status: todo
+- status: doing (p5-90)
 - deps: none
 - owns: scripts/linux-bench.sh
 - do: from P5-32d: `cpu()` for stock sums the postmaster's exited children (backends) but ours counts every thread (WAL writer, checkpointer, autovacuum), so tpcb CPU ratios read 1.42/1.33 where `baseline/p570/bench.sh` (stock = exited children + live children) gives 1.14/1.10. Make `cpu()` add the live children as bench.sh does; rerun tpcb c=1/8 to confirm.
