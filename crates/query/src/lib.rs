@@ -1403,8 +1403,14 @@ pub(crate) fn prepare_full(
     lockcmds::lock_query(ctx, &query, Some(&cx))?;
     let orig_cmd = query.command_type;
     let rls = rowsecurity::RlsEnv::of(ctx.guc, ctx.role);
-    let (queries, tag, plain) =
-        rewrite::query_rewrite_plain(ctx.catalog, ctx.search_path, ctx.dt, Some(rls), query)?;
+    let (queries, tag, plain) = rewrite::query_rewrite_plain(
+        ctx.catalog,
+        ctx.search_path,
+        ctx.dt,
+        Some(rls),
+        query,
+        cx.opened.sublinks.get(),
+    )?;
     // AcquireRewriteLocks: what views and rules brought in
     if !plain {
         for q in &queries {
@@ -1443,7 +1449,8 @@ pub(crate) fn prepare_full(
         // (a deferred error plans the unfolded query: fold a copy then)
         let mut spare = defer.then(|| query.clone());
         let folded = spare.as_mut().unwrap_or(&mut query);
-        let folded_ok = plan::preprocess_query(ctx.catalog, &fold_cx, folded, bound);
+        // (plain: one level, nothing nested; see `rewrite::plain`)
+        let folded_ok = plan::preprocess_query(ctx.catalog, &fold_cx, folded, bound, !plain);
         // (the unfolded query of a deferred error wasn't nulled)
         let nulled = folded_ok.is_ok();
         match (folded_ok, spare) {

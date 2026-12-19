@@ -53,13 +53,14 @@ pub(crate) fn query_rewrite(
     rls: Option<RlsEnv>,
     q: Box<Query>,
 ) -> Result<(Vec<Box<Query>>, Option<usize>)> {
-    query_rewrite_plain(cat, sp, dt, rls, q).map(|(qs, tag, _)| (qs, tag))
+    query_rewrite_plain(cat, sp, dt, rls, q, true).map(|(qs, tag, _)| (qs, tag))
 }
 
 /// [`query_rewrite`], also telling whether the result is just the original
 /// query with nothing for [`fire_rir_rules`] to do: no rule actions, views,
 /// sublinks or row security brought relations in (SQL-function inlining
 /// takes no FROM or sublinks), so `AcquireRewriteLocks` has nothing new to lock.
+/// `sublinks` false: `q`'s analysis made none ([`crate::analyze::Opened`]).
 #[allow(clippy::vec_box)]
 pub(crate) fn query_rewrite_plain(
     cat: &CatalogSnapshot,
@@ -67,6 +68,7 @@ pub(crate) fn query_rewrite_plain(
     dt: &types::DateTimeConfig,
     rls: Option<RlsEnv>,
     q: Box<Query>,
+    sublinks: bool,
 ) -> Result<(Vec<Box<Query>>, Option<usize>, bool)> {
     let orig_cmd = q.command_type;
     let list = rewrite_query(
@@ -81,7 +83,8 @@ pub(crate) fn query_rewrite_plain(
     let (mut out, mut tag, mut last_instead) = (Vec::new(), None, None);
     let mut all_plain = list.len() == 1;
     for (i, (mut q, src)) in list.into_iter().enumerate() {
-        let is_plain = plain(cat, &q);
+        // (a rule action is not the analyzed query)
+        let is_plain = plain(cat, &q, sublinks || src != Source::Original);
         all_plain &= is_plain && src == Source::Original;
         if !is_plain {
             let mut r = Rls::new(rls);
@@ -111,8 +114,9 @@ pub(crate) fn query_rewrite_plain(
 /// Nothing for [`fire_rir_rules`] or `inline_srfs` to do in `q` (the
 /// common case, checked without walking it more than once): no WITH, no
 /// views, subqueries or functions in FROM, no tables with row security
-/// and no sublinks.
-fn plain(cat: &CatalogSnapshot, q: &Query) -> bool {
+/// and no sublinks (`sublinks` false: the analysis made none, and with
+/// no rules on its tables the rewriter brought in none).
+fn plain(cat: &CatalogSnapshot, q: &Query, mut sublinks: bool) -> bool {
     if !q.cte_list.is_empty() {
         return false;
     }
@@ -120,13 +124,20 @@ fn plain(cat: &CatalogSnapshot, q: &Query) -> bool {
         RteKind::Relation { relid, relkind, .. } => {
             relkind != b'v'
                 && (relid < storage::xact::FIRST_NORMAL_OBJECT_ID
-                    || cat.rel(relid).is_some_and(|r| !r.relrowsecurity))
+                    || cat.rel(relid).is_some_and(|r| {
+                        // (a rule's qualification or action may have sublinks)
+                        sublinks |= r.relhasrules;
+                        !r.relrowsecurity
+                    }))
         }
         RteKind::Join { .. } | RteKind::Values { .. } | RteKind::Group { .. } => true,
         _ => false,
     });
     if !rels_plain {
         return false;
+    }
+    if !sublinks {
+        return true;
     }
     let mut sublink = false;
     q.for_each_expr(|e| {

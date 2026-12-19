@@ -1026,11 +1026,13 @@ impl<'a> Lexer<'a> {
     /// scan.l process_integer_literal: ICONST if it fits in int4, else FCONST.
     fn integer(&self, start: usize, end: usize, base: u32) -> TokenKind {
         let text = &self.sql[start..end];
-        let digits: String = text[if base == 10 { 0 } else { 2 }..]
-            .chars()
-            .filter(|&c| c != '_')
-            .collect();
-        match i32::from_str_radix(&digits, base) {
+        let digits = &text[if base == 10 { 0 } else { 2 }..];
+        // (a String only with `_` separators to drop)
+        let v = match digits.contains('_') {
+            false => i32::from_str_radix(digits, base),
+            true => i32::from_str_radix(&digits.replace('_', ""), base),
+        };
+        match v {
             Ok(v) => TokenKind::IConst(v),
             Err(_) => TokenKind::FConst(text.to_owned()),
         }

@@ -2268,7 +2268,8 @@ pub(crate) fn flatten_perms(
 /// queries nested in it) before [`plan_with`]: whole-row references under
 /// outer joins (`pullup_replace_vars`), unused subquery outputs, then
 /// constant folding (`eval_const_expressions`; with `bound`, a custom
-/// plan's Param values).
+/// plan's Param values). `nested` false: `q` has no subqueries, WITH or
+/// sublinks (the rewriter's `plain` with no sublinks).
 // (not inlined: profiles count it as planning)
 #[inline(never)]
 pub(crate) fn preprocess_query(
@@ -2276,10 +2277,16 @@ pub(crate) fn preprocess_query(
     cx: &crate::exec::ExecCx,
     q: &mut Query,
     bound: Option<&[Option<types::Datum>]>,
+    nested: bool,
 ) -> Result<()> {
     // (before folding makes a zero-column whole row a constant)
-    null_whole_rows(cat, q);
-    prune_subquery_outputs(cat, q);
+    if nested {
+        null_whole_rows(cat, q);
+        prune_subquery_outputs(cat, q);
+    } else {
+        // (no subqueries, WITH or sublinks: one level to do)
+        wholerow::null_whole_rows_level(cat, q);
+    }
     clauses::fold_query(cx, q, bound)
 }
 
@@ -3026,7 +3033,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 nullable(n, &mut nulls);
             }
             for c in cs {
-                let rels: BTreeSet<usize> = c.vars().iter().map(|v| v.varno).collect();
+                let rels: Relids = c.vars().iter().map(|v| v.varno).collect();
                 // A volatile qual without Vars isn't a one-time filter: it
                 // runs per row of the lone FROM item (distribute_qual_to_rels).
                 let lone = match q.jointree.fromlist.as_slice() {
@@ -3055,8 +3062,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     p.gates.entry(r).or_default().push(c);
                     continue;
                 }
-                match rels.iter().next().or(lone.as_ref()) {
-                    Some(&r) if (rels.len() == 1 || lone.is_some()) && !nulls.contains(&r) => {
+                match rels.first().or(lone) {
+                    Some(r) if (rels.len() == 1 || lone.is_some()) && !nulls.contains(&r) => {
                         p.pushed.entry(r).or_default().push(c)
                     }
                     _ => top_quals.push(c),

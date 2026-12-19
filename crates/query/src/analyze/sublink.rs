@@ -230,6 +230,7 @@ impl ParseState<'_> {
                 testexpr = Some(self.make_row_comparison_op(&opname, left, right, location)?);
             }
         }
+        self.cx.opened.sublinks.set(true);
         Ok(Expr::SubLink(Box::new(SubLink {
             sub_link_type: kind,
             testexpr,
