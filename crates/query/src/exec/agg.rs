@@ -1948,6 +1948,9 @@ impl SetsRun {
 /// The `Agg` node's run-time state.
 pub struct AggNode {
     pub(super) child: Node,
+    /// A plain aggregate reading its input columns in its child's rows
+    /// (no Result between): where they are.
+    pub(super) proj: Option<Vec<usize>>,
     /// Group keys (the first input columns); empty for plain or hashed
     /// aggregation.
     pub(super) group: Vec<(SortKey, Support)>,
@@ -2505,7 +2508,14 @@ impl<'a> AggNode {
         if first.is_none() {
             self.done = true;
         }
-        let out = first.unwrap_or_else(|| vec![None; self.width]);
+        let out = match (first, &self.proj) {
+            (Some(r), Some(p)) => {
+                let out = p.iter().map(|&i| r[i].clone()).collect();
+                self.child.recycle(r);
+                out
+            }
+            (first, _) => first.unwrap_or_else(|| vec![None; self.width]),
+        };
         Ok(Some(self.finish_all(cx, out, groups)?))
     }
 }
