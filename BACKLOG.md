@@ -624,6 +624,23 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: crates/query/src/exec
 - do: from P5-32d: serial Q10 1.37, Q15 1.32, Q12 1.23, Q18 1.23, Q19 1.23, Q21 1.17, Q1 1.18 (largest: 0.42 s of the 1.52 s total serial gap); default Q7 1.32, Q2 1.31, Q10 1.36, Q8 1.28, Q11 1.38 (50 ms). Profile each on Linux (`FERRO_PROFILE=tpch:10:serial ...`) against stock's perf of the same query; split into one task per query where the causes differ. Q1 first (biggest absolute): per-row numeric/agg transition cost.
 - done when: every query above <= 1.15x on Linux, or an open task with its profile.
+- slice a (p5-87a, 2026-12-19, Q1): **Linux Q1 serial 1.30 -> 1.04-1.13x, default 1.27 -> 1.07-1.13x** (same container session,
+  `linux-bench.sh tpch 3 1`, best of 3; ours 2.93 -> 2.47 s serial, 1.035 -> 0.87 s default, stock 2.18-2.38 / 0.77-0.82 s between runs;
+  Mac load 7-9; md5 = stock). macOS best of 7 (load 6-12): serial 2.18-2.28 -> 1.83 s (stock 2.03-2.05: 0.89x), default 0.77 -> 0.65 s
+  (stock 0.745: 0.88x). Landed: `types::SmallNum` (the m*NBASE^e i128 fast path of numeric add/sub/mul, now public, i64 widening
+  multiplies, results with |e| > 1000 go the general way); `ExprState::Num` for numeric +,-,* whose operands are columns, constants
+  or other Num nodes: values stay unpacked through `a * (1 - b) * (1 + c)` and pack once; any NULL/non-fitting step reruns the plain
+  strict call (the fast try has no errors or effects); `NumericAggState::accum` sums values that fit in one i128 SmallNum (overflow goes
+  to the digit buckets); `Datum::from_slice` copies short values with two overlapping fixed copies (no memcpy call; deform uses it too).
+  Unit tests: SmallNum chains vs packing per step (bytes and errors, exponents near the limits), i128 sum vs digit buckets (with overflow,
+  accum_i64, combine, discard); upstream numeric.sql output identical to stock; numeric_cols/aggregates/window/hash_lazy green.
+  Linux profile before (ours, self): accum 10.2%, seq_next 9.9, pack_small 9.4, eval 8.3, AggNode::advance 5.4, small 5.2, next_node 4.3,
+  HashRun::pass 4.2, deform 3.9, AggRun::track 3.7 (+accum_rescale 1.7: the hashed-agg memory accounting, numeric_shape per row per
+  numeric agg), AggRun::advance 2.5. Stock: ExecInterpExpr 15%, numeric sub/mul/make_result ~30%, accum ~13%, tuplehash ~12%.
+  Left for Q1: agg per-row framework (AggNode/AggRun::advance, HashRun::pass, track+accum_rescale ~15% together); sum args that are a
+  Num still pack then get decoded again by accum (pass SmallNum straight in); seq_next. No Linux after-profile taken.
+  Linux volume note: my first after-run collided with another container using the same volume (two ferro servers on port 54392's data
+  dir at once, ours failed to bind); rerun when no other ferro container ran.
 
 ### P5-88 per-statement overhead outside the planner (executor startup, session code, rewrite)
 - status: doing (p5-88b), slice a done p5-88a 2026-12-19: rewrite fast path, prune_opt not a bug; next slice b: exec_init + session code hot spots below, then Linux after-numbers)
