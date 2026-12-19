@@ -19,7 +19,7 @@ that isn't in this file is done.
   tpcb CPU/xact ~1.05x c=1, ~1.16x c=8 (P5-70 re-measure); select-only ours/stock tps ~0.91 c=1, 0.65-0.72 c=8,
   0.85-0.97 c=32 (P5-74: block reads = stock; the gap is ~2x user CPU per statement outside storage: P5-75);
   COPY plain 1.08x, with btree 1.57x (P5-72); create/drop macOS 0.96-1.03x after P5-73 (no Linux number: P5-76).
-- **Perf next, by impact:** resume P5-75 (per-statement CPU: exec startup, prepare extras, shared catalog caches),
+- **Perf next, by impact:** P5-78 (prepare extras in one walk),
   P5-71 (Q13/Q17), P5-72 (COPY with index), P5-76 (DROP buffer scan, then create/drop on Linux), P5-77 (HashAgg
   leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
 - **Measurement scripts:** build/scratch/p570/ (tpcb stock/main/branch rotation, strace, per-function buckets) and
@@ -534,7 +534,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: preads/statement and -S tps at c=1/8/32 before/after on Linux; crashtest + stock binary green.
 
 ### P5-75 tpcb executor startup and prepare extras (CPU/xact c=8 ~1.16x)
-- status: doing (p5-75, resumed 2026-12-19) (paused 2026-12-18; branch p5-75 in .claude/worktrees/agent-a12566248545afc8e, 7 commits: btree IndexInfo per snapshot, index scan keeps the shared btree descriptor, per-thread shards for btree/rel_derived caches, one fold ExecCx per prepare, toast map FxHash, RelationIsScannable walk only with unpopulated matviews, RelPerm bitsets; uncommitted parity.md notes; was adding a Cols unit test. Resume: finish, measure on Linux (P5-70 method), clippy + stock binary; nothing verified yet)
+- status: done (p5-75 2026-12-19: btree IndexInfo kept per catalog snapshot (no BuildIndexInfo per statement), index scans share the snapshot's btree descriptor, per-thread shards for the btree/rel_derived caches (shared-cache cost per statement at c=8 0.66 -> 0.26 us, profiled before the last commit), one fold ExecCx per prepare + function lookup per snapshot, FxHash toast map, RelationIsScannable walk only with unpopulated matviews, RelPerm column sets as bitsets. Clippy, catalog/query/storage unit tests, 12 related stock tests green; whole stock binary waits for the batch check (owner 2026-12-19: no per-task full runs). Linux bucket table not re-measured: goes into P5-32d. Left -> P5-78)
 - deps: P5-73
 - owns: crates/catalog (relcache-like per-snapshot caches), crates/query (exec init, prepare)
 - do: from P5-70's per-xact split (c=1, us stock/ours): executor startup 8.1/15.8: the target relation's index info (ExecOpenIndices / BuildIndexInfo) is rebuilt every statement (2.2-2.7): cache it per catalog snapshot like rel_derived (P5-36f); index scan startup 5.4, target-list compile 2.3. Prepare work stock has no counterpart for: constant folding 2.9, permission marking 2.4 (fold into analyze/plan like stock's eval_const_expressions + setrefs). Simple-query rest 3.3/13.4: profile what is left after P5-69. From P5-74 (-S c=8: user CPU outside storage 24 vs stock 12.5 us/statement): CatalogSnapshot::btree_shared, relation_info and rel_derived grow 0.07 -> 0.31 us from c=1 to c=8 (shared cache contention: make them per-session or lock-free reads).
@@ -553,6 +553,13 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: crates/query/src/exec/agg.rs, crates/query planner agg costing
 - do: from P5-68: not modelled: jsonb_agg (64kB: 283 batches stock vs 85 ours), array_agg of arrays, range_agg, interval avg, numeric carry digit after 9999 inputs/group. Hash table tuple assumed to hold only the group keys; full-width spill tuple only under a plain seq scan child. Planner: sum(int8) + avg(int8) share one transition state but ours costs it twice (cost 5044 vs 4744), so partitions differ at 256kB/1MB (count_agg_clauses / shared transfn costing).
 - done when: hash_mem covers those aggregates and the shared-state case at 64kB and 256kB, equal to stock.
+
+### P5-78 one walk for prepare's extras (from P5-75)
+- status: doing (p5-78)
+- deps: P5-75
+- owns: crates/query (analyze, prepare: permission marking, function collection, const folding)
+- do: prepare walks the statement separately for permission marking, function collection and constant folding (P5-70: 10.8 us/xact stock has no counterpart for). Fold them into analysis/planning like stock (perms in the analyzer's RTE setup, eval_const_expressions in the planner, setrefs collecting function OIDs). Notes in baseline/parity.md (P5-75 section).
+- done when: prepare extras bucket ~0 in the P5-70 per-xact split; related stock tests green.
 
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
@@ -700,6 +707,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-19 P5-75: per-statement executor startup/prepare caches (IndexInfo + btree descriptor per snapshot, per-thread cache shards, RelPerm bitsets); whole stock binary deferred to the batch check; new P5-78.
 - 2026-12-18 P5-68: spilled HashAggregate Batches/Memory/Disk = stock (block cap, physical-tlist spill tuples, by-ref state and bucket growth models); batch check green (stock 576, regress 243/243, isolation 139/139, contrib 197/197); new P5-77.
 - 2026-12-18 P5-74: select-only reads = stock's (the c=8 gap is CPU outside storage -> P5-75); session-local file handles, fork sizes and xact slots (~1 us/statement at c=8); batch check + crashtest 20/20 green.
 - 2026-12-18 P5-73: create/drop at parity on macOS (1.38-1.41x -> 0.96-1.03x): system/user split of the big catalogs, copy-on-write ACLs and SQL bodies, cached type I/O maps; VACUUM order from a pg_class scan; batch check green (stock 576, regress 243/243, isolation 139/139, contrib 197/197); new P5-76.
