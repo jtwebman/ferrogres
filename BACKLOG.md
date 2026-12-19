@@ -773,7 +773,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - note (p5-93 2026-12-19): done, see baseline/parity.md "P5-93". TPC-H serial 1.15 -> 1.08, default 1.13 -> 1.08 (md5 = stock, 44/44); tpcb CPU (P5-70 method) c=1 1.09, c=8 1.13-1.17; select-only CPU/statement 1.52 / 1.47 / 1.23 (c=1/8/32, tps 0.74/0.72/0.84), prepared 1.23; copy+btree 1.35 -> 1.13, plain copy 1.02, create/drop 0.90. Per-statement CPU did not move (exec_init 2.6x, simple_query_other 2.7-3.0x, session/prepare_other 3.3-4.1x unchanged). New: P5-94 (parallel Q18 1.34-1.95, Q8 default 1.31-1.35).
 
 ### P5-94 TPC-H parallel-plan residue on Linux: Q18 1.34-1.95, Q8 1.31-1.35
-- status: todo
+- status: doing (p5-94)
 - deps: none
 - owns: crates/query/src/exec (parallel, incsort, mergejoin), crates/storage/src/bufmgr.rs (read_frame)
 - do: from P5-93 (Linux, two runs): default (2 workers) Q18 stock 1.07 s, ours 1.45 s and 2.08 s (serial Q18 is 1.06-1.07x, so only the parallel plan is bad); Q8 1.31/1.35 (0.12 vs 0.16 s), Q16 1.19/1.20, Q5 1.20/1.16, Q11 1.3. Profile tpch:18 (worker threads 65.8% of samples: MergeJoin -> IncSort -> NestLoop -> HashJoin build -> AggNode over lineitem; `IndexScanNode::next` 35.5% inclusive): top self frames `Buffers::read_frame` 8.9% (workers) + 4.9% (leader), `deform_some` 7.5%, `next_node` 5%. Do first: an off-CPU profile (`FERRO_PROFILE=tpch:18 FERRO_PROFILE_MODE=offcpu`) and `EXPLAIN ANALYZE` of both servers to compare plans (worker count, join order, whether stock uses a Parallel Hash Join where ours builds in the leader) and see where the 2.08 s run waits; then read_frame (miss path, lookup/pin contention between workers).
