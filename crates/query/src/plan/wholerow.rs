@@ -54,6 +54,11 @@ pub(crate) fn null_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
     q.for_each_expr_mut(|e| {
         crate::rewrite::sublinks_mut(e, &mut |sq| null_whole_rows(cat, sq));
     });
+    null_whole_rows_level(cat, q);
+}
+
+/// [`null_whole_rows`] of `q`'s own level only (it nests no queries).
+pub(crate) fn null_whole_rows_level(cat: &catalog::CatalogSnapshot, q: &mut Query) {
     let mut nulls = BTreeSet::new();
     for n in &q.jointree.fromlist {
         nullable_items(n, false, &mut nulls);

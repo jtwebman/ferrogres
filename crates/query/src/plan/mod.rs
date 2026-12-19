@@ -2268,7 +2268,8 @@ pub(crate) fn flatten_perms(
 /// queries nested in it) before [`plan_with`]: whole-row references under
 /// outer joins (`pullup_replace_vars`), unused subquery outputs, then
 /// constant folding (`eval_const_expressions`; with `bound`, a custom
-/// plan's Param values).
+/// plan's Param values). `nested` false: `q` has no subqueries, WITH or
+/// sublinks (the rewriter's `plain` with no sublinks).
 // (not inlined: profiles count it as planning)
 #[inline(never)]
 pub(crate) fn preprocess_query(
@@ -2276,10 +2277,16 @@ pub(crate) fn preprocess_query(
     cx: &crate::exec::ExecCx,
     q: &mut Query,
     bound: Option<&[Option<types::Datum>]>,
+    nested: bool,
 ) -> Result<()> {
     // (before folding makes a zero-column whole row a constant)
-    null_whole_rows(cat, q);
-    prune_subquery_outputs(cat, q);
+    if nested {
+        null_whole_rows(cat, q);
+        prune_subquery_outputs(cat, q);
+    } else {
+        // (no subqueries, WITH or sublinks: one level to do)
+        wholerow::null_whole_rows_level(cat, q);
+    }
     clauses::fold_query(cx, q, bound)
 }
 

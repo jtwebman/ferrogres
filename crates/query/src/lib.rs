@@ -1449,7 +1449,8 @@ pub(crate) fn prepare_full(
         // (a deferred error plans the unfolded query: fold a copy then)
         let mut spare = defer.then(|| query.clone());
         let folded = spare.as_mut().unwrap_or(&mut query);
-        let folded_ok = plan::preprocess_query(ctx.catalog, &fold_cx, folded, bound);
+        // (plain: one level, nothing nested; see `rewrite::plain`)
+        let folded_ok = plan::preprocess_query(ctx.catalog, &fold_cx, folded, bound, !plain);
         // (the unfolded query of a deferred error wasn't nulled)
         let nulled = folded_ok.is_ok();
         match (folded_ok, spare) {
