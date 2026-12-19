@@ -383,6 +383,10 @@ pub struct HashJoin {
     /// ([`Node::defer`]): rows from the plan are filled in where a row is
     /// needed whole (a candidate, an unmatched row, a batch file).
     lazy: bool,
+    /// The outer keys over the outer scan's deformed tuple
+    /// ([`Node::probe_col`]): rows without a candidate are left out in
+    /// the scan ([`Node::next_probe`]).
+    probe: Option<Vec<(ExprState, Support, bool)>>,
     /// Returning the batch's unmatched inner rows (RIGHT/FULL): the rows
     /// in stock's scan order, and the next one.
     tail: Option<(Vec<UnmatchedRef>, usize)>,
@@ -709,11 +713,20 @@ impl<'a> HashJoin {
         let mut outer_node = init(cx, outer)?;
         let mut keys = Vec::new();
         let lazy = outer_keys.iter().all(|k| k.0.slots(&mut keys)) && outer_node.defer(&keys);
+        let probe = (outer_keys.iter())
+            .map(|(e, f, i)| match e {
+                ExprState::Slot(j) => {
+                    Some((ExprState::Slot(outer_node.probe_col(*j)?), f.clone(), *i))
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
         Ok(HashJoin {
             jointype: *jointype,
             single_match: inner_unique.is_some() || *jointype == JoinType::Semi,
             outer: outer_node,
             lazy,
+            probe,
             inner: Some(init(cx, hash_plan)?),
             hash_key: cx.instr.as_ref().map_or(0, |i| i.resolve(hash_plan)),
             outer_keys,
@@ -1034,6 +1047,32 @@ impl<'a> HashJoin {
     // ExecParallelHashJoinOuterGetTuple
     fn next_outer(&mut self, cx: &ExecCx<'a>) -> Result<Option<(Row, Option<u32>)>> {
         if self.outer_from_plan() {
+            if let Some(keys) = &self.probe
+                && !self.fill_outer()
+            {
+                // what the caller would do with the row: on to the next
+                // one where its chain has no candidate
+                let (t, par, curbatch) = (&self.t, &self.par, self.curbatch);
+                let mut keep = |vals: &[Option<types::Datum>]| -> Result<bool> {
+                    let Some(h) = hash_value(keys, vals, cx)? else {
+                        return Ok(false);
+                    };
+                    if par.is_none() && t.batch_of(h) != curbatch && t.skew.bucket(h).is_none() {
+                        return Ok(true);
+                    }
+                    let tab = Tab::of(t, par);
+                    Ok(tab.find(h, tab.head(h)) != NONE)
+                };
+                while let Some(r) = self.outer.next_probe(cx, &mut keep)? {
+                    if let Some(h) = hash_value(&self.outer_keys, &r, cx)? {
+                        return Ok(Some((r, Some(h))));
+                    }
+                }
+                if let Some(p) = &mut self.par {
+                    p.outer_eof = true;
+                }
+                return Ok(None);
+            }
             while let Some(r) = self.outer.next(cx)? {
                 match hash_value(&self.outer_keys, &r, cx)? {
                     Some(h) => return Ok(Some((r, Some(h)))),
