@@ -180,6 +180,11 @@ impl BtIndex {
         for a in self.atts.iter().take(n) {
             out.push(cur.next(a)?);
         }
+        // (per tuple of an index-only scan: no per-column check in a UTF8
+        // database)
+        if !types::mb::stored_differently(self.enc) {
+            return Ok(());
+        }
         crate::dbenc::from_disk(
             || self.enc,
             None,
@@ -534,6 +539,7 @@ pub(crate) struct AttCursor<'a> {
 }
 
 impl<'a> AttCursor<'a> {
+    #[inline]
     pub(crate) fn new(t: &'a [u8]) -> Result<AttCursor<'a>> {
         let hasnull = t_info(t) & INDEX_NULL_MASK != 0;
         let hoff = if hasnull { 16 } else { 8 };

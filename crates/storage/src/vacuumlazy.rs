@@ -251,59 +251,99 @@ pub fn vm_all_visible(c: &Cluster, rel: RelFileLocator, blk: u32) -> bool {
 
 /// An index-only scan's map buffer (`ioss_VMBuffer`): the map block last
 /// read stays pinned, so each [`Self::all_visible`] reads one byte of
-/// its frame in place, without a lock on it (see `IndexOnlyNext` on why
-/// a stale bit is fine).
+/// its frame in place, without a lookup (see `IndexOnlyNext` on why a
+/// stale bit is fine).
+///
+/// Stock pins one map block and re-reads it (a buffer hit) whenever the
+/// heap block maps elsewhere, which an index out of heap order does on
+/// nearly every entry. Ours keeps the last few pinned and reports that
+/// switch as the same hit, without the lookup.
 pub struct VmBuffer {
     c: std::sync::Arc<Cluster>,
     rel: RelFileLocator,
-    /// The map block pinned and its frame.
-    pin: Option<(u32, usize)>,
+    /// Map blocks pinned and their frames; `cur` indexes the one in use,
+    /// `victim` the next to let go when all [`VM_PINS`] are taken.
+    pins: Vec<(u32, usize)>,
+    cur: usize,
+    victim: usize,
+    /// The map's size in blocks last seen (it doesn't shrink under the
+    /// scan's lock).
+    nblocks: u32,
 }
+
+/// How many map blocks a [`VmBuffer`] keeps pinned (each covers 32672
+/// heap blocks, 255 MB of heap).
+const VM_PINS: usize = 8;
 
 impl VmBuffer {
     pub fn new(c: std::sync::Arc<Cluster>, rel: RelFileLocator) -> VmBuffer {
-        VmBuffer { c, rel, pin: None }
+        VmBuffer {
+            c,
+            rel,
+            pins: Vec::new(),
+            cur: 0,
+            victim: 0,
+            nblocks: 0,
+        }
     }
 
-    /// `VM_ALL_VISIBLE(rel, blk, &vmbuffer)`, and whether a map block was
-    /// pinned for it, a buffer hit or not (`visibilitymap_pin`).
+    /// `VM_ALL_VISIBLE(rel, blk, &vmbuffer)`, and whether stock would
+    /// have pinned a map block for it, a buffer hit or not
+    /// (`visibilitymap_pin`).
+    #[inline]
     pub fn all_visible(&mut self, blk: u32) -> (bool, Option<bool>) {
-        if self.rel.backend.is_some() {
-            return (vm_all_visible(&self.c, self.rel, blk), None);
-        }
         let (map_blk, rest) = (blk / VM_PER_PAGE, blk % VM_PER_PAGE);
         let mut pinned = None;
-        if self.pin.is_none_or(|(b, _)| b != map_blk) {
-            self.release();
-            let (c, rel) = (&*self.c, self.rel);
-            // (past the map's end: no bits)
-            if map_blk >= c.buffers.nblocks(&c.smgr, rel, Fork::Vm).unwrap_or(0) {
-                return (false, None);
+        if self.pins.get(self.cur).is_none_or(|&(b, _)| b != map_blk) {
+            if self.rel.backend.is_some() {
+                return (vm_all_visible(&self.c, self.rel, blk), None);
             }
-            let Some((i, hit)) = (c.buffers).pin_frame_hit(&c.io, &c.smgr, rel, Fork::Vm, map_blk)
-            else {
+            let Some(hit) = self.switch(map_blk) else {
                 return (false, None);
             };
-            self.pin = Some((map_blk, i));
             pinned = Some(hit);
         }
-        let (b, i) = self.pin.unwrap();
+        let (b, i) = self.pins[self.cur];
         let bits = (self.c.buffers).read_frame(i, self.rel, Fork::Vm, b, |p| {
             p[page::HEADER_SIZE + rest as usize / 4] >> ((rest % 4) * 2)
         });
         (bits.is_some_and(|v| v & VM_ALL_VISIBLE != 0), pinned)
     }
 
-    fn release(&mut self) {
-        if let Some((_, i)) = self.pin.take() {
-            self.c.buffers.unpin_frame(i);
+    /// Make map block `map_blk` the one in use: whether it was in the
+    /// pool; `None` (no bits) past the map's end.
+    #[inline(never)]
+    fn switch(&mut self, map_blk: u32) -> Option<bool> {
+        if let Some(k) = self.pins.iter().position(|&(b, _)| b == map_blk) {
+            self.cur = k;
+            return Some(true);
         }
+        let (c, rel) = (&*self.c, self.rel);
+        if map_blk >= self.nblocks {
+            self.nblocks = c.buffers.nblocks(&c.smgr, rel, Fork::Vm).unwrap_or(0);
+            if map_blk >= self.nblocks {
+                return None;
+            }
+        }
+        let (i, hit) = (c.buffers).pin_frame_hit(&c.io, &c.smgr, rel, Fork::Vm, map_blk)?;
+        if self.pins.len() < VM_PINS {
+            self.cur = self.pins.len();
+            self.pins.push((map_blk, i));
+        } else {
+            self.cur = self.victim;
+            self.victim = (self.victim + 1) % VM_PINS;
+            let (_, j) = std::mem::replace(&mut self.pins[self.cur], (map_blk, i));
+            c.buffers.unpin_frame(j);
+        }
+        Some(hit)
     }
 }
 
 impl Drop for VmBuffer {
     fn drop(&mut self) {
-        self.release();
+        for (_, i) in self.pins.drain(..) {
+            self.c.buffers.unpin_frame(i);
+        }
     }
 }
 

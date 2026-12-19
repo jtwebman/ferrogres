@@ -3114,7 +3114,12 @@ fn is_assignment_indirection(e: &Expr) -> bool {
 }
 
 /// `ExecQual`: all true (NULL counts as false).
+#[inline]
 pub fn qual(q: &[ExprState], row: &[Option<Datum>], cx: &ExecCx) -> Result<bool> {
+    // (no call for the usual empty filter)
+    if q.is_empty() {
+        return Ok(true);
+    }
     qual_n(q, row, cx, 1)
 }
 

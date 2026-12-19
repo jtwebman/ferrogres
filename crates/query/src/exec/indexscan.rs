@@ -53,8 +53,12 @@ pub struct HeapCols {
     fetch: std::cell::RefCell<storage::heapam::IndexFetch>,
     last_blk: std::cell::Cell<Option<u32>>,
     prune: storage::vacuumlazy::PruneOpt,
-    /// An index-only scan's visibility map buffer (`ioss_VMBuffer`).
+    /// An index-only scan's visibility map buffer (`ioss_VMBuffer`), and
+    /// the per-row counts it adds up.
     vm: std::cell::RefCell<Option<storage::vacuumlazy::VmBuffer>>,
+    pend: Option<Pending>,
+    /// The heap block [`Self::skip_heap`] last asked about and its bit.
+    vm_last: std::cell::Cell<Option<(u32, bool)>>,
     /// The heap block an index-only scan last SIREAD-locked.
     locked: std::cell::Cell<Option<u32>>,
     /// The database stores text in another encoding than UTF8
@@ -82,6 +86,8 @@ impl HeapCols {
             last_blk: Default::default(),
             prune: cx.prune_opt(relid),
             vm: Default::default(),
+            pend: None,
+            vm_last: Default::default(),
             locked: Default::default(),
             convert: storage::dbenc::converts(cx.cluster, loc.db),
         })
@@ -112,23 +118,60 @@ impl HeapCols {
 
     /// Make this an index-only scan's heap: [`Self::skip_heap`] reads the
     /// visibility map.
-    fn index_only(&mut self, cx: &ExecCx) {
+    fn index_only(&mut self, cx: &ExecCx, index: Oid) {
         let vm = storage::vacuumlazy::VmBuffer::new(cx.xact.cluster().clone(), self.loc);
         self.vm = Some(vm).into();
+        self.pend = Some(Pending {
+            stats: cx.io.env.map(|e| e.session.stats.clone()),
+            heap: self.relid,
+            index,
+            returned: Default::default(),
+            hits: Default::default(),
+            reads: Default::default(),
+        });
+    }
+
+    /// An index-only scan returned an entry without visiting the heap
+    /// (`pgstat_count_index_tuples`).
+    fn count_returned(&self) {
+        if let Some(p) = &self.pend {
+            p.returned.set(p.returned.get() + 1);
+        }
     }
 
     /// `IndexOnlyNext`: an index-only scan needs no heap visit for heap
     /// block `blk` when the visibility map says it is all-visible (and
     /// `stable` holds as well); else the visit is a `Heap Fetches`.
     /// `false` for other scans.
+    ///
+    /// `same_leaf`: the entry comes from the same copy of a leaf as the
+    /// last one asked about, so for the same heap block the bit read then
+    /// stands (it was read after the leaf, which is all `IndexOnlyNext`'s
+    /// reasoning needs) and isn't read again.
     // matches src/backend/executor/nodeIndexonlyscan.c IndexOnlyNext
-    pub(super) fn skip_heap(&self, cx: &ExecCx, blk: u32, stable: impl FnOnce() -> bool) -> bool {
+    pub(super) fn skip_heap(
+        &self,
+        cx: &ExecCx,
+        blk: u32,
+        same_leaf: bool,
+        stable: impl FnOnce() -> bool,
+    ) -> bool {
         let Some(vm) = &mut *self.vm.borrow_mut() else {
             return false;
         };
-        let (vis, pinned) = vm.all_visible(blk);
-        if let Some(hit) = pinned {
-            cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
+        let (vis, pinned) = match self.vm_last.get() {
+            Some((b, vis)) if same_leaf && b == blk => (vis, None),
+            _ => vm.all_visible(blk),
+        };
+        self.vm_last.set(Some((blk, vis)));
+        match (pinned, &self.pend) {
+            (None, _) => {}
+            // (counted at once under EXPLAIN ANALYZE: Buffers per node)
+            (Some(hit), Some(p)) if cx.instr.is_none() => {
+                let c = if hit { &p.hits } else { &p.reads };
+                c.set(c.get() + 1);
+            }
+            (Some(hit), _) => cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32)),
         }
         let skip = vis && stable();
         if !skip {
@@ -223,6 +266,31 @@ impl HeapCols {
     /// Keep `r` as the next row's buffer.
     pub(super) fn recycle(&self, r: Row) {
         *self.spare.borrow_mut() = r;
+    }
+}
+
+/// An index-only scan's per-row counts, added up instead of a table
+/// lookup each and counted when the scan is dropped: index entries
+/// returned without a heap visit, visibility map pins (hits, reads).
+struct Pending {
+    stats: Option<std::rc::Rc<std::cell::RefCell<crate::pgstat::Local>>>,
+    heap: Oid,
+    index: Oid,
+    returned: std::cell::Cell<crate::pgstat::Counter>,
+    hits: std::cell::Cell<u32>,
+    reads: std::cell::Cell<u32>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let (n, h, r) = (self.returned.get(), self.hits.get(), self.reads.get());
+        if n + (h + r) as crate::pgstat::Counter > 0
+            && let Some(s) = &self.stats
+            && let Ok(mut s) = s.try_borrow_mut()
+        {
+            s.count_returned(self.index, n);
+            s.count_blocks(self.heap, h, r);
+        }
     }
 }
 
@@ -739,7 +807,7 @@ impl GistNode {
                 continue;
             };
             // (the heap is read even when it needn't be: Heap Fetches only)
-            heap.skip_heap(cx, hit.tid.0, || true);
+            heap.skip_heap(cx, hit.tid.0, false, || true);
             let Some((row, tid)) = heap.fetch(cx, hit.tid)? else {
                 continue;
             };
@@ -803,6 +871,9 @@ struct IndexCols {
     /// The index columns to deform, and the buffer they go to.
     natts: usize,
     vals: std::cell::RefCell<Row>,
+    /// `cols` are the index's first `natts` columns, in order (no name
+    /// padding): the row is the deformed columns.
+    direct: bool,
 }
 
 impl IndexCols {
@@ -823,10 +894,15 @@ impl IndexCols {
             })
             .collect::<Option<Vec<_>>>()?;
         let natts = cols.iter().map(|&(j, _)| j + 1).max().unwrap_or(0);
+        let direct = cols
+            .iter()
+            .enumerate()
+            .all(|(i, &(j, name))| i == j && !name);
         Some(IndexCols {
             cols,
             natts,
             vals: Default::default(),
+            direct,
         })
     }
 
@@ -834,6 +910,11 @@ impl IndexCols {
     fn row(&self, bt: &BtIndex, itup: &[u8], mut out: Row) -> Result<Row> {
         out.clear();
         if self.natts == 0 {
+            return Ok(out);
+        }
+        // (the usual case: the leading columns in order, deformed in place)
+        if self.direct {
+            bt.deform_into(itup, self.natts, &mut out)?;
             return Ok(out);
         }
         let vals = &mut *self.vals.borrow_mut();
@@ -911,7 +992,7 @@ impl<'a> IndexScanNode {
         };
         let mut heap = HeapCols::new(cx, *relid, cols)?;
         if *index_only {
-            heap.index_only(cx);
+            heap.index_only(cx, index.indexid);
         }
         let keys = if is_gist || hash.is_some() {
             None
@@ -965,6 +1046,7 @@ impl<'a> IndexScanNode {
         self.recheck.clear();
         self.live = false;
         self.last = None;
+        self.heap.vm_last.set(None);
         // (index_rescan's table_index_fetch_reset keeps the heap block
         // pinned: the next probe often reads the same one)
         true
@@ -978,6 +1060,7 @@ impl<'a> IndexScanNode {
         self.last.map(|t| (self.heap.relid, t))
     }
 
+    #[inline(never)]
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         let id = self.indexid;
         if let Some(g) = &mut self.gist {
@@ -1019,7 +1102,7 @@ impl<'a> IndexScanNode {
                 };
                 cx.stat(|s, _| s.count_returned(id, 1));
                 // (the heap is read even when it needn't be: Heap Fetches only)
-                self.heap.skip_heap(cx, tid.0, || true);
+                self.heap.skip_heap(cx, tid.0, false, || true);
                 let Some((row, tid)) = self.heap.fetch(cx, tid)? else {
                     continue;
                 };
@@ -1068,6 +1151,8 @@ impl<'a> IndexScanNode {
         loop {
             cx.check_cancel()?;
             if !self.live {
+                // (a new key set: entries from a new leaf copy)
+                self.heap.vm_last.set(None);
                 let keys = match &self.par {
                     None => self.sets.next(),
                     Some(p) => {
@@ -1108,11 +1193,13 @@ impl<'a> IndexScanNode {
                     None => scan,
                 });
             }
-            let r = self.cur.as_mut().unwrap().next();
+            let r = self.cur.as_mut().unwrap().next_tid();
             let (hits, reads) = self.cur.as_mut().unwrap().take_pages();
             if hits + reads > 0 {
                 cx.stat(|s, _| s.count_blocks(id, hits, reads));
             }
+            // (no page read since the last entry: the same leaf copy)
+            let same_leaf = hits + reads == 0;
             if self.par.is_some() {
                 // _bt_first's pgstat_count_index_scan, by whoever descends
                 let d = self.cur.as_mut().unwrap().take_descents();
@@ -1130,17 +1217,21 @@ impl<'a> IndexScanNode {
                 }
                 continue;
             };
-            let (tid, itup) = r?;
+            let tid = r?;
             // IndexOnlyNext: the VM bit read first, then whether the TID
             // may have been recycled since the leaf was read
             let cur = self.cur.as_ref().unwrap();
-            let skip = self.heap.skip_heap(cx, tid.0, || cur.tids_stable());
+            let skip = self
+                .heap
+                .skip_heap(cx, tid.0, same_leaf, || cur.tids_stable());
             let (row, tid) = match &self.itup {
                 Some(ic) if skip => {
-                    cx.stat(|s, _| s.count_index_tuple(id, false));
+                    self.heap.count_returned();
                     self.heap.lock_page(cx, tid.0);
                     let spare = std::mem::take(&mut *self.heap.spare.borrow_mut());
-                    (ic.row(&self.keys.as_ref().unwrap().bt, &itup, spare)?, tid)
+                    // (the index tuple read in the scan's copy of the leaf)
+                    let itup = self.cur.as_mut().unwrap().last_tuple();
+                    (ic.row(&self.keys.as_ref().unwrap().bt, itup, spare)?, tid)
                 }
                 _ => {
                     let fetched = self.heap.fetch(cx, tid);
