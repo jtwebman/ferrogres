@@ -12,7 +12,7 @@ use parser::ast::{BoolExprType, BoolTestType, NullTestType};
 use std::collections::HashMap;
 use storage::Oid;
 use types::array::{Array, Elem};
-use types::{Builtin, BuiltinCx, BuiltinFull, Datum};
+use types::{Builtin, BuiltinCx, BuiltinFull, Datum, SmallNum};
 
 pub type Row = Vec<Option<Datum>>;
 
@@ -122,8 +122,74 @@ impl Cmp {
     }
 }
 
+/// numeric `+`, `-`, `*`: what [`ExprState::Num`] chains unpacked.
+#[derive(Clone, Copy)]
+pub enum NumOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+impl NumOp {
+    fn of(f: &types::Support) -> Option<NumOp> {
+        static T: std::sync::LazyLock<Vec<(types::Support, NumOp)>> =
+            std::sync::LazyLock::new(|| {
+                [
+                    ("numeric_add", NumOp::Add),
+                    ("numeric_sub", NumOp::Sub),
+                    ("numeric_mul", NumOp::Mul),
+                ]
+                .into_iter()
+                .filter_map(|(n, op)| Some((types::builtin(n)?.into(), op)))
+                .collect()
+            });
+        T.iter().find(|(g, _)| g.same(f)).map(|(_, op)| *op)
+    }
+
+    #[inline(always)]
+    fn apply(self, a: SmallNum, b: SmallNum) -> Option<SmallNum> {
+        match self {
+            NumOp::Add => a.checked_add(b),
+            NumOp::Sub => a.checked_sub(b),
+            NumOp::Mul => a.checked_mul(b),
+        }
+    }
+}
+
+/// A numeric value inside an [`ExprState::Num`] chain: unpacked if it
+/// fits, else the datum.
+type NumVal = std::result::Result<SmallNum, Datum>;
+
+fn num_val(d: &Datum) -> NumVal {
+    SmallNum::of(d.as_bytes()).ok_or_else(|| d.clone())
+}
+
+/// A datum built from bytes (`SmallNum::pack`'s output).
+struct Packed(Datum);
+impl From<&[u8]> for Packed {
+    fn from(b: &[u8]) -> Packed {
+        Packed(Datum::from_slice(b))
+    }
+}
+
+fn num_datum(v: NumVal) -> Result<Datum> {
+    match v {
+        Ok(s) => s.pack::<Packed>().map(|p| p.0),
+        Err(d) => Ok(d),
+    }
+}
+
 /// A built-in's call, [`ExprState::FuncLeaves`] when it fits.
 fn func(f: Builtin, strict: bool, args: Vec<ExprState>) -> ExprState {
+    if strict
+        && args.len() == 2
+        && let Some(op) = NumOp::of(&f.into())
+    {
+        let Ok(ab) = <[ExprState; 2]>::try_from(args) else {
+            unreachable!()
+        };
+        return ExprState::Num(f, op, Box::new(ab));
+    }
     let leaf = |a: &ExprState| match a {
         ExprState::Slot(i) => Some(Leaf::Slot(*i)),
         ExprState::Const(Some(v)) => Some(Leaf::Const(v.clone())),
@@ -162,9 +228,14 @@ pub enum ExprState {
     /// general-path checks per row (execExprInterp.c's `ExecJust*` fast
     /// paths), a common comparison inline ([`Cmp`]). Built by [`func`].
     FuncLeaves(Builtin, [Leaf; 2], Option<Cmp>),
-    /// Any other strict built-in of two arguments (`a * (1 - b)`), also
-    /// evaluated in [`ExprState::eval`]. Built by [`func`].
+    /// Any other strict built-in of two arguments, also evaluated in
+    /// [`ExprState::eval`]. Built by [`func`].
     Func2(Builtin, Box<[ExprState; 2]>),
+    /// numeric `+`/`-`/`*` (built-in `f`, strict): nested ones (`a * (1 -
+    /// b)`, TPC-H Q1) pass values that fit on unpacked ([`SmallNum`]), packed
+    /// once at the top. A step that doesn't fit calls `f` on the packed
+    /// operands, so results and errors are `f`'s. Built by [`func`].
+    Num(Builtin, NumOp, Box<[ExprState; 2]>),
     /// A string comparison under an ICU collation (`collated_builtin`), or
     /// a strict function on the extension API.
     Collated {
@@ -2164,6 +2235,37 @@ fn call_strict(
 }
 
 impl ExprState {
+    /// The value of an [`ExprState::Num`] operand, None if NULL. Strict
+    /// like [`ExprState::Func2`]: the second operand isn't evaluated
+    /// after a NULL first.
+    fn num(
+        &self,
+        row: &[Option<Datum>],
+        cx: &ExecCx,
+        case: Option<&Option<Datum>>,
+    ) -> Result<Option<NumVal>> {
+        match self {
+            ExprState::Num(f, op, ab) => {
+                let Some(x) = ab[0].num(row, cx, case)? else {
+                    return Ok(None);
+                };
+                let Some(y) = ab[1].num(row, cx, case)? else {
+                    return Ok(None);
+                };
+                if let (Ok(a), Ok(b)) = (&x, &y)
+                    && let Some(r) = op.apply(*a, *b)
+                {
+                    return Ok(Some(Ok(r)));
+                }
+                let r = f(&[num_datum(x)?, num_datum(y)?])?;
+                Ok(Some(num_val(&r)))
+            }
+            ExprState::Slot(i) => Ok(row[*i].as_ref().map(num_val)),
+            ExprState::Const(v) => Ok(v.as_ref().map(num_val)),
+            _ => Ok(self.eval(row, cx, case)?.as_ref().map(num_val)),
+        }
+    }
+
     /// Add the row slots this reads to `out`. `false` if it might read the
     /// row some other way than through the slots of the nodes walked here.
     pub fn slots(&self, out: &mut Vec<usize>) -> bool {
@@ -2195,9 +2297,10 @@ impl ExprState {
             ExprState::Not(e) | ExprState::NullTest(e, _) | ExprState::BoolTest(e, _) => {
                 e.slots(out)
             }
-            ExprState::Distinct(_, p) | ExprState::NullIf(_, p) | ExprState::Func2(_, p) => {
-                all(&p[..], out)
-            }
+            ExprState::Distinct(_, p)
+            | ExprState::NullIf(_, p)
+            | ExprState::Func2(_, p)
+            | ExprState::Num(_, _, p) => all(&p[..], out),
             ExprState::ScalarArrayOp {
                 sql: None,
                 scalar,
@@ -2252,6 +2355,10 @@ impl ExprState {
                 };
                 f(&[x, y]).map(Some)
             }
+            ExprState::Num(..) => match self.num(row, cx, case)? {
+                Some(v) => num_datum(v).map(Some),
+                None => Ok(None),
+            },
             // a strict built-in of one column (a cast): read in the row
             ExprState::Func {
                 f,
@@ -2298,7 +2405,8 @@ impl ExprState {
             ExprState::Slot(_)
             | ExprState::Const(_)
             | ExprState::FuncLeaves(..)
-            | ExprState::Func2(..) => unreachable!(),
+            | ExprState::Func2(..)
+            | ExprState::Num(..) => unreachable!(),
             ExprState::Func { f, strict, args } => call_strict(args, *strict, ev, f)?,
             ExprState::Collated { f, strict, args } => {
                 call_strict(args, *strict, ev, |v| f.call(v))?
