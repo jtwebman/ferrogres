@@ -1403,8 +1403,7 @@ pub(crate) fn prepare_full(
     lockcmds::lock_query(ctx, &query, Some(&cx))?;
     let orig_cmd = query.command_type;
     let rls = rowsecurity::RlsEnv::of(ctx.guc, ctx.role);
-    let (queries, tag, plain) =
-        rewrite::query_rewrite_plain(
+    let (queries, tag, plain) = rewrite::query_rewrite_plain(
         ctx.catalog,
         ctx.search_path,
         ctx.dt,
