@@ -1745,9 +1745,9 @@ fn rewrite_target_view(
             .map(std::sync::Arc::make_mut)
     {
         // adjust_view_column_set
-        let map = |cols: &std::collections::BTreeSet<i16>| {
-            let mut out = std::collections::BTreeSet::new();
-            for &c in cols {
+        let map = |cols: &crate::aclchk::Cols| {
+            let mut out = crate::aclchk::Cols::default();
+            for c in cols.iter() {
                 if c == 0 {
                     out.extend((1..=vcols.len() as i16).filter_map(|a| base_col(a).ok()));
                 } else if let Ok(a) = base_col(c) {
@@ -1785,7 +1785,7 @@ fn rewrite_target_view(
     // `SET col = col` leaves no target entry to tell it from an unchanged
     // column, but the view's updatedCols has it.
     let updated_cols: Vec<i16> = match (q.command_type, q.rtable[rti - 1].perm.as_deref()) {
-        (CmdType::Update, Some(vp)) => vp.updated.iter().copied().filter(|&a| a > 0).collect(),
+        (CmdType::Update, Some(vp)) => vp.updated.iter().filter(|&a| a > 0).collect(),
         _ => Vec::new(),
     };
     let conflict_set: Vec<i16> = (q.on_conflict.iter())

@@ -2161,3 +2161,71 @@ P5-67/P5-73/P5-75 line of work); catalog-side shared state per statement (`btree
 `rel_derived` grow 3-4x from c=1 to c=8: shared `Arc`/lock traffic in the catalog crate). In storage: per-xact
 `new_owner` (`fetch_add` on one counter) and `forget_owner` (sharded mutex) are left; `lookup_pin`'s hashing
 (`TagHasher` over the 6-field tag, twice: partition and map) ~0.2 us per statement.
+
+## P5-75 executor startup, prepare extras, shared catalog caches (Linux, 2026-12-18)
+
+pgbench tpcb and `-S` (simple protocol), scale 100, the Linux container on a private volume. Scripts in the
+worktree's `build/scratch` (prof3.sh = perf profiles of stock / main / branch taking turns, table.sh = P5-70's
+buckets per server, syms.sh = self time of chosen symbols, bench.sh / benchS.sh = P5-70's CPU-per-xact rotation).
+The host was very busy throughout (load average 20-30 from other work, container load 2-10): stock's own
+CPU per transaction swung from 198 (P5-70) to 270-410 us between runs, so only columns from the same
+interleaved run compare.
+
+Landed:
+
+- `ExecOpenIndices` without `BuildIndexInfo` per statement: a user table's ready btree indexes' catalog-derived
+  part (`IndexDesc`: the btree descriptor, key column names and types, exclusion operators, parsed expressions
+  and predicate) is kept per catalog snapshot through `rel_derived` (relcache.c's `rd_indexlist` + index entries);
+  only index expressions/predicates are compiled per statement, and only when there are some. Other access
+  methods (they read their metapages), catalogs (their locators move with the relation map) and btrees on
+  user-defined comparison functions are built per statement as before (`rel_derived_if` lets a build say so).
+- Index scan startup shares the snapshot's `Arc<BtIndex>` (was two deep copies per scan: `btree_cached` and
+  `BtScan::shared`; storage's `BtScan::shared` takes the `Arc`).
+- The snapshot's `btree_shared` and `rel_derived` caches are split by thread (`PerThread`: 32 cache-line
+  aligned shards, picked by an FxHash of the thread id): a session reads and fills its own shard, with its own
+  lock word and its own copies of the values and their `Arc` counts, as each backend has its own relcache.
+- Function lookup (`implementation_in`: proc row, a dozen name lists, SipHashed builtin tables) kept per snapshot
+  and function.
+- Prepare: one constant-folding `ExecCx` per statement (was two); `RTEPermissionInfo` column sets are bitsets
+  (`aclchk::Cols`, a `Bitmapset`), not `BTreeSet`s built, cloned and freed per statement; the
+  `RelationIsScannable` walk over the whole statement runs only when the snapshot has an unpopulated
+  materialized view.
+- The per-transaction TOAST info map uses the fast hasher (every DML statement's ModifyTable startup removed
+  its table's entry with SipHash).
+
+Per-transaction buckets, tpcb c=1, us/xact (perf cpu-clock 499 Hz, P5-70's buckets; each sample in the deepest
+bucket on its stack). Left: P5-70's quieter run. Right: this task's interleaved run (stock / main / branch taking
+turns, 2 rounds x 20 s, means); stock was profiled in the busier slots there:
+
+| bucket | P5-70 stock | P5-70 ours | stock | main | branch |
+|---|---|---|---|---|---|
+| total | 198 | 244 | 414 | 313 | 299 |
+| executor startup (stock: + ExecutorEnd) | 8.1 | 15.8 | 16.1 | 17.4 | 15.4 |
+| prepare outside parse/analyze/rewrite/plan | - | 10.8 | - | 13.9 | 14.4 |
+| tcop simple query, outside the above | 3.3 | 13.4 | 8.7 | 16.4 | 16.4 |
+| plan | 25.6 | 36.8 | 58.5 | 41.5 | 43.7 |
+| analyze | 9.6 | 16.1 | 26.7 | 23.3 | 22.4 |
+| parse | 7.0 | 9.9 | 28.5 | 14.3 | 14.4 |
+| rewrite | 1.5 | 3.4 | 2.8 | 4.9 | 6.4 |
+| executor run | 26.5 | 37.2 | 60.1 | 53.8 | 51.5 |
+
+(The branch profiled there had everything above but the bitsets.) Inside executor startup, ModifyTable's target
+setup went 5.6 -> 1.3-3.0 us/xact (`open_indexes` 2.5 -> 0) and `IndexKeys::new` 3.5 -> 1.4-2.9; the rest is
+compiling target lists and quals (layout maps, `compile`).
+
+Shared caches at c=8 (`-S`, self us/statement, 2 rounds each, main -> branch): `btree_shared` 0.257 -> 0.096,
+`relation_info` 0.174 -> 0.063, `rel_derived` (index list + column names) 0.188 -> 0.028 + the shard lookup
+0.073 (`thread::current`, hash, uncontended mutex), `find_relation` 0.041 -> 0; together 0.66 -> 0.26 us, about
+what they cost at c=1.
+
+What is left in tcop's simple-query handling (server crate; branch profile, us/xact at c=1, 2 rounds): dropping
+the plan and query trees (`Prepared`) 2.3-3.8 and the raw parse trees 0.6-1.3 (P5-64's arena), `stream_plan`'s own
+code 2.2-3.5, `send_notices` 0.7-0.8 (taking the buffer manager's damaged-page list, the GUC and xact notice
+lists), `session_cx` 0.5-1.2, `sync_datetime_config` 0.5-0.7, the unnamed statement/portal maps 0.2-0.8
+(SipHash `HashMap<Vec<u8>, _>`), utility hooks for BEGIN/END 0.4-0.6, the statement snapshot 0.3-0.6. Stock's
+3.3 is `exec_simple_query`'s own bookkeeping; ours carries tree drops stock frees with a memory context reset.
+
+Left in prepare: `aclchk::mark` + `gather` + `collect_funcs` (x2) + `null_whole_rows` + `prune_subquery_outputs` are
+separate walks over the statement where stock marks permissions while analyzing and folds inside the planner;
+folding (`fold_query`, 2.2-2.6) is the same work as stock's `eval_const_expressions` (counted in stock's plan
+bucket). Merging those walks into the analyzer is a larger change than this task's.

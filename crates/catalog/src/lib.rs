@@ -362,14 +362,18 @@ pub struct CatalogSnapshot {
     /// snapshot (spccache.c); a commit that changed pg_tablespace
     /// rereads the shared catalogs into a new snapshot.
     pub(crate) spc_costs: std::sync::OnceLock<Vec<SpcCosts>>,
+    /// [`CatalogSnapshot::has_unpopulated_matview`], scanned once.
+    unpopulated: std::sync::OnceLock<bool>,
     /// Some transaction wrote pg_tablespace through this snapshot: its
     /// uncommitted rows are not in the cache, so scan every time.
     pub(crate) spc_dirty: std::sync::atomic::AtomicBool,
     /// [`CatalogSnapshot::btree_cached`]'s descriptors, built once per
-    /// snapshot (the relcache entry's `rd_support`, `rd_indoption`, ...).
-    btrees: std::sync::RwLock<HashMap<Oid, std::sync::Arc<storage::nbtree::BtIndex>, FastHash>>,
-    /// [`CatalogSnapshot::rel_derived`]'s values, by relation and type.
-    derived: std::sync::RwLock<HashMap<(Oid, std::any::TypeId), Derived, FastHash>>,
+    /// snapshot and thread (the relcache entry's `rd_support`,
+    /// `rd_indoption`, ...).
+    btrees: PerThread<Oid, std::sync::Arc<storage::nbtree::BtIndex>>,
+    /// [`CatalogSnapshot::rel_derived`]'s values, by relation and type
+    /// (per thread, like `btrees`).
+    derived: PerThread<(Oid, std::any::TypeId), Derived>,
     pub rows: Rows,
     database_oid: Ix<Oid>,
     database_name: Ix<String>,
@@ -456,6 +460,47 @@ fn multi<R, K: Hash + Eq>(rows: &[R], key: impl Fn(&R) -> K) -> Multi<K> {
 }
 
 type Derived = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
+/// A per-snapshot cache split by thread (session): each thread reads and
+/// fills its own shard, with its own lock word and its own copies of the
+/// values (their `Arc` counts included), so concurrent sessions running
+/// the same statements write no common cache line (a relcache is per
+/// backend too). Threads whose ids hash alike share a shard.
+pub(crate) struct PerThread<K, V>(std::sync::OnceLock<Box<[Shard<K, V>]>>);
+
+#[repr(align(128))]
+struct Shard<K, V>(std::sync::Mutex<HashMap<K, V, FastHash>>);
+
+impl<K: Hash + Eq, V: Clone> PerThread<K, V> {
+    const SHARDS: usize = 32;
+
+    fn shard(&self) -> &std::sync::Mutex<HashMap<K, V, FastHash>> {
+        use std::hash::BuildHasher;
+        // (FxHash of the sequential thread ids: top bits spread like
+        // Fibonacci hashing)
+        let h = FastHash::default().hash_one(std::thread::current().id());
+        let shards = self.0.get_or_init(|| {
+            (0..Self::SHARDS)
+                .map(|_| Shard(Default::default()))
+                .collect()
+        });
+        &shards[(h >> 59) as usize % Self::SHARDS].0
+    }
+
+    pub(crate) fn get(&self, k: &K) -> Option<V> {
+        self.shard().lock().unwrap().get(k).cloned()
+    }
+
+    pub(crate) fn insert(&self, k: K, v: V) {
+        self.shard().lock().unwrap().insert(k, v);
+    }
+}
+
+impl<K, V> Default for PerThread<K, V> {
+    fn default() -> Self {
+        PerThread(Default::default())
+    }
+}
 
 /// The last value built for a key, kept with a catalog's indexes ([`Cat`]).
 struct Memo<K, V>(std::sync::Mutex<Option<(K, V)>>);
@@ -1584,6 +1629,7 @@ impl CatalogSnapshot {
         let mut snap = CatalogSnapshot {
             db,
             spc_costs: std::sync::OnceLock::new(),
+            unpopulated: std::sync::OnceLock::new(),
             spc_dirty: false.into(),
             btrees: Default::default(),
             derived: Default::default(),
@@ -1966,6 +2012,14 @@ impl CatalogSnapshot {
         list_split(&self.rows.index, &self.ind_rel, relid)
     }
 
+    /// Whether some materialized view is not populated (`WITH NO DATA`):
+    /// else no statement needs looking for one.
+    pub fn has_unpopulated_matview(&self) -> bool {
+        *(self.unpopulated).get_or_init(|| {
+            (self.rows.class.iter()).any(|r| r.relkind == b'm' && !r.relispopulated)
+        })
+    }
+
     /// What `build` derives from this snapshot's rows for relation `relid`,
     /// kept for later statements on this snapshot, one value per type `T`
     /// (relcache.c's entry: `rd_indexlist`, `rd_att`, ... built once).
@@ -1978,13 +2032,25 @@ impl CatalogSnapshot {
         relid: Oid,
         build: impl FnOnce() -> Result<T>,
     ) -> Result<std::sync::Arc<T>> {
+        self.rel_derived_if(relid, || Ok((build()?, true)))
+    }
+
+    /// [`Self::rel_derived`], `build` saying whether its value may be kept
+    /// (false: it read more than this snapshot this time).
+    pub fn rel_derived_if<T: std::any::Any + Send + Sync>(
+        &self,
+        relid: Oid,
+        build: impl FnOnce() -> Result<(T, bool)>,
+    ) -> Result<std::sync::Arc<T>> {
         let key = (relid, std::any::TypeId::of::<T>());
-        let hit = self.derived.read().unwrap().get(&key).cloned();
-        if let Some(v) = hit.and_then(|v| v.downcast().ok()) {
+        if let Some(v) = self.derived.get(&key).and_then(|v| v.downcast().ok()) {
             return Ok(v);
         }
-        let v = std::sync::Arc::new(build()?);
-        self.derived.write().unwrap().insert(key, v.clone());
+        let (v, keep) = build()?;
+        let v = std::sync::Arc::new(v);
+        if keep {
+            self.derived.insert(key, v.clone());
+        }
         Ok(v)
     }
 

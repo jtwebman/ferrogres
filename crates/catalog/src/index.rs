@@ -879,8 +879,8 @@ impl CatalogSnapshot {
         if index < storage::xact::FIRST_NORMAL_OBJECT_ID {
             return Ok(self.btree_with(c, index, user)?.into());
         }
-        if let Some(b) = self.btrees.read().unwrap().get(&index) {
-            return Ok(b.clone());
+        if let Some(b) = self.btrees.get(&index) {
+            return Ok(b);
         }
         let asked = std::cell::Cell::new(false);
         let b: std::sync::Arc<BtIndex> = self
@@ -890,7 +890,7 @@ impl CatalogSnapshot {
             })?
             .into();
         if !asked.get() {
-            self.btrees.write().unwrap().insert(index, b.clone());
+            self.btrees.insert(index, b.clone());
         }
         Ok(b)
     }

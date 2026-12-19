@@ -1460,8 +1460,8 @@ pub(crate) fn prepare_full(
         plan::null_whole_rows(ctx.catalog, folded);
         plan::prune_subquery_outputs(ctx.catalog, folded);
         let folded_ok = match bound {
-            Some(b) => plan::clauses::fold_query_bound(&copy::bare_cx(ctx), folded, b),
-            None => plan::clauses::fold_query(&copy::bare_cx(ctx), folded),
+            Some(b) => plan::clauses::fold_query_bound(&fold_cx, folded, b),
+            None => plan::clauses::fold_query(&fold_cx, folded),
         };
         // (the unfolded query of a deferred error wasn't nulled)
         let nulled = folded_ok.is_ok();
@@ -1595,7 +1595,7 @@ fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
     // error details show them to a user who can't SELECT them
     if p.query.command_type == CmdType::Insert {
         let mut cols: Vec<i16> = (p.perms.rels.iter())
-            .flat_map(|r| r.inserted.iter().chain(&r.updated).copied())
+            .flat_map(|r| r.inserted.iter().chain(r.updated.iter()))
             .collect();
         cols.sort_unstable();
         cols.dedup();
@@ -1670,9 +1670,11 @@ fn run_datums(
 /// sending the row description, as `ExecutorStart` does).
 pub fn check_permissions(p: &Prepared, ctx: &QueryCtx) -> Result<()> {
     // ExecOpenScanRelation: RelationIsScannable
-    if let Some(m) = view::find_relation(ctx.catalog, &p.query, &|r| {
-        r.relkind == b'm' && !r.relispopulated
-    }) {
+    if ctx.catalog.has_unpopulated_matview()
+        && let Some(m) = view::find_relation(ctx.catalog, &p.query, &|r| {
+            r.relkind == b'm' && !r.relispopulated
+        })
+    {
         return Err(matview::not_populated(ctx.catalog, m));
     }
     aclchk::check(ctx, &p.perms)

@@ -22,7 +22,6 @@ use catalog::{
 };
 use errors::{PgError, Result, error, sqlstate};
 use parser::ast::{ObjectType, Stmt};
-use std::collections::BTreeSet;
 use storage::Oid;
 
 /// `object_aclcheck(TypeRelationId, typ, role, ACL_USAGE)` failing with
@@ -197,6 +196,59 @@ pub fn owns(ctx: &QueryCtx, owner: Oid) -> bool {
     ctx.superuser || ctx.catalog.has_privs_of_role(ctx.role, owner)
 }
 
+/// A set of column numbers, 0 the whole row (`Bitmapset` of attnums):
+/// one word for most tables, no tree to build and free per statement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cols(Vec<u64>);
+
+impl Cols {
+    pub fn insert(&mut self, c: i16) -> bool {
+        debug_assert!(c >= 0, "negative column {c} in a column set");
+        let (w, b) = (c as usize / 64, 1u64 << (c as usize % 64));
+        if w >= self.0.len() {
+            self.0.resize(w + 1, 0);
+        }
+        let new = self.0[w] & b == 0;
+        self.0[w] |= b;
+        new
+    }
+
+    pub fn contains(&self, c: &i16) -> bool {
+        let c = *c as usize;
+        self.0.get(c / 64).is_some_and(|w| w & (1 << (c % 64)) != 0)
+    }
+
+    /// (only [`Cols::insert`] adds words, each with a bit set)
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The columns in ascending order.
+    pub fn iter(&self) -> impl Iterator<Item = i16> + '_ {
+        (self.0.iter().enumerate()).flat_map(|(w, &bits)| {
+            (0..64)
+                .filter(move |b| bits & (1 << b) != 0)
+                .map(move |b| (w * 64 + b) as i16)
+        })
+    }
+}
+
+impl Extend<i16> for Cols {
+    fn extend<I: IntoIterator<Item = i16>>(&mut self, it: I) {
+        for c in it {
+            self.insert(c);
+        }
+    }
+}
+
+impl FromIterator<i16> for Cols {
+    fn from_iter<I: IntoIterator<Item = i16>>(it: I) -> Self {
+        let mut s = Cols::default();
+        s.extend(it);
+        s
+    }
+}
+
 /// What a query needs on one relation (`RTEPermissionInfo`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RelPerm {
@@ -205,9 +257,9 @@ pub struct RelPerm {
     pub check_as: Oid,
     pub required: u64,
     /// Columns read; 0 is the whole row.
-    pub selected: BTreeSet<i16>,
-    pub inserted: BTreeSet<i16>,
-    pub updated: BTreeSet<i16>,
+    pub selected: Cols,
+    pub inserted: Cols,
+    pub updated: Cols,
     /// ON CONFLICT's EXCLUDED (a composite-type entry in stock): the
     /// planner's view check passes it by.
     pub excluded: bool,
@@ -247,7 +299,7 @@ pub fn collect(cat: &CatalogSnapshot, q: &Query, stmt: Option<&Stmt>) -> Perms {
 /// checked as `check_as` (`setRuleCheckAsUser`; 0: the current user). An
 /// INSERT action's target list holds just the columns it names.
 pub fn mark_stored(cat: &CatalogSnapshot, q: &mut Query, check_as: Oid) {
-    let inserted: Option<BTreeSet<i16>> = (q.command_type == CmdType::Insert).then(|| {
+    let inserted: Option<Cols> = (q.command_type == CmdType::Insert).then(|| {
         (q.target_list.iter())
             .filter(|t| !t.resjunk)
             .map(|t| t.resno)
@@ -306,7 +358,7 @@ pub fn mark(cat: &CatalogSnapshot, q: &mut Query, stmt: Option<&Stmt>) {
         q.locked = crate::rowsecurity::locked_rels(q, &s.locking_clause);
         q.row_marks = crate::rowsecurity::row_marks(q, &s.locking_clause);
     }
-    let inserted: Option<BTreeSet<i16>> = match stmt {
+    let inserted: Option<Cols> = match stmt {
         Some(Stmt::Merge(m)) => {
             let rel = match q
                 .rtable
@@ -316,7 +368,7 @@ pub fn mark(cat: &CatalogSnapshot, q: &mut Query, stmt: Option<&Stmt>) {
                 Some(RteKind::Relation { relid, .. }) => *relid,
                 _ => 0,
             };
-            let mut s = BTreeSet::new();
+            let mut s = Cols::default();
             for w in m.merge_when_clauses.iter().filter(|w| !w.values.is_empty()) {
                 if w.target_list.is_empty() {
                     s.extend(
@@ -433,12 +485,7 @@ fn merge_perms(q: &Query) -> u64 {
         .fold(0, |a, b| a | b)
 }
 
-fn mark_query(
-    cat: &CatalogSnapshot,
-    q: &mut Query,
-    inserted: Option<&BTreeSet<i16>>,
-    check_as: Oid,
-) {
+fn mark_query(cat: &CatalogSnapshot, q: &mut Query, inserted: Option<&Cols>, check_as: Oid) {
     let mut rels: Vec<Option<RelPerm>> = q
         .rtable
         .iter()
@@ -601,7 +648,7 @@ fn check_one(cat: &CatalogSnapshot, role: Oid, p: &RelPerm) -> bool {
         {
             return false;
         }
-        for &c in &p.selected {
+        for c in p.selected.iter() {
             let ok = if c == 0 {
                 cat.pg_attribute_aclcheck_all(p.relid, role, ACL_SELECT, MaskHow::All)
             } else {
@@ -612,12 +659,12 @@ fn check_one(cat: &CatalogSnapshot, role: Oid, p: &RelPerm) -> bool {
             }
         }
     }
-    let modified = |cols: &BTreeSet<i16>, mode| {
+    let modified = |cols: &Cols, mode| {
         if cols.is_empty() {
             return cat.pg_attribute_aclcheck_all(p.relid, role, mode, MaskHow::Any);
         }
         cols.iter()
-            .all(|&c| cat.pg_attribute_aclcheck(p.relid, c, role, mode))
+            .all(|c| cat.pg_attribute_aclcheck(p.relid, c, role, mode))
     };
     if remaining & ACL_INSERT != 0 && !modified(&p.inserted, ACL_INSERT) {
         return false;
@@ -722,4 +769,20 @@ pub fn check_rel(ctx: &QueryCtx, relid: Oid, mode: u64) -> Result<()> {
         relkind_objtype(rel.map_or(b'r', |r| r.relkind)),
         rel.map_or("", |r| r.relname.as_str()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cols;
+
+    #[test]
+    fn cols() {
+        let mut s: Cols = [3, 0, 70, 3].into_iter().collect();
+        assert!(!s.is_empty() && s.contains(&0) && s.contains(&70) && !s.contains(&4));
+        assert!(!s.contains(&1000));
+        assert!(!s.insert(70) && s.insert(64));
+        assert_eq!(s.iter().collect::<Vec<_>>(), [0, 3, 64, 70]);
+        assert_eq!(s, [70, 64, 3, 0].into_iter().collect());
+        assert!(Cols::default().is_empty());
+    }
 }
