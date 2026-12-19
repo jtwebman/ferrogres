@@ -892,9 +892,9 @@ struct IndexCols {
     /// `cols` are the index's first `natts` columns, in order (no name
     /// padding): the row is the deformed columns.
     direct: bool,
-    /// `direct`, and the columns are by-value and fixed-width: their
-    /// offsets in a tuple without NULLs ([`BtIndex::deform_fixed`]).
-    fixed: Option<Vec<usize>>,
+    /// The columns are by-value and fixed-width: per column, its index
+    /// column and offset in a tuple without NULLs ([`BtIndex::deform_fixed`]).
+    fixed: Option<Vec<(usize, usize)>>,
 }
 
 impl IndexCols {
@@ -920,8 +920,9 @@ impl IndexCols {
             .enumerate()
             .all(|(i, &(j, name))| i == j && !name);
         let offs = storage::nbtree::cache_offsets(&bt.atts);
-        let fixed = (direct && natts <= offs.len() && bt.atts[..natts].iter().all(|a| a.byval))
-            .then(|| offs[..natts].to_vec());
+        let fixed = (cols.iter())
+            .map(|&(j, name)| (!name && j < offs.len() && bt.atts[j].byval).then(|| (j, offs[j])))
+            .collect();
         Some(IndexCols {
             cols,
             natts,

@@ -206,17 +206,17 @@ impl BtIndex {
         )
     }
 
-    /// [`Self::deform_into`] (appending) of the first `offs.len()`
-    /// columns, all by-value and fixed-width, at offsets `offs`
-    /// ([`cache_offsets`]): false (nothing done) for a tuple with NULLs.
+    /// Columns `cols` (index column, offset as [`cache_offsets`] gives
+    /// it), all by-value and fixed-width, appended to `out`: false
+    /// (nothing done) for a tuple with NULLs.
     #[inline]
-    pub fn deform_fixed(&self, t: &[u8], offs: &[usize], out: &mut Vec<Option<Datum>>) -> Result<bool> {
+    pub fn deform_fixed(&self, t: &[u8], cols: &[(usize, usize)], out: &mut Vec<Option<Datum>>) -> Result<bool> {
         if has_nulls(t) {
             return Ok(false);
         }
         let tp = t.get(ITUP_HDR..).ok_or_else(|| corrupted(t))?;
-        for (a, &off) in self.atts.iter().zip(offs) {
-            let b = tp.get(off..off + a.len as usize).ok_or_else(|| corrupted(t))?;
+        for &(j, off) in cols {
+            let b = tp.get(off..off + self.atts[j].len as usize).ok_or_else(|| corrupted(t))?;
             out.push(Some(Datum::ByVal(match b.len() {
                 4 => u32::from_le_bytes(b.try_into().unwrap()) as u64,
                 8 => u64::from_le_bytes(b.try_into().unwrap()),

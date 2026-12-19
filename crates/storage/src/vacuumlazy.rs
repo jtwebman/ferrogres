@@ -315,7 +315,16 @@ impl VmBuffer {
             if self.rel.backend.is_some() {
                 return (vm_all_visible(&self.c, self.rel, blk), None);
             }
-            let Some(hit) = self.switch(map_blk) else {
+            // (one of ours: in line, as an index out of heap order
+            // switches on most entries)
+            let hit = match self.pins.iter().position(|&(b, _)| b == map_blk) {
+                Some(k) => {
+                    self.cur = k;
+                    Some(true)
+                }
+                None => self.switch(map_blk),
+            };
+            let Some(hit) = hit else {
                 return (false, None);
             };
             pinned = Some(hit);
