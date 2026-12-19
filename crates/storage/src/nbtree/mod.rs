@@ -1416,6 +1416,18 @@ impl Rel<'_> {
     pub fn read(&self, blk: u32) -> Result<Page> {
         read_page(self.pool, self.c, self.ix, blk)
     }
+    /// [`Rel::read`] into `p` (no page allocated: a descent's levels
+    /// share one).
+    pub fn read_into(&self, blk: u32, p: &mut Page) -> Result<()> {
+        let c = self.c;
+        (self.pool).get(&c.smgr, c.checksums(), self.ix.loc, Fork::Main, blk, p)?;
+        check_page(self.ix, blk, &p[..])
+    }
+    /// [`Rel::lock`] into `p`.
+    pub fn lock_into(&mut self, blk: u32, p: &mut Page) -> Result<()> {
+        (self.pool).lock_page(&self.c.smgr, self.ix.loc, Fork::Main, blk)?;
+        self.read_into(blk, p)
+    }
     /// `_bt_getbuf(BT_WRITE)`: page `blk` locked for change from now on;
     /// a copy of it as locked.
     pub fn lock(&mut self, blk: u32) -> Result<Page> {
@@ -1540,26 +1552,26 @@ impl Rel<'_> {
                 if held {
                     // (finish_split lets it go)
                     self.finish_split(blk, stack)?;
-                    p = self.lock(blk)?;
+                    self.lock_into(blk, &mut p)?;
                     continue;
                 }
                 // upgrade to the exclusive lock and look again
-                p = self.lock(blk)?;
+                self.lock_into(blk, &mut p)?;
                 if opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
                     self.finish_split(blk, stack)?;
                 } else {
                     self.unlock(blk)?;
                 }
-                p = self.read(blk)?;
+                self.read_into(blk, &mut p)?;
                 continue;
             }
             if ignore(&p[..]) || compare(self.ix, key, &p[..], P_HIKEY)? >= cmpval {
                 let next = opaque_next(&p[..]);
                 if held {
                     self.unlock(blk)?;
-                    p = self.lock(next)?;
+                    self.lock_into(next, &mut p)?;
                 } else {
-                    p = self.read(next)?;
+                    self.read_into(next, &mut p)?;
                 }
                 blk = next;
                 continue;
@@ -1596,7 +1608,7 @@ impl Rel<'_> {
                 ));
             }
             blk = opaque_next(&p[..]);
-            p = self.read(blk)?;
+            self.read_into(blk, &mut p)?;
         }
         let mut stack = Vec::new();
         loop {
@@ -1604,7 +1616,7 @@ impl Rel<'_> {
             if is_leaf(&p[..]) {
                 if forupdate && !self.pool.holds(self.ix.loc, Fork::Main, blk) {
                     // BT_WRITE on the leaf, then move right again under it
-                    p = self.lock(blk)?;
+                    self.lock_into(blk, &mut p)?;
                     continue;
                 }
                 return Ok(Some((blk, p, stack)));
@@ -1613,7 +1625,7 @@ impl Rel<'_> {
             let child = downlink(item(&p[..], off));
             stack.push((blk, off));
             blk = child;
-            p = self.read(blk)?;
+            self.read_into(blk, &mut p)?;
         }
     }
 }
