@@ -1602,7 +1602,10 @@ fn set_log_query(log: &crate::elog::Log, q: &str) {
         x.query = Some(q.to_string());
         // ps display: the first word of the command, like a command tag
         // ponytail: not the real tag (CREATE TABLE shows CREATE)
-        x.ps = q.split_whitespace().next().unwrap_or("").to_uppercase();
+        // (its buffer reused: per statement; uppercasing is per character)
+        let word = q.split_whitespace().next().unwrap_or("");
+        x.ps.clear();
+        x.ps.extend(word.chars().flat_map(char::to_uppercase));
     });
 }
 
@@ -1824,7 +1827,16 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             // (XX000), not the end of the connection thread.
             msg => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
                 F::Query(q) => {
-                    let sql = String::from_utf8_lossy(&q).into_owned();
+                    // (valid UTF-8, as nearly always: the bytes become the
+                    // text, no copy and no per-character lossy scan)
+                    let (sql, bad) = match String::from_utf8(q) {
+                        Ok(s) => (s, None),
+                        Err(e) => {
+                            let b = e.into_bytes();
+                            (String::from_utf8_lossy(&b).into_owned(), Some(b))
+                        }
+                    };
+                    let q = bad.as_deref().unwrap_or(sql.as_bytes());
                     report_active(sess, &sql);
                     set_log_query(&sess.log, &sql);
                     sess.flags.cancel.store(false, Ordering::SeqCst);
@@ -1832,7 +1844,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     send_ready = true;
                     let logged = crate::stmtlog::statement(sess, &sql);
                     let u = stats_start(sess);
-                    let r = sess.simple_query(out, &mut c.r, &q);
+                    let r = sess.simple_query(out, &mut c.r, q);
                     if r.is_ok() {
                         crate::stmtlog::duration(sess, logged, Kind::Statement(&sql));
                         stats_show(sess, u, "QUERY STATISTICS");
