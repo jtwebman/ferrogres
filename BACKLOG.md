@@ -779,6 +779,13 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - do: from P5-93 (Linux, two runs): default (2 workers) Q18 stock 1.07 s, ours 1.45 s and 2.08 s (serial Q18 is 1.06-1.07x, so only the parallel plan is bad); Q8 1.31/1.35 (0.12 vs 0.16 s), Q16 1.19/1.20, Q5 1.20/1.16, Q11 1.3. Profile tpch:18 (worker threads 65.8% of samples: MergeJoin -> IncSort -> NestLoop -> HashJoin build -> AggNode over lineitem; `IndexScanNode::next` 35.5% inclusive): top self frames `Buffers::read_frame` 8.9% (workers) + 4.9% (leader), `deform_some` 7.5%, `next_node` 5%. Do first: an off-CPU profile (`FERRO_PROFILE=tpch:18 FERRO_PROFILE_MODE=offcpu`) and `EXPLAIN ANALYZE` of both servers to compare plans (worker count, join order, whether stock uses a Parallel Hash Join where ours builds in the leader) and see where the 2.08 s run waits; then read_frame (miss path, lookup/pin contention between workers).
 - done when: default Q18 and Q8 within ~1.15x stock on Linux in two consecutive runs, md5 = stock.
 
+### P5-95 final benchmark run on a dedicated cloud VM
+- status: todo
+- deps: local Linux ratios at ~1.0x or better on TPC-H, pgbench (CPU/xact and tps), COPY, DDL (P5-36, P5-87, P5-88, P5-92, P5-94 or their successors)
+- owns: baseline/, README.md (Speed)
+- do: owner 2026-12-19: the Mac numbers guide the work; publishable numbers come from a dedicated cloud VM (DigitalOcean droplet; owner creates it, nothing that costs money without asking). Same scripts (linux-bench.sh, baseline/p570/) on a quiet x86_64 and/or arm64 droplet with local NVMe: TPC-H SF1 (maybe SF10), pgbench at several scales and client counts (tps is meaningful there, unlike on the Mac), COPY, DDL; stock built the same way. Write a "cloud run" section in parity.md and the README.
+- done when: README Speed table shows the droplet numbers with the machine spec.
+
 ## Phase 6 — Threads, embedded library, WASM
 
 ### P6-1 storage I/O interface under every file access (VFS)
