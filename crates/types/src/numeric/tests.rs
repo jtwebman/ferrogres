@@ -342,3 +342,77 @@ fn bench_numeric_ns_per_op() {
         numeric_mul(black_box(&c), black_box(&d)).unwrap().len()
     });
 }
+
+#[test]
+fn plain_in_matches_general() {
+    let mut cases: Vec<String> = [
+        "0",
+        "-0",
+        "+0",
+        "0.00",
+        "-0.000",
+        "00012",
+        "5.",
+        ".5",
+        "-.5",
+        "+.05",
+        "0.04",
+        "21168.23",
+        "17",
+        "-1.50",
+        "1234",
+        "12345",
+        "99999999.9999",
+        "123456789012345",
+        "1234567890123456",
+        "0.000000000000001",
+        "100000000",
+        "1.0000",
+        "1.00000",
+        "-9999.99990",
+        ".",
+        "-",
+        "+",
+        "",
+        "1..2",
+        "1.2.3",
+        " 1",
+        "1 ",
+        "1e5",
+        "1_000",
+        "0x10",
+        "NaN",
+        "inf",
+        "--1",
+        "1-",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for i in 0..2000u64 {
+        // pseudo-random digit strings with a point somewhere
+        let x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 7;
+        let digits = format!("{x}");
+        let len = 1 + (i as usize % digits.len().min(16));
+        let mut s = digits[..len].to_string();
+        let dp = (i as usize / 7) % (len + 2);
+        if dp <= len {
+            s.insert(dp, '.');
+        }
+        if i % 3 == 0 {
+            s.insert(0, '-');
+        }
+        cases.push(s);
+    }
+    for s in &cases {
+        let fast: Option<Vec<u8>> = plain_numeric_in(s.as_bytes(), -1);
+        let general = numeric_in_general(s, -1);
+        match (fast, general) {
+            (Some(f), Ok(g)) => assert_eq!(f, g, "{s}"),
+            (Some(f), Err(_)) => panic!("{s}: fast {f:?}, general error"),
+            (None, _) => {}
+        }
+    }
+    assert!(plain_numeric_in::<Vec<u8>>(b"21168.23", -1).is_some());
+    assert!(plain_numeric_in::<Vec<u8>>(b"1.5", make_numeric_typmod(5, 2).unwrap()).is_none());
+}

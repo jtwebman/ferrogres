@@ -477,6 +477,13 @@ impl Datum {
     }
 }
 
+/// [`Datum::from_slice`] (for generic packers such as numeric's).
+impl From<&[u8]> for Datum {
+    fn from(b: &[u8]) -> Datum {
+        Datum::from_slice(b)
+    }
+}
+
 /// Session settings that change output text.
 #[derive(Clone, Copy, Debug)]
 pub struct OutputConfig {
@@ -634,7 +641,10 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
             |d| byteasend(d.as_bytes())
         ),
         NUMERIC => io!(
-            |s, m| numeric_in(s, m).map(|v| Datum::from_slice(&v)),
+            |s, m| match plain_numeric_in(s.as_bytes(), m) {
+                Some(d) => Ok(d),
+                None => numeric_in(s, m).map(|v| Datum::from_slice(&v)),
+            },
             |d, _| numeric_out(d.as_bytes()),
             |b, m| numeric_recv(b, m).map(Datum::from_bytes),
             |d| numeric_send(d.as_bytes())
