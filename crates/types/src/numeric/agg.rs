@@ -59,7 +59,13 @@ impl NumericAggState {
 
     /// Integer inputs (`int2_accum`, `int8_avg_accum`, ...).
     pub fn accum_i64(&mut self, value: i64) {
-        self.accum_var(&Var::from_i64(value));
+        if self.calc_sum_x2 {
+            return self.accum_var(&Var::from_i64(value));
+        }
+        // Like stock's Int128AggState (int8_avg_accum): an i128 add per row.
+        self.note_scale(0);
+        self.n += 1;
+        self.sum_x.int += value as i128;
     }
 
     fn note_scale(&mut self, dscale: i32) {
@@ -289,6 +295,9 @@ struct SumAccum {
     dscale: i32,
     digits: Vec<i64>,
     uncarried: u64,
+    /// Integer inputs added up exactly (no overflow below 2^64 i64 adds);
+    /// folded into the digits by [`var`](Self::var).
+    int: i128,
 }
 
 impl SumAccum {
@@ -360,6 +369,14 @@ impl SumAccum {
 
     /// `accum_sum_final`: the sum, stripped.
     fn var(&self) -> Var {
+        if self.int != 0 {
+            let mut a = SumAccum {
+                int: 0,
+                ..self.clone()
+            };
+            a.add_var(&Var::from_i128(self.int));
+            return a.var();
+        }
         let nb = NBASE as i64;
         let norm = |d: &mut [i64]| {
             let mut c = 0;

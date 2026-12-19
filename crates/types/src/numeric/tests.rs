@@ -126,6 +126,22 @@ fn sum_accum_matches_add() {
 }
 
 #[test]
+fn int_sum_folds_into_digits() {
+    // accum_i64's i128 sum, mixed with numeric inputs, discards and combine.
+    let mut a = NumericAggState::new(false);
+    for v in [i64::MAX, i64::MAX, i64::MIN, -5] {
+        a.accum_i64(v);
+    }
+    assert_eq!(out(Ok(a.sum().unwrap().unwrap())), "9223372036854775801");
+    a.accum(&n("0.5"));
+    assert!(a.discard(&n("2")));
+    let mut b = NumericAggState::new(false);
+    b.accum_i64(-10);
+    a.combine(&NumericAggState::deserialize(&b.serialize().unwrap()));
+    assert_eq!(out(Ok(a.sum().unwrap().unwrap())), "9223372036854775789.5");
+}
+
+#[test]
 fn small_paths_match_var() {
     // numeric_add/sub/mul's i128 path against the var routines.
     let mut x = 0x2545f4914f6cdd1du64;
