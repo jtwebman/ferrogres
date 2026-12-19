@@ -20,7 +20,7 @@ that isn't in this file is done.
   0.85-0.97 c=32 (P5-74: block reads = stock; the gap is ~2x user CPU per statement outside storage: P5-75);
   COPY plain 1.08x, with btree 1.57x (P5-72); create/drop macOS 0.96-1.03x after P5-73 (no Linux number: P5-76).
 - **Perf next, by impact:**
-  P5-82 (IOS count, doing), P5-79 (hash join probe per row, Q17), P5-81 (EXPLAIN ANALYZE overhead), P5-80 (EXPLAIN parity), P5-76 (DROP buffer scan, then create/drop on Linux), P5-77 (HashAgg
+  P5-81 (EXPLAIN ANALYZE overhead, doing), P5-84 (IOS returning columns), P5-79 (hash join probe per row, Q17), P5-80 (EXPLAIN parity), P5-76 (DROP buffer scan, then create/drop on Linux), P5-77 (HashAgg
   leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
 - **Measurement scripts:** build/scratch/p570/ (tpcb stock/main/branch rotation, strace, per-function buckets) and
   build/scratch/p574/ (-S reads, strace, profiles); gitignored, main checkout only.
@@ -565,7 +565,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - status: todo
 - deps: none
 - owns: crates/query explain, exec instrumentation (agg, buffers)
-- do: HashAggregate under Gather prints no per-worker "Worker N:  Batches: ... Memory Usage: ... Disk Usage" lines (explain.c show_hashagg_info per worker); the Buffers line omits `temp read=... written=...` (show_buffer_usage, temp blocks from BufFile I/O). Compare with stock on TPC-H Q13 EXPLAIN (ANALYZE, BUFFERS, VERBOSE) at small work_mem.
+- do: HashAggregate under Gather prints no per-worker "Worker N:  Batches: ... Memory Usage: ... Disk Usage" lines (explain.c show_hashagg_info per worker); the Buffers line omits `temp read=... written=...` (show_buffer_usage, temp blocks from BufFile I/O); no "Planning:" Buffers line (P5-82). Compare with stock on TPC-H Q13 EXPLAIN (ANALYZE, BUFFERS, VERBOSE) at small work_mem.
 - done when: those lines match stock's shape (numbers equal where deterministic) on Q13/Q18 and a spilling hashagg test; a stock test.
 
 ### P5-81 EXPLAIN ANALYZE timing overhead ~4x stock
@@ -576,11 +576,18 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: EXPLAIN ANALYZE overhead on Q13 and a 6M-row seq scan within ~1.3x of stock's overhead.
 
 ### P5-82 index-only scan count(*) 1.5x stock
-- status: doing (p5-82)
+- status: done (p5-82 2026-12-19: the gap was VM page switching: the (l_partkey, l_suppkey) index visits heap blocks randomly, switching among 4 VM pages per row (unpin, size check, lookup, stats). VmBuffer keeps up to 8 VM pages pinned + cached VM size (each switch still one hit: Buffers = stock, shared hit=2622695 both), per-row pgstat counts summed and counted on drop (immediately under EXPLAIN ANALYZE), VM bit reused per heap block per leaf copy, rows read in place from the leaf copy (BtScan::next_tid/last_tuple), leading-column deform straight into the row, no per-column encoding check in UTF8, Node::next calls index scans directly. macOS serial: count(*) 352-361 -> 243-256 ms (stock 231-242); sum(l_orderkey) 378 -> 245 (stock 137); count(*) where l_partkey < 100000 229 -> 149 (117). 17 related stock tests green. Left -> P5-84; EXPLAIN ANALYZE still counts stats per VM switch (871 vs 368 ms) -> P5-81)
 - deps: none
 - owns: crates/query/src/exec (index-only scan), crates/storage nbtree scan / visibility map reads
 - do: from P5-71: serial `select count(*) from lineitem` by Index Only Scan 942 ms vs stock 382 ms under EXPLAIN ANALYZE (re-measure without ANALYZE, P5-81). Known from P5-55: VM read through the buffer pool per tuple (~8%, stock keeps the VM page pinned: IndexOnlyScanState ioss_VMBuffer), an encoding check per output column. Profile and fix.
 - done when: IOS count(*) on lineitem within ~1.1x stock (macOS), Buffers = stock.
+
+### P5-84 index-only scans returning columns ~1.8x stock
+- status: todo
+- deps: P5-82
+- owns: crates/query/src/exec (indexscan IOS, agg/expr per row), crates/storage nbtree scan (leaf read)
+- do: from P5-82: sum(l_orderkey) by IOS 245 ms vs stock 137, sum(l_suppkey::int8) 479 vs 252, count(*) with an index key check 1.27x. Spread: per-row aggregate/expression work, posting-list tuples copied when a leaf is read (~17%), in random-order scans a read lock per row to read the VM byte (stock reads it unlocked: batch VM reads per leaf instead).
+- done when: those three within ~1.15x stock on macOS; Buffers = stock.
 
 ### P5-83 FPI_FOR_HINT records for a new heap's FSM pages (WAL parity)
 - status: todo
@@ -784,6 +791,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-19 P5-82: index-only scan count(*) ~1.5x -> ~1.05x stock (macOS), Buffers = stock; new P5-84.
 - 2026-12-19 P5-72: COPY into an indexed table server CPU 1.29x -> 1.18x stock (macOS), btree WAL = stock; new P5-83.
 - 2026-12-19 P5-71: TPC-H Q13 1.83x -> 1.25x default / 1.04x serial, Q17 1.32x -> 1.20x (macOS); new P5-79..P5-82.
 - 2026-12-19 P5-78: prepare extras folded into analysis/planning, prepare 3-6% faster on macOS.
