@@ -856,33 +856,53 @@ pub(crate) fn truncate(ix: &BtIndex, lastleft: &[u8], firstright: &[u8]) -> Resu
 
 /// `_bt_form_posting`: `base`'s key with `htids` (one TID: a plain tuple).
 pub fn form_posting(base: &[u8], htids: &[Tid]) -> Vec<u8> {
+    let mut raw = vec![0u8; htids.len() * TID_SIZE];
+    for (i, &tid) in htids.iter().enumerate() {
+        write_tid(&mut raw, i * TID_SIZE, tid);
+    }
+    let mut t = Vec::new();
+    form_posting_into(base, &raw, &mut t);
+    t
+}
+
+/// [`form_posting`] into `t` (cleared first), the TIDs as stored
+/// (`ItemPointerData`s, as a posting list holds them).
+pub(crate) fn form_posting_into(base: &[u8], raw: &[u8], t: &mut Vec<u8>) {
+    let n = raw.len() / TID_SIZE;
     let keysize = if is_posting(base) {
         posting_offset(base)
     } else {
         tuple_size(base)
     };
-    let newsize = if htids.len() > 1 {
-        maxalign(keysize + htids.len() * TID_SIZE)
+    let newsize = if n > 1 {
+        maxalign(keysize + raw.len())
     } else {
         keysize
     };
-    let mut t = vec![0u8; newsize];
-    t[..keysize].copy_from_slice(&base[..keysize]);
-    set_size(&mut t, newsize);
-    if htids.len() > 1 {
-        let info = t_info(&t);
-        set_t_info(&mut t, info | INDEX_ALT_TID_MASK);
-        set_tid_off(&mut t, htids.len() as u16 | BT_IS_POSTING);
-        set_tid_block(&mut t, keysize as u32);
-        for (i, &tid) in htids.iter().enumerate() {
-            write_tid(&mut t, keysize + i * TID_SIZE, tid);
-        }
+    t.clear();
+    t.extend_from_slice(&base[..keysize]);
+    t.resize(newsize, 0);
+    set_size(t, newsize);
+    let info = t_info(t);
+    if n > 1 {
+        set_t_info(t, info | INDEX_ALT_TID_MASK);
+        set_tid_off(t, n as u16 | BT_IS_POSTING);
+        set_tid_block(t, keysize as u32);
+        t[keysize..keysize + raw.len()].copy_from_slice(raw);
     } else {
-        let info = t_info(&t);
-        set_t_info(&mut t, info & !INDEX_ALT_TID_MASK);
-        write_tid(&mut t, 0, htids[0]);
+        set_t_info(t, info & !INDEX_ALT_TID_MASK);
+        t[..TID_SIZE].copy_from_slice(&raw[..TID_SIZE]);
     }
-    t
+}
+
+/// A leaf tuple's heap TIDs as stored, appended to `out`.
+pub(crate) fn push_heap_tid_bytes(t: &[u8], out: &mut Vec<u8>) {
+    if is_posting(t) {
+        let at = posting_offset(t);
+        out.extend_from_slice(&t[at..at + nposting(t) * TID_SIZE]);
+    } else {
+        out.extend_from_slice(&t[..TID_SIZE]);
+    }
 }
 
 // --- page items (bufpage.c, for index pages) ---

@@ -399,9 +399,9 @@ impl Writer<'_> {
             let base = std::mem::take(&mut d.base);
             self.buildadd(0, &base, 0)?;
         } else {
-            let posting = form_posting(&d.base, &d.htids);
-            let truncextra = tuple_size(&posting) - posting_offset(&posting);
-            self.buildadd(0, &posting, truncextra)?;
+            let posting = d.form_posting();
+            let truncextra = tuple_size(posting) - posting_offset(posting);
+            self.buildadd(0, posting, truncextra)?;
         }
         d.nmaxitems = 0;
         d.htids.clear();
