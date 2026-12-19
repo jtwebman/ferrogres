@@ -597,7 +597,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: those three within ~1.15x stock on macOS; Buffers = stock.
 
 ### P5-83 FPI_FOR_HINT records for a new heap's FSM pages (WAL parity)
-- status: todo
+- status: doing (p5-83)
 - deps: none
 - owns: crates/storage (freespace.rs, hint-bit / MarkBufferDirtyHint WAL path)
 - do: from P5-72: a COPY of 50k rows into a fresh table: stock writes 3 FPI_FOR_HINT records for the heap's free space map, ours none (main too). Check freespace.c fsm_set_avail / MarkBufferDirtyHint with wal_log_hints/checksums off: why stock logs an FPI there (FSM pages modified as hints after a checkpoint) and match it.
