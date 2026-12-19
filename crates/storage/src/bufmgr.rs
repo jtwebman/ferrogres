@@ -535,7 +535,7 @@ struct Spare(Mutex<SpareMaps>);
 
 /// [`Pool`]'s `held`, `touched`, `rec_buf` and `wal_rel`.
 type SpareMaps = (
-    TagMap<Tag, Held>,
+    HeldMap,
     TagMap<Tag, Option<Page>>,
     Vec<u8>,
     Option<(RelFileLocator, bool, u64)>,
@@ -1728,6 +1728,100 @@ struct Held {
     unlogged: bool,
 }
 
+/// The pages a [`Pool`] holds, by tag: a few (the usual one or two of an
+/// index insert) found by a scan of the Vec, with no hashing; past
+/// [`HeldMap::FEW`] a map of positions as well (bulk writes hold many).
+#[derive(Default)]
+struct HeldMap {
+    v: Vec<(Tag, Held)>,
+    /// Position in `v` by tag, kept once `v` outgrew `FEW` (else empty).
+    pos: TagMap<Tag, usize>,
+}
+
+impl HeldMap {
+    const FEW: usize = 8;
+
+    fn find(&self, tag: &Tag) -> Option<usize> {
+        if self.pos.is_empty() {
+            self.v.iter().position(|(t, _)| t == tag)
+        } else {
+            self.pos.get(tag).copied()
+        }
+    }
+    fn len(&self) -> usize {
+        self.v.len()
+    }
+    fn capacity(&self) -> usize {
+        self.v.capacity().max(self.pos.capacity())
+    }
+    fn contains_key(&self, tag: &Tag) -> bool {
+        self.find(tag).is_some()
+    }
+    fn get(&self, tag: &Tag) -> Option<&Held> {
+        self.find(tag).map(|i| &self.v[i].1)
+    }
+    fn get_mut(&mut self, tag: &Tag) -> Option<&mut Held> {
+        self.find(tag).map(|i| &mut self.v[i].1)
+    }
+    /// `h` held as `tag`, which isn't yet.
+    fn insert_new(&mut self, tag: Tag, h: Held) -> &mut Held {
+        self.v.push((tag, h));
+        let n = self.v.len();
+        if !self.pos.is_empty() {
+            self.pos.insert(tag, n - 1);
+        } else if n > Self::FEW {
+            self.pos = self
+                .v
+                .iter()
+                .enumerate()
+                .map(|(i, (t, _))| (*t, i))
+                .collect();
+        }
+        &mut self.v[n - 1].1
+    }
+    fn remove(&mut self, tag: &Tag) -> Option<Held> {
+        let i = self.find(tag)?;
+        let (_, h) = self.v.swap_remove(i);
+        if !self.pos.is_empty() {
+            self.pos.remove(tag);
+            if let Some((moved, _)) = self.v.get(i) {
+                self.pos.insert(*moved, i);
+            }
+        }
+        Some(h)
+    }
+    fn keys(&self) -> impl Iterator<Item = &Tag> {
+        self.v.iter().map(|(t, _)| t)
+    }
+    fn iter(&self) -> impl Iterator<Item = (&Tag, &Held)> {
+        self.v.iter().map(|(t, h)| (t, h))
+    }
+    /// Take out the pages `pick` picks.
+    fn extract_where(&mut self, pick: impl Fn(&Tag) -> bool) -> Vec<(Tag, Held)> {
+        let (out, keep) = std::mem::take(&mut self.v)
+            .into_iter()
+            .partition(|(t, _)| pick(t));
+        self.v = keep;
+        self.pos.clear();
+        if self.v.len() > Self::FEW {
+            self.pos = self
+                .v
+                .iter()
+                .enumerate()
+                .map(|(i, (t, _))| (*t, i))
+                .collect();
+        }
+        out
+    }
+}
+
+impl std::ops::Index<&Tag> for HeldMap {
+    type Output = Held;
+    fn index(&self, tag: &Tag) -> &Held {
+        self.get(tag).expect("a held page")
+    }
+}
+
 /// One connection's use of the pool: the pages it holds for change (out
 /// of their frames, pinned: their exclusive content locks), its
 /// session's local buffers while it uses them, and for a
@@ -1745,7 +1839,7 @@ pub struct Pool {
     /// them for, and the I/O done on them since.
     local: RefCell<Option<(u32, Box<LocalBuffers>)>>,
     local_io: RefCell<LocalCounters>,
-    held: TagMap<Tag, Held>,
+    held: HeldMap,
     /// Pages handed out for change under the current guard, with their
     /// content as of then or as last logged (`None`: a new block).
     touched: TagMap<Tag, Option<Page>>,
@@ -1993,7 +2087,8 @@ impl Pool {
     fn return_held_where(&mut self, pick: &dyn Fn(&Tag) -> bool) {
         if self.held.len() <= 1 {
             // (no Vec for the usual one page)
-            if let Some(&t) = self.held.keys().next()
+            let first = self.held.keys().next().copied();
+            if let Some(t) = first
                 && pick(&t)
             {
                 self.return_one(t);
@@ -2103,13 +2198,11 @@ impl Pool {
     /// checked like a scan checks it; `new`: a block being added, whose
     /// content the caller sets.
     fn hold(&mut self, smgr: &Smgr, tag: Tag, new: bool) -> Result<&mut Held> {
-        match self.held.entry(tag) {
-            std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let h = Self::take(&self.sh, &self.io, smgr, tag, new, false)?;
-                Ok(e.insert(h.expect("waited for it")))
-            }
+        if let Some(i) = self.held.find(&tag) {
+            return Ok(&mut self.held.v[i].1);
         }
+        let h = Self::take(&self.sh, &self.io, smgr, tag, new, false)?;
+        Ok(self.held.insert_new(tag, h.expect("waited for it")))
     }
 
     /// Take `tag` out of its frame: [`Self::hold`]'s work. `nowait`
@@ -2224,7 +2317,7 @@ impl Pool {
         self.need_writer();
         match Self::take(&self.sh, &self.io, smgr, tag, false, true)? {
             None => Ok(None),
-            Some(h) => Ok(Some(&self.held.entry(tag).or_insert(h).page)),
+            Some(h) => Ok(Some(&self.held.insert_new(tag, h).page)),
         }
     }
 
@@ -2538,7 +2631,7 @@ impl Pool {
 
     /// [`Self::drop_where`] after the pool's map was done with.
     fn drop_held(&mut self, drop: impl Fn(&Tag) -> bool, gone: Vec<(Tag, usize)>) {
-        for (t, h) in self.held.extract_if(|t, _| drop(t)) {
+        for (t, h) in self.held.extract_where(&drop) {
             if let Some(i) = h.idx {
                 self.sh.put_back_invalid(i, t, h.page);
             }
