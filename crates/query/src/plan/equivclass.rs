@@ -323,7 +323,7 @@ impl Ecs {
                     continue;
                 }
                 let r = m.relids.first().expect("one rel");
-                match prev.iter_mut().find(|p| p.0 == r) {
+                match prev.iter_mut().find(|p| p.0 == *r) {
                     Some(p) => {
                         let pm = &ec.members[p.1];
                         let Some(op) = eq_op(cat, &ec.families, pm.typ, m.typ) else {
@@ -333,7 +333,7 @@ impl Ecs {
                         made.push(make_eq(cat, op, ec.coll, pm.expr.clone(), m.expr.clone()));
                         p.1 = i;
                     }
-                    None => prev.push((r, i)),
+                    None => prev.push((*r, i)),
                 }
             }
             // every pair of members but two of one relation needs an

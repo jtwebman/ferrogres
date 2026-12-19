@@ -49,6 +49,7 @@ use super::analyzejoins::{self, Distinct, JoinCol};
 use super::cost::{self, Est, Rescan, clamp_row_est, func_volatility};
 use super::equivclass::{self, Ec, Ecs};
 use super::indxpath::{Enable, Env, ScanPaths, ScanRel};
+use super::relids::Relids;
 use super::{Planner, conjuncts, dummy, is_const_false, rels_of};
 use crate::explain::Estimator;
 use crate::nodes::*;
@@ -56,7 +57,6 @@ use errors::{Result, error, sqlstate};
 use ext::hooks::pgs;
 use parser::ast::JoinType;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
 use std::rc::Rc;
 use storage::Oid;
 
@@ -107,7 +107,7 @@ struct SemiJoin {
     /// All its quals (`compute_semijoin_info`).
     uniq: Vec<usize>,
     /// `min_lefthand`.
-    lhs: BTreeSet<usize>,
+    lhs: Relids,
 }
 
 struct OuterJoin {
@@ -122,22 +122,22 @@ struct OuterJoin {
     filter: Vec<usize>,
     /// The relations all its ON conjuncts read, and those they are
     /// strict for (`find_nonnullable_rels`).
-    clause_rels: BTreeSet<usize>,
-    strict_rels: BTreeSet<usize>,
+    clause_rels: Relids,
+    strict_rels: Relids,
 }
 
 /// A child join's problem relations and outer joins over its partitions.
-type KidParam = (BTreeSet<usize>, Rc<Vec<Sj>>);
+type KidParam = (Relids, Rc<Vec<Sj>>);
 
 /// A LEFT join whose sides are items of the problem (`SpecialJoinInfo`;
 /// a RIGHT join is turned around), see [`Flat`].
 struct Sj {
     /// [`OuterJoin::ojrelid`].
     ojrelid: usize,
-    syn_l: BTreeSet<usize>,
-    syn_r: BTreeSet<usize>,
-    min_l: BTreeSet<usize>,
-    min_r: BTreeSet<usize>,
+    syn_l: Relids,
+    syn_r: Relids,
+    min_l: Relids,
+    min_r: Relids,
     /// The ON conjuncts are strict for an LHS relation.
     lhs_strict: bool,
     /// A qual above it and below an upper outer join reads its nullable
@@ -149,7 +149,7 @@ struct Sj {
     /// The relations of the lower joins in its LHS it commutes with
     /// (identity 3, `commute_below_l`): done below them, it isn't
     /// complete (stock's joinrel lacks its relid) until they are.
-    commute_below: BTreeSet<usize>,
+    commute_below: Relids,
     /// It had ON conjuncts (some may have become constant TRUE in
     /// `reconsider_outer_join_clauses`): they join its sides.
     pairs: bool,
@@ -208,18 +208,18 @@ pub(super) struct JoinSearch {
     ecs: Vec<Ec>,
     /// The relations reading other relations of the level (LATERAL), and
     /// those they read, directly or not (`lateral_relids`).
-    lateral: HashMap<usize, BTreeSet<usize>>,
+    lateral: HashMap<usize, Relids>,
     /// Those they read directly (`direct_lateral_relids`).
-    direct: HashMap<usize, BTreeSet<usize>>,
+    direct: HashMap<usize, Relids>,
     /// The relations of each equivalence class with a constant.
-    const_ecs: Vec<BTreeSet<usize>>,
+    const_ecs: Vec<Relids>,
     /// The relations a clause needs when they aren't the ones it reads
     /// (`required_relids`, see [`Flat::delay`]).
-    req: HashMap<usize, BTreeSet<usize>>,
+    req: HashMap<usize, Relids>,
     /// The foreign keys the join quals match.
     fks: Vec<Fk<FkEc>>,
     /// [`Flat::scoped`].
-    scoped: Vec<(usize, BTreeSet<usize>)>,
+    scoped: Vec<(usize, Relids)>,
 }
 
 /// A foreign key column matched by a non-constant class: its two
@@ -246,24 +246,29 @@ enum FkCol<E> {
     Loose(Vec<usize>),
 }
 
-pub(super) fn varnos(e: &Expr) -> BTreeSet<usize> {
+pub(super) fn varnos(e: &Expr) -> Relids {
     e.vars().iter().map(|v| v.varno).collect()
+}
+
+/// `r` for the code outside the join search, which takes BTreeSets.
+pub(super) fn bset(r: &Relids) -> std::collections::BTreeSet<usize> {
+    r.iter().copied().collect()
 }
 
 /// [`varnos`] of a clause, its join PlaceHolderVars' Vars standing for
 /// their `ph_eval_at` (var.c pull_varnos of a PlaceHolderVar).
-pub(super) fn clause_varnos(q: &Query, e: &Expr) -> BTreeSet<usize> {
+pub(super) fn clause_varnos(q: &Query, e: &Expr) -> Relids {
     e.vars().iter().flat_map(|v| var_rels(q, v)).collect()
 }
 
 /// The relations Var `v` stands for: a join PlaceHolderVar's
 /// `ph_eval_at`, else its own.
-fn var_rels(q: &Query, v: &Var) -> BTreeSet<usize> {
+fn var_rels(q: &Query, v: &Var) -> Relids {
     match (q.placeholders.iter())
         .find(|p| !p.eval_at.is_empty() && (p.rti, p.attno) == (v.varno, v.varattno))
     {
-        Some(p) => p.eval_at.clone(),
-        None => BTreeSet::from([v.varno]),
+        Some(p) => p.eval_at.iter().collect(),
+        None => Relids::from([v.varno]),
     }
 }
 
@@ -271,13 +276,13 @@ fn var_rels(q: &Query, v: &Var) -> BTreeSet<usize> {
 /// Var it nulls is computable once they are all joined (stock's joinrel
 /// has the `ojrelid` then; going by the syntactic sides is PG15's
 /// `required_relids`, never earlier than stock).
-fn null_scopes(q: &Query) -> HashMap<usize, BTreeSet<usize>> {
-    fn walk(n: &JoinNode, out: &mut HashMap<usize, BTreeSet<usize>>) {
+fn null_scopes(q: &Query) -> HashMap<usize, Relids> {
+    fn walk(n: &JoinNode, out: &mut HashMap<usize, Relids>) {
         if let JoinNode::Join(j) = n {
             walk(&j.larg, out);
             walk(&j.rarg, out);
             if j.jointype != JoinType::Inner {
-                let mut rels = BTreeSet::new();
+                let mut rels = Relids::new();
                 super::rels_of(n, &mut rels);
                 out.insert(j.rtindex, rels);
             }
@@ -291,7 +296,7 @@ fn null_scopes(q: &Query) -> HashMap<usize, BTreeSet<usize>> {
 }
 
 /// The relations the outer joins nulling `e`'s Vars need ([`null_scopes`]).
-fn nulled_rels(e: &Expr, scopes: &HashMap<usize, BTreeSet<usize>>) -> BTreeSet<usize> {
+fn nulled_rels(e: &Expr, scopes: &HashMap<usize, Relids>) -> Relids {
     (e.vars().iter())
         .filter(|v| v.varlevelsup == 0)
         .flat_map(|v| v.varnullingrels.iter())
@@ -303,8 +308,8 @@ fn nulled_rels(e: &Expr, scopes: &HashMap<usize, BTreeSet<usize>>) -> BTreeSet<u
 
 /// [`varnos`] with the Vars of join PlaceHolderVars standing for the
 /// relations they are evaluated at.
-pub(super) fn phv_varnos(e: &Expr, phvs: &[JoinPhv]) -> BTreeSet<usize> {
-    let mut out = BTreeSet::new();
+pub(super) fn phv_varnos(e: &Expr, phvs: &[JoinPhv]) -> Relids {
+    let mut out = Relids::new();
     for v in e.vars() {
         match phvs.iter().find(|p| (p.0, p.1) == (v.varno, v.varattno)) {
             Some(p) => out.extend(&p.3),
@@ -332,7 +337,7 @@ pub(super) fn expand_phvs(e: &mut Expr, ph: &[PlaceHolder]) {
     e.children_mut().for_each(|c| expand_phvs(c, ph));
 }
 
-fn item_rels(it: &Item, out: &mut BTreeSet<usize>) {
+fn item_rels(it: &Item, out: &mut Relids) {
     match it {
         Item::Rel(r) => {
             out.insert(*r);
@@ -346,7 +351,7 @@ fn item_rels(it: &Item, out: &mut BTreeSet<usize>) {
     }
 }
 
-fn problem_rels(p: &Problem, out: &mut BTreeSet<usize>) {
+fn problem_rels(p: &Problem, out: &mut Relids) {
     p.items.iter().for_each(|it| item_rels(it, out));
 }
 
@@ -363,7 +368,7 @@ fn item_level(it: &Item) -> usize {
 /// [`null_scopes`] with each outer join made an item of its problem
 /// needing only its `min_lefthand` and `min_righthand` (and the lower
 /// joins it commutes below, until which stock's joinrel lacks its relid).
-fn sj_null_scopes(p: &Problem, out: &mut HashMap<usize, BTreeSet<usize>>) {
+fn sj_null_scopes(p: &Problem, out: &mut HashMap<usize, Relids>) {
     for sj in &p.ojs {
         out.insert(sj.ojrelid, &(&sj.min_l | &sj.min_r) | &sj.commute_below);
     }
@@ -382,8 +387,8 @@ fn sj_null_scopes(p: &Problem, out: &mut HashMap<usize, BTreeSet<usize>>) {
 
 /// The join scope of each outer, semi or anti join ON clause in `p`
 /// (`ojscope`: the relations of its join's minimal sides).
-fn oj_scopes(p: &Problem, out: &mut HashMap<usize, BTreeSet<usize>>) {
-    fn add(out: &mut HashMap<usize, BTreeSet<usize>>, cs: &[usize], scope: &BTreeSet<usize>) {
+fn oj_scopes(p: &Problem, out: &mut HashMap<usize, Relids>) {
+    fn add(out: &mut HashMap<usize, Relids>, cs: &[usize], scope: &Relids) {
         for &c in cs {
             out.entry(c).or_default().extend(scope);
         }
@@ -395,7 +400,7 @@ fn oj_scopes(p: &Problem, out: &mut HashMap<usize, BTreeSet<usize>>) {
         match it {
             Item::Rel(_) => {}
             Item::Outer(o) => {
-                let mut scope = BTreeSet::new();
+                let mut scope = Relids::new();
                 problem_rels(&o.left, &mut scope);
                 problem_rels(&o.right, &mut scope);
                 add(out, &o.on, &scope);
@@ -427,7 +432,7 @@ struct Build<'c> {
     ndomains: usize,
     /// LATERAL subqueries (and TABLESAMPLE tables: None) quals can be
     /// pushed into, with the relations they read.
-    lat: HashMap<usize, (BTreeSet<usize>, Option<&'c Query>)>,
+    lat: HashMap<usize, (Relids, Option<&'c Query>)>,
     /// The set-aside outer-join clauses.
     oj: Vec<OjClause>,
     /// Restrictions for a join domain from `reconsider_full`.
@@ -438,9 +443,9 @@ struct Build<'c> {
     top_consts: Vec<Expr>,
     /// The relations of the inner join each variable-free ON conjunct
     /// is of (distribute_qual_to_rels' `qualscope`).
-    const_scope: HashMap<usize, BTreeSet<usize>>,
+    const_scope: HashMap<usize, Relids>,
     /// [`null_scopes`].
-    null_scope: HashMap<usize, BTreeSet<usize>>,
+    null_scope: HashMap<usize, Relids>,
     /// The WHERE conjuncts stock keeps below the semi and anti joins
     /// pull_up_sublinks stacks over the FROM list (its `newf`), with the
     /// lowest of those joins: distributed with that join's LHS, before
@@ -451,7 +456,7 @@ struct Build<'c> {
 
 /// The relations on the nullable side of an outer join (or an anti
 /// join's RHS) within `p`.
-fn nullable_rels(p: &Problem, out: &mut BTreeSet<usize>) {
+fn nullable_rels(p: &Problem, out: &mut Relids) {
     for it in &p.items {
         match it {
             Item::Rel(_) => {}
@@ -488,7 +493,7 @@ fn merge_families(cat: &catalog::CatalogSnapshot, opno: Oid) -> Vec<Oid> {
     fams
 }
 
-fn level0(e: &Expr) -> BTreeSet<usize> {
+fn level0(e: &Expr) -> Relids {
     (e.vars().iter())
         .filter(|v| v.varlevelsup == 0)
         .map(|v| v.varno)
@@ -605,8 +610,8 @@ impl Build<'_> {
         &self,
         jointype: JoinType,
         c: usize,
-        (left, lrels): (&Problem, &BTreeSet<usize>),
-        (right, rrels): (&Problem, &BTreeSet<usize>),
+        (left, lrels): (&Problem, &Relids),
+        (right, rrels): (&Problem, &Relids),
     ) -> Option<OjClause> {
         let e = &self.clauses[c];
         equivclass::candidate(self.cat, e)?;
@@ -864,15 +869,15 @@ impl Build<'_> {
     /// (read above the outer joins; Vars the planner made unmarked aren't
     /// trusted).
     fn nulled_above(&self, c: &Expr, p: &Problem) -> bool {
-        let mut nulls = BTreeSet::new();
+        let mut nulls = Relids::new();
         nullable_rels(p, &mut nulls);
         (c.vars().iter())
             .filter(|v| v.varlevelsup == 0)
             .all(|v| !v.varnullingrels.is_empty() || var_rels(self.q, v).is_disjoint(&nulls))
     }
 
-    fn ec_ok(rels: &BTreeSet<usize>, p: &Problem) -> bool {
-        let mut nulls = BTreeSet::new();
+    fn ec_ok(rels: &Relids, p: &Problem) -> bool {
+        let mut nulls = Relids::new();
         nullable_rels(p, &mut nulls);
         !rels.is_empty() && rels.is_disjoint(&nulls)
     }
@@ -949,12 +954,12 @@ impl Build<'_> {
                 for c in pool.drain(mark..).collect::<Vec<_>>() {
                     self.distribute(&mut lp, c);
                 }
-                let mut lrels = BTreeSet::new();
+                let mut lrels = Relids::new();
                 rels_of(&j.larg, &mut lrels);
-                let mut rrels = BTreeSet::new();
+                let mut rrels = Relids::new();
                 rels_of(&j.rarg, &mut rrels);
                 let (mut rpool, mut onq) = (Vec::new(), Vec::new());
-                let mut lhs = BTreeSet::new();
+                let mut lhs = Relids::new();
                 // the ON conjuncts of the RHS's inner joins reading the LHS
                 // (a pulled-up IN subquery's LATERAL references) are the
                 // semi join's, before its WHERE (lower in the tree)
@@ -966,7 +971,7 @@ impl Build<'_> {
                 }
                 for c in qs {
                     let r = varnos(&c);
-                    lhs.extend(r.intersection(&lrels).copied());
+                    lhs.union_with(&(&r & &lrels));
                     // (one a LATERAL subquery of the RHS can filter: it
                     // runs per outer row anyway, get_baserel_parampathinfo)
                     if !r.is_empty() && r.is_subset(&rrels)
@@ -1031,7 +1036,7 @@ impl Build<'_> {
                 // other side, [`super::pullup`])
                 let empty = |n: &JoinNode| matches!(n, JoinNode::Rel(r) if super::pullup::empty_result(self.q.rte(*r)));
                 let mut on = Vec::new();
-                let mut before = BTreeSet::new();
+                let mut before = Relids::new();
                 problem_rels(p, &mut before);
                 if j.rtindex == 0 {
                     // a FROM list (a pulled-up subquery's): the left spine
@@ -1077,7 +1082,7 @@ impl Build<'_> {
                         conjuncts(q, &mut on);
                     }
                 }
-                let mut scope = BTreeSet::new();
+                let mut scope = Relids::new();
                 problem_rels(p, &mut scope);
                 scope.retain(|r| !before.contains(r));
                 for c in on {
@@ -1093,7 +1098,7 @@ impl Build<'_> {
                 }
             }
             JoinNode::Join(j) => {
-                let (mut lrels, mut rrels) = (BTreeSet::new(), BTreeSet::new());
+                let (mut lrels, mut rrels) = (Relids::new(), Relids::new());
                 rels_of(&j.larg, &mut lrels);
                 rels_of(&j.rarg, &mut rrels);
                 let (mut lpool, mut rpool, mut on) = (Vec::new(), Vec::new(), Vec::new());
@@ -1113,7 +1118,9 @@ impl Build<'_> {
                     conjuncts(q, &mut qs);
                 }
                 let clause_rels = qs.iter().flat_map(varnos).collect();
-                let strict_rels = super::outerjoin::nonnullable_rels(self.cat, self.q, &qs);
+                let strict_rels = super::outerjoin::nonnullable_rels(self.cat, self.q, &qs)
+                    .iter()
+                    .collect();
                 for c in qs {
                     let r = varnos(&c);
                     match j.jointype {
@@ -1142,8 +1149,7 @@ impl Build<'_> {
                     JoinType::Right => Some(&left),
                     _ => None,
                 };
-                let ours: BTreeSet<usize> =
-                    on.iter().flat_map(|&c| varnos(&self.clauses[c])).collect();
+                let ours: Relids = on.iter().flat_map(|&c| varnos(&self.clauses[c])).collect();
                 for it in nullable.iter().flat_map(|p| &p.items) {
                     let Item::Outer(lo) = it else { continue };
                     let (lo_l, lo_r) = match lo.jointype {
@@ -1151,7 +1157,7 @@ impl Build<'_> {
                         JoinType::Right => (&lo.right, &lo.left),
                         _ => continue,
                     };
-                    let (mut lr, mut rr) = (BTreeSet::new(), BTreeSet::new());
+                    let (mut lr, mut rr) = (Relids::new(), Relids::new());
                     problem_rels(lo_l, &mut lr);
                     problem_rels(lo_r, &mut rr);
                     if ours.is_disjoint(&lr) || !ours.is_disjoint(&rr) {
@@ -1189,7 +1195,7 @@ impl Build<'_> {
             return;
         }
         if let Some(l) = self.lat_push(&c) {
-            let mut nulls = BTreeSet::new();
+            let mut nulls = Relids::new();
             nullable_rels(p, &mut nulls);
             if !nulls.contains(&l) {
                 self.pushed.entry(l).or_default().push(c);
@@ -1230,7 +1236,7 @@ impl Build<'_> {
     fn place(&mut self, p: &mut Problem, c: Expr) {
         let r = clause_varnos(self.q, &c);
         let holder = p.items.iter().position(|it| {
-            let mut s = BTreeSet::new();
+            let mut s = Relids::new();
             item_rels(it, &mut s);
             r.is_subset(&s)
         });
@@ -1249,7 +1255,7 @@ impl Build<'_> {
                     _ => None,
                 }
                 .filter(|s| {
-                    let mut rels = BTreeSet::new();
+                    let mut rels = Relids::new();
                     problem_rels(s, &mut rels);
                     r.is_subset(&rels)
                 });
@@ -1269,7 +1275,7 @@ impl Build<'_> {
 
 /// Move the ON conjuncts of `n`'s inner joins that read relations
 /// outside `rels` to `out`.
-fn lateral_on_quals(n: &mut JoinNode, rels: &BTreeSet<usize>, out: &mut Vec<Expr>) {
+fn lateral_on_quals(n: &mut JoinNode, rels: &Relids, out: &mut Vec<Expr>) {
     let JoinNode::Join(j) = n else { return };
     if j.jointype != JoinType::Inner {
         return;
@@ -1314,8 +1320,8 @@ fn collect_rels(p: &Problem, out: &mut Vec<usize>) {
 
 /// `inner_join_rels` of a problem as [`Build`] makes it (before
 /// [`Flat`]): the relations an inner join joins in it.
-fn inner_rels(p: &Problem) -> BTreeSet<usize> {
-    let mut out = BTreeSet::new();
+fn inner_rels(p: &Problem) -> Relids {
+    let mut out = Relids::new();
     match p.items.as_slice() {
         [Item::Rel(_)] => {}
         [Item::Outer(o)] => {
@@ -1343,15 +1349,15 @@ struct Flat<'a> {
     cat: &'a catalog::CatalogSnapshot,
     clauses: &'a [Expr],
     /// [`Build::const_scope`].
-    scope: &'a HashMap<usize, BTreeSet<usize>>,
+    scope: &'a HashMap<usize, Relids>,
     /// The conjuncts checked below their problem's top, with their scopes.
-    scoped: Vec<(usize, BTreeSet<usize>)>,
+    scoped: Vec<(usize, Relids)>,
     /// `join_collapse_limit`.
     join_limit: usize,
-    lateral: &'a HashMap<usize, BTreeSet<usize>>,
-    req: HashMap<usize, BTreeSet<usize>>,
+    lateral: &'a HashMap<usize, Relids>,
+    req: HashMap<usize, Relids>,
     /// The PlaceHolderVars' `ph_eval_at`.
-    phvs: Vec<BTreeSet<usize>>,
+    phvs: Vec<Relids>,
     /// The constant FALSE quals of a flattened nullable side of one table
     /// (process_implied_equality's qualscope) and volatile variable-free
     /// quals scoped to one table: that table's restrictions.
@@ -1384,7 +1390,7 @@ impl Flat<'_> {
                 Item::Sub(sp) => out.items.push(Item::Sub(Box::new(self.problem(*sp)))),
             }
         }
-        let mut rels = BTreeSet::new();
+        let mut rels = Relids::new();
         problem_rels(&out, &mut rels);
         self.scope_consts(&mut out, &rels);
         // its own quals (and its semi joins') are above its outer joins
@@ -1431,7 +1437,7 @@ impl Flat<'_> {
     /// join's relations (`qualscope`) are first joined (createplan.c
     /// create_gating_plan); one whose scope is below `rels` leaves `p`'s
     /// own check for [`Builder::gate`].
-    fn scope_consts(&mut self, p: &mut Problem, rels: &BTreeSet<usize>) {
+    fn scope_consts(&mut self, p: &mut Problem, rels: &Relids) {
         for c in std::mem::take(&mut p.consts) {
             let e = &self.clauses[c];
             let volatile = cost::func_volatility(self.cat, e, b'v');
@@ -1488,7 +1494,7 @@ impl Flat<'_> {
         };
         let inner_r = inner_rels(&right);
         let (mut l, mut r) = (self.problem(left), self.problem(right));
-        let (mut syn_l, mut syn_r) = (BTreeSet::new(), BTreeSet::new());
+        let (mut syn_l, mut syn_r) = (Relids::new(), Relids::new());
         problem_rels(&l, &mut syn_l);
         problem_rels(&r, &mut syn_r);
         // (each side's own: checked within it once flattened)
@@ -1537,8 +1543,8 @@ impl Flat<'_> {
         }
         *n += size - 1;
         // make_outerjoininfo
-        let mut min_l: BTreeSet<usize> = &clause_rels & &syn_l;
-        let mut min_r: BTreeSet<usize> = &(&clause_rels | &inner_r) & &syn_r;
+        let mut min_l: Relids = &clause_rels & &syn_l;
+        let mut min_r: Relids = &(&clause_rels | &inner_r) & &syn_r;
         // an outer join kept one item is a barrier (a FULL join's way)
         for (side, min) in [(&l, &mut min_l), (&r, &mut min_r)] {
             for it in &side.items {
@@ -1551,7 +1557,7 @@ impl Flat<'_> {
         // aren't strict for can't commute with us (identity 3 needs it);
         // if they read its LHS too, it must be complete below us (our
         // min_lefthand keeps its ojrelid)
-        let mut commute_below = BTreeSet::new();
+        let mut commute_below = Relids::new();
         for lo in &l.ojs {
             if clause_rels.is_disjoint(&lo.syn_r) {
                 continue;
@@ -1704,7 +1710,7 @@ type VarKey = usize;
 /// expression, the relations it reads, the operator's input type.
 struct Member {
     expr: Expr,
-    relids: BTreeSet<usize>,
+    relids: Relids,
     typ: Oid,
 }
 
@@ -1733,7 +1739,7 @@ impl Members {
 
     /// The members reading join PlaceHolderVars read their `ph_eval_at`.
     /// (A nulled member's: the relations its outer joins need too.)
-    fn phv_relids(&mut self, phvs: &[JoinPhv], scopes: &HashMap<usize, BTreeSet<usize>>) {
+    fn phv_relids(&mut self, phvs: &[JoinPhv], scopes: &HashMap<usize, Relids>) {
         for m in &mut self.0 {
             m.relids = &phv_varnos(&m.expr, phvs) | &nulled_rels(&m.expr, scopes);
         }
@@ -1831,24 +1837,20 @@ enum Shape {
         unique: Option<(f64, f64)>,
         /// A parameterized join's required outer relations: their Vars in
         /// its quals are an upper nested loop's parameters.
-        req: BTreeSet<usize>,
+        req: Relids,
         /// The path's rows (all workers') and width, for the plan
         /// (`copy_generic_path_info`); `None`: EXPLAIN recomputes them.
         size: Option<(f64, i32)>,
     },
     /// Proven empty (a constant FALSE inner join clause).
-    Dummy(Rc<Shape>, BTreeSet<usize>),
+    Dummy(Rc<Shape>, Relids),
     /// A gating Result over `child` checking variable-free quals once
     /// (createplan.c `create_gating_plan`).
     Gate(Rc<Shape>, Vec<usize>),
     /// A partitionwise join: an Append of child joins, each a shape of
     /// its partition position's solver.
     /// With merge keys a Merge Append (the children flagged sorted first).
-    PwAppend(
-        Vec<(usize, Rc<Shape>, bool)>,
-        BTreeSet<usize>,
-        Option<Rc<Vec<Pk>>>,
-    ),
+    PwAppend(Vec<(usize, Rc<Shape>, bool)>, Relids, Option<Rc<Vec<Pk>>>),
     /// A Gather over a partial path; with `merge` keys a Gather Merge
     /// (the child sorted on them first if `Some`, incrementally on that
     /// many presorted keys if more than 0).
@@ -1871,7 +1873,7 @@ enum Shape {
     },
     /// A join the foreign tables' wrapper does remotely (a `ForeignPath`
     /// of a join relation).
-    Foreign(Rc<FdwRel>, BTreeSet<usize>, Est),
+    Foreign(Rc<FdwRel>, Relids, Est),
     /// Eager aggregation's Partial Agg of a grouped relation over `child`
     /// (sorted on the keys first if `sort`; hashed with `hash`).
     PartialAgg {
@@ -1922,8 +1924,8 @@ type HashParts<'a> = (
 #[derive(Clone)]
 struct PPath {
     path: Path,
-    req: BTreeSet<usize>,
-    serials: Rc<BTreeSet<usize>>,
+    req: Relids,
+    serials: Rc<Relids>,
 }
 
 /// A relation's parameterized paths, and its join's row counts per
@@ -1931,7 +1933,7 @@ struct PPath {
 #[derive(Default)]
 struct ParamRel {
     paths: Vec<PPath>,
-    ppi: Vec<(BTreeSet<usize>, f64)>,
+    ppi: Vec<(Relids, f64)>,
 }
 
 /// `add_path` of a parameterized path (pathnode.c): a path goes when
@@ -1940,9 +1942,9 @@ struct ParamRel {
 /// which only remove (their outer relations are none).
 fn add_ppath(list: &mut Vec<PPath>, new: PPath, unparam: &[Path]) {
     use std::cmp::Ordering::*;
-    let none = BTreeSet::new();
+    let none = Relids::new();
     // add_path's comparison of `new` and `old`: (remove old, accept new)
-    let cmp = |new: &Path, nreq: &BTreeSet<usize>, old: &Path, oreq: &BTreeSet<usize>| {
+    let cmp = |new: &Path, nreq: &Relids, old: &Path, oreq: &Relids| {
         // bms_subset_compare: Less = `new` needs a subset
         let outer = match (nreq.is_subset(oreq), oreq.is_subset(nreq)) {
             (true, true) => Some(Equal),
@@ -2013,7 +2015,7 @@ type LeftParam<'x> = (
     &'x mut ParamRel,
     &'x [PPath],
     &'x [PPath],
-    &'x BTreeSet<usize>,
+    &'x Relids,
     &'x [Sj],
 );
 
@@ -2024,14 +2026,14 @@ type LeftParam<'x> = (
 #[derive(Default)]
 struct EcMade {
     joins: super::HashSet<usize>,
-    first: HashMap<usize, BTreeSet<usize>>,
+    first: HashMap<usize, Relids>,
     /// Made before any join: by an index's paths, that table's member
     /// first ([`index_made`]: whether that is the clause's left side).
     index: HashMap<usize, bool>,
 }
 
 /// Parameterized paths by (relation, required outer relations).
-type ParamPaths = HashMap<(usize, BTreeSet<usize>), Option<Rc<ParamPath>>>;
+type ParamPaths = HashMap<(usize, Relids), Option<Rc<ParamPath>>>;
 
 #[derive(Clone)]
 struct Path {
@@ -2175,7 +2177,7 @@ fn cheapest(list: &[Path]) -> Path {
 
 /// [`dummy_paths`] of the join of `a` and `b` (its columns are both
 /// sides').
-fn dummy_join(a: &[Path], b: &[Path], jointype: JoinType, relids: &BTreeSet<usize>) -> Vec<Path> {
+fn dummy_join(a: &[Path], b: &[Path], jointype: JoinType, relids: &Relids) -> Vec<Path> {
     let (ca, cb) = (cheapest(a), cheapest(b));
     let join = Path {
         par_unsafe: false,
@@ -2188,7 +2190,7 @@ fn dummy_join(a: &[Path], b: &[Path], jointype: JoinType, relids: &BTreeSet<usiz
             joinqual: Vec::new(),
             qual: Vec::new(),
             unique: None,
-            req: BTreeSet::new(),
+            req: Relids::new(),
             size: None,
         }),
         est: Est {
@@ -2201,7 +2203,7 @@ fn dummy_join(a: &[Path], b: &[Path], jointype: JoinType, relids: &BTreeSet<usiz
 }
 
 /// `mark_dummy_rel`: the one path of a relation proven empty.
-fn dummy_paths(list: &[Path], relids: &BTreeSet<usize>) -> Vec<Path> {
+fn dummy_paths(list: &[Path], relids: &Relids) -> Vec<Path> {
     let best = cheapest(list);
     let shape = match &*best.shape {
         Shape::Dummy(_, r) if r == relids => best.shape.clone(),
@@ -2241,7 +2243,7 @@ struct JoinRel {
     fdw: Option<FdwRel>,
     fdw_tried: bool,
     mask: Mask,
-    relids: BTreeSet<usize>,
+    relids: Relids,
     rows: f64,
     paths: Vec<Path>,
     /// `partial_pathlist`, cheapest first.
@@ -2288,11 +2290,11 @@ struct FdwRel {
 struct JoinSides<'p> {
     jointype: JoinType,
     outer: &'p [Path],
-    orels: &'p BTreeSet<usize>,
+    orels: &'p Relids,
     inner: &'p [Path],
-    irels: &'p BTreeSet<usize>,
+    irels: &'p Relids,
     /// The join relation's relations.
-    jrels: &'p BTreeSet<usize>,
+    jrels: &'p Relids,
     /// Clauses evaluated at the join and (outer joins) after it; only
     /// `quals` can be hash or merge clauses.
     quals: &'p [usize],
@@ -2365,13 +2367,13 @@ struct Solver<'s, 'a> {
     next_param: &'s Cell<usize>,
     /// Semi join RHSs made unique, with their rows
     /// (`adjust_rowcount_for_semijoins`).
-    semi_unique: RefCell<Vec<(BTreeSet<usize>, f64)>>,
+    semi_unique: RefCell<Vec<(Relids, f64)>>,
     /// `lateral_relids` of the LATERAL relations.
-    lateral: &'s HashMap<usize, BTreeSet<usize>>,
+    lateral: &'s HashMap<usize, Relids>,
     /// Their `direct_lateral_relids`.
-    direct: &'s HashMap<usize, BTreeSet<usize>>,
+    direct: &'s HashMap<usize, Relids>,
     /// [`JoinSearch::const_ecs`].
-    const_ecs: &'s [BTreeSet<usize>],
+    const_ecs: &'s [Relids],
     /// The members, btree families and collation of the classes with a
     /// constant (a unique-ified semi join key in one is redundant).
     const_classes: &'s [(Vec<Expr>, Vec<Oid>, Oid)],
@@ -2392,24 +2394,24 @@ struct Solver<'s, 'a> {
     /// The relations `innerrel_is_unique` may prove distinct.
     distinct: &'s HashMap<usize, Distinct<'a>>,
     /// [`JoinSearch::req`].
-    req: &'s HashMap<usize, BTreeSet<usize>>,
+    req: &'s HashMap<usize, Relids>,
     /// The top join relation's partial paths (for partial aggregation).
     top_partial: RefCell<Vec<Path>>,
     /// Solving a semi join's RHS: the relations outside it its paths may
     /// be parameterized by (stock joins the RHS in the same search), and
     /// the RHS relation's parameterized paths when solved.
-    outer_prels: RefCell<BTreeSet<usize>>,
+    outer_prels: RefCell<Relids>,
     /// While solving a semi or anti join's RHS: the ON conjuncts of the
     /// joins it is the RHS of (in its tables' `joininfo`, so in their
     /// parameterized paths).
     semi_on: RefCell<Vec<usize>>,
     top_param: RefCell<Vec<PPath>>,
     /// [`JoinSearch::scoped`].
-    scoped: &'s [(usize, BTreeSet<usize>)],
+    scoped: &'s [(usize, Relids)],
     /// The relations of the problem being searched when a variable-free
     /// conjunct of it is parallel restricted: that join relation isn't
     /// `consider_parallel` (no partial paths).
-    restricted: RefCell<BTreeSet<usize>>,
+    restricted: RefCell<Relids>,
     /// Eager aggregation's setup, and the top grouped relation's paths.
     eager: Option<&'s eager::Setup>,
     top_grouped: RefCell<Vec<Path>>,
@@ -2431,7 +2433,7 @@ struct Solver<'s, 'a> {
     lat_quals: &'s [Expr],
     /// Each join relation's first pair of input relations
     /// ([`super::JoinOrder`]).
-    pairs: &'s RefCell<Vec<(BTreeSet<usize>, BTreeSet<usize>)>>,
+    pairs: &'s RefCell<Vec<(Relids, Relids)>>,
     /// The level's range table length.
     nrtable: usize,
     /// The join clauses of the problem being joined (for parameterized
@@ -2503,9 +2505,9 @@ impl<'a> Solver<'_, 'a> {
 
     /// The relations outside `rels` that LATERAL references in them read
     /// (a path's `required_outer`).
-    fn req(&self, rels: &BTreeSet<usize>) -> BTreeSet<usize> {
+    fn req(&self, rels: &Relids) -> Relids {
         if self.lateral.is_empty() {
-            return BTreeSet::new();
+            return Relids::new();
         }
         (rels.iter())
             .filter_map(|r| self.lateral.get(r))
@@ -2516,7 +2518,7 @@ impl<'a> Solver<'_, 'a> {
     }
 
     /// The relations clause `c` needs (`required_relids`).
-    fn req_rels(&self, c: usize) -> BTreeSet<usize> {
+    fn req_rels(&self, c: usize) -> Relids {
         (self.req.get(&c).cloned()).unwrap_or_else(|| varnos(&self.clauses[c]))
     }
 
@@ -2533,12 +2535,10 @@ impl<'a> Solver<'_, 'a> {
     /// their selectivity is 1 / the referenced table's size.
     /// ponytail: not for semi / anti joins (stock uses the referenced
     /// relation's restriction selectivity there).
-    fn fk_sel(&self, a: &BTreeSet<usize>, b: &BTreeSet<usize>, quals: &mut Vec<usize>) -> f64 {
+    fn fk_sel(&self, a: &Relids, b: &Relids, quals: &mut Vec<usize>) -> f64 {
         let mut sel = 1.0;
         for fk in &self.ec.fks {
-            let across = |x: &BTreeSet<usize>, y: &BTreeSet<usize>| {
-                x.contains(&fk.con) && y.contains(&fk.refr)
-            };
+            let across = |x: &Relids, y: &Relids| x.contains(&fk.con) && y.contains(&fk.refr);
             if !across(a, b) && !across(b, a) {
                 continue;
             }
@@ -2580,7 +2580,7 @@ impl<'a> Solver<'_, 'a> {
 
     /// [`dummy_paths`] of a LEFT join's nullable side (`mark_dummy_rel`:
     /// a base relation's rows become 0 too).
-    fn dummy_rel(&self, list: &[Path], relids: &BTreeSet<usize>) -> Vec<Path> {
+    fn dummy_rel(&self, list: &[Path], relids: &Relids) -> Vec<Path> {
         if let [r] = relids.iter().collect::<Vec<_>>()[..] {
             self.est.mark_dummy(LVL, *r);
         }
@@ -2639,12 +2639,7 @@ impl<'a> Solver<'_, 'a> {
     }
 
     /// The hash clauses among `ids` for these sides (`hash_inner_and_outer`).
-    fn hash_clauses(
-        &self,
-        ids: &[usize],
-        outer: &BTreeSet<usize>,
-        inner: &BTreeSet<usize>,
-    ) -> Vec<(usize, bool)> {
+    fn hash_clauses(&self, ids: &[usize], outer: &Relids, inner: &Relids) -> Vec<(usize, bool)> {
         let mut out = Vec::new();
         for &i in ids {
             if !self.hashop[i] {
@@ -2683,14 +2678,14 @@ impl<'a> Solver<'_, 'a> {
     fn closure(
         &self,
         seed: &[VarKey],
-        rels: Option<&BTreeSet<usize>>,
+        rels: Option<&Relids>,
         family: Oid,
         coll: Oid,
     ) -> Vec<VarKey> {
         self.ec.closure(self.members, seed, rels, family, coll)
     }
 
-    fn member_rels(&self, v: VarKey) -> &BTreeSet<usize> {
+    fn member_rels(&self, v: VarKey) -> &Relids {
         &self.members.0[v].relids
     }
 
@@ -2706,7 +2701,7 @@ impl<'a> Solver<'_, 'a> {
 
     /// `pathkeys_useful_for_merging` + `truncate_useless_pathkeys` (no
     /// query pathkeys) for a relation of `rels`.
-    fn useful(&self, rels: &BTreeSet<usize>, mut keys: Vec<Pk>) -> Vec<Pk> {
+    fn useful(&self, rels: &Relids, mut keys: Vec<Pk>) -> Vec<Pk> {
         // pathkeys_useful_for_ordering
         let order = (keys.iter().zip(&self.qp))
             .take_while(|(k, q)| same_ec(k, q))
@@ -2957,7 +2952,7 @@ impl<'a> Solver<'_, 'a> {
     /// ponytail: no unions of clauses' outer relations (an index on
     /// columns joined to two other tables uses one of them). None for a
     /// grouped inner side (its paths are Partial Aggs, not the table's).
-    fn param_paths(&self, s: &JoinSides) -> Vec<(usize, BTreeSet<usize>, Rc<ParamPath>)> {
+    fn param_paths(&self, s: &JoinSides) -> Vec<(usize, Relids, Rc<ParamPath>)> {
         let Some(&r) = s.irels.first().filter(|_| !s.grouped_inner) else {
             return Vec::new();
         };
@@ -2965,24 +2960,24 @@ impl<'a> Solver<'_, 'a> {
         {
             return Vec::new();
         }
-        let rset = BTreeSet::from([r]);
-        let mut reqs: Vec<BTreeSet<usize>> = Vec::new();
+        let rset = Relids::from([r]);
+        let mut reqs: Vec<Relids> = Vec::new();
         // (a LATERAL relation's paths are parameterized by its references
         // too: get_baserel_parampathinfo's required_outer)
-        let lat: BTreeSet<usize> = (self.lateral.get(&r))
+        let lat: Relids = (self.lateral.get(&r))
             .map(|l| l & s.orels)
             .unwrap_or_default();
         // (and by what the outer side is: a sub-problem's relation
         // reading one outside it)
         let avail = s.orels | &self.req(s.orels);
-        let mut push = |v: BTreeSet<usize>| {
+        let mut push = |v: Relids| {
             let v = &v | &lat;
             if !v.is_empty() && v.is_subset(&avail) && !v.is_disjoint(s.orels) && !reqs.contains(&v)
             {
                 reqs.push(v);
             }
         };
-        push(BTreeSet::new());
+        push(Relids::new());
         for &c in s.quals {
             let mut v = phv_varnos(&self.clauses[c], self.phvs);
             if !self.ec.of.contains_key(&c) && v.remove(&r) {
@@ -3098,12 +3093,7 @@ impl<'a> Solver<'_, 'a> {
     /// if it had none (`compute_semi_anti_join_factors`: `rhs` and
     /// `rhs_rows` are the join's `min_righthand` side, whichever side is
     /// inner).
-    fn with_unique<'p>(
-        &self,
-        s: JoinSides<'p>,
-        rhs: &BTreeSet<usize>,
-        rhs_rows: f64,
-    ) -> JoinSides<'p> {
+    fn with_unique<'p>(&self, s: JoinSides<'p>, rhs: &Relids, rhs_rows: f64) -> JoinSides<'p> {
         let unique = self.inner_unique(&s);
         let factors = match s.factors {
             None if unique => {
@@ -3119,7 +3109,7 @@ impl<'a> Solver<'_, 'a> {
                     }
                     _ => self
                         .est
-                        .semi_factors(&quals, rhs, rhs_rows, inner_rows, LVL),
+                        .semi_factors(&quals, &bset(rhs), rhs_rows, inner_rows, LVL),
                 })
             }
             f => f,
@@ -3168,7 +3158,7 @@ impl<'a> Solver<'_, 'a> {
         let need = self.req(s.irels);
         // (not one movable into a parameterized input of the inner join:
         // that input's, as stock sees it; get_joinrel_parampathinfo)
-        let inputs: Vec<(BTreeSet<usize>, BTreeSet<usize>)> = [outer, inner]
+        let inputs: Vec<(Relids, Relids)> = [outer, inner]
             .iter()
             .filter_map(|sh| {
                 let r = shape_rels(sh);
@@ -3366,14 +3356,14 @@ impl<'a> Solver<'_, 'a> {
     /// The cheapest parameterized index scan of `r` given `req`'s rows
     /// (`get_baserel_parampathinfo`: the join clauses movable into it,
     /// one per equivalence class; `get_loop_count`).
-    fn param_path(&self, r: usize, req: BTreeSet<usize>, quals: &[usize]) -> Option<Rc<ParamPath>> {
+    fn param_path(&self, r: usize, req: Relids, quals: &[usize]) -> Option<Rc<ParamPath>> {
         let key = (r, req);
         if let Some(p) = self.ppaths.borrow().get(&key) {
             return p.clone();
         }
         let req = &key.1;
-        let rset = BTreeSet::from([r]);
-        let jr: BTreeSet<usize> = req | &rset;
+        let rset = Relids::from([r]);
+        let jr: Relids = req | &rset;
         let mut clauses: Vec<usize> = (quals.iter().copied())
             .filter(|c| {
                 let v = phv_varnos(&self.clauses[*c], self.phvs);
@@ -3479,7 +3469,7 @@ impl<'a> Solver<'_, 'a> {
             let (Some(sr), Expr::Op(op)) = (self.scanrels.get(&rel), &self.clauses[c]) else {
                 return false;
             };
-            let rels = BTreeSet::from([rel]);
+            let rels = Relids::from([rel]);
             op.args.iter().any(|a| {
                 varnos(a) == rels
                     && matches!(cost::strip(a), Expr::Var(v)
@@ -3501,7 +3491,7 @@ impl<'a> Solver<'_, 'a> {
                 true
             } else if lo == r
                 || (self.scanrels.contains_key(&lo)
-                    && self.param_path(lo, BTreeSet::from([hi]), quals).is_some())
+                    && self.param_path(lo, Relids::from([hi]), quals).is_some())
             {
                 false
             } else if let Some(f) = self.fdw_first(hi, k, lo) {
@@ -3642,7 +3632,7 @@ impl<'a> Solver<'_, 'a> {
         (r, sr): (usize, &ScanRel),
         side: &Expr,
         k: usize,
-        req: &BTreeSet<usize>,
+        req: &Relids,
     ) -> bool {
         let cat = self.est.cat;
         let Expr::Var(v) = cost::strip(side) else {
@@ -3656,7 +3646,7 @@ impl<'a> Solver<'_, 'a> {
         };
         let outer_made = self.scanrels.get(&x).is_some_and(|xr| {
             (self.ec.keys[k].iter()).any(|&m| {
-                *self.member_rels(m) == BTreeSet::from([x])
+                *self.member_rels(m) == Relids::from([x])
                     && matches!(cost::strip(&self.members.0[m].expr), Expr::Var(ov)
                         if ov.varattno > 0
                         && indexed_col(cat, xr.relid, ov.varattno, &self.ec.ecs[k].families))
@@ -3682,7 +3672,7 @@ impl<'a> Solver<'_, 'a> {
         &self,
         sr: &ScanRel,
         plain: &Plan,
-        req: &BTreeSet<usize>,
+        req: &Relids,
         ppi: &[Expr],
     ) -> Option<(Plan, [f64; 3])> {
         let cat = self.est.cat;
@@ -3745,7 +3735,7 @@ impl<'a> Solver<'_, 'a> {
         (ppi, classes): (&[Expr], &[Option<usize>]),
         ecs: &[(Expr, usize)],
         loop_count: f64,
-        (req, lateral): (&BTreeSet<usize>, bool),
+        (req, lateral): (&Relids, bool),
     ) -> Option<(Plan, [f64; 3], u32)> {
         // the plain Append, or the Parallel Append under a Gather when that
         // is cheaper (add_path dropped the plain one; its members are in
@@ -3931,14 +3921,14 @@ impl<'a> Solver<'_, 'a> {
     /// nested loop's parameters (one per Var).
     /// `v` is a join PlaceHolderVar computed within `req`: a parameter
     /// (replace_nestloop_param_placeholdervar).
-    fn phv_param(&self, v: &Var, req: &BTreeSet<usize>) -> bool {
+    fn phv_param(&self, v: &Var, req: &Relids) -> bool {
         (self.phvs.iter()).any(|p| (p.0, p.1) == (v.varno, v.varattno) && p.3.is_subset(req))
     }
 
     /// A join clause moved into a scan parameterized by `req`: its join
     /// PlaceHolderVars not computed within `req` are their expressions
     /// (setrefs.c fix_scan_expr).
-    fn scan_phvs(&self, e: &Expr, req: &BTreeSet<usize>) -> Expr {
+    fn scan_phvs(&self, e: &Expr, req: &Relids) -> Expr {
         let mut e = e.clone();
         crate::nodes::read::map_vars(&mut e, 0, &mut |v, depth| {
             if v.varlevelsup != 0 || depth != 0 {
@@ -3958,12 +3948,7 @@ impl<'a> Solver<'_, 'a> {
         e
     }
 
-    fn parameterize(
-        &self,
-        e: &Expr,
-        req: &BTreeSet<usize>,
-        params: &mut Vec<(usize, Expr)>,
-    ) -> Expr {
+    fn parameterize(&self, e: &Expr, req: &Relids, params: &mut Vec<(usize, Expr)>) -> Expr {
         let mut e = e.clone();
         crate::nodes::read::map_vars(&mut e, 0, &mut |v, depth| {
             if v.varlevelsup != 0
@@ -3999,7 +3984,7 @@ impl<'a> Solver<'_, 'a> {
 
     /// The width of the table scans' reltarget columns of `rels` that
     /// nothing above their join needs.
-    fn unneeded_width(&self, rels: &BTreeSet<usize>) -> i32 {
+    fn unneeded_width(&self, rels: &Relids) -> i32 {
         let Some(rt) = self.est.reltarget_cur else {
             return 0;
         };
@@ -4089,7 +4074,7 @@ impl<'a> Solver<'_, 'a> {
     /// The Gather bits the planner hooks clear from the join relation of
     /// `relids` and its partitionwise outcome (1: only partitionwise, -1:
     /// no Append, 0: either; `joinrel_setup_hook`'s `pgs_mask`).
-    fn rel_advice(&self, relids: &BTreeSet<usize>) -> (u64, i8) {
+    fn rel_advice(&self, relids: &Relids) -> (u64, i8) {
         let Some(level) = self.jadv else {
             return (0, 0);
         };
@@ -4141,7 +4126,7 @@ impl<'a> Solver<'_, 'a> {
         let Some(level) = self.jadv else {
             return true;
         };
-        let v = |r: &BTreeSet<usize>| r.iter().copied().collect::<Vec<_>>();
+        let v = |r: &Relids| r.iter().copied().collect::<Vec<_>>();
         let hooks = &self.env.planner_hooks;
         crate::modules::join_path_mask(hooks, level, &v(s.orels), &v(s.irels), s.jointype) & bit
             != 0
@@ -4680,7 +4665,7 @@ impl<'a> Solver<'_, 'a> {
         list: &mut Vec<Path>,
         s: &JoinSides,
         o: &Path,
-        pps: &[(usize, BTreeSet<usize>, Rc<ParamPath>)],
+        pps: &[(usize, Relids, Rc<ParamPath>)],
         pathkeys: &[Pk],
         (lat_keys, lat_plan): (&[Expr], &[Expr]),
     ) {
@@ -5234,8 +5219,8 @@ impl<'a> Solver<'_, 'a> {
     }
 
     /// An item's paths and partial paths (a table's partial scans).
-    fn item(&self, it: &Item) -> Result<(Vec<Path>, Vec<Path>, BTreeSet<usize>)> {
-        let mut rels = BTreeSet::new();
+    fn item(&self, it: &Item) -> Result<(Vec<Path>, Vec<Path>, Relids)> {
+        let mut rels = Relids::new();
         item_rels(it, &mut rels);
         let (paths, mut plist): (Vec<Path>, Vec<Path>) = match it {
             Item::Rel(r) => (
@@ -5305,7 +5290,7 @@ impl<'a> Solver<'_, 'a> {
 
     /// A merge-joinable clause between these sides (stock's
     /// `select_mergejoin_clauses`, any operands).
-    fn mergeable(&self, c: usize, a: &BTreeSet<usize>, b: &BTreeSet<usize>) -> bool {
+    fn mergeable(&self, c: usize, a: &Relids, b: &Relids) -> bool {
         let Expr::Op(o) = &self.clauses[c] else {
             return false;
         };
@@ -5382,8 +5367,8 @@ impl<'a> Solver<'_, 'a> {
     fn outer_join_paths(
         &self,
         oj: &OuterJoin,
-        (l, lp, lrels): (Vec<Path>, Vec<Path>, BTreeSet<usize>),
-        (r, rp, rrels): (Vec<Path>, Vec<Path>, BTreeSet<usize>),
+        (l, lp, lrels): (Vec<Path>, Vec<Path>, Relids),
+        (r, rp, rrels): (Vec<Path>, Vec<Path>, Relids),
     ) -> Result<(Vec<Path>, Vec<Path>)> {
         // a RIGHT join is a LEFT join the other way around
         let ((a, ap, arels), (mut b, bp, brels), jt) = match oj.jointype {
@@ -5393,7 +5378,7 @@ impl<'a> Solver<'_, 'a> {
         // populate_joinrel_with_paths: an empty outer side, or both sides
         // of a FULL join, empty the join; a constant FALSE join clause
         // empties a LEFT join's nullable side
-        let jrels: BTreeSet<usize> = arels.union(&brels).copied().collect();
+        let jrels: Relids = &arels | &brels;
         if jt == JoinType::Left {
             if self.is_dummy(&a) || self.const_false(&oj.filter) {
                 return Ok((dummy_join(&a, &b, jt, &jrels), Vec::new()));
@@ -5411,7 +5396,7 @@ impl<'a> Solver<'_, 'a> {
             cb.est.rows,
             &self.exprs(&oj.on),
             &self.exprs(&oj.filter),
-            &BTreeSet::new(),
+            &Default::default(),
             0.0,
             LVL,
         );
@@ -5494,7 +5479,7 @@ impl<'a> Solver<'_, 'a> {
                     joinqual: oj.on.clone(),
                     qual: oj.filter.clone(),
                     unique: None,
-                    req: BTreeSet::new(),
+                    req: Relids::new(),
                     size: Some((rows, e.width)),
                 }),
             });
@@ -5507,9 +5492,9 @@ impl<'a> Solver<'_, 'a> {
     fn left_paths(
         &self,
         (list, plist): (&mut Vec<Path>, &mut Vec<Path>),
-        (a, arels, ap): (&[Path], &BTreeSet<usize>, &[Path]),
-        (b, brels, bp): (&[Path], &BTreeSet<usize>, &[Path]),
-        jrels: &BTreeSet<usize>,
+        (a, arels, ap): (&[Path], &Relids, &[Path]),
+        (b, brels, bp): (&[Path], &Relids, &[Path]),
+        jrels: &Relids,
         on: &[usize],
         filter: &[usize],
         rows: f64,
@@ -5562,8 +5547,8 @@ impl<'a> Solver<'_, 'a> {
     }
 
     /// A sub-problem's paths, partial paths and relations.
-    fn side(&self, p: &Problem) -> Result<(Vec<Path>, Vec<Path>, BTreeSet<usize>)> {
-        let mut rels = BTreeSet::new();
+    fn side(&self, p: &Problem) -> Result<(Vec<Path>, Vec<Path>, Relids)> {
+        let mut rels = Relids::new();
         problem_rels(p, &mut rels);
         let paths = self.solve(p)?;
         Ok((paths, self.top_partial.take(), rels))
@@ -5672,7 +5657,7 @@ impl<'a> Solver<'_, 'a> {
         let base: Vec<_> = (p.items.iter())
             .map(|it| {
                 if let Item::Semi(sj) = it {
-                    let mut own = BTreeSet::new();
+                    let mut own = Relids::new();
                     item_rels(it, &mut own);
                     *self.outer_prels.borrow_mut() = &all - &own;
                     *self.semi_on.borrow_mut() = semi_on.iter().chain(&sj.on).copied().collect();
@@ -5687,7 +5672,7 @@ impl<'a> Solver<'_, 'a> {
         *self.outer_prels.borrow_mut() = outer.clone();
         // (after the items' own searches)
         *self.restricted.borrow_mut() = match self.consts_parallel_ok(p) {
-            true => BTreeSet::new(),
+            true => Relids::new(),
             false => &all - &outer,
         };
         let mut rels: Vec<JoinRel> = Vec::new();
@@ -5773,7 +5758,7 @@ impl<'a> Solver<'_, 'a> {
             }
         }
         // the base relations' parameterized paths
-        let prels: BTreeSet<usize> = (p.items.iter().zip(&rels))
+        let prels: Relids = (p.items.iter().zip(&rels))
             .filter(|(it, _)| !matches!(it, Item::Semi(_)))
             .flat_map(|(_, r)| r.relids.iter().copied())
             .chain(outer.iter().copied())
@@ -5804,7 +5789,7 @@ impl<'a> Solver<'_, 'a> {
             }
         }
         // the items each clause reads
-        let item_mask = |r: &BTreeSet<usize>| {
+        let item_mask = |r: &Relids| {
             (0..rels.len())
                 .filter(|&k| !rels[k].relids.is_disjoint(r))
                 .fold(0, |m, k| m | 1 << k)
@@ -5890,16 +5875,16 @@ impl<'a> Solver<'_, 'a> {
         let mut lat_pairs = Vec::new();
         for (&r, refs) in self.direct {
             for &x in refs {
-                let m = item_mask(&BTreeSet::from([r, x]));
+                let m = item_mask(&Relids::from([r, x]));
                 if m.count_ones() > 1 {
                     lat_pairs.push(m);
                 }
             }
         }
         let n = rels.len();
-        let item_rels: Vec<BTreeSet<usize>> = rels.iter().map(|r| r.relids.clone()).collect();
-        let items: Vec<&BTreeSet<usize>> = item_rels.iter().collect();
-        let mask_rels = |m: Mask| -> BTreeSet<usize> {
+        let item_rels: Vec<Relids> = rels.iter().map(|r| r.relids.clone()).collect();
+        let items: Vec<&Relids> = item_rels.iter().collect();
+        let mask_rels = |m: Mask| -> Relids {
             (0..n)
                 .filter(|&k| m & 1 << k != 0)
                 .flat_map(|k| item_rels[k].iter().copied())
@@ -6066,7 +6051,7 @@ impl<'a> Solver<'_, 'a> {
                         fdw: None,
                         fdw_tried: false,
                         mask: 0,
-                        relids: BTreeSet::new(),
+                        relids: Relids::new(),
                         rows: 0.0,
                         paths: Vec::new(),
                         partial: Vec::new(),
@@ -6190,7 +6175,7 @@ impl<'a> Solver<'_, 'a> {
         }
         let mut paths = top.paths.clone();
         if !p.consts.is_empty() {
-            let mut relids = BTreeSet::new();
+            let mut relids = Relids::new();
             problem_rels(p, &mut relids);
             if p.consts.iter().any(|&c| is_const_false(&self.clauses[c])) {
                 let best = cheapest(&paths);
@@ -6269,7 +6254,7 @@ impl<'a> Solver<'_, 'a> {
     /// problem's top ([`Builder::gate`] checks it where they are first
     /// joined, which a partitionwise or foreign join doesn't show).
     // ponytail: no partitionwise or foreign join of them then
-    fn covers_scope(&self, relids: &BTreeSet<usize>) -> bool {
+    fn covers_scope(&self, relids: &Relids) -> bool {
         self.scoped.iter().any(|(_, s)| s.is_subset(relids))
     }
 
@@ -6289,7 +6274,7 @@ impl<'a> Solver<'_, 'a> {
 
     /// `relids`' paths check a parallel-restricted pseudoconstant
     /// ([`Builder::gate`]): the relation isn't `consider_parallel`.
-    fn gate_unsafe(&self, relids: &BTreeSet<usize>) -> bool {
+    fn gate_unsafe(&self, relids: &Relids) -> bool {
         *self.restricted.borrow() == *relids
             || (self.scoped.iter()).any(|(c, s)| {
                 s.is_subset(relids) && !super::parallel::safe(self.est.cat, [&self.clauses[*c]])
@@ -6302,10 +6287,10 @@ impl<'a> Solver<'_, 'a> {
     /// `b` reads `a` and `a` reads `b`.
     fn lateral_legal(
         &self,
-        a: &BTreeSet<usize>,
-        b: &BTreeSet<usize>,
+        a: &Relids,
+        b: &Relids,
         m: Mask,
-        items: &[&BTreeSet<usize>],
+        items: &[&Relids],
         ojs: &[SjMask],
         semis: &[(usize, &SemiJoin, Mask)],
     ) -> Option<(bool, bool)> {
@@ -6320,7 +6305,7 @@ impl<'a> Solver<'_, 'a> {
         // (an indirect reference only: join what it goes through first)
         // (a join PlaceHolderVar's references are direct once `y` has all
         // its relations: add_placeholders_to_joinrel)
-        let direct = |x: &BTreeSet<usize>, y: &BTreeSet<usize>| {
+        let direct = |x: &Relids, y: &Relids| {
             (y.iter())
                 .filter_map(|r| self.direct.get(r))
                 .any(|d| !d.is_disjoint(x))
@@ -6334,12 +6319,12 @@ impl<'a> Solver<'_, 'a> {
         // a LATERAL reference the join leaves open must be supplyable by
         // a relation that can join it later: not on the inner side of an
         // outer join with it, nor reading it (min_join_parameterization)
-        let jrels: BTreeSet<usize> = a | b;
+        let jrels: Relids = a | b;
         let open = self.req(&jrels);
         if open.is_empty() {
             return Some((fwd, rev));
         }
-        let rels_of = |mask: Mask| -> BTreeSet<usize> {
+        let rels_of = |mask: Mask| -> Relids {
             (items.iter().enumerate())
                 .filter(|&(k, _)| mask & 1 << k != 0)
                 .flat_map(|(_, r)| r.iter().copied())
@@ -6389,7 +6374,7 @@ impl<'a> Solver<'_, 'a> {
             return None;
         };
         let cat = self.est.cat;
-        if f.operation.is_some() || !self.req(&BTreeSet::from([r])).is_empty() {
+        if f.operation.is_some() || !self.req(&Relids::from([r])).is_empty() {
             return None;
         }
         let routine = crate::fdw::routine_by_relid(cat, *relid).ok()?;
@@ -6466,7 +6451,7 @@ impl<'a> Solver<'_, 'a> {
     /// foreign join's remote EXPLAIN's (`build_tlist_to_deparse`).
     /// ponytail: by relation, not in the join's column order (the
     /// estimate doesn't depend on it).
-    fn fdw_target(&self, s: &BTreeSet<usize>) -> Vec<Expr> {
+    fn fdw_target(&self, s: &Relids) -> Vec<Expr> {
         let mut out = Vec::new();
         for &r in s {
             let scan = self.plans.get(&r).and_then(|ps| ps.first()).map(|p| &p.0);
@@ -6504,8 +6489,8 @@ impl<'a> Solver<'_, 'a> {
         &self,
         local: &[Path],
         (o, i): (&FdwRel, &FdwRel),
-        (o_rels, i_rels): (&BTreeSet<usize>, &BTreeSet<usize>),
-        jrels: &BTreeSet<usize>,
+        (o_rels, i_rels): (&Relids, &Relids),
+        jrels: &Relids,
         jointype: JoinType,
         restrict: Vec<(usize, bool)>,
         (rows, width): (f64, i32),
@@ -6549,7 +6534,7 @@ impl<'a> Solver<'_, 'a> {
         let routine = crate::fdw::routine_by_relid(cat, o.relid).ok()?;
         // (a class-made clause as whichever made it first built it, as
         // Builder::joined orients it)
-        let first = |s: &BTreeSet<usize>| s.first().copied();
+        let first = |s: &Relids| s.first().copied();
         let lower = if first(o_rels) < first(i_rels) {
             o_rels
         } else {
@@ -6583,7 +6568,7 @@ impl<'a> Solver<'_, 'a> {
             phv_inside: (self.phvs.iter()).any(|p| p.3.is_subset(jrels) && p.3 != *jrels),
             index,
             lvl: LVL,
-            target: &|s| self.fdw_target(s),
+            target: &|s| self.fdw_target(&s.iter().collect()),
         };
         let path_of =
             |private: crate::fdw::RelPrivate, fp: crate::fdw::ForeignPath, keys: Vec<Pk>| {
@@ -6739,7 +6724,7 @@ impl<'a> Solver<'_, 'a> {
     ) -> Option<(usize, Vec<usize>, eager::Kind)> {
         let (m1, m2) = (rels[r1].mask, rels[r2].mask);
         let m = m1 | m2;
-        let items: Vec<&BTreeSet<usize>> = (rels.iter())
+        let items: Vec<&Relids> = (rels.iter())
             .take_while(|r| r.mask.count_ones() == 1)
             .map(|r| &r.relids)
             .collect();
@@ -6748,7 +6733,7 @@ impl<'a> Solver<'_, 'a> {
         // (the problem's relations outside semi joins' RHSs; a child
         // join's: over its partitions)
         let kp = self.kid_param.borrow().clone();
-        let prels: BTreeSet<usize> = match &kp {
+        let prels: Relids = match &kp {
             Some((p, _)) => p.clone(),
             None => (items.iter().enumerate())
                 .filter(|(k, _)| !semis.iter().any(|s| s.0 == *k))
@@ -6860,7 +6845,7 @@ impl<'a> Solver<'_, 'a> {
                             rels[b].rows * fk,
                             &self.exprs(&kept(&sj.on)),
                             &self.exprs(&kept(&restrict)),
-                            &BTreeSet::new(),
+                            &Default::default(),
                             0.0,
                             LVL,
                         )
@@ -6871,7 +6856,7 @@ impl<'a> Solver<'_, 'a> {
                         rels[b].rows,
                         &self.exprs(&restrict),
                         &[],
-                        &rels[b].relids,
+                        &bset(&rels[b].relids),
                         rels[b].rows,
                         LVL,
                     ),
@@ -6886,7 +6871,7 @@ impl<'a> Solver<'_, 'a> {
                         )
                     }
                 };
-                let relids = rels[r1].relids.union(&rels[r2].relids).copied().collect();
+                let relids = &rels[r1].relids | &rels[r2].relids;
                 // build_joinrel_tlist's order: make_join_rel's rel1 then
                 // rel2, swapped to an outer or semi join's sides
                 (self.pairs.borrow_mut())
@@ -6928,7 +6913,7 @@ impl<'a> Solver<'_, 'a> {
             && let Some(ji) = self.joininfo.borrow().as_ref()
         {
             let jrels = &rels[j].relids;
-            let into = |x: &BTreeSet<usize>, cl: (usize, Option<usize>)| {
+            let into = |x: &Relids, cl: (usize, Option<usize>)| {
                 self.movable(cl, x, &(&self.req(x) | &need), psjs)
             };
             for &(c, on) in ji {
@@ -7113,7 +7098,7 @@ impl<'a> Solver<'_, 'a> {
             };
             let factors =
                 self.est
-                    .join_factors(jointype, &quals, &[], rhs, rhs_rows, inner_rows, LVL);
+                    .join_factors(jointype, &quals, &[], &bset(rhs), rhs_rows, inner_rows, LVL);
             let (outer, orels, inner, irels) = if swap {
                 (paths, prels, &other.paths[..], &other.relids)
             } else {
@@ -7453,7 +7438,7 @@ impl Planner<'_, '_> {
         ) else {
             return;
         };
-        let rel = BTreeSet::from([r]);
+        let rel = Relids::from([r]);
         // the query pathkeys as expressions of `r` (find_em_for_rel)
         let own: Option<Vec<super::indxpath::PathKey>> = (w.pathkeys.iter())
             .map(|pk| {
@@ -7563,14 +7548,14 @@ impl Planner<'_, '_> {
         if from.len() < 2 && !matches!(from.first(), Some(JoinNode::Join(_))) {
             return None;
         }
-        let mut all = BTreeSet::new();
+        let mut all = Relids::new();
         from.iter().for_each(|n| rels_of(n, &mut all));
         // lateral_relids (initsplan.c create_lateral_join_info): VALUES and
         // subqueries reading other FROM items run as the inner side of
         // nested loops supplying them.
         let mut lateral = HashMap::default();
         for &r in &all {
-            let refs: BTreeSet<usize> = match &q.rte(r).kind {
+            let refs: Relids = match &q.rte(r).kind {
                 RteKind::Function { functions, .. } => (functions.iter())
                     .flat_map(|f| f.funcexpr.vars())
                     .filter(|v| v.varlevelsup == 0 && v.varno != r)
@@ -7592,7 +7577,7 @@ impl Planner<'_, '_> {
                     .flat_map(|v| var_rels(q, v))
                     .collect(),
                 RteKind::Subquery(sq) => {
-                    let mut refs = BTreeSet::new();
+                    let mut refs = Relids::new();
                     super::walk_lateral(sq, &mut |e, depth| {
                         if let Expr::Var(v) = e
                             && v.varlevelsup == depth
@@ -7611,7 +7596,7 @@ impl Planner<'_, '_> {
                     });
                     refs
                 }
-                _ => BTreeSet::new(),
+                _ => Relids::new(),
             };
             // (and a table computing lateral PlaceHolderVars: ph_lateral)
             let mut refs = refs;
@@ -7706,10 +7691,10 @@ impl Planner<'_, '_> {
             })
             .collect();
         // (have_relevant_eclass_joinclause counts a class with a constant)
-        let const_ecs: Vec<BTreeSet<usize>> = (b.ecs.0.iter())
+        let const_ecs: Vec<Relids> = (b.ecs.0.iter())
             .filter(|ec| ec.has_const())
             .map(|ec| ec.members.iter().flat_map(|m| m.relids.iter()).collect())
-            .filter(|r: &BTreeSet<usize>| r.len() > 1)
+            .filter(|r: &Relids| r.len() > 1)
             .collect();
         b.base_clauses(&mut top);
         for c in vol {
@@ -7730,8 +7715,8 @@ impl Planner<'_, '_> {
             // (a scan's: its table)
             phvs: (q.placeholders.iter())
                 .map(|p| match p.eval_at.is_empty() {
-                    true => BTreeSet::from([p.rti]),
-                    false => p.eval_at.clone(),
+                    true => Relids::from([p.rti]),
+                    false => p.eval_at.iter().collect(),
                 })
                 .collect(),
             gating: Vec::new(),
@@ -7756,11 +7741,11 @@ impl Planner<'_, '_> {
         // the transitive closure
         let direct = lateral.clone();
         for p in q.placeholders.iter().filter(|p| p.eval_at.len() > 1) {
-            let refs: BTreeSet<usize> = (level0(&p.expr).into_iter())
+            let refs: Relids = (level0(&p.expr).into_iter())
                 .filter(|r| all.contains(r) && !p.eval_at.contains(r))
                 .collect();
             if !refs.is_empty() {
-                for r in p.eval_at.intersection(&all) {
+                for r in p.eval_at.iter().filter(|r| all.contains(r)) {
                     lateral.entry(*r).or_default().extend(&refs);
                 }
             }
@@ -7792,7 +7777,7 @@ impl Planner<'_, '_> {
     /// `match_foreign_keys_to_quals`: the enforced foreign keys between
     /// two plain (non-inheritance) tables of `all` whose every column
     /// an equivalence class or join clauses equate.
-    fn foreign_keys(&self, all: &BTreeSet<usize>, ecs: &[Ec], clauses: &[Expr]) -> Vec<Fk<FkEc>> {
+    fn foreign_keys(&self, all: &Relids, ecs: &[Ec], clauses: &[Expr]) -> Vec<Fk<FkEc>> {
         let (cat, q) = (self.cat, self.q);
         let Some(env) = self.g.env else {
             return Vec::new();
@@ -7905,21 +7890,21 @@ impl Planner<'_, '_> {
     fn attr_needed(
         &self,
         clauses: &[Expr],
-        req: &HashMap<usize, BTreeSet<usize>>,
-        scopes: &HashMap<usize, BTreeSet<usize>>,
+        req: &HashMap<usize, Relids>,
+        scopes: &HashMap<usize, Relids>,
         ecs: &[Ec],
         phvs: &[JoinPhv],
     ) -> super::AttrNeeded {
         let q = self.q;
         let mut need = super::AttrNeeded::default();
-        let mut add = |e: &Expr, at: &BTreeSet<usize>| {
+        let mut add = |e: &Expr, at: &Relids| {
             for v in e.vars().into_iter().filter(|v| v.varlevelsup == 0) {
                 need.entry((v.varno, v.varattno))
                     .or_default()
-                    .push(at.clone());
+                    .push(bset(at));
             }
         };
-        let top = BTreeSet::new();
+        let top = Relids::new();
         // (a foreign table's whole row: its whole-row Var)
         let mut upper: Vec<&Expr> = Vec::new();
         for t in &q.target_list {
@@ -7973,7 +7958,7 @@ impl Planner<'_, '_> {
             if let RteKind::Group { exprs } = &rte.kind {
                 upper.extend(exprs);
             }
-            let here = BTreeSet::from([i + 1]);
+            let here = Relids::from([i + 1]);
             for e in rte
                 .security_quals
                 .iter()
@@ -8009,9 +7994,9 @@ impl Planner<'_, '_> {
         }
         for p in &q.placeholders {
             let at = if p.eval_at.is_empty() {
-                BTreeSet::from([p.rti])
+                Relids::from([p.rti])
             } else {
-                p.eval_at.clone()
+                p.eval_at.iter().collect()
             };
             add(&p.expr, &at);
         }
@@ -8050,7 +8035,7 @@ impl Planner<'_, '_> {
             }
         }
         for ec in ecs.iter().filter(|ec| !ec.has_const()) {
-            let at: BTreeSet<usize> = ec.members.iter().flat_map(|m| m.relids.iter()).collect();
+            let at: Relids = ec.members.iter().flat_map(|m| m.relids.iter()).collect();
             for m in &ec.members {
                 add(&m.expr, &at);
             }
@@ -8064,7 +8049,7 @@ impl Planner<'_, '_> {
         }
         // a subquery's output nothing reads (remove_unused_subquery_outputs
         // nulled it) has an empty attr_needed: needed at no join
-        let mut read = BTreeSet::new();
+        let mut read = std::collections::BTreeSet::new();
         walk_query(q, 0, &mut |e, d| {
             if let Expr::Var(v) = e
                 && v.varlevelsup == d
@@ -8084,7 +8069,7 @@ impl Planner<'_, '_> {
                 if !read.contains(&(i + 1, t.resno)) {
                     need.entry((i + 1, t.resno))
                         .or_default()
-                        .push(BTreeSet::from([i + 1]));
+                        .push([i + 1].into());
                 }
             }
         }
@@ -8104,7 +8089,7 @@ impl Planner<'_, '_> {
         &mut self,
         top: &Problem,
         clauses: &[Expr],
-        lateral: &HashMap<usize, BTreeSet<usize>>,
+        lateral: &HashMap<usize, Relids>,
     ) {
         let (cat, q) = (self.cat, self.q);
         let Some(env) = self.g.env else { return };
@@ -8117,7 +8102,7 @@ impl Planner<'_, '_> {
                 continue;
             }
             let rels = varnos(e);
-            for &r in rels.difference(&nullable) {
+            for &r in &(&rels - &nullable) {
                 // join_clause_is_movable_to
                 if lateral.contains_key(&r)
                     || rels
@@ -8198,7 +8183,7 @@ impl Planner<'_, '_> {
         let mut info = EcInfo::default();
         // the top join domain's classes: GROUP BY keys equal to an
         // earlier one's are redundant (processed_groupClause)
-        let mut nulls = BTreeSet::new();
+        let mut nulls = std::collections::BTreeSet::new();
         for n in &self.q.jointree.fromlist {
             super::nullable(n, &mut nulls);
         }
@@ -8358,7 +8343,7 @@ impl Planner<'_, '_> {
             // matches allpaths.c get_useful_pathkeys_for_relation: the
             // leading ones with a class member of this relation alone,
             // parallel safe (find_em_expr_usable_for_sorting_rel)
-            let rel = BTreeSet::from([r]);
+            let rel = Relids::from([r]);
             let gather = (pathkeys.iter())
                 .map_while(|pk| {
                     let m = members.find(&pk.expr)?;
@@ -8922,7 +8907,7 @@ impl Planner<'_, '_> {
         // (EXPLAIN finds a join's relations by the tables it scans: an
         // inheritance parent's members' too)
         let inh = &self.inh;
-        let expand = |s: BTreeSet<usize>| {
+        let expand = |s: Relids| {
             let mut out = s.clone();
             let mut todo: Vec<usize> = s.into_iter().collect();
             while let Some(r) = todo.pop() {
@@ -8939,16 +8924,16 @@ impl Planner<'_, '_> {
             pairs
                 .into_inner()
                 .into_iter()
-                .map(|(a, b)| (expand(a), expand(b))),
+                .map(|(a, b)| (bset(&expand(a)), bset(&expand(b)))),
         );
-        (jo.phv_at).extend(phvs.iter().map(|p| ((p.0, p.1), p.3.clone())));
+        (jo.phv_at).extend(phvs.iter().map(|p| ((p.0, p.1), bset(&p.3))));
         self.presorted = sorted.0;
         // (partly sorted: an incremental sort's presorted keys)
         if !sorted.0 && sorted.1 > 0 {
             self.scan_order = self.clauses_of(&order[..sorted.1]);
         }
         // (check_index_predicates runs for these)
-        let partial_idx: BTreeSet<usize> = (srels.iter().copied())
+        let partial_idx: Relids = (srels.iter().copied())
             .filter(|&r| {
                 let relid = self.q.rte_relid(r);
                 relid != 0 && cat.indexes_of(relid).any(|i| i.indpred.is_some())
@@ -8979,7 +8964,7 @@ impl Planner<'_, '_> {
                 }
             }
         }
-        let top_rels: BTreeSet<usize> = srels.iter().copied().collect();
+        let top_rels: Relids = srels.iter().copied().collect();
         let next_param = Cell::new(nparams);
         let (pending, bpvars) = (RefCell::default(), RefCell::default());
         let rels: HashMap<usize, (Oid, bool)> = (self.q.rtable.iter().enumerate())
@@ -9045,8 +9030,8 @@ impl Planner<'_, '_> {
 /// The inner join clauses and outer joins' ON clauses of a problem.
 /// The inner join clauses under `p`, each with the relations it can't
 /// restrict (an outer join's, or a LEFT join's nullable side, below it).
-fn or_candidates(p: &Problem, out: &mut Vec<(usize, BTreeSet<usize>)>) {
-    let mut nullable = BTreeSet::new();
+fn or_candidates(p: &Problem, out: &mut Vec<(usize, Relids)>) {
+    let mut nullable = Relids::new();
     for sj in &p.ojs {
         nullable.extend(&sj.syn_r);
     }
@@ -9088,7 +9073,7 @@ fn extract_or_clause(cat: &catalog::CatalogSnapshot, e: &Expr, r: usize) -> Opti
         for c in conj {
             if is_or(c) {
                 subs.extend(extract_or_clause(cat, c, r));
-            } else if varnos(c) == BTreeSet::from([r])
+            } else if varnos(c) == Relids::from([r])
                 && !func_volatility(cat, c, b'v')
                 && !equivclass::has_sub(c)
             {
@@ -9328,7 +9313,7 @@ impl EcInfo {
         &self,
         members: &Members,
         seed: &[VarKey],
-        rels: Option<&BTreeSet<usize>>,
+        rels: Option<&Relids>,
         family: Oid,
         coll: Oid,
     ) -> Vec<VarKey> {
@@ -9364,8 +9349,8 @@ impl EcInfo {
         &self,
         members: &Members,
         k: usize,
-        outer: &BTreeSet<usize>,
-        inner: &BTreeSet<usize>,
+        outer: &Relids,
+        inner: &Relids,
     ) -> Vec<usize> {
         let rels = |m: VarKey| &members.0[m].relids;
         let join = outer | inner;
@@ -9435,9 +9420,9 @@ fn param_clauses(s: &Shape, out: &mut Vec<usize>) {
     }
 }
 
-fn shape_rels(s: &Shape) -> BTreeSet<usize> {
+fn shape_rels(s: &Shape) -> Relids {
     match s {
-        Shape::Rel(r, _) | Shape::Param(r, _) => BTreeSet::from([*r]),
+        Shape::Rel(r, _) | Shape::Param(r, _) => Relids::from([*r]),
         Shape::Dummy(c, _)
         | Shape::Gate(c, _)
         | Shape::Unique { child: c, .. }
@@ -9481,7 +9466,7 @@ fn index_made(
     q: &Query,
     info: &EcInfo,
     clauses: &[Expr],
-    lateral: &HashMap<usize, BTreeSet<usize>>,
+    lateral: &HashMap<usize, Relids>,
 ) -> HashMap<usize, bool> {
     let col = |e: &Expr| match cost::strip(e) {
         Expr::Var(v) if v.varlevelsup == 0 && v.varattno > 0 && v.varnullingrels.is_empty() => {
@@ -9605,7 +9590,7 @@ struct Builder<'b> {
     /// The partition positions' clauses (partitionwise joins).
     kids: &'b [partwise::Kid],
     /// The relations with a partial index.
-    partial: &'b BTreeSet<usize>,
+    partial: &'b Relids,
     /// The next executor parameter.
     next_param: &'b Cell<usize>,
     /// The nested loop parameters the plans built so far read that no
@@ -9625,9 +9610,9 @@ struct Builder<'b> {
     /// [`super::Level::reltarget`].
     reltarget: &'b HashMap<usize, super::AttSet>,
     /// The level's relations and its final target list's Vars.
-    top: (&'b BTreeSet<usize>, &'b [(usize, i16)]),
+    top: (&'b Relids, &'b [(usize, i16)]),
     /// [`JoinSearch::scoped`].
-    scoped: &'b [(usize, BTreeSet<usize>)],
+    scoped: &'b [(usize, Relids)],
 }
 
 /// The type btree family `fam` sorts `t` as (`em_datatype`: a varchar
@@ -9651,15 +9636,17 @@ fn needed_above(
     scan_only: &super::HashSet<(usize, i16)>,
     kid: Option<&partwise::Kid>,
     c: &(usize, i16),
-    rels: &BTreeSet<usize>,
+    rels: &Relids,
 ) -> bool {
     if let Some(k) = kid {
         let (pc, prels) = k.parent_col(*c, rels);
         return needed_above(attr_needed, scan_only, None, &pc, &prels);
     }
     !scan_only.contains(c)
-        && (attr_needed.get(c))
-            .is_none_or(|at| at.iter().any(|s| s.is_empty() || !s.is_subset(rels)))
+        && (attr_needed.get(c)).is_none_or(|at| {
+            at.iter()
+                .any(|s| s.is_empty() || !s.iter().all(|r| rels.contains(r)))
+        })
 }
 
 /// Local join path `s` with its foreign join inputs replaced by their
@@ -9765,14 +9752,14 @@ pub(super) fn foreign_whole_row(
 
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
 /// expression and `ph_eval_at`.
-pub(super) type JoinPhv = (usize, i16, Expr, BTreeSet<usize>);
+pub(super) type JoinPhv = (usize, i16, Expr, Relids);
 
 /// [`Builder::with_phvs`].
 // matches src/backend/optimizer/util/placeholder.c add_placeholders_to_joinrel
 pub(super) fn with_phvs(
     join: Plan,
-    o: &BTreeSet<usize>,
-    i: &BTreeSet<usize>,
+    o: &Relids,
+    i: &Relids,
     phvs: &[JoinPhv],
     phv_only: &super::HashSet<(usize, i16)>,
     scan_only: &super::HashSet<(usize, i16)>,
@@ -9919,7 +9906,7 @@ impl Builder<'_> {
         &self,
         inner: &mut Plan,
         r: usize,
-        outer: &BTreeSet<usize>,
+        outer: &Relids,
         jointype: JoinType,
         joinqual: &mut Vec<Expr>,
         qual: &mut Vec<Expr>,
@@ -9997,7 +9984,7 @@ impl Builder<'_> {
         }
         // (a table's: clauses of its LATERAL references only, its
         // `required_outer`: join_clause_is_movable_into)
-        let lat: BTreeSet<usize> = (self.lparams.get(&r).into_iter().flatten())
+        let lat: Relids = (self.lparams.get(&r).into_iter().flatten())
             .flat_map(|(_, e)| phv_varnos(e, self.phvs))
             .collect();
         // (a class's member reading `r` and another relation: its
@@ -10027,7 +10014,7 @@ impl Builder<'_> {
         let orient = |c: Expr| match &c {
             Expr::Op(o)
                 if o.args.len() == 2
-                    && varnos(&o.args[0]) == BTreeSet::from([r])
+                    && varnos(&o.args[0]) == Relids::from([r])
                     && varnos(&o.args[1]).is_subset(outer)
                     && (self.clauses.iter().enumerate()).any(|(i, x)| {
                         self.ec.of.contains_key(&i) && (*x == c || commute(self.cat, x) == c)
@@ -10155,7 +10142,7 @@ impl Builder<'_> {
     }
 
     /// Column `c` is needed above the join of `rels` (`build_joinrel_tlist`).
-    fn needed_above(&self, c: &(usize, i16), rels: &BTreeSet<usize>) -> bool {
+    fn needed_above(&self, c: &(usize, i16), rels: &Relids) -> bool {
         needed_above(self.attr_needed, self.scan_only, self.kid, c, rels)
     }
 
@@ -10168,7 +10155,7 @@ impl Builder<'_> {
     fn hash_cols(
         &self,
         inner: &Plan,
-        rels: &BTreeSet<usize>,
+        rels: &Relids,
         read: super::HashSet<(usize, i16)>,
     ) -> Option<Vec<(usize, i16)>> {
         let is_join = |p: &Plan| {
@@ -10199,7 +10186,7 @@ impl Builder<'_> {
         };
         let keys = inner.layout();
         let order = match join {
-            true => self.join_order.order(rels, &keys),
+            true => self.join_order.order(&bset(rels), &keys),
             false => (0..keys.len()).collect(),
         };
         let cols: Vec<(usize, i16)> = (order.into_iter())
@@ -10213,7 +10200,7 @@ impl Builder<'_> {
     /// table's column or a join PlaceHolderVar; else untyped).
     /// The columns of `rels`' base relations needed above their join
     /// (`build_joinrel_tlist`'s `reltarget`), in its order.
-    fn reltarget(&self, rels: &BTreeSet<usize>) -> Vec<(usize, i16)> {
+    fn reltarget(&self, rels: &Relids) -> Vec<(usize, i16)> {
         let mut keys = Vec::new();
         for &r in rels {
             let scan = self.plans.get(&r).and_then(|ps| ps.first()).map(|p| &p.0);
@@ -10226,7 +10213,7 @@ impl Builder<'_> {
                 }
             }
         }
-        let mut out: Vec<(usize, i16)> = (self.join_order.order(rels, &keys).into_iter())
+        let mut out: Vec<(usize, i16)> = (self.join_order.order(&bset(rels), &keys).into_iter())
             .map(|k| keys[k])
             .collect();
         if rels == self.top.0 && !self.top.1.is_empty() {
@@ -10238,7 +10225,7 @@ impl Builder<'_> {
     /// [`Self::reltarget`] of a foreign join, with the columns the
     /// PlaceHolderVars computed at its top read (`build_tlist_to_deparse`'s
     /// PVC_RECURSE_PLACEHOLDERS).
-    fn fdw_reltarget(&self, rels: &BTreeSet<usize>) -> Vec<(usize, i16)> {
+    fn fdw_reltarget(&self, rels: &Relids) -> Vec<(usize, i16)> {
         let mut out = self.reltarget(rels);
         for p in self.phvs.iter().filter(|p| p.3 == *rels) {
             if !self.needed_above(&(p.0, p.1), rels) {
@@ -10256,9 +10243,9 @@ impl Builder<'_> {
 
     /// The Foreign Scan of a join its wrapper does
     /// (`create_foreignscan_plan` of a join relation).
-    fn foreign_join(&self, fr: &FdwRel, relids: &BTreeSet<usize>, est: &Est) -> Plan {
-        let target = |s: &BTreeSet<usize>| -> Vec<Expr> {
-            (self.fdw_reltarget(s).into_iter())
+    fn foreign_join(&self, fr: &FdwRel, relids: &Relids, est: &Est) -> Plan {
+        let target = |s: &std::collections::BTreeSet<usize>| -> Vec<Expr> {
+            (self.fdw_reltarget(&s.iter().collect()).into_iter())
                 .map(|(r, a)| self.col_var(r, a))
                 .collect()
         };
@@ -10368,7 +10355,7 @@ impl Builder<'_> {
     }
 
     /// Class-made clause `e` with the member reading `first` first.
-    fn made_first(&self, e: &Expr, first: &BTreeSet<usize>) -> Expr {
+    fn made_first(&self, e: &Expr, first: &Relids) -> Expr {
         match e {
             Expr::Op(op) if op.args.len() == 2 && !varnos(&op.args[0]).is_subset(first) => {
                 commute(self.cat, e)
@@ -10382,11 +10369,11 @@ impl Builder<'_> {
     /// sets.
     /// `v` is a join PlaceHolderVar computed within `req`: a parameter
     /// (replace_nestloop_param_placeholdervar).
-    fn phv_param(&self, v: &Var, req: &BTreeSet<usize>) -> bool {
+    fn phv_param(&self, v: &Var, req: &Relids) -> bool {
         (self.phvs.iter()).any(|p| (p.0, p.1) == (v.varno, v.varattno) && p.3.is_subset(req))
     }
 
-    fn parameterize(&self, e: &mut Expr, req: &BTreeSet<usize>) {
+    fn parameterize(&self, e: &mut Expr, req: &Relids) {
         crate::nodes::read::map_vars(e, 0, &mut |v, depth| {
             if v.varlevelsup != 0
                 || depth != 0
@@ -10424,13 +10411,7 @@ impl Builder<'_> {
     /// the range table first (stock builds it when the first of the two
     /// joins its relations). `ordered`: hash and merge clauses, outer
     /// side first.
-    fn joined(
-        &self,
-        ids: &[usize],
-        o: &BTreeSet<usize>,
-        i: &BTreeSet<usize>,
-        ordered: bool,
-    ) -> Vec<Expr> {
+    fn joined(&self, ids: &[usize], o: &Relids, i: &Relids, ordered: bool) -> Vec<Expr> {
         let outer_first = o.first() < i.first();
         let a = if outer_first { o } else { i };
         ids.iter()
@@ -10490,7 +10471,7 @@ impl Builder<'_> {
 
     /// `e` with the join PlaceHolderVars first computable at the join of
     /// `o` and `i` (so in neither input) replaced by their expressions.
-    fn inline_phvs(&self, e: &mut Expr, o: &BTreeSet<usize>, i: &BTreeSet<usize>) {
+    fn inline_phvs(&self, e: &mut Expr, o: &Relids, i: &Relids) {
         let rels = o | i;
         crate::nodes::read::map_vars(e, 0, &mut |v, depth| {
             if v.varlevelsup != 0 || depth != 0 {
@@ -10516,7 +10497,7 @@ impl Builder<'_> {
     /// setrefs.c `fix_join_expr` matches them as Vars), without the columns
     /// only PlaceHolderVars computed at or below it read
     /// (`build_joinrel_tlist`).
-    fn with_phvs(&self, join: Plan, o: &BTreeSet<usize>, i: &BTreeSet<usize>) -> Plan {
+    fn with_phvs(&self, join: Plan, o: &Relids, i: &Relids) -> Plan {
         // (one only lower relations read isn't returned:
         // add_placeholders_to_joinrel's ph_needed check)
         let rels = o | i;
@@ -10539,7 +10520,7 @@ impl Builder<'_> {
                 if !matches!(e, Expr::Var(v) if (v.varno, v.varattno) == *k) {
                     self.inline_phvs(e, o, i);
                 }
-                let outside: BTreeSet<usize> = &phv_varnos(e, self.phvs) - &rels;
+                let outside: Relids = &phv_varnos(e, self.phvs) - &rels;
                 if !outside.is_empty() {
                     self.parameterize(e, &outside);
                 }
@@ -10693,7 +10674,7 @@ impl Builder<'_> {
                 }
             }
             Shape::Foreign(fr, relids, est) => {
-                let (o, i): (BTreeSet<usize>, BTreeSet<usize>) =
+                let (o, i): (Relids, Relids) =
                     relids.iter().partition(|&&r| Some(&r) == relids.first());
                 self.with_phvs(self.foreign_join(fr, relids, est), &o, &i)
             }
@@ -10774,13 +10755,13 @@ impl Builder<'_> {
                         tlist,
                         layout,
                         child,
-                    } => (tlist, layout, dummy(&child, relids.clone()), true),
+                    } => (tlist, layout, dummy(&child, bset(relids)), true),
                     p => {
                         let layout = p.layout();
                         let tlist = (layout.iter())
                             .map(|&(r, a)| crate::analyze::var(r, a, 0, -1, 0))
                             .collect();
-                        (tlist, layout, dummy(&p, relids.clone()), false)
+                        (tlist, layout, dummy(&p, bset(relids)), false)
                     }
                 };
                 // setrefs.c fix_scan_expr: a PlaceHolderVar computed within

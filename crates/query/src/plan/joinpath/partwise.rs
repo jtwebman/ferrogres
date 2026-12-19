@@ -48,10 +48,10 @@ pub(in crate::plan) struct Setup {
 /// `direct_lateral_relids`, and the constant classes' relations), its
 /// join PlaceHolderVars and the join clauses LATERAL scans enforce.
 pub(in crate::plan) type Lat<'x> = (
-    &'x HashMap<usize, BTreeSet<usize>>,
+    &'x HashMap<usize, Relids>,
     &'x HashMap<usize, Vec<(usize, Expr)>>,
-    &'x HashMap<usize, BTreeSet<usize>>,
-    &'x [BTreeSet<usize>],
+    &'x HashMap<usize, Relids>,
+    &'x [Relids],
     &'x [JoinPhv],
     &'x [Expr],
     &'x HashMap<usize, Expr>,
@@ -87,12 +87,12 @@ pub(in crate::plan) struct Base {
 pub(in crate::plan) struct Kid {
     pub clauses: Vec<Expr>,
     pub members: Members,
-    pub req: HashMap<usize, BTreeSet<usize>>,
+    pub req: HashMap<usize, Relids>,
     /// The LATERAL references among its partitions, and their parameters.
-    pub lateral: HashMap<usize, BTreeSet<usize>>,
+    pub lateral: HashMap<usize, Relids>,
     pub lparams: HashMap<usize, Vec<(usize, Expr)>>,
-    pub direct: HashMap<usize, BTreeSet<usize>>,
-    pub const_ecs: Vec<BTreeSet<usize>>,
+    pub direct: HashMap<usize, Relids>,
+    pub const_ecs: Vec<Relids>,
     /// The join PlaceHolderVars over its partitions (their Vars the
     /// parents', `adjust_appendrel_attrs` of the expressions).
     pub phvs: Vec<JoinPhv>,
@@ -116,7 +116,7 @@ impl Kid {
         i: usize,
         clauses: &[Expr],
         members: &Members,
-        req: &HashMap<usize, BTreeSet<usize>>,
+        req: &HashMap<usize, Relids>,
         lat: Lat,
     ) -> Kid {
         let map: Vec<(usize, InhChild)> = (setup.rels.iter())
@@ -132,7 +132,7 @@ impl Kid {
         map: Vec<(usize, InhChild)>,
         clauses: &[Expr],
         members: &Members,
-        req: &HashMap<usize, BTreeSet<usize>>,
+        req: &HashMap<usize, Relids>,
         lat: Lat,
     ) -> Kid {
         let tr = |e: &Expr| {
@@ -257,7 +257,7 @@ impl Kid {
 
     /// A partition's relation as its parent's.
     /// Relations `s` (parents) as this position's partitions.
-    pub(super) fn child_rels(&self, s: &BTreeSet<usize>) -> BTreeSet<usize> {
+    pub(super) fn child_rels(&self, s: &Relids) -> Relids {
         (s.iter())
             .map(|r| self.map.iter().find(|m| m.0 == *r).map_or(*r, |m| m.1.rti))
             .collect()
@@ -282,11 +282,7 @@ impl Kid {
     }
 
     /// Partition column `c` and relations `rels` as their parents'.
-    pub(super) fn parent_col(
-        &self,
-        c: (usize, i16),
-        rels: &BTreeSet<usize>,
-    ) -> ((usize, i16), BTreeSet<usize>) {
+    pub(super) fn parent_col(&self, c: (usize, i16), rels: &Relids) -> ((usize, i16), Relids) {
         let rels = rels.iter().map(|&r| self.to_parent_rel(r)).collect();
         (self.back(c.0, c.1), rels)
     }
@@ -959,12 +955,7 @@ impl<'s, 'a> Solver<'s, 'a> {
 
     /// The (parent, partition) map of position `x` of `p` (a relation over
     /// `relids`), if it has a solver.
-    fn pos_map(
-        &self,
-        p: &PwJoin,
-        x: usize,
-        relids: &BTreeSet<usize>,
-    ) -> Option<Vec<(usize, InhChild)>> {
+    fn pos_map(&self, p: &PwJoin, x: usize, relids: &Relids) -> Option<Vec<(usize, InhChild)>> {
         let k = p.pos.get(x)?.2;
         let kd = self.kids.get(k)?.kid?;
         Some(
@@ -1376,7 +1367,7 @@ impl<'s, 'a> Solver<'s, 'a> {
     /// Its positions' solvers' `joininfo` and `kid_param` (and their
     /// sub-positions'), for a problem with relations `prels` and outer
     /// joins `sjs`.
-    pub(super) fn set_kid_params(&self, prels: &BTreeSet<usize>, sjs: &[Sj]) {
+    pub(super) fn set_kid_params(&self, prels: &Relids, sjs: &[Sj]) {
         for kid in &self.kids {
             let Some(kd) = kid.kid else { continue };
             let (kp, ks) = (kd.child_rels(prels), kd.child_sjs(sjs));
@@ -1463,10 +1454,7 @@ impl<'s, 'a> Solver<'s, 'a> {
     pub(super) fn outer_partitionwise(
         &self,
         oj: &OuterJoin,
-        sides: (
-            (Option<Box<PwJoin>>, BTreeSet<usize>),
-            (Option<Box<PwJoin>>, BTreeSet<usize>),
-        ),
+        sides: ((Option<Box<PwJoin>>, Relids), (Option<Box<PwJoin>>, Relids)),
         list: &mut Vec<Path>,
     ) -> Result<Option<Box<PwJoin>>> {
         let ((Some(lpw), lrels), (Some(rpw), rrels)) = sides else {
@@ -1539,7 +1527,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             let (mut paths, _) = kid.outer_join_paths(oj, side(kl), side(kr))?;
             // a child join of sub-partitioned partitions: partitionwise too
             // ponytail: only of two tables
-            let sub_pw = |k: &JoinRel| -> Result<(Option<Box<PwJoin>>, BTreeSet<usize>)> {
+            let sub_pw = |k: &JoinRel| -> Result<(Option<Box<PwJoin>>, Relids)> {
                 let pw = match k.relids.iter().collect::<Vec<_>>()[..] {
                     [&r] => kid.base_pw(&Item::Rel(r), 0)?,
                     _ => None,
@@ -1746,7 +1734,7 @@ impl<'s, 'a> Solver<'s, 'a> {
         }
         let mut live = Vec::new();
         let mut grouped = Vec::new();
-        let mut relids = BTreeSet::new();
+        let mut relids = Relids::new();
         let mut keys = pj.keys.clone();
         let mut colls: Vec<Oid> = (self.base(&pj).key.cols.iter())
             .map(|c| c.collation)
@@ -2023,7 +2011,7 @@ impl Builder<'_> {
     pub(super) fn pw_append(
         &self,
         children: &[(usize, Rc<Shape>, bool)],
-        relids: &BTreeSet<usize>,
+        relids: &Relids,
         merge: Option<&[Pk]>,
     ) -> Plan {
         let built: Vec<(&Kid, Plan)> = (children.iter())
@@ -2053,7 +2041,7 @@ impl Builder<'_> {
             .collect();
         // (in the parent join's build_joinrel_tlist order: a Merge
         // Append's keys are the first matching columns)
-        let order = self.join_order.order(relids, &canon);
+        let order = self.join_order.order(&bset(relids), &canon);
         canon = order.into_iter().map(|i| canon[i]).collect();
         // a Merge Append's keys: the first members among the columns
         // needed above, else expressions each child computes after them

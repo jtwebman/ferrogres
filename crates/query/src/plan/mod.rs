@@ -3007,7 +3007,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             .fromlist
             .iter()
             .for_each(|n| rels_of(n, &mut in_tree));
-        for r in in_tree.iter() {
+        for &r in in_tree.iter() {
             let mut cs = Vec::new();
             for e in &q.rte(r).security_quals {
                 conjuncts(e.clone(), &mut cs);
@@ -3062,7 +3062,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     p.gates.entry(r).or_default().push(c);
                     continue;
                 }
-                match rels.first().or(lone) {
+                match rels.first().copied().or(lone) {
                     Some(r) if (rels.len() == 1 || lone.is_some()) && !nulls.contains(&r) => {
                         p.pushed.entry(r).or_default().push(c)
                     }
@@ -8503,7 +8503,7 @@ impl Planner<'_, '_> {
         for n in &q.jointree.fromlist {
             rels_of(n, &mut rels);
         }
-        for r in rels.iter() {
+        for &r in rels.iter() {
             let relid = match q.rte(r).kind {
                 RteKind::Relation { relid, .. } => relid,
                 _ if self.union_rel(r) => 0,
@@ -8883,7 +8883,7 @@ impl Planner<'_, '_> {
             .map(|p| {
                 let mut e = p.expr.clone();
                 fold_consts(self.cat, &mut e);
-                (p.rti, p.attno, e, p.eval_at.clone())
+                (p.rti, p.attno, e, p.eval_at.iter().collect())
             })
             .collect()
     }
@@ -8895,6 +8895,7 @@ impl Planner<'_, '_> {
             return join;
         }
         let phvs = self.join_phvs();
+        let (o, i) = (&o.iter().collect(), &i.iter().collect());
         joinpath::with_phvs(join, o, i, &phvs, &self.phv_only, &self.scan_only, &|_| {
             true
         })
@@ -9335,7 +9336,10 @@ impl Planner<'_, '_> {
                 let mut params = Vec::new();
                 let phvs = self.join_phvs();
                 for (id, e) in iparams {
-                    if joinpath::phv_varnos(&e, &phvs).is_subset(&lrels) {
+                    if joinpath::phv_varnos(&e, &phvs)
+                        .iter()
+                        .all(|r| lrels.contains(r))
+                    {
                         params.push((id, e));
                     } else {
                         up.push((id, e));
@@ -10093,7 +10097,7 @@ impl Planner<'_, '_> {
                     // sides of the join clauses moved into its path, then
                     // its lateral references; none if a clause has no
                     // hashable outer side (paraminfo_get_equal_hashops)
-                    let own = BTreeSet::from([rti]);
+                    let own = Relids::from([rti]);
                     let jkeys: Option<Vec<Expr>> = (qual.iter())
                         .filter(|c| {
                             c.vars()
