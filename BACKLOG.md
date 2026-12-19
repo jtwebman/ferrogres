@@ -555,7 +555,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: hash_mem covers those aggregates and the shared-state case at 64kB and 256kB, equal to stock.
 
 ### P5-79 hash join probe cost per outer row (Q17)
-- status: todo
+- status: doing (p5-79)
 - deps: P5-71
 - owns: crates/query/src/exec (hashjoin, scan -> join row passing)
 - do: from P5-71: Q17's serial lineitem -> part hash join adds ~110 ms over 6M outer rows vs stock ~25 ms: building each outer row and passing it up through next_node (~19% of worker samples in next_node's entry, cause unknown; inlining hash_value and bypassing next_node's frame measured nothing). Find the real cost (perf annotate on Linux: frame size, row materialization, per-row allocation) and consider probing with the scan's key column before the outer row is built. Also Q13's Parallel Hash: probe into the shared table +60 ms, build ~10 ms vs ~4.
