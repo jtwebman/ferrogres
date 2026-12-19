@@ -20,7 +20,7 @@ that isn't in this file is done.
   0.85-0.97 c=32 (P5-74: block reads = stock; the gap is ~2x user CPU per statement outside storage: P5-75);
   COPY plain 1.08x, with btree 1.57x (P5-72); create/drop macOS 0.96-1.03x after P5-73 (no Linux number: P5-76).
 - **Perf next, by impact:**
-  P5-71 (Q13/Q17), P5-72 (COPY with index), P5-76 (DROP buffer scan, then create/drop on Linux), P5-77 (HashAgg
+  P5-72 (COPY with index, doing), P5-82 (IOS count), P5-79 (hash join probe per row, Q17), P5-81 (EXPLAIN ANALYZE overhead), P5-80 (EXPLAIN parity), P5-76 (DROP buffer scan, then create/drop on Linux), P5-77 (HashAgg
   leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
 - **Measurement scripts:** build/scratch/p570/ (tpcb stock/main/branch rotation, strace, per-function buckets) and
   build/scratch/p574/ (-S reads, strace, profiles); gitignored, main checkout only.
@@ -506,7 +506,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: syscalls/xact table ours vs stock before/after; CPU/xact before/after (c=1, c=8); crashtest + stock binary green.
 
 ### P5-71 TPC-H Q13 / Q17 remaining gap (default 1.93x / 1.74x)
-- status: doing (p5-71, resumed 2026-12-19) (paused 2026-12-18; branch p5-71 in .claude/worktrees/agent-ab3c0dc1e34203f0b, 3 commits: LIKE literal runs by substring search (like_match.c), hashed agg states in one array per set, int4 keys hash with hash_uint32; uncommitted agg.rs = half-done restructure of hash_groups' group storage (finish or drop). No timings or stock-binary run yet; measure on macOS with scripts/bench-tpch.sh, Linux by the lead after)
+- status: done (p5-71 2026-12-19: LIKE literal runs by substring search (like_match.c), int4 keys via hash_uint32, hashed agg groups two words in one array per set, hashed agg output lazy per pass (HashRun; was a Tuplestore that spilled every partial agg's 150k groups to disk), SimpleHash buckets 24 -> 8 B, hash join honours inner_unique (js.single_match) and returns to the scan on an empty bucket. macOS best of 7 (load 7-20) ours/stock default: Q13 1.83 -> 1.25, Q17 1.32 -> 1.20; serial Q13 1.69 -> 1.04, Q17 1.36 -> 1.20; plans and md5 = stock. 50 related stock tests green; whole stock binary waits for the batch check; Linux numbers -> P5-32d. Left -> P5-79..P5-82)
 - deps: none
 - owns: crates/query/src/exec (agg, hash join, gather), crates/types (like)
 - do: from P5-32c: Q13 1.47 serial / 1.93 default, Q17 1.30 / 1.74; in default mode most of Q17's work lands on the leader (parallel work distribution: compare per-worker rows in EXPLAIN ANALYZE VERBOSE with stock; leader participation, parallel_leader_participation, Gather pulling). Q13: two-literal matcher for `not like '%special%requests%'`, int-key fast path in hash aggregate, bulk free of hash rows; check EXPLAIN = stock first.
@@ -553,6 +553,34 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: crates/query/src/exec/agg.rs, crates/query planner agg costing
 - do: from P5-68: not modelled: jsonb_agg (64kB: 283 batches stock vs 85 ours), array_agg of arrays, range_agg, interval avg, numeric carry digit after 9999 inputs/group. Hash table tuple assumed to hold only the group keys; full-width spill tuple only under a plain seq scan child. Planner: sum(int8) + avg(int8) share one transition state but ours costs it twice (cost 5044 vs 4744), so partitions differ at 256kB/1MB (count_agg_clauses / shared transfn costing).
 - done when: hash_mem covers those aggregates and the shared-state case at 64kB and 256kB, equal to stock.
+
+### P5-79 hash join probe cost per outer row (Q17)
+- status: todo
+- deps: P5-71
+- owns: crates/query/src/exec (hashjoin, scan -> join row passing)
+- do: from P5-71: Q17's serial lineitem -> part hash join adds ~110 ms over 6M outer rows vs stock ~25 ms: building each outer row and passing it up through next_node (~19% of worker samples in next_node's entry, cause unknown; inlining hash_value and bypassing next_node's frame measured nothing). Find the real cost (perf annotate on Linux: frame size, row materialization, per-row allocation) and consider probing with the scan's key column before the outer row is built. Also Q13's Parallel Hash: probe into the shared table +60 ms, build ~10 ms vs ~4.
+- done when: Q17 serial/default within ~1.05x stock on macOS; plans/md5 unchanged.
+
+### P5-80 EXPLAIN parity gaps seen in P5-71
+- status: todo
+- deps: none
+- owns: crates/query explain, exec instrumentation (agg, buffers)
+- do: HashAggregate under Gather prints no per-worker "Worker N:  Batches: ... Memory Usage: ... Disk Usage" lines (explain.c show_hashagg_info per worker); the Buffers line omits `temp read=... written=...` (show_buffer_usage, temp blocks from BufFile I/O). Compare with stock on TPC-H Q13 EXPLAIN (ANALYZE, BUFFERS, VERBOSE) at small work_mem.
+- done when: those lines match stock's shape (numbers equal where deterministic) on Q13/Q18 and a spilling hashagg test; a stock test.
+
+### P5-81 EXPLAIN ANALYZE timing overhead ~4x stock
+- status: todo
+- deps: none
+- owns: crates/query exec instrumentation
+- do: from P5-71: EXPLAIN ANALYZE on Q13 adds ~190 ms over the plain run vs stock ~50 ms. Stock (instrument.c) reads the clock twice per node call with INSTR_TIME (clock_gettime / rdtsc on newer builds) and accumulates without allocation; profile ours for per-row clock reads, allocations, or locking. Matters for users who EXPLAIN ANALYZE big queries and for every TPC-H measurement taken under EXPLAIN.
+- done when: EXPLAIN ANALYZE overhead on Q13 and a 6M-row seq scan within ~1.3x of stock's overhead.
+
+### P5-82 index-only scan count(*) 1.5x stock
+- status: doing (p5-82)
+- deps: none
+- owns: crates/query/src/exec (index-only scan), crates/storage nbtree scan / visibility map reads
+- do: from P5-71: serial `select count(*) from lineitem` by Index Only Scan 942 ms vs stock 382 ms under EXPLAIN ANALYZE (re-measure without ANALYZE, P5-81). Known from P5-55: VM read through the buffer pool per tuple (~8%, stock keeps the VM page pinned: IndexOnlyScanState ioss_VMBuffer), an encoding check per output column. Profile and fix.
+- done when: IOS count(*) on lineitem within ~1.1x stock (macOS), Buffers = stock.
 
 ### P5-78 one walk for prepare's extras (from P5-75)
 - status: done (p5-78 2026-12-19: functions collected inside the permission-marking walk and the post-rewrite gather (same orders), second SQL-function inlining pass dropped (query_rewrite inlines; recursive SQL functions no longer get one extra level, = stock), marking in analyze::analyze_stmt, perm gather/view check/RLS perms in plan::flatten_perms, whole-row nulling/subquery output pruning/const folding in plan::preprocess_query. macOS plan_timing prepare us: SELECT 5.64-6.00 -> 5.41-5.74, UPDATEs ~6.5 -> ~6.2, INSERT ~4.1 -> ~3.95; instr/statement UPDATE 121.5k -> 118.3k; 'prepare other' bucket ~1.3 -> ~0.25 us. 31 related stock tests green; whole stock binary waits for the batch check. Left: marking per RTE in the analyzer (~0.2 us, our UPDATE full-column tlists and join alias vars differ from stock); Linux bucket table goes into P5-32d (p570/buckets.sh plan regex updated))
@@ -749,6 +777,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-19 P5-71: TPC-H Q13 1.83x -> 1.25x default / 1.04x serial, Q17 1.32x -> 1.20x (macOS); new P5-79..P5-82.
 - 2026-12-19 P5-78: prepare extras folded into analysis/planning, prepare 3-6% faster on macOS.
 - 2026-12-19 P5-75: per-statement executor startup/prepare caches (IndexInfo + btree descriptor per snapshot, per-thread cache shards, RelPerm bitsets); whole stock binary deferred to the batch check; new P5-78.
 - 2026-12-18 P5-68: spilled HashAggregate Batches/Memory/Disk = stock (block cap, physical-tlist spill tuples, by-ref state and bucket growth models); batch check green (stock 576, regress 243/243, isolation 139/139, contrib 197/197); new P5-77.
