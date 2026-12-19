@@ -1117,6 +1117,18 @@ fn call_args(
     f: &FuncExpr,
     layout: &Layout,
 ) -> Result<(Vec<ExprState>, Vec<Oid>)> {
+    // (all arguments given, none named: they are already in parameter
+    // order with no defaults to add, so compile them in place instead of
+    // from a deep copy, which each nested call level would copy again)
+    let all_given = cat
+        .proc(f.funcid)
+        .is_some_and(|p| f.args.len() >= p.pronargs as usize);
+    if all_given && !f.args.iter().any(|a| matches!(a, Expr::NamedArg(_))) {
+        let args = (f.args.iter())
+            .map(|e| compile(cat, e, layout))
+            .collect::<Result<_>>()?;
+        return Ok((args, f.args.iter().map(Expr::typ).collect()));
+    }
     let exprs = expand_function_arguments(cat, f)?;
     let args = exprs
         .iter()
