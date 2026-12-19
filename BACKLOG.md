@@ -20,7 +20,7 @@ that isn't in this file is done.
   0.85-0.97 c=32 (P5-74: block reads = stock; the gap is ~2x user CPU per statement outside storage: P5-75);
   COPY plain 1.08x, with btree 1.57x (P5-72); create/drop macOS 0.96-1.03x after P5-73 (no Linux number: P5-76).
 - **Perf next, by impact:**
-  P5-80 (EXPLAIN parity, doing), P5-77 (HashAgg insert path for Q13 + spill leftovers), P5-84 (IOS returning columns), P5-85 (ANALYZE per-row leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
+  P5-84 (IOS returning columns, doing), P5-77 (HashAgg insert path for Q13 + spill leftovers), P5-85 (ANALYZE per-row leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
 - **Measurement scripts:** build/scratch/p570/ (tpcb stock/main/branch rotation, strace, per-function buckets) and
   build/scratch/p574/ (-S reads, strace, profiles); gitignored, main checkout only.
 - **Machine rules:** at most 2 agents; only one while a batch check or whole-stock run is going (memory);
@@ -561,7 +561,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q17 serial/default within ~1.05x stock on macOS; plans/md5 unchanged.
 
 ### P5-80 EXPLAIN parity gaps seen in P5-71
-- status: doing (p5-80)
+- status: done (p5-80 2026-12-19: per-worker HashAggregate lines (show_workers; text + JSON), Buffers `temp read/written` counted per BLCKSZ in buffile.rs and logtape.rs with stock's tape block accounting (hole zero blocks, final merge reads), workers' temp blocks added to the leader; serial spilling hashagg/sort temp counts = stock (e.g. 482/966, 4999/5311). Stock test explain_temp_buffers. The agent's modelled Planning Buffers hits were dropped by the lead (made-up counts, also added to session I/O stats): no Planning line, as stock with zero counts; DEVIATIONS.md entry. Left: temp blocks of parallel SharedFile/SharedStore (phj) uncounted; shared dirtied/written print 0; Q13/Q18 shape not checked)
 - deps: none
 - owns: crates/query explain, exec instrumentation (agg, buffers)
 - do: HashAggregate under Gather prints no per-worker "Worker N:  Batches: ... Memory Usage: ... Disk Usage" lines (explain.c show_hashagg_info per worker); the Buffers line omits `temp read=... written=...` (show_buffer_usage, temp blocks from BufFile I/O); no "Planning:" Buffers line (P5-82). Compare with stock on TPC-H Q13 EXPLAIN (ANALYZE, BUFFERS, VERBOSE) at small work_mem.
@@ -797,6 +797,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-19 P5-80: EXPLAIN per-worker HashAggregate lines and temp read/written = stock; no Planning Buffers line (DEVIATIONS.md).
 - 2026-12-19 P5-79: Q17 1.18x -> 0.93x stock, Q13 default 1.25x -> 1.09x (macOS): hash join probes the scan's key before building the row.
 - 2026-12-19 P5-81: EXPLAIN ANALYZE overhead: Q13 +276 -> +7 ms (stock +30) on macOS; new P5-85.
 - 2026-12-19 P5-76: DROP/TRUNCATE drop small relations' buffers by lookup; macOS create/drop ~1.3x -> ~1.15x stock.
