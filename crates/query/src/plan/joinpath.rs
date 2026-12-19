@@ -4979,10 +4979,12 @@ impl<'a> Solver<'_, 'a> {
         }
         let cp = self.est.cp;
         let ci = cheapest(s.inner);
-        let mut by_total: Vec<&Path> = s.inner.iter().collect();
-        by_total.sort_by(|a, b| cheaper(a, b, false));
+        // (each inner path's parallel safety, worked out once)
+        let safe_of: Vec<bool> = s.inner.iter().map(|p| self.safe(&p.shape)).collect();
+        let mut by_total: Vec<usize> = (0..s.inner.len()).collect();
+        by_total.sort_by(|&a, &b| cheaper(&s.inner[a], &s.inner[b], false));
         // get_cheapest_parallel_safe_total_inner
-        let safe_inner = by_total.iter().find(|p| self.safe(&p.shape)).copied();
+        let safe_inner = by_total.iter().find(|&&k| safe_of[k]).map(|&k| &s.inner[k]);
         let nest_ok = !matches!(
             s.jointype,
             JoinType::Right | JoinType::Full | JoinType::RightAnti | JoinType::RightSemi
@@ -4991,7 +4993,7 @@ impl<'a> Solver<'_, 'a> {
             let qc = self
                 .est
                 .qual_cost(self.exprs(s.quals).into_iter().chain(self.exprs(s.filter)));
-            let ci_safe = self.safe(&ci.shape);
+            let ci_safe = safe_of[cheapest_of(s.inner, false)];
             let matpath = (self.en.material
                 && self.adv_allows(s, pgs::NESTLOOP_MATERIALIZE)
                 && ci_safe
@@ -5143,10 +5145,13 @@ impl<'a> Solver<'_, 'a> {
                 JoinType::Full | JoinType::Right | JoinType::RightAnti
             )
         {
-            let safe: Vec<Path> = (s.inner.iter())
-                .filter(|p| self.safe(&p.shape))
-                .cloned()
-                .collect();
+            let safe: std::borrow::Cow<[Path]> = match safe_of.iter().all(|&x| x) {
+                true => s.inner.into(),
+                false => (s.inner.iter().zip(&safe_of))
+                    .filter(|(_, x)| **x)
+                    .map(|(p, _)| p.clone())
+                    .collect(),
+            };
             // sort_inner_and_outer's partial paths: the cheapest partial
             // outer and parallel-safe inner paths, both sorted
             if let Some(si) = safe_inner {
