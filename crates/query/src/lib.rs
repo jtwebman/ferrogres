@@ -1404,7 +1404,14 @@ pub(crate) fn prepare_full(
     let orig_cmd = query.command_type;
     let rls = rowsecurity::RlsEnv::of(ctx.guc, ctx.role);
     let (queries, tag, plain) =
-        rewrite::query_rewrite_plain(ctx.catalog, ctx.search_path, ctx.dt, Some(rls), query)?;
+        rewrite::query_rewrite_plain(
+        ctx.catalog,
+        ctx.search_path,
+        ctx.dt,
+        Some(rls),
+        query,
+        cx.opened.sublinks.get(),
+    )?;
     // AcquireRewriteLocks: what views and rules brought in
     if !plain {
         for q in &queries {

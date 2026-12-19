@@ -74,9 +74,20 @@ pub struct Cx<'a> {
     pub params: Option<&'a dyn ParamHooks>,
     /// WARNINGs raised while analyzing; [`Cx::take_warnings`] drains them.
     pub warnings: std::cell::RefCell<Vec<PgError>>,
+    /// What analysis opened and made, for the passes after it.
+    pub opened: Opened,
+}
+
+/// [`Cx::opened`].
+#[derive(Default)]
+pub struct Opened {
     /// The relations `parserOpenTable` resolved, with where they were
     /// named: their lock waits' errors point there.
-    pub opened: std::cell::RefCell<Vec<(Oid, i32)>>,
+    pub rels: std::cell::RefCell<Vec<(Oid, i32)>>,
+    /// A SubLink was made (stock's `p_hasSubLinks`, for every level of
+    /// the statement): false lets the walks for them skip the analyzed
+    /// query.
+    pub sublinks: std::cell::Cell<bool>,
 }
 
 impl<'a> Cx<'a> {

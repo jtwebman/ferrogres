@@ -188,7 +188,7 @@ pub(crate) fn lock_query(ctx: &QueryCtx, q: &Query, cx: Option<&Cx>) -> Result<(
                 // parse_node.c pcb_error_callback (not for a cancel); its
                 // position also goes on the log_lock_waits lines
                 let pos = cx.and_then(|cx| {
-                    let opened = cx.opened.borrow();
+                    let opened = cx.opened.rels.borrow();
                     let at = opened.iter().find(|o| o.0 == relid).map_or(-1, |o| o.1);
                     // (what `cx.pos` gives an error without a position)
                     (at >= 0 && !cx.sql.is_empty())
@@ -199,7 +199,7 @@ pub(crate) fn lock_query(ctx: &QueryCtx, q: &Query, cx: Option<&Cx>) -> Result<(
                 ctx.xact.set_wait_position(None);
                 locked.map_err(|e| match cx {
                     Some(cx) if e.code != sqlstate::QUERY_CANCELED => {
-                        let opened = cx.opened.borrow();
+                        let opened = cx.opened.rels.borrow();
                         let at = opened.iter().find(|o| o.0 == relid).map_or(-1, |o| o.1);
                         cx.pos(e, at)
                     }
@@ -212,6 +212,10 @@ pub(crate) fn lock_query(ctx: &QueryCtx, q: &Query, cx: Option<&Cx>) -> Result<(
     }
     for c in &q.cte_list {
         lock_query(ctx, &c.query, cx)?;
+    }
+    // (`q` is `cx`'s analysis: it made no sublinks)
+    if cx.is_some_and(|cx| !cx.opened.sublinks.get()) {
+        return Ok(());
     }
     let mut err = None;
     q.for_each_expr(|e| {

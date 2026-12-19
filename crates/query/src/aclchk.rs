@@ -642,11 +642,13 @@ fn mark_query(
         e: &Expr,
         depth: u32,
         mut funcs: Option<&mut Perms>,
+        sublinks: &mut bool,
     ) {
         walk_expr(e, depth, &mut |e, d| {
             if let Some(p) = funcs.as_deref_mut() {
                 note_func(e, p);
             }
+            *sublinks |= matches!(e, Expr::SubLink(_));
             if let Expr::Var(v) = e
                 && v.varlevelsup == d
                 && v.varno >= 1
@@ -662,7 +664,7 @@ fn mark_query(
                     }
                     RteKind::Join { aliasvars, .. } => {
                         if let Some(a) = aliasvars.get((v.varattno as usize).wrapping_sub(1)) {
-                            mark(q, rels, a, d, None);
+                            mark(q, rels, a, d, None, sublinks);
                         }
                     }
                     _ => {}
@@ -674,9 +676,10 @@ fn mark_query(
     // (the target list's expressions come first; the skipped ones are
     // plain Vars)
     let mut i = 0;
+    let mut sublinks = false;
     q.for_each_expr(|e| {
         if !skip.get(i).copied().unwrap_or(false) {
-            mark(q, &mut rels, e, 0, funcs.as_deref_mut());
+            mark(q, &mut rels, e, 0, funcs.as_deref_mut(), &mut sublinks);
         }
         i += 1;
     });
@@ -702,10 +705,13 @@ fn mark_query(
     for c in &mut q.cte_list {
         mark_query(cat, &mut c.query, None, check_as, funcs.as_deref_mut());
     }
-    // (their functions were collected by the walk above)
-    q.for_each_expr_mut(|e| {
-        crate::rewrite::sublinks_mut(e, &mut |s| mark_query(cat, s, None, check_as, None));
-    });
+    // (their functions were collected by the walk above, which met no
+    // SubLink without any: the skipped entries are plain Vars)
+    if sublinks {
+        q.for_each_expr_mut(|e| {
+            crate::rewrite::sublinks_mut(e, &mut |s| mark_query(cat, s, None, check_as, None));
+        });
+    }
 }
 
 /// `ExecCheckOneRelPerms`.

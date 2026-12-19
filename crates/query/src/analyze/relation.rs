@@ -59,7 +59,7 @@ impl ParseState<'_> {
         );
         let e = match r {
             Ok(Some(o)) => {
-                self.cx.opened.borrow_mut().push((o, rv.location));
+                self.cx.opened.rels.borrow_mut().push((o, rv.location));
                 return Ok(o);
             }
             Err(e) => e,
