@@ -885,19 +885,29 @@ impl<'a> BtScan<'a> {
             let t = item(p, at);
             let (ok, c) = self.checkkeys(t, natts)?;
             if ok {
+                let posting = is_posting(t);
                 let (at_room, len) = match self.tids_only {
                     true => (0, 0),
                     false => {
                         let room = room.get_or_insert_with(|| self.room());
-                        let len = tuple_size(t);
+                        // A posting list tuple without its TIDs (the base
+                        // tuple, its size set to match).
+                        // matches nbtreadpage.c _bt_setuppostingitems
+                        let len = match posting {
+                            true => posting_offset(t),
+                            false => tuple_size(t),
+                        };
                         // (unique: no Itup has it until the page is read)
-                        Arc::get_mut(room).unwrap()[used..used + len].copy_from_slice(&t[..len]);
+                        let dst = &mut Arc::get_mut(room).unwrap()[used..used + len];
+                        dst.copy_from_slice(&t[..len]);
+                        if posting {
+                            set_size(dst, len);
+                        }
                         used += len;
                         ((used - len) as u16, len as u16)
                     }
                 };
                 // (heap_tids, without a Vec per tuple)
-                let posting = is_posting(t);
                 let n = if posting { nposting(t) } else { 1 };
                 for i in 0..n {
                     let i = if self.backward { n - 1 - i } else { i };
