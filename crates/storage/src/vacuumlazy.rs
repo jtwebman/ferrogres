@@ -1156,7 +1156,7 @@ fn log_prune(
     let mut regflags = xlog::REGBUF_STANDARD;
     if lsn == 0 {
         regflags |= xlog::REGBUF_FORCE_IMAGE;
-    } else if !do_prune && frozen.is_empty() && (!do_set_vm || !c.checksums()) {
+    } else if !do_prune && frozen.is_empty() && (!do_set_vm || !c.log_hints()) {
         regflags |= xlog::REGBUF_NO_IMAGE;
     }
     let mut r = Record::new(xlog::RM_HEAP2_ID, info, xid);
@@ -1279,7 +1279,7 @@ fn prune_and_freeze(
     {
         let backup = h.lsn <= c.buffers.with_wal(true, |w, _| Ok(w.redo))?;
         do_freeze =
-            hint_fpi || do_prune && backup || !do_prune && do_hint_prune && c.checksums() && backup;
+            hint_fpi || do_prune && backup || !do_prune && do_hint_prune && c.log_hints() && backup;
     }
     if !do_freeze {
         if !st.frozen.is_empty() {
@@ -1930,7 +1930,7 @@ pub fn truncate(x: &Transaction, rel: RelFileLocator, out: &Outcome) -> Result<u
 }
 
 /// `RelationTruncate` to `nblocks`: FSM and VM tails cleared (their last
-/// kept pages logged as images with checksums on), `XLOG_SMGR_TRUNCATE`
+/// kept pages logged as images with checksums or wal_log_hints on), `XLOG_SMGR_TRUNCATE`
 /// flushed, the forks cut, the FSM's upper levels fixed.
 fn relation_truncate(
     x: &Transaction,
@@ -1986,7 +1986,7 @@ fn vm_prepare_truncate(
         let byte = page::HEADER_SIZE + rest as usize / 4;
         p[byte + 1..].fill(0);
         p[byte] &= ((1u16 << ((rest % 4) * 2)) - 1) as u8;
-        if !c.checksums() {
+        if !c.log_hints() {
             pool.skip_wal(rel, Fork::Vm, blk);
         }
         Ok(Some(blk + 1))
