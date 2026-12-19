@@ -6,10 +6,28 @@ use super::{ExecCx, Node, Row};
 use crate::nodes::Plan;
 use errors::Result;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::HashMap as StdMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+
+/// Node keys are addresses: one multiply instead of SipHash per row.
+#[derive(Default)]
+pub struct KeyHasher(u64);
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 = (self.0 << 8 | x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+pub type HashMap<K, V> = StdMap<K, V, BuildHasherDefault<KeyHasher>>;
 
 /// Node-specific detail lines (`show_sort_info`, `show_hash_info`, ...).
 #[derive(Clone, Debug, Default)]
@@ -151,6 +169,10 @@ pub struct Instrumentation {
     /// Each WITH query's store (disk, bytes): every scan of it shows the
     /// shared one (`show_ctescan_info`).
     pub ctes: RefCell<HashMap<usize, (bool, i64)>>,
+    /// Index-only scans' visibility map pins (hits, reads) counted here
+    /// and not in the session yet (added to [`ExecCx::blocks`]; the scan
+    /// moves them to the session when it ends).
+    pub(crate) vm_pins: Rc<Cell<(i64, i64)>>,
     /// Parallel workers' statistics not yet added ([`Late`]).
     pub(crate) late: Rc<RefCell<Vec<Late>>>,
 }
@@ -177,6 +199,7 @@ impl Instrumentation {
             trigs: RefCell::default(),
             ctes: RefCell::default(),
             late: Rc::default(),
+            vm_pins: Rc::default(),
         }
     }
 
@@ -298,9 +321,12 @@ impl ExecCx<'_> {
 
     /// The session's shared block hits and reads so far (`pgBufferUsage`).
     pub(crate) fn blocks(&self) -> (i64, i64) {
-        let mut r = (0, 0);
-        self.stat(|s, _| r = (s.io_hits, s.io_reads));
-        r
+        let (h, r) = self.io.env.map_or((0, 0), |e| {
+            let s = e.session.stats.borrow();
+            (s.io_hits, s.io_reads)
+        });
+        let v = self.instr.as_ref().map_or((0, 0), |i| i.vm_pins.get());
+        (h + v.0, r + v.1)
     }
 
     /// The session's WAL usage so far (`pgWalUsage`) if WAL is counted,
@@ -375,7 +401,7 @@ impl<'a> InstrNode {
             return self.inner.next(cx);
         };
         let prev = ins.cur.replace(self.key);
-        let t = ins.timing.then(Instant::now);
+        let t = ins.timing.then(super::clock::now);
         let b0 = cx.blocks();
         let w0 = cx.wal_usage();
         let first = !std::mem::replace(&mut self.started, true);
@@ -384,7 +410,7 @@ impl<'a> InstrNode {
         }
         let r = self.inner.next(cx);
         ins.cur.set(prev);
-        let el = t.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let el = t.map_or(0.0, |t| super::clock::secs(super::clock::now() - t));
         let b1 = cx.blocks();
         ins.with(self.key, |i| {
             i.blocks.0 += (b1.0 - b0.0).max(0);
