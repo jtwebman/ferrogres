@@ -3622,6 +3622,11 @@ impl<'a> NestLoop {
                                     .map(|k| k.eval(&r, cx, None))
                                     .collect::<Result<Vec<_>>>()?;
                                 memoize::normalize(&mut key, floats);
+                                // (a miss runs the child: its blocks are the
+                                // Memoize node's too, as ExecProcNodeInstr counts)
+                                let b0 = (cx.instr.as_ref())
+                                    .filter(|i| i.buffers)
+                                    .map(|_| cx.usage());
                                 self.inner =
                                     tuplestore::Tuplestore::in_memory(match cache.lookup(&key) {
                                         Some(rows) => rows,
@@ -3640,7 +3645,14 @@ impl<'a> NestLoop {
                                     });
                                 if let Some(i) = &cx.instr {
                                     let st = &cache.stats;
+                                    let b1 = b0.map(|_| cx.usage());
                                     i.with(self.inner_key, |i| {
+                                        if let (Some(b0), Some(b1)) = (b0, b1) {
+                                            i.blocks.0 += b1[0] - b0[0];
+                                            i.blocks.1 += b1[1] - b0[1];
+                                            i.temp.0 += b1[2] - b0[2];
+                                            i.temp.1 += b1[3] - b0[3];
+                                        }
                                         i.nloops += 1.0;
                                         i.ntuples += self.inner.len() as f64;
                                         i.extra = instr::Extra::Memoize {

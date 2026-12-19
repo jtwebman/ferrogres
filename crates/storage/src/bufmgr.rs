@@ -984,12 +984,25 @@ impl Shared {
     }
 
     /// `BufTableLookup` + `PinBuffer`: the frame holding `tag`, pinned.
-    fn lookup_pin(&self, io: &SessionIo, tag: &Tag, ring: bool) -> Option<usize> {
+    /// Not counted: the caller counts one hit per block access
+    /// ([`Self::count_hit`]), not one per retry after waiting for the
+    /// frame's I/O or lock.
+    fn lookup_pin(&self, tag: &Tag, ring: bool) -> Option<usize> {
         let part = rd(&self.parts[partition(tag)].0);
         let &i = part.get(tag)?;
         self.pin(i, ring);
-        io.hits.fetch_add(1, Ordering::Relaxed);
         Some(i)
+    }
+
+    /// `TrackBufferHit`: a block found in the pool (also one whose read
+    /// another participant had in progress: stock counts the waiter's
+    /// hit, the reader's read), in ring context `ctx` if any.
+    // matches src/backend/storage/buffer/bufmgr.c TrackBufferHit
+    fn count_hit(&self, io: &SessionIo, ctx: Option<usize>) {
+        io.hits.fetch_add(1, Ordering::Relaxed);
+        if let Some(c) = ctx {
+            lk(&self.counters).ctx[c].hits += 1;
+        }
     }
 
     fn mapped(&self, tag: &Tag) -> Option<usize> {
@@ -1551,13 +1564,8 @@ impl Shared {
             }
         }
         loop {
-            let (i, hit) = match self.lookup_pin(io, &tag, ring.is_some()) {
-                Some(i) => {
-                    if let Some(c) = ring {
-                        lk(&self.counters).ctx[c].hits += 1;
-                    }
-                    (i, true)
-                }
+            let (i, hit) = match self.lookup_pin(&tag, ring.is_some()) {
+                Some(i) => (i, true),
                 None => match self.load(io, smgr, tag, false)? {
                     Loaded::Mapped(j) => (j, true),
                     // back in its frame first, so `f` reads it there
@@ -1597,6 +1605,12 @@ impl Shared {
             };
             drop(pin);
             if done {
+                // (one hit for the access, however many waits it took;
+                // after a failed read of someone else's, ours counts
+                // the read instead, as WaitReadBuffers' retry does)
+                if hit {
+                    self.count_hit(io, ring);
+                }
                 self.jitter();
                 return Ok((hit, true));
             }
@@ -2270,9 +2284,19 @@ impl Pool {
         nowait: bool,
     ) -> Result<Option<Held>> {
         let ring = io.ring_ctx().is_some();
+        // one hit per access, not one per wait for the frame's lock
+        let mut hit = false;
+        let mut count_hit = || {
+            if !std::mem::replace(&mut hit, true) {
+                io.hits.fetch_add(1, Ordering::Relaxed);
+            }
+        };
         loop {
-            let i = match sh.lookup_pin(io, &tag, ring) {
-                Some(i) => i,
+            let i = match sh.lookup_pin(&tag, ring) {
+                Some(i) => {
+                    count_hit();
+                    i
+                }
                 None if new => match sh.alloc(io, smgr, tag, true, &io.ring)? {
                     Err(j) => j,
                     Ok(Some((v, page))) => {
@@ -2293,7 +2317,10 @@ impl Pool {
                     }
                 },
                 None => match sh.load(io, smgr, tag, true)? {
-                    Loaded::Mapped(j) => j,
+                    Loaded::Mapped(j) => {
+                        count_hit();
+                        j
+                    }
                     Loaded::Fresh { idx, page, ok } => {
                         if !ok {
                             match idx {
@@ -3484,11 +3511,15 @@ impl Buffers {
     ) -> Option<(usize, bool)> {
         let sh = self.shared();
         let tag = (rel, fork, blk);
-        if let Some(i) = sh.lookup_pin(io, &tag, false) {
+        if let Some(i) = sh.lookup_pin(&tag, false) {
+            sh.count_hit(io, None);
             return Some((i, true));
         }
         match sh.load(io, smgr, tag, false).ok()? {
-            Loaded::Mapped(j) => Some((j, true)),
+            Loaded::Mapped(j) => {
+                sh.count_hit(io, None);
+                Some((j, true))
+            }
             Loaded::Fresh {
                 idx: Some(v),
                 page,
@@ -3559,7 +3590,7 @@ impl Buffers {
         let tag = (rel, fork, blk);
         let st = st.unwrap_or(&io.ring);
         let ctx = st.ctx();
-        let i = match sh.lookup_pin(io, &tag, ctx.is_some()) {
+        let i = match sh.lookup_pin(&tag, ctx.is_some()) {
             Some(i) => i,
             None => match sh.load_run(io, smgr, tag, ahead, st)? {
                 Ok(run) => {
@@ -3567,15 +3598,10 @@ impl Buffers {
                     return Ok(false);
                 }
                 Err(None) => return Ok(false),
-                Err(Some(j)) => {
-                    io.hits.fetch_add(1, Ordering::Relaxed);
-                    j
-                }
+                Err(Some(j)) => j,
             },
         };
-        if let Some(c) = ctx {
-            lk(&sh.counters).ctx[c].hits += 1;
-        }
+        sh.count_hit(io, ctx);
         frames.push(i);
         Ok(true)
     }
@@ -3619,7 +3645,7 @@ impl Buffers {
         let mut r = Ok(());
         for b in blk..blk.saturating_add(n) {
             let t = (rel, fork, b);
-            let hit = match sh.lookup_pin(io, &t, ctx.is_some()) {
+            let hit = match sh.lookup_pin(&t, ctx.is_some()) {
                 Some(i) => Some(i),
                 // (a block held without a frame may wait for ours)
                 None if sh.frameless_n.load(Ordering::SeqCst) != 0 => break,
@@ -3629,10 +3655,7 @@ impl Buffers {
                         break;
                     }
                     Ok(Ok(None)) => break,
-                    Ok(Err(j)) => {
-                        io.hits.fetch_add(1, Ordering::Relaxed);
-                        Some(j)
-                    }
+                    Ok(Err(j)) => Some(j),
                     Ok(Ok(Some((v, page)))) => {
                         if run.is_empty() {
                             run_blk = b;
@@ -3654,9 +3677,7 @@ impl Buffers {
             };
             if let Some(i) = hit {
                 submit(&mut run, run_blk);
-                if let Some(c) = ctx {
-                    lk(&sh.counters).ctx[c].hits += 1;
-                }
+                sh.count_hit(io, ctx);
                 frames.push((i, true));
             }
         }
@@ -4129,6 +4150,50 @@ mod tests {
         }
         assert!((0..3).all(|b| pool.is_cached(rel(3), Fork::Main, b)));
         drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reader and a writer that wait for a block someone else has out
+    /// (its lock, or its read in progress) count one hit each, not one
+    /// per wait: stock's waiter counts a hit once (WaitReadBuffers), and
+    /// a lock wait none.
+    #[test]
+    fn waiters_count_one_hit() {
+        let (dir, smgr) = scratch("waithit");
+        let sh = Arc::new(Shared::new(16, SharedWal::default(), false, smgr.clone()));
+        let tag = (rel(1), Fork::Main, 0);
+        let mut w = Pool::new(sh.clone(), Default::default(), false, false);
+        w.extend(&smgr, rel(1), Fork::Main, |p| page::init(p, 0))
+            .unwrap();
+        w.touched.clear();
+        w.return_held();
+        w.page(&smgr, false, rel(1), Fork::Main, 0).unwrap();
+        let reader = {
+            let (sh, smgr) = (sh.clone(), smgr.clone());
+            std::thread::spawn(move || {
+                let io = SessionIo::default();
+                sh.read(&io, &smgr, tag, &mut new_page()).unwrap();
+                io.buffer_usage()
+            })
+        };
+        let writer = {
+            let (sh, smgr) = (sh.clone(), smgr.clone());
+            std::thread::spawn(move || {
+                let io = Arc::new(SessionIo::default());
+                let mut w2 = Pool::new(sh, io.clone(), false, false);
+                w2.page(&smgr, false, rel(1), Fork::Main, 0).unwrap();
+                w2.return_held();
+                drop(w2);
+                io.buffer_usage()
+            })
+        };
+        // both pinned the frame and wait for it
+        std::thread::sleep(Duration::from_millis(100));
+        w.return_held();
+        for u in [reader.join().unwrap(), writer.join().unwrap()] {
+            assert_eq!((u.hits, u.reads), (1, 0));
+        }
+        drop(w);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
