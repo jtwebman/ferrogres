@@ -366,16 +366,24 @@ impl ExecCx<'_> {
         (h + v.0, r + v.1)
     }
 
-    /// The session's temp blocks read and written so far.
-    pub(crate) fn temp_blocks(&self) -> (i64, i64) {
-        self.io.env.map_or((0, 0), |e| {
-            let (r, w) = e.session.temp_files.borrow().as_ref().map_or((0, 0), |t| {
-                let (r, w) = t.temp_blocks();
-                (r as i64, w as i64)
-            });
-            let x = e.session.stats.borrow().io_temp;
-            (r + x.0, w + x.1)
-        })
+    /// The session's shared block hits and reads ([`Self::blocks`]) and
+    /// temp blocks read and written so far, in one read.
+    fn usage(&self) -> [i64; 4] {
+        let Some(e) = self.io.env else {
+            return [0; 4];
+        };
+        let (tr, tw) = match &*e.session.temp_files.borrow() {
+            Some(t) => t.temp_blocks(),
+            None => (0, 0),
+        };
+        let s = e.session.stats.borrow();
+        let v = self.instr.as_ref().map_or((0, 0), |i| i.vm_pins.get());
+        [
+            s.io_hits + v.0,
+            s.io_reads + v.1,
+            tr as i64 + s.io_temp.0,
+            tw as i64 + s.io_temp.1,
+        ]
     }
 
     /// The session's WAL usage so far (`pgWalUsage`) if WAL is counted,
@@ -415,7 +423,8 @@ impl ExecCx<'_> {
 
 /// A node with `InstrStartNode`/`InstrStopNode` around its `next`.
 pub struct InstrNode {
-    stat: Stat,
+    /// (in [`Instrumentation::cur`] while the node runs)
+    stat: Option<Stat>,
     pub(super) inner: Node,
     started: bool,
 }
@@ -423,17 +432,21 @@ pub struct InstrNode {
 impl<'a> InstrNode {
     pub(super) fn new(ins: &Instrumentation, key: usize, inner: Node) -> Self {
         InstrNode {
-            stat: ins.stat(key),
+            stat: Some(ins.stat(key)),
             inner,
             started: false,
         }
+    }
+
+    fn stat(&self) -> std::cell::RefMut<'_, Instr> {
+        self.stat.as_ref().expect("node not running").borrow_mut()
     }
 
     /// Count the node's loop without running it (an async request that
     /// returns no row yet).
     pub(super) fn start(&mut self, cx: &ExecCx<'a>) {
         if cx.instr.is_some() && !std::mem::replace(&mut self.started, true) {
-            self.stat.borrow_mut().nloops += 1.0;
+            self.stat().nloops += 1.0;
         }
     }
 
@@ -466,7 +479,7 @@ impl<'a> InstrNode {
             })
         });
         if dropped > 0 {
-            self.stat.borrow_mut().ntuples += dropped as f64;
+            self.stat().ntuples += dropped as f64;
         }
         r
     }
@@ -479,30 +492,34 @@ impl<'a> InstrNode {
         ins: &Instrumentation,
         f: impl FnOnce(&mut Node, &ExecCx<'a>) -> Result<Option<Row>>,
     ) -> Result<Option<Row>> {
-        let prev = ins.cur.replace(Some(self.stat.clone()));
-        let t = ins.timing.then(super::clock::now);
-        let b0 = ins.buffers.then(|| (cx.blocks(), cx.temp_blocks()));
-        let w0 = cx.wal_usage();
         let first = !std::mem::replace(&mut self.started, true);
         if first {
-            self.stat.borrow_mut().nloops += 1.0;
+            self.stat().nloops += 1.0;
         }
+        let t = ins.timing.then(super::clock::now);
+        let b0 = ins.buffers.then(|| cx.usage());
+        let w0 = cx.wal_usage();
+        // (moved, not cloned: no reference count per row)
+        let prev = ins.cur.replace(self.stat.take());
         let r = f(&mut self.inner, cx);
-        ins.cur.set(prev);
-        let el = t.map_or(0.0, |t| super::clock::secs(super::clock::now() - t));
-        let i = &mut *self.stat.borrow_mut();
-        if let Some((b0, t0)) = b0 {
-            let (b1, t1) = (cx.blocks(), cx.temp_blocks());
-            i.temp.0 += (t1.0 - t0.0).max(0);
-            i.temp.1 += (t1.1 - t0.1).max(0);
-            i.blocks.0 += (b1.0 - b0.0).max(0);
-            i.blocks.1 += (b1.1 - b0.1).max(0);
+        self.stat = ins.cur.replace(prev);
+        let el = t.map(|t| super::clock::secs(super::clock::now() - t));
+        let i = &mut *self.stat();
+        if let Some(b0) = b0 {
+            let b1 = cx.usage();
+            let d: [i64; 4] = std::array::from_fn(|k| (b1[k] - b0[k]).max(0));
+            i.blocks.0 += d[0];
+            i.blocks.1 += d[1];
+            i.temp.0 += d[2];
+            i.temp.1 += d[3];
         }
         cx.add_wal(w0, i);
-        if first {
-            i.startup += el;
+        if let Some(el) = el {
+            if first {
+                i.startup += el;
+            }
+            i.total += el;
         }
-        i.total += el;
         if matches!(r, Ok(Some(_))) {
             i.ntuples += 1.0;
         }
