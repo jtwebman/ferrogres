@@ -20,8 +20,7 @@ that isn't in this file is done.
   0.85-0.97 c=32 (P5-74: block reads = stock; the gap is ~2x user CPU per statement outside storage: P5-75);
   COPY plain 1.08x, with btree 1.57x (P5-72); create/drop macOS 0.96-1.03x after P5-73 (no Linux number: P5-76).
 - **Perf next, by impact:**
-  P5-79 (Q17 hash join probe, doing), P5-84 (IOS returning columns), P5-80 (EXPLAIN parity), P5-85 (ANALYZE per-row leftovers), P5-77 (HashAgg
-  leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
+  P5-80 (EXPLAIN parity, doing), P5-77 (HashAgg insert path for Q13 + spill leftovers), P5-84 (IOS returning columns), P5-85 (ANALYZE per-row leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
 - **Measurement scripts:** build/scratch/p570/ (tpcb stock/main/branch rotation, strace, per-function buckets) and
   build/scratch/p574/ (-S reads, strace, profiles); gitignored, main checkout only.
 - **Machine rules:** at most 2 agents; only one while a batch check or whole-stock run is going (memory);
@@ -551,11 +550,11 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - status: todo
 - deps: none
 - owns: crates/query/src/exec/agg.rs, crates/query planner agg costing
-- do: from P5-68: not modelled: jsonb_agg (64kB: 283 batches stock vs 85 ours), array_agg of arrays, range_agg, interval avg, numeric carry digit after 9999 inputs/group. Hash table tuple assumed to hold only the group keys; full-width spill tuple only under a plain seq scan child. Planner: sum(int8) + avg(int8) share one transition state but ours costs it twice (cost 5044 vs 4744), so partitions differ at 256kB/1MB (count_agg_clauses / shared transfn costing).
+- do: from P5-79: Q13 default is 1.09x stock and the rest is the Partial HashAggregate: HashRun::pass + SimpleHash::insert ~30% of worker samples vs the join ~12%: profile against stock's execGrouping.c/simplehash.h insert path first. From P5-68: not modelled: jsonb_agg (64kB: 283 batches stock vs 85 ours), array_agg of arrays, range_agg, interval avg, numeric carry digit after 9999 inputs/group. Hash table tuple assumed to hold only the group keys; full-width spill tuple only under a plain seq scan child. Planner: sum(int8) + avg(int8) share one transition state but ours costs it twice (cost 5044 vs 4744), so partitions differ at 256kB/1MB (count_agg_clauses / shared transfn costing).
 - done when: hash_mem covers those aggregates and the shared-state case at 64kB and 256kB, equal to stock.
 
 ### P5-79 hash join probe cost per outer row (Q17)
-- status: doing (p5-79)
+- status: done (p5-79 2026-12-19: cost was the 6M unmatched outer rows (built, passed up, dropped): scan alone ours 198 vs stock 223 ms, +join ours +127 vs +45. Node::next_probe: under a hash join whose unmatched outer rows aren't needed (not LEFT/FULL/anti), a plain seq scan outer hashes the deformed key and drops rows with no candidate before building them (other-batch rows kept, hash reused). Parallel Hash entries hash/next/match flag in 16 B, rows flat (5 -> 3 cache lines per candidate), match flag read before set. macOS best of 7 ours/stock: Q17 serial 1.18 -> 0.93, default 1.19 -> 0.94; Q13 default 1.25 -> 1.09, serial ~0.99; plans/md5 = stock. 41 related stock tests green. Left: EXPLAIN ANALYZE skips next_probe (instr wrapper; counts stay = stock) -> P5-85; Q13's rest is Partial HashAggregate (HashRun::pass + SimpleHash::insert ~30% of worker samples) -> P5-77; Parallel Hash build assembled by one participant under the lock; right-join unmatched scan allocates a row per entry)
 - deps: P5-71
 - owns: crates/query/src/exec (hashjoin, scan -> join row passing)
 - do: from P5-71: Q17's serial lineitem -> part hash join adds ~110 ms over 6M outer rows vs stock ~25 ms: building each outer row and passing it up through next_node (~19% of worker samples in next_node's entry, cause unknown; inlining hash_value and bypassing next_node's frame measured nothing). Find the real cost (perf annotate on Linux: frame size, row materialization, per-row allocation) and consider probing with the scan's key column before the outer row is built. Also Q13's Parallel Hash: probe into the shared table +60 ms, build ~10 ms vs ~4.
@@ -579,7 +578,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - status: todo
 - deps: P5-81
 - owns: crates/query/src/exec/instr.rs (+ call sites)
-- do: from P5-81: IOS count(*) on lineitem: ANALYZE overhead 175 ms vs stock 106, TIMING OFF 91 vs 23. InstrNode::next does a stats-map lookup, two block snapshots and Instr adds per node per row; keep the counters in the node (as stock's Instrumentation struct in PlanState) and take buffer snapshots only with BUFFERS on, flush at end/drop. Check a plain 6M-row seq scan too; Linux check of the non-macOS clock path.
+- do: from P5-79: the instr wrapper hides Node::next_probe from a hash join's outer seq scan under EXPLAIN ANALYZE (count dropped rows in instr so the speedup shows, counts = stock). From P5-81: IOS count(*) on lineitem: ANALYZE overhead 175 ms vs stock 106, TIMING OFF 91 vs 23. InstrNode::next does a stats-map lookup, two block snapshots and Instr adds per node per row; keep the counters in the node (as stock's Instrumentation struct in PlanState) and take buffer snapshots only with BUFFERS on, flush at end/drop. Check a plain 6M-row seq scan too; Linux check of the non-macOS clock path.
 - done when: those overheads within ~1.3x of stock's on macOS; EXPLAIN output unchanged.
 
 ### P5-82 index-only scan count(*) 1.5x stock
@@ -590,7 +589,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: IOS count(*) on lineitem within ~1.1x stock (macOS), Buffers = stock.
 
 ### P5-84 index-only scans returning columns ~1.8x stock
-- status: todo
+- status: doing (p5-84)
 - deps: P5-82
 - owns: crates/query/src/exec (indexscan IOS, agg/expr per row), crates/storage nbtree scan (leaf read)
 - do: from P5-82: sum(l_orderkey) by IOS 245 ms vs stock 137, sum(l_suppkey::int8) 479 vs 252, count(*) with an index key check 1.27x. Spread: per-row aggregate/expression work, posting-list tuples copied when a leaf is read (~17%), in random-order scans a read lock per row to read the VM byte (stock reads it unlocked: batch VM reads per leaf instead).
@@ -798,6 +797,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-19 P5-79: Q17 1.18x -> 0.93x stock, Q13 default 1.25x -> 1.09x (macOS): hash join probes the scan's key before building the row.
 - 2026-12-19 P5-81: EXPLAIN ANALYZE overhead: Q13 +276 -> +7 ms (stock +30) on macOS; new P5-85.
 - 2026-12-19 P5-76: DROP/TRUNCATE drop small relations' buffers by lookup; macOS create/drop ~1.3x -> ~1.15x stock.
 - 2026-12-19 P5-82: index-only scan count(*) ~1.5x -> ~1.05x stock (macOS), Buffers = stock; new P5-84.
