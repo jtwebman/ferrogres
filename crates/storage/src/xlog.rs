@@ -319,42 +319,62 @@ pub fn assemble_counted(
     compression: u8,
     usage: &mut WalUsage,
 ) -> Vec<u8> {
+    let mut out = Vec::new();
+    assemble_into(rec, pages, redo, compression, usage, &mut out);
+    out
+}
+
+/// What block `b` (on `page`) puts in its record: whether its image and
+/// its data go in, and the hole (offset, length) its image leaves out.
+fn block_plan(b: &BlockRef, page: &[u8], redo: Lsn) -> (bool, bool, usize, usize) {
+    let needs_backup = if b.flags & REGBUF_FORCE_IMAGE != 0 {
+        true
+    } else if b.flags & REGBUF_NO_IMAGE != 0 {
+        false
+    } else {
+        page_lsn(page) <= redo
+    };
+    let needs_data = !b.data.is_empty() && (b.flags & REGBUF_KEEP_DATA != 0 || !needs_backup);
+    let hole = match (needs_backup && b.flags & REGBUF_STANDARD != 0)
+        .then(|| page_hole(page))
+        .flatten()
+    {
+        Some((lo, up)) => (lo, up - lo),
+        None => (0, 0),
+    };
+    (needs_backup, needs_data, hole.0, hole.1)
+}
+
+/// [`assemble_counted`] into `out` (cleared first, its room reused): the
+/// headers, then the images, block data and main data in the same order.
+pub(crate) fn assemble_into(
+    rec: &Record,
+    pages: &[&[u8]],
+    redo: Lsn,
+    compression: u8,
+    usage: &mut WalUsage,
+    out: &mut Vec<u8>,
+) {
     // Room for the headers (at most 27 bytes a block, 8 for origin and
     // main data's) and the data: no regrowth unless an image is taken.
     let cap = RECORD_HEADER
         + rec.blocks.iter().map(|b| 27 + b.data.len()).sum::<usize>()
         + 8
         + rec.main.len();
-    let mut hdr: Vec<u8> = Vec::with_capacity(cap);
-    hdr.resize(RECORD_HEADER, 0);
-    // The data after the headers, copied once at the end: slices of the
-    // pages and block data, or compressed images (`Err(i)`: `images[i]`).
-    let mut payload: Vec<std::result::Result<&[u8], usize>> =
-        Vec::with_capacity(3 * rec.blocks.len() + 1);
-    let mut images: Vec<Vec<u8>> = Vec::new();
+    out.clear();
+    out.reserve(cap);
+    out.resize(RECORD_HEADER, 0);
+    // compressed images, by block index (none without wal_compression)
+    let mut images: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut prev_rel: Option<RelFileLocator> = None;
-    for (b, page) in rec.blocks.iter().zip(pages) {
-        let needs_backup = if b.flags & REGBUF_FORCE_IMAGE != 0 {
-            true
-        } else if b.flags & REGBUF_NO_IMAGE != 0 {
-            false
-        } else {
-            page_lsn(page) <= redo
-        };
-        let needs_data = !b.data.is_empty() && (b.flags & REGBUF_KEEP_DATA != 0 || !needs_backup);
+    for (i, (b, page)) in rec.blocks.iter().zip(pages).enumerate() {
+        let (needs_backup, needs_data, hole_off, hole_len) = block_plan(b, page, redo);
         let mut fork_flags = b.fork as u8;
         if b.flags & REGBUF_WILL_INIT == REGBUF_WILL_INIT {
             fork_flags |= BKPBLOCK_WILL_INIT;
         }
         let mut image = None;
         if needs_backup {
-            let (hole_off, hole_len) = match (b.flags & REGBUF_STANDARD != 0)
-                .then(|| page_hole(page))
-                .flatten()
-            {
-                Some((lo, up)) => (lo, up - lo),
-                None => (0, 0),
-            };
             fork_flags |= BKPBLOCK_HAS_IMAGE;
             let (lo, hi) = (&page[..hole_off], &page[hole_off + hole_len..]);
             let mut info = BKPIMAGE_APPLY;
@@ -372,10 +392,7 @@ pub fn assemble_counted(
                 info |= flag;
                 len = c.len();
                 cbimg = (hole_len != 0).then_some(hole_len as u16);
-                payload.push(Err(images.len()));
-                images.push(c);
-            } else {
-                payload.extend([Ok(lo), Ok(hi)]);
+                images.push((i, c));
             }
             image = Some((len as u16, hole_off as u16, info, cbimg));
             usage.fpi += 1;
@@ -383,57 +400,60 @@ pub fn assemble_counted(
         }
         if needs_data {
             fork_flags |= BKPBLOCK_HAS_DATA;
-            payload.push(Ok(&b.data));
         }
         let samerel = prev_rel == Some(b.rel);
         if samerel {
             fork_flags |= BKPBLOCK_SAME_REL;
         }
         prev_rel = Some(b.rel);
-        hdr.u8(b.id)
+        out.u8(b.id)
             .u8(fork_flags)
             .u16(if needs_data { b.data.len() as u16 } else { 0 });
         if let Some((len, off, info, cbimg)) = image {
-            hdr.u16(len).u16(off).u8(info);
+            out.u16(len).u16(off).u8(info);
             if let Some(hole_len) = cbimg {
-                hdr.u16(hole_len);
+                out.u16(hole_len);
             }
         }
         if !samerel {
-            hdr.locator(&b.rel);
+            out.locator(&b.rel);
         }
-        hdr.u32(b.blk);
+        out.u32(b.blk);
     }
     if rec.origin != 0 {
-        hdr.u8(253).u16(rec.origin); // XLR_BLOCK_ID_ORIGIN
+        out.u8(253).u16(rec.origin); // XLR_BLOCK_ID_ORIGIN
     }
     if !rec.main.is_empty() {
         if rec.main.len() > 255 {
-            hdr.u8(XLR_BLOCK_ID_DATA_LONG).u32(rec.main.len() as u32);
+            out.u8(XLR_BLOCK_ID_DATA_LONG).u32(rec.main.len() as u32);
         } else {
-            hdr.u8(XLR_BLOCK_ID_DATA_SHORT).u8(rec.main.len() as u8);
-        }
-        payload.push(Ok(&rec.main));
-    }
-    fn piece<'a>(p: &std::result::Result<&'a [u8], usize>, images: &'a [Vec<u8>]) -> &'a [u8] {
-        match *p {
-            Ok(s) => s,
-            Err(i) => &images[i][..],
+            out.u8(XLR_BLOCK_ID_DATA_SHORT).u8(rec.main.len() as u8);
         }
     }
-    let total = hdr.len()
-        + (payload.iter())
-            .map(|p| piece(p, &images).len())
-            .sum::<usize>();
-    hdr[0..4].copy_from_slice(&(total as u32).to_le_bytes());
-    hdr[4..8].copy_from_slice(&rec.xid.to_le_bytes());
-    hdr[16] = rec.info;
-    hdr[17] = rec.rmid;
-    hdr.reserve_exact(total - hdr.len());
-    for p in &payload {
-        hdr.extend_from_slice(piece(p, &images));
+    // the data after the headers: each block's image and data, as planned
+    // above (the plan is the same the second time), then the main data
+    let mut images = images.into_iter().peekable();
+    for (i, (b, page)) in rec.blocks.iter().zip(pages).enumerate() {
+        let (needs_backup, needs_data, hole_off, hole_len) = block_plan(b, page, redo);
+        if needs_backup {
+            match images.next_if(|(j, _)| *j == i) {
+                Some((_, c)) => out.extend_from_slice(&c),
+                None => {
+                    out.extend_from_slice(&page[..hole_off]);
+                    out.extend_from_slice(&page[hole_off + hole_len..]);
+                }
+            }
+        }
+        if needs_data {
+            out.extend_from_slice(&b.data);
+        }
     }
-    hdr
+    out.extend_from_slice(&rec.main);
+    let total = out.len();
+    out[0..4].copy_from_slice(&(total as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&rec.xid.to_le_bytes());
+    out[16] = rec.info;
+    out[17] = rec.rmid;
 }
 
 fn bad_wal(lsn: u64) -> PgError {
@@ -545,7 +565,8 @@ pub struct WalUsage {
 
 /// A record assembled outside the WAL lock ([`assemble_for`]).
 pub(crate) struct Assembled {
-    bytes: Vec<u8>,
+    /// (the caller's buffer: given back after [`insert_counted`])
+    pub bytes: Vec<u8>,
     /// CRC (unfinished) of the bytes after the header.
     crc: u32,
     /// The `RedoRecPtr` its full-page images were decided by.
@@ -555,15 +576,17 @@ pub(crate) struct Assembled {
 
 /// `XLogRecordAssemble` (with the data CRC) outside the WAL lock, by the
 /// redo pointer this session last saw; [`insert_counted`] inserts it.
+/// The bytes go in `bytes` (its room reused).
 pub(crate) fn assemble_for(
     rec: &Record,
     pages: &[&[u8]],
     io: &crate::bufmgr::SessionIo,
+    mut bytes: Vec<u8>,
 ) -> Assembled {
     let mut usage = WalUsage::default();
     let redo = io.redo.load(Ordering::Relaxed);
     let method = io.wal_compression.load(Ordering::Relaxed);
-    let bytes = assemble_counted(rec, pages, redo, method, &mut usage);
+    assemble_into(rec, pages, redo, method, &mut usage, &mut bytes);
     let crc = crate::crc32c_update(!0, &bytes[RECORD_HEADER..]);
     Assembled {
         bytes,
@@ -580,7 +603,7 @@ pub(crate) fn assemble_for(
 pub(crate) fn insert_counted(
     w: &mut Wal,
     smgr: &Smgr,
-    mut a: Assembled,
+    a: &mut Assembled,
     rec: &Record,
     pages: &[&[u8]],
     io: &crate::bufmgr::SessionIo,
@@ -588,9 +611,9 @@ pub(crate) fn insert_counted(
     // XLogInsertRecord: `RedoRecPtr = Insert->RedoRecPtr`
     io.redo.store(w.redo, Ordering::Relaxed);
     if a.redo != w.redo {
-        a = assemble_for(rec, pages, io);
+        *a = assemble_for(rec, pages, io, std::mem::take(&mut a.bytes));
     }
-    let lsn = w.insert_crc(smgr, a.bytes, a.crc)?;
+    let lsn = w.insert_crc(smgr, &mut a.bytes, a.crc)?;
     // xlog.c XLogInsertRecord: `pgWalUsage.wal_fpi += num_fpi`
     w.stats.fpi += a.usage.fpi;
     w.stats.fpi_bytes += a.usage.fpi_bytes;
@@ -1139,14 +1162,14 @@ impl Wal {
     /// `XLogInsertRecord`: append an assembled record (see [`assemble`]),
     /// setting `xl_prev` and the CRC. Returns the end LSN (what `PageSetLSN`
     /// gets); [`Wal::prev`] is its start.
-    pub fn insert(&mut self, smgr: &Smgr, rec: Vec<u8>) -> Result<Lsn> {
+    pub fn insert(&mut self, smgr: &Smgr, mut rec: Vec<u8>) -> Result<Lsn> {
         let crc = crate::crc32c_update(!0, &rec[RECORD_HEADER..]);
-        self.insert_crc(smgr, rec, crc)
+        self.insert_crc(smgr, &mut rec, crc)
     }
 
     /// [`Self::insert`] with the CRC of the bytes after the header done
     /// already (`crc`, unfinished), outside the lock.
-    pub(crate) fn insert_crc(&mut self, smgr: &Smgr, mut rec: Vec<u8>, crc: u32) -> Result<Lsn> {
+    pub(crate) fn insert_crc(&mut self, smgr: &Smgr, rec: &mut [u8], crc: u32) -> Result<Lsn> {
         self.io.check()?;
         let start = self.insert_lsn();
         self.stats.records += 1;

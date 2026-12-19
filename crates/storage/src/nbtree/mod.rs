@@ -1401,11 +1401,12 @@ impl Rel<'_> {
         &mut self,
         info: u8,
         main: Vec<u8>,
-        blocks: Vec<(u8, u32, u8, Vec<u8>)>,
+        blocks: impl IntoIterator<Item = (u8, u32, u8, Vec<u8>)>,
     ) -> Result<()> {
         let mut r = crate::xlog::Record::new(crate::xlog::RM_BTREE_ID, info, self.xid);
         r.main = main;
-        r.blocks.reserve_exact(blocks.len());
+        let blocks = blocks.into_iter();
+        r.blocks.reserve_exact(blocks.size_hint().0);
         for (id, blk, flags, data) in blocks {
             *r.block(id, self.ix.loc, Fork::Main, blk, flags) = data;
         }
