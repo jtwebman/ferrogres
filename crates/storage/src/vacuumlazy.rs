@@ -261,36 +261,25 @@ pub fn vm_all_visible(c: &Cluster, rel: RelFileLocator, blk: u32) -> bool {
 pub struct VmBuffer {
     c: std::sync::Arc<Cluster>,
     rel: RelFileLocator,
-    /// Map blocks pinned, their frames, and for one pinned by
-    /// [`Self::all_visible_many`] whether that was a hit (reported when
-    /// first switched to); `cur` indexes the one in use, `victim` the
-    /// next to let go when all [`VM_PINS`] are taken.
-    pins: Vec<(u32, usize, Option<bool>)>,
+    /// Map blocks pinned and their frames; `cur` indexes the one in use,
+    /// `victim` the next to let go when all [`VM_PINS`] are taken.
+    pins: Vec<(u32, usize)>,
     cur: usize,
     victim: usize,
     /// The map's size in blocks last seen (it doesn't shrink under the
     /// scan's lock).
     nblocks: u32,
-    /// [`Self::all_visible_many`]'s copies of map blocks' bits, reused.
+    /// Bumped by [`Self::new_leaf`]; per pin, the `leaf` its bits were
+    /// last read in, how often, and whether `copy` holds them (read
+    /// under one lock, so the rest of the leaf's entries take no lock).
+    leaf: u64,
+    reads: Vec<(u64, u8, bool)>,
     copy: Vec<u8>,
 }
 
 /// How many map blocks a [`VmBuffer`] keeps pinned (each covers 32672
 /// heap blocks, 255 MB of heap).
 const VM_PINS: usize = 8;
-
-/// One entry of [`VmBuffer::all_visible_many`]: the block's all-visible
-/// bit, whether stock would have pinned a map block for it (a hit or
-/// not), and that pin.
-#[derive(Clone, Copy, Debug)]
-pub struct VmBit {
-    pub vis: bool,
-    pub pinned: Option<bool>,
-    k: u16,
-    pending: bool,
-}
-
-const NO_PIN: u16 = u16::MAX;
 
 impl VmBuffer {
     pub fn new(c: std::sync::Arc<Cluster>, rel: RelFileLocator) -> VmBuffer {
@@ -301,8 +290,18 @@ impl VmBuffer {
             cur: 0,
             victim: 0,
             nblocks: 0,
+            leaf: 1,
+            reads: Vec::new(),
             copy: Vec::new(),
         }
+    }
+
+    /// The entries asked about next come from a new copy of a leaf: map
+    /// bits copied for earlier ones are read again (bits read after the
+    /// leaf are what `IndexOnlyNext` needs, read per entry or not).
+    #[inline]
+    pub fn new_leaf(&mut self) {
+        self.leaf += 1;
     }
 
     /// `VM_ALL_VISIBLE(rel, blk, &vmbuffer)`, and whether stock would
@@ -310,161 +309,51 @@ impl VmBuffer {
     /// (`visibilitymap_pin`).
     #[inline]
     pub fn all_visible(&mut self, blk: u32) -> (bool, Option<bool>) {
-        if self.rel.backend.is_some() {
-            return (vm_all_visible(&self.c, self.rel, blk), None);
-        }
-        let pinned = self.pin_for(blk);
         let (map_blk, rest) = (blk / VM_PER_PAGE, blk % VM_PER_PAGE);
-        let Some(&(b, i, _)) = self.pins.get(self.cur).filter(|p| p.0 == map_blk) else {
-            return (false, pinned);
-        };
-        let bits = (self.c.buffers).read_frame(i, self.rel, Fork::Vm, b, |p| {
-            p[page::HEADER_SIZE + rest as usize / 4] >> ((rest % 4) * 2)
-        });
-        (bits.is_some_and(|v| v & VM_ALL_VISIBLE != 0), pinned)
-    }
-
-    /// [`Self::all_visible`]'s pin alone: make heap block `blk`'s map block
-    /// the one in use; whether stock would have pinned it, a hit or not.
-    #[inline]
-    fn pin_for(&mut self, blk: u32) -> Option<bool> {
-        let map_blk = blk / VM_PER_PAGE;
-        if self.rel.backend.is_some() || self.pins.get(self.cur).is_some_and(|p| p.0 == map_blk) {
-            return None;
-        }
-        self.switch(map_blk)
-    }
-
-    /// [`Self::all_visible`] of each of heap blocks `blks` in turn (a
-    /// leaf's entries, just read), into `out`: each map block's frame is
-    /// read once, under one lock, not once per entry. The pins are
-    /// worked out as if per entry; each takes effect as its entry is
-    /// [`used`](Self::used), so entries left unused (a rescan) change
-    /// nothing.
-    pub fn all_visible_many(&mut self, blks: &[u32], out: &mut Vec<VmBit>) {
-        out.clear();
-        if self.rel.backend.is_some() {
-            out.extend(blks.iter().map(|&b| VmBit {
-                vis: vm_all_visible(&self.c, self.rel, b),
-                pinned: None,
-                k: NO_PIN,
-                pending: false,
-            }));
-            return;
-        }
-        if self.pins.len() > VM_PINS {
-            // (the last call's extra pins) back to VM_PINS, the one in use kept
-            self.pins.swap(0, self.cur);
-            for (_, i, _) in self.pins.drain(VM_PINS..) {
-                self.c.buffers.unpin_frame(i);
+        let mut pinned = None;
+        if self.pins.get(self.cur).is_none_or(|&(b, _)| b != map_blk) {
+            if self.rel.backend.is_some() {
+                return (vm_all_visible(&self.c, self.rel, blk), None);
             }
-            self.cur = 0;
-            self.victim = 1;
-        }
-        // The pin in use as of each entry, and the pins whose pending hit
-        // status an earlier entry already took.
-        let mut cur = self.pins.get(self.cur).map(|p| (p.0, self.cur as u16));
-        let mut taken: u64 = 0;
-        for &blk in blks {
-            let map_blk = blk / VM_PER_PAGE;
-            let mut e = VmBit {
-                vis: false,
-                pinned: None,
-                k: NO_PIN,
-                pending: false,
+            let Some(hit) = self.switch(map_blk) else {
+                return (false, None);
             };
-            match cur {
-                Some((m, k)) if m == map_blk => e.k = k,
-                // (no pin let go before its entries are used)
-                _ => {
-                    if let Some((k, new)) = self.find_or_pin(map_blk, true) {
-                        let bit = 1u64 << (k % 64);
-                        e.k = k as u16;
-                        e.pinned = Some(match new {
-                            Some(hit) => {
-                                self.pins[k].2 = Some(hit);
-                                taken |= bit;
-                                e.pending = true;
-                                hit
-                            }
-                            None => match self.pins[k].2 {
-                                Some(hit) if taken & bit == 0 => {
-                                    taken |= bit;
-                                    e.pending = true;
-                                    hit
-                                }
-                                _ => true,
-                            },
-                        });
-                        cur = Some((map_blk, e.k));
-                    }
-                }
-            }
-            out.push(e);
+            pinned = Some(hit);
         }
-        let bit = |p: &[u8], blk: u32| {
-            let rest = blk % VM_PER_PAGE;
-            p[rest as usize / 4] >> ((rest % 4) * 2) & VM_ALL_VISIBLE != 0
-        };
-        let (pins, c, rel) = (&self.pins, &self.c, self.rel);
-        if out.len() < 64 {
-            // (few entries: a lock each)
-            for (e, &blk) in out.iter_mut().zip(blks).filter(|(e, _)| e.k != NO_PIN) {
-                let (b, i, _) = pins[e.k as usize];
-                let v = (c.buffers).read_frame(i, rel, Fork::Vm, b, |p| bit(&p[page::HEADER_SIZE..], blk));
-                e.vis = v.unwrap_or(false);
-            }
-            return;
-        }
-        // Else each map block's bits copied under one lock, then read.
+        let (k, (b, i)) = (self.cur, self.pins[self.cur]);
+        let byte = rest as usize / 4;
         const MAP: usize = VM_PER_PAGE as usize / 4;
-        let mut copy = std::mem::take(&mut self.copy);
-        copy.resize(pins.len() * MAP, 0);
-        let mut ok = vec![false; pins.len()];
-        for e in out.iter() {
-            if e.k != NO_PIN && !ok[e.k as usize] {
-                let (b, i, _) = pins[e.k as usize];
-                let dst = &mut copy[e.k as usize * MAP..][..MAP];
-                ok[e.k as usize] = (c.buffers)
-                    .read_frame(i, rel, Fork::Vm, b, |p| dst.copy_from_slice(&p[page::HEADER_SIZE..]))
-                    .is_some();
-            }
+        let r = &mut self.reads[k];
+        if r.0 != self.leaf {
+            *r = (self.leaf, 0, false);
         }
-        for (e, &blk) in out.iter_mut().zip(blks) {
-            if e.k != NO_PIN && ok[e.k as usize] {
-                e.vis = bit(&copy[e.k as usize * MAP..][..MAP], blk);
+        let bits = match r {
+            (_, _, true) => Some(self.copy[k * MAP + byte]),
+            // A map block's second read in a leaf copies all of its bits.
+            (_, n, _) if *n > 0 => {
+                let dst = &mut self.copy[k * MAP..][..MAP];
+                let ok = (self.c.buffers).read_frame(i, self.rel, Fork::Vm, b, |p| {
+                    dst.copy_from_slice(&p[page::HEADER_SIZE..])
+                });
+                r.2 = ok.is_some();
+                ok.map(|_| dst[byte])
             }
-        }
-        self.copy = copy;
-    }
-
-    /// Entry `e` of [`Self::all_visible_many`] is used: its pin takes
-    /// effect.
-    #[inline]
-    pub fn used(&mut self, e: &VmBit) {
-        if e.pinned.is_some() {
-            self.cur = e.k as usize;
-            if e.pending {
-                self.pins[self.cur].2 = None;
+            (_, n, _) => {
+                *n += 1;
+                (self.c.buffers).read_frame(i, self.rel, Fork::Vm, b, |p| p[page::HEADER_SIZE + byte])
             }
-        }
+        };
+        let bits = bits.map(|v| v >> ((rest % 4) * 2));
+        (bits.is_some_and(|v| v & VM_ALL_VISIBLE != 0), pinned)
     }
 
     /// Make map block `map_blk` the one in use: whether it was in the
     /// pool; `None` (no bits) past the map's end.
     #[inline(never)]
     fn switch(&mut self, map_blk: u32) -> Option<bool> {
-        let (k, new) = self.find_or_pin(map_blk, false)?;
-        self.cur = k;
-        Some(new.or_else(|| self.pins[k].2.take()).unwrap_or(true))
-    }
-
-    /// Where map block `map_blk` is in `pins`, pinned now if it wasn't
-    /// (and whether that was a hit); `None` past the map's end. `keep`:
-    /// let go of no pin to make room.
-    fn find_or_pin(&mut self, map_blk: u32, keep: bool) -> Option<(usize, Option<bool>)> {
-        if let Some(k) = self.pins.iter().position(|p| p.0 == map_blk) {
-            return Some((k, None));
+        if let Some(k) = self.pins.iter().position(|&(b, _)| b == map_blk) {
+            self.cur = k;
+            return Some(true);
         }
         let (c, rel) = (&*self.c, self.rel);
         if map_blk >= self.nblocks {
@@ -474,21 +363,25 @@ impl VmBuffer {
             }
         }
         let (i, hit) = (c.buffers).pin_frame_hit(&c.io, &c.smgr, rel, Fork::Vm, map_blk)?;
-        if self.pins.len() < VM_PINS || keep {
-            self.pins.push((map_blk, i, None));
-            return Some((self.pins.len() - 1, Some(hit)));
+        if self.pins.len() < VM_PINS {
+            self.cur = self.pins.len();
+            self.pins.push((map_blk, i));
+            self.reads.push((0, 0, false));
+            self.copy.resize(self.pins.len() * (VM_PER_PAGE as usize / 4), 0);
+        } else {
+            self.cur = self.victim;
+            self.victim = (self.victim + 1) % VM_PINS;
+            let (_, j) = std::mem::replace(&mut self.pins[self.cur], (map_blk, i));
+            self.reads[self.cur] = (0, 0, false);
+            c.buffers.unpin_frame(j);
         }
-        let k = self.victim;
-        self.victim = (self.victim + 1) % VM_PINS;
-        let (_, j, _) = std::mem::replace(&mut self.pins[k], (map_blk, i, None));
-        c.buffers.unpin_frame(j);
-        Some((k, Some(hit)))
+        Some(hit)
     }
 }
 
 impl Drop for VmBuffer {
     fn drop(&mut self) {
-        for (_, i, _) in self.pins.drain(..) {
+        for (_, i) in self.pins.drain(..) {
             self.c.buffers.unpin_frame(i);
         }
     }

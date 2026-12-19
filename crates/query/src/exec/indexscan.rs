@@ -57,8 +57,8 @@ pub struct HeapCols {
     /// the per-row counts it adds up.
     vm: std::cell::RefCell<Option<storage::vacuumlazy::VmBuffer>>,
     pend: Option<Pending>,
-    /// The map bits of the entries of the leaf copy in use ([`Self::vm_leaf`]).
-    vm_leaf: std::cell::RefCell<VmLeaf>,
+    /// The heap block [`Self::skip_heap`] last asked about and its bit.
+    vm_last: std::cell::Cell<Option<(u32, bool)>>,
     /// The heap block an index-only scan last SIREAD-locked.
     locked: std::cell::Cell<Option<u32>>,
     /// The database stores text in another encoding than UTF8
@@ -87,7 +87,7 @@ impl HeapCols {
             prune: cx.prune_opt(relid),
             vm: Default::default(),
             pend: None,
-            vm_leaf: Default::default(),
+            vm_last: Default::default(),
             locked: Default::default(),
             convert: storage::dbenc::converts(cx.cluster, loc.db),
         })
@@ -145,28 +145,29 @@ impl HeapCols {
     /// `stable` holds as well); else the visit is a `Heap Fetches`.
     /// `false` for other scans.
     ///
-    /// The bit comes from [`Self::vm_leaf`] when the entry is the next one
-    /// of the leaf copy it was given.
+    /// `same_leaf`: the entry comes from the same copy of a leaf as the
+    /// last one asked about, so for the same heap block the bit read then
+    /// stands (it was read after the leaf, which is all `IndexOnlyNext`'s
+    /// reasoning needs) and isn't read again.
     // matches src/backend/executor/nodeIndexonlyscan.c IndexOnlyNext
-    pub(super) fn skip_heap(&self, cx: &ExecCx, blk: u32, stable: impl FnOnce() -> bool) -> bool {
+    pub(super) fn skip_heap(
+        &self,
+        cx: &ExecCx,
+        blk: u32,
+        same_leaf: bool,
+        stable: impl FnOnce() -> bool,
+    ) -> bool {
         let Some(vm) = &mut *self.vm.borrow_mut() else {
             return false;
         };
-        let (vis, pinned) = {
-            let l = &mut *self.vm_leaf.borrow_mut();
-            match l.blks.get(l.pos) {
-                Some(&b) if b == blk => {
-                    let e = l.bits[l.pos];
-                    l.pos += 1;
-                    vm.used(&e);
-                    (e.vis, e.pinned)
-                }
-                _ => {
-                    l.blks.clear();
-                    vm.all_visible(blk)
-                }
-            }
+        if !same_leaf {
+            vm.new_leaf();
+        }
+        let (vis, pinned) = match self.vm_last.get() {
+            Some((b, vis)) if same_leaf && b == blk => (vis, None),
+            _ => vm.all_visible(blk),
         };
+        self.vm_last.set(Some((blk, vis)));
         match (pinned, &self.pend) {
             (None, _) => {}
             // (counted at once under EXPLAIN ANALYZE: Buffers per node)
@@ -185,26 +186,6 @@ impl HeapCols {
             cx.instr(|i| i.heap_fetches += 1.0);
         }
         skip
-    }
-
-    /// A new copy of a leaf: read the map bits of its entries' heap
-    /// blocks `blks` (in the order they'll be asked about) at once, each
-    /// map block under one lock. Read after the leaf, a bit is as good as
-    /// one read per entry (`IndexOnlyNext`'s reasoning needs no more).
-    fn vm_leaf(&self, blks: impl Iterator<Item = u32>) {
-        let Some(vm) = &mut *self.vm.borrow_mut() else {
-            return;
-        };
-        let l = &mut *self.vm_leaf.borrow_mut();
-        l.blks.clear();
-        l.blks.extend(blks);
-        l.pos = 0;
-        vm.all_visible_many(&l.blks, &mut l.bits);
-    }
-
-    /// Forget [`Self::vm_leaf`]'s bits (a rescan, a new key set).
-    fn vm_reset(&self) {
-        self.vm_leaf.borrow_mut().blks.clear();
     }
 
     /// `PredicateLockPage` of heap block `blk`, which an index-only scan
@@ -294,15 +275,6 @@ impl HeapCols {
     pub(super) fn recycle(&self, r: Row) {
         *self.spare.borrow_mut() = r;
     }
-}
-
-/// [`HeapCols::vm_leaf`]'s heap blocks, their bits and pins, and the
-/// next one to use.
-#[derive(Default)]
-struct VmLeaf {
-    blks: Vec<u32>,
-    bits: Vec<storage::vacuumlazy::VmBit>,
-    pos: usize,
 }
 
 /// An index-only scan's per-row counts, added up instead of a table
@@ -849,7 +821,7 @@ impl GistNode {
                 continue;
             };
             // (the heap is read even when it needn't be: Heap Fetches only)
-            heap.skip_heap(cx, hit.tid.0, || true);
+            heap.skip_heap(cx, hit.tid.0, false, || true);
             let Some((row, tid)) = heap.fetch(cx, hit.tid)? else {
                 continue;
             };
@@ -1088,7 +1060,7 @@ impl<'a> IndexScanNode {
         self.recheck.clear();
         self.live = false;
         self.last = None;
-        self.heap.vm_reset();
+        self.heap.vm_last.set(None);
         // (index_rescan's table_index_fetch_reset keeps the heap block
         // pinned: the next probe often reads the same one)
         true
@@ -1144,7 +1116,7 @@ impl<'a> IndexScanNode {
                 };
                 cx.stat(|s, _| s.count_returned(id, 1));
                 // (the heap is read even when it needn't be: Heap Fetches only)
-                self.heap.skip_heap(cx, tid.0, || true);
+                self.heap.skip_heap(cx, tid.0, false, || true);
                 let Some((row, tid)) = self.heap.fetch(cx, tid)? else {
                     continue;
                 };
@@ -1194,7 +1166,7 @@ impl<'a> IndexScanNode {
             cx.check_cancel()?;
             if !self.live {
                 // (a new key set: entries from a new leaf copy)
-                self.heap.vm_reset();
+                self.heap.vm_last.set(None);
                 let keys = match &self.par {
                     None => self.sets.next(),
                     Some(p) => {
@@ -1263,11 +1235,9 @@ impl<'a> IndexScanNode {
             // IndexOnlyNext: the VM bit read first, then whether the TID
             // may have been recycled since the leaf was read
             let cur = self.cur.as_ref().unwrap();
-            if !same_leaf {
-                let rest = cur.queued_tids().map(|t| t.0);
-                self.heap.vm_leaf(std::iter::once(tid.0).chain(rest));
-            }
-            let skip = self.heap.skip_heap(cx, tid.0, || cur.tids_stable());
+            let skip = self
+                .heap
+                .skip_heap(cx, tid.0, same_leaf, || cur.tids_stable());
             let (row, tid) = match &self.itup {
                 Some(ic) if skip => {
                     self.heap.count_returned();
