@@ -771,29 +771,36 @@ impl<'a> BtScan<'a> {
     /// truncated high key, whose missing columns pass):
     /// `(matches, continue the scan)`.
     fn checkkeys(&self, t: &[u8], natts: usize) -> Result<(bool, bool)> {
+        if self.keys.is_empty() {
+            return Ok((true, true));
+        }
         let n = self.maxatt.min(natts);
-        // the fixed-width columns' bytes (`index_getattr`), or the values
-        let mut raw: [Option<&[u8]>; INDEX_MAX_KEYS] = [None; INDEX_MAX_KEYS];
+        // the fixed-width columns' bytes (`index_getattr`): at their
+        // offsets (attcacheoff) when there are no NULLs, else walked to;
+        // or the values
+        let mut walked = None;
         let mut vals = None;
-        if self.inline && !has_nulls(t) {
-            // (attcacheoff)
-            let tp = &t[ITUP_HDR.min(t.len())..];
-            for (i, a) in self.ix.atts[..n].iter().enumerate() {
-                let off = self.offs[i];
-                raw[i] = Some(
-                    tp.get(off..off + a.len as usize)
-                        .ok_or_else(|| corrupted(t))?,
-                );
-            }
-        } else if self.inline {
+        let tp = &t[ITUP_HDR.min(t.len())..];
+        let at_offs = self.inline && !has_nulls(t);
+        if self.inline && !at_offs {
+            let raw = walked.insert([None; INDEX_MAX_KEYS]);
             let mut cur = AttCursor::new(t)?;
             for (i, a) in self.ix.atts[..n].iter().enumerate() {
                 raw[i] = cur.next_fixed(a)?;
             }
-        } else {
+        } else if !self.inline {
             let v = vals.insert(self.vals.borrow_mut());
             self.ix.deform_into(t, n, v)?;
         }
+        let raw = |i: usize| -> Result<Option<&[u8]>> {
+            Ok(match &walked {
+                Some(w) => w[i],
+                None => {
+                    let (off, len) = (self.offs[i], self.ix.atts[i].len as usize);
+                    Some(tp.get(off..off + len).ok_or_else(|| corrupted(t))?)
+                }
+            })
+        };
         for k in &self.keys {
             if k.k.attno > natts {
                 continue;
@@ -803,8 +810,8 @@ impl<'a> BtScan<'a> {
             let req = if self.backward { k.req_bkwd } else { k.req_fwd };
             // the column against the key's argument: None if it is NULL
             let c = match (&vals, &k.k.arg) {
-                (None, None) => raw[i].map(|_| 0),
-                (None, Some(arg)) => raw[i].map(|b| k.fast.raw(b, arg.word())),
+                (None, None) => raw(i)?.map(|_| 0),
+                (None, Some(arg)) => raw(i)?.map(|b| k.fast.raw(b, arg.word())),
                 (Some(v), None) => v[i].as_ref().map(|_| 0),
                 // (call_cmp with the key's comparison)
                 (Some(v), Some(arg)) => match &v[i] {
@@ -875,6 +882,14 @@ impl<'a> BtScan<'a> {
             false => (off.max(minoff) as i32, maxoff as i32),
         };
         let step = if self.backward { -1 } else { 1 };
+        // All keys required: the matches are a range of the index, so when
+        // the first and the last item to read match, all between do
+        // (_bt_readpage's precheck, _bt_set_startikey).
+        let all = (o - end) * step < 0
+            && !self.keys.is_empty()
+            && self.keys.iter().all(|k| k.req_fwd || k.req_bkwd)
+            && self.checkkeys(item(p, o as u16), natts)?.0
+            && self.checkkeys(item(p, end as u16), natts)?.0;
         while (o - end) * step <= 0 {
             let at = o as u16;
             o += step;
@@ -883,7 +898,10 @@ impl<'a> BtScan<'a> {
                 continue;
             }
             let t = item(p, at);
-            let (ok, c) = self.checkkeys(t, natts)?;
+            let (ok, c) = match all {
+                true => (true, true),
+                false => self.checkkeys(t, natts)?,
+            };
             if ok {
                 let posting = is_posting(t);
                 let (at_room, len) = match self.tids_only {
@@ -1128,12 +1146,6 @@ impl<'a> BtScan<'a> {
     #[inline]
     pub fn next_tid(&mut self) -> Option<Result<Tid>> {
         Some(self.next_match()?.map(|m| m.0))
-    }
-
-    /// The heap TIDs of the matches still to come from the page the last
-    /// one came from, in order.
-    pub fn queued_tids(&self) -> impl Iterator<Item = Tid> + '_ {
-        self.buf.iter().map(|m| m.0)
     }
 
     /// The index tuple of the match [`Self::next_tid`] returned last.
