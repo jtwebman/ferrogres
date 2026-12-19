@@ -20,7 +20,7 @@ that isn't in this file is done.
   0.85-0.97 c=32 (P5-74: block reads = stock; the gap is ~2x user CPU per statement outside storage: P5-75);
   COPY plain 1.08x, with btree 1.57x (P5-72); create/drop macOS 0.96-1.03x after P5-73 (no Linux number: P5-76).
 - **Perf next, by impact:**
-  P5-81 (EXPLAIN ANALYZE overhead, doing), P5-84 (IOS returning columns), P5-79 (hash join probe per row, Q17), P5-80 (EXPLAIN parity), P5-76 (DROP buffer scan, then create/drop on Linux), P5-77 (HashAgg
+  P5-81 (EXPLAIN ANALYZE overhead, doing), P5-84 (IOS returning columns), P5-79 (hash join probe per row, Q17), P5-80 (EXPLAIN parity), P5-77 (HashAgg
   leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
 - **Measurement scripts:** build/scratch/p570/ (tpcb stock/main/branch rotation, strace, per-function buckets) and
   build/scratch/p574/ (-S reads, strace, profiles); gitignored, main checkout only.
@@ -541,7 +541,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: per-xact bucket table before/after on Linux (P5-70 method, build/scratch/p570/); stock binary green.
 
 ### P5-76 DROP's buffer pool scan: per-block lookups for small relations
-- status: doing (p5-76)
+- status: done (p5-76 2026-12-19: Pool::forget(smgr) sizes each fork as max(cached size cell, file blocks) (files are zero-extended before blocks are mapped, so no buffer sits past it; unreadable size -> full scan); total <= nbuffers/32 -> Shared::unmap_blocks per block, else the old full scan; truncate goes through it. Unit test forget_drops_every_block (both paths + bystander). macOS 300x create/insert/drop (own script build/scratch/loop.sql, not P5-73's): main 0.673 s, branch 0.596, stock 0.516 (~1.15x); unmap_where gone from the profile. 9 related stock tests green; crashtest + whole stock binary wait for the batch check; Linux create/drop -> P5-32d. Left: one relation per forget (stock batches DropRelationsAllBuffers: multi-table DROP of big tables scans once each))
 - deps: P5-74
 - owns: crates/storage (bufmgr Pool::forget / unmap_where)
 - do: from P5-73: DROP/TRUNCATE call Pool::forget -> unmap_where, which walks the whole buffer map keyed (RelFileLocator, Fork, u32): 1.4% of the create/drop loop on macOS, 4.95% in the P5-32c Linux profile. Stock (bufmgr.c DropRelationsAllBuffers / FindAndDropRelationBuffers) looks up each block when the relation's blocks total under BUF_DROP_FULL_SCAN_THRESHOLD (NBuffers/32), else scans once for all relations. Do the same on top of whatever map P5-74 leaves; then the create/drop number on Linux (P5-73 had none).
@@ -791,6 +791,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-19 P5-76: DROP/TRUNCATE drop small relations' buffers by lookup; macOS create/drop ~1.3x -> ~1.15x stock.
 - 2026-12-19 P5-82: index-only scan count(*) ~1.5x -> ~1.05x stock (macOS), Buffers = stock; new P5-84.
 - 2026-12-19 P5-72: COPY into an indexed table server CPU 1.29x -> 1.18x stock (macOS), btree WAL = stock; new P5-83.
 - 2026-12-19 P5-71: TPC-H Q13 1.83x -> 1.25x default / 1.04x serial, Q17 1.32x -> 1.20x (macOS); new P5-79..P5-82.
