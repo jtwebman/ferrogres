@@ -1169,7 +1169,9 @@ impl<'a> Spi<'a> {
         if let Some(i) = watch.as_ref().map(|w| w.instrument)
             && (i.rows || i.timer)
         {
-            cx.instr = Some(crate::exec::instr::Instrumentation::new(i.timer));
+            let mut ins = crate::exec::instr::Instrumentation::new(i.timer);
+            ins.buffers = i.buffers;
+            cx.instr = Some(ins);
             cx.instrument_ctes()?;
         }
         let nest = self.session().nest();

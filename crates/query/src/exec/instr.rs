@@ -1,8 +1,10 @@
 //! Per-node run-time statistics for EXPLAIN ANALYZE (executor/instrument.c,
 //! `InstrStartNode`/`InstrStopNode`). Nodes are keyed by the address of
-//! their [`Plan`], so EXPLAIN finds the numbers of the node it prints.
+//! their [`Plan`], so EXPLAIN finds the numbers of the node it prints; a
+//! running node holds its own counters ([`Stat`], as `PlanState` holds its
+//! `Instrumentation`), so a row costs no lookup.
 
-use super::{ExecCx, Node, Row};
+use super::{ExecCx, Keep, Node, Row};
 use crate::nodes::Plan;
 use errors::Result;
 use std::cell::{Cell, RefCell};
@@ -160,13 +162,19 @@ pub struct TrigStat {
     pub secs: f64,
 }
 
+/// One node's statistics, shared by the map and the node's [`InstrNode`]s.
+type Stat = Rc<RefCell<Instr>>;
+
 pub struct Instrumentation {
     pub timing: bool,
     /// `INSTRUMENT_WAL`: count each node's WAL ([`Instr::wal`]).
     pub wal: bool,
-    map: RefCell<HashMap<usize, Instr>>,
+    /// `INSTRUMENT_BUFFERS`: count each node's blocks ([`Instr::blocks`],
+    /// [`Instr::temp`]).
+    pub buffers: bool,
+    map: RefCell<HashMap<usize, Stat>>,
     /// The node whose `next` is running.
-    cur: Cell<usize>,
+    cur: Cell<Option<Stat>>,
     /// Nodes of copied plan trees (LATERAL, recursive terms) -> originals.
     alias: RefCell<HashMap<usize, usize>>,
     pub trigs: RefCell<Vec<TrigStat>>,
@@ -197,8 +205,10 @@ impl Instrumentation {
         Instrumentation {
             timing,
             wal: false,
+            // (parallel workers aren't told: they count)
+            buffers: true,
             map: RefCell::default(),
-            cur: Cell::new(0),
+            cur: Cell::new(None),
             alias: RefCell::default(),
             trigs: RefCell::default(),
             ctes: RefCell::default(),
@@ -279,16 +289,33 @@ impl Instrumentation {
 
     /// Every node's statistics (a parallel worker's, for its leader).
     pub(crate) fn take_all(&self) -> HashMap<usize, Instr> {
-        std::mem::take(&mut self.map.borrow_mut())
+        let map = std::mem::take(&mut *self.map.borrow_mut());
+        map.into_iter().map(|(k, s)| (k, s.take())).collect()
     }
 
     pub fn get(&self, p: &Plan) -> Option<Instr> {
         self.absorb();
-        self.map.borrow().get(&key(p)).cloned()
+        self.map.borrow().get(&key(p)).map(|s| s.borrow().clone())
+    }
+
+    fn stat(&self, k: usize) -> Stat {
+        self.map.borrow_mut().entry(k).or_default().clone()
+    }
+
+    /// `p`, which doesn't run, counts as `child` (the same statistics).
+    pub fn share(&self, p: &Plan, child: &Plan) {
+        let s = self.stat(self.resolve(child));
+        self.map.borrow_mut().insert(self.resolve(p), s);
+    }
+
+    /// Whether `a` and `b` count as one ([`Self::share`]).
+    pub fn shared(&self, a: &Plan, b: &Plan) -> bool {
+        let m = self.map.borrow();
+        matches!((m.get(&key(a)), m.get(&key(b))), (Some(x), Some(y)) if Rc::ptr_eq(x, y))
     }
 
     pub fn with<R>(&self, k: usize, f: impl FnOnce(&mut Instr) -> R) -> R {
-        f(self.map.borrow_mut().entry(k).or_default())
+        f(&mut self.stat(k).borrow_mut())
     }
 }
 
@@ -319,7 +346,13 @@ impl ExecCx<'_> {
     /// Update the statistics of the running node (a no-op without ANALYZE).
     pub fn instr(&self, f: impl FnOnce(&mut Instr)) {
         if let Some(i) = &self.instr {
-            i.with(i.cur.get(), f);
+            match i.cur.take() {
+                Some(s) => {
+                    f(&mut s.borrow_mut());
+                    i.cur.set(Some(s));
+                }
+                None => i.with(0, f),
+            }
         }
     }
 
@@ -333,16 +366,24 @@ impl ExecCx<'_> {
         (h + v.0, r + v.1)
     }
 
-    /// The session's temp blocks read and written so far.
-    pub(crate) fn temp_blocks(&self) -> (i64, i64) {
-        self.io.env.map_or((0, 0), |e| {
-            let (r, w) = e.session.temp_files.borrow().as_ref().map_or((0, 0), |t| {
-                let (r, w) = t.temp_blocks();
-                (r as i64, w as i64)
-            });
-            let x = e.session.stats.borrow().io_temp;
-            (r + x.0, w + x.1)
-        })
+    /// The session's shared block hits and reads ([`Self::blocks`]) and
+    /// temp blocks read and written so far, in one read.
+    fn usage(&self) -> [i64; 4] {
+        let Some(e) = self.io.env else {
+            return [0; 4];
+        };
+        let (tr, tw) = match &*e.session.temp_files.borrow() {
+            Some(t) => t.temp_blocks(),
+            None => (0, 0),
+        };
+        let s = e.session.stats.borrow();
+        let v = self.instr.as_ref().map_or((0, 0), |i| i.vm_pins.get());
+        [
+            s.io_hits + v.0,
+            s.io_reads + v.1,
+            tr as i64 + s.io_temp.0,
+            tw as i64 + s.io_temp.1,
+        ]
     }
 
     /// The session's WAL usage so far (`pgWalUsage`) if WAL is counted,
@@ -382,27 +423,30 @@ impl ExecCx<'_> {
 
 /// A node with `InstrStartNode`/`InstrStopNode` around its `next`.
 pub struct InstrNode {
-    pub(super) key: usize,
+    /// (in [`Instrumentation::cur`] while the node runs)
+    stat: Option<Stat>,
     pub(super) inner: Node,
     started: bool,
 }
 
 impl<'a> InstrNode {
-    pub(super) fn new(key: usize, inner: Node) -> Self {
+    pub(super) fn new(ins: &Instrumentation, key: usize, inner: Node) -> Self {
         InstrNode {
-            key,
+            stat: Some(ins.stat(key)),
             inner,
             started: false,
         }
     }
 
+    fn stat(&self) -> std::cell::RefMut<'_, Instr> {
+        self.stat.as_ref().expect("node not running").borrow_mut()
+    }
+
     /// Count the node's loop without running it (an async request that
     /// returns no row yet).
     pub(super) fn start(&mut self, cx: &ExecCx<'a>) {
-        if let Some(ins) = &cx.instr
-            && !std::mem::replace(&mut self.started, true)
-        {
-            ins.with(self.key, |i| i.nloops += 1.0);
+        if cx.instr.is_some() && !std::mem::replace(&mut self.started, true) {
+            self.stat().nloops += 1.0;
         }
     }
 
@@ -412,38 +456,86 @@ impl<'a> InstrNode {
         self.inner.rescan()
     }
 
+    #[inline]
     pub(super) fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        match &cx.instr {
+            None => self.inner.next(cx),
+            Some(ins) if !(ins.timing || ins.buffers || ins.wal) => self.next_rows(cx, ins),
+            Some(ins) => self.next_all(cx, ins),
+        }
+    }
+
+    /// [`Self::next`] counting rows only (TIMING, BUFFERS and WAL off): a
+    /// smaller frame.
+    #[inline(never)]
+    fn next_rows(&mut self, cx: &ExecCx<'a>, ins: &Instrumentation) -> Result<Option<Row>> {
+        self.run::<false>(cx, ins, |n, cx| n.next(cx))
+    }
+
+    #[inline(never)]
+    fn next_all(&mut self, cx: &ExecCx<'a>, ins: &Instrumentation) -> Result<Option<Row>> {
+        self.run::<true>(cx, ins, |n, cx| n.next(cx))
+    }
+
+    /// [`Node::next_probe`]: the rows `keep` drops count as returned, as
+    /// stock's scan returns them to the join that drops them.
+    pub(super) fn next_probe(&mut self, cx: &ExecCx<'a>, keep: &mut Keep) -> Result<Option<Row>> {
         let Some(ins) = &cx.instr else {
-            return self.inner.next(cx);
+            return self.inner.next_probe(cx, keep);
         };
-        let prev = ins.cur.replace(self.key);
-        let t = ins.timing.then(super::clock::now);
-        let b0 = cx.blocks();
-        let t0 = cx.temp_blocks();
-        let w0 = cx.wal_usage();
+        let mut dropped = 0u32;
+        let r = self.run::<true>(cx, ins, |n, cx| {
+            n.next_probe(cx, &mut |v, k| {
+                let ok = keep(v, k)?;
+                dropped += !ok as u32;
+                Ok(ok)
+            })
+        });
+        if dropped > 0 {
+            self.stat().ntuples += dropped as f64;
+        }
+        r
+    }
+
+    // matches src/backend/executor/execProcnode.c ExecProcNodeInstr
+    #[inline(always)]
+    fn run<const ALL: bool>(
+        &mut self,
+        cx: &ExecCx<'a>,
+        ins: &Instrumentation,
+        f: impl FnOnce(&mut Node, &ExecCx<'a>) -> Result<Option<Row>>,
+    ) -> Result<Option<Row>> {
         let first = !std::mem::replace(&mut self.started, true);
         if first {
-            ins.with(self.key, |i| i.nloops += 1.0);
+            self.stat().nloops += 1.0;
         }
-        let r = self.inner.next(cx);
-        ins.cur.set(prev);
-        let el = t.map_or(0.0, |t| super::clock::secs(super::clock::now() - t));
-        let b1 = cx.blocks();
-        let t1 = cx.temp_blocks();
-        ins.with(self.key, |i| {
-            i.temp.0 += (t1.0 - t0.0).max(0);
-            i.temp.1 += (t1.1 - t0.1).max(0);
-            i.blocks.0 += (b1.0 - b0.0).max(0);
-            i.blocks.1 += (b1.1 - b0.1).max(0);
-            cx.add_wal(w0, i);
+        let t = (ALL && ins.timing).then(super::clock::now);
+        let b0 = (ALL && ins.buffers).then(|| cx.usage());
+        let w0 = cx.wal_usage().filter(|_| ALL);
+        // (moved, not cloned: no reference count per row)
+        let prev = ins.cur.replace(self.stat.take());
+        let r = f(&mut self.inner, cx);
+        self.stat = ins.cur.replace(prev);
+        let el = t.map(|t| super::clock::secs(super::clock::now() - t));
+        let i = &mut *self.stat();
+        if let Some(b0) = b0 {
+            let b1 = cx.usage();
+            let d: [i64; 4] = std::array::from_fn(|k| (b1[k] - b0[k]).max(0));
+            i.blocks.0 += d[0];
+            i.blocks.1 += d[1];
+            i.temp.0 += d[2];
+            i.temp.1 += d[3];
+        }
+        cx.add_wal(w0, i);
+        if let Some(el) = el {
             if first {
                 i.startup += el;
             }
             i.total += el;
-            if matches!(r, Ok(Some(_))) {
-                i.ntuples += 1.0;
-            }
-        });
+        }
+        if matches!(r, Ok(Some(_))) {
+            i.ntuples += 1.0;
+        }
         r
     }
 }
