@@ -53,8 +53,10 @@ pub struct HeapCols {
     fetch: std::cell::RefCell<storage::heapam::IndexFetch>,
     last_blk: std::cell::Cell<Option<u32>>,
     prune: storage::vacuumlazy::PruneOpt,
-    /// An index-only scan's visibility map buffer (`ioss_VMBuffer`).
+    /// An index-only scan's visibility map buffer (`ioss_VMBuffer`), and
+    /// the per-row counts it adds up.
     vm: std::cell::RefCell<Option<storage::vacuumlazy::VmBuffer>>,
+    pend: Option<Pending>,
     /// The heap block an index-only scan last SIREAD-locked.
     locked: std::cell::Cell<Option<u32>>,
     /// The database stores text in another encoding than UTF8
@@ -82,6 +84,7 @@ impl HeapCols {
             last_blk: Default::default(),
             prune: cx.prune_opt(relid),
             vm: Default::default(),
+            pend: None,
             locked: Default::default(),
             convert: storage::dbenc::converts(cx.cluster, loc.db),
         })
@@ -112,9 +115,25 @@ impl HeapCols {
 
     /// Make this an index-only scan's heap: [`Self::skip_heap`] reads the
     /// visibility map.
-    fn index_only(&mut self, cx: &ExecCx) {
+    fn index_only(&mut self, cx: &ExecCx, index: Oid) {
         let vm = storage::vacuumlazy::VmBuffer::new(cx.xact.cluster().clone(), self.loc);
         self.vm = Some(vm).into();
+        self.pend = Some(Pending {
+            stats: cx.io.env.map(|e| e.session.stats.clone()),
+            heap: self.relid,
+            index,
+            returned: Default::default(),
+            hits: Default::default(),
+            reads: Default::default(),
+        });
+    }
+
+    /// An index-only scan returned an entry without visiting the heap
+    /// (`pgstat_count_index_tuples`).
+    fn count_returned(&self) {
+        if let Some(p) = &self.pend {
+            p.returned.set(p.returned.get() + 1);
+        }
     }
 
     /// `IndexOnlyNext`: an index-only scan needs no heap visit for heap
@@ -127,8 +146,14 @@ impl HeapCols {
             return false;
         };
         let (vis, pinned) = vm.all_visible(blk);
-        if let Some(hit) = pinned {
-            cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
+        match (pinned, &self.pend) {
+            (None, _) => {}
+            // (counted at once under EXPLAIN ANALYZE: Buffers per node)
+            (Some(hit), Some(p)) if cx.instr.is_none() => {
+                let c = if hit { &p.hits } else { &p.reads };
+                c.set(c.get() + 1);
+            }
+            (Some(hit), _) => cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32)),
         }
         let skip = vis && stable();
         if !skip {
@@ -223,6 +248,31 @@ impl HeapCols {
     /// Keep `r` as the next row's buffer.
     pub(super) fn recycle(&self, r: Row) {
         *self.spare.borrow_mut() = r;
+    }
+}
+
+/// An index-only scan's per-row counts, added up instead of a table
+/// lookup each and counted when the scan is dropped: index entries
+/// returned without a heap visit, visibility map pins (hits, reads).
+struct Pending {
+    stats: Option<std::rc::Rc<std::cell::RefCell<crate::pgstat::Local>>>,
+    heap: Oid,
+    index: Oid,
+    returned: std::cell::Cell<crate::pgstat::Counter>,
+    hits: std::cell::Cell<u32>,
+    reads: std::cell::Cell<u32>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let (n, h, r) = (self.returned.get(), self.hits.get(), self.reads.get());
+        if n + (h + r) as crate::pgstat::Counter > 0
+            && let Some(s) = &self.stats
+            && let Ok(mut s) = s.try_borrow_mut()
+        {
+            s.count_returned(self.index, n);
+            s.count_blocks(self.heap, h, r);
+        }
     }
 }
 
@@ -911,7 +961,7 @@ impl<'a> IndexScanNode {
         };
         let mut heap = HeapCols::new(cx, *relid, cols)?;
         if *index_only {
-            heap.index_only(cx);
+            heap.index_only(cx, index.indexid);
         }
         let keys = if is_gist || hash.is_some() {
             None
@@ -1137,7 +1187,7 @@ impl<'a> IndexScanNode {
             let skip = self.heap.skip_heap(cx, tid.0, || cur.tids_stable());
             let (row, tid) = match &self.itup {
                 Some(ic) if skip => {
-                    cx.stat(|s, _| s.count_index_tuple(id, false));
+                    self.heap.count_returned();
                     self.heap.lock_page(cx, tid.0);
                     let spare = std::mem::take(&mut *self.heap.spare.borrow_mut());
                     (ic.row(&self.keys.as_ref().unwrap().bt, &itup, spare)?, tid)

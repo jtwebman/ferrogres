@@ -898,6 +898,7 @@ fn read_state(x: &Transaction) -> Option<(u64, MutexGuard<'_, State>)> {
 
 /// `PredicateLockPage`: an index scan read page `blk` of index `rel`
 /// (`None`: the index is empty, lock all of it).
+#[inline]
 pub fn lock_page(c: &Cluster, sxact: Option<u64>, rel: &RelFileLocator, blk: Option<u32>) {
     if let Some(id) = sxact
         && needed(rel)
@@ -930,7 +931,11 @@ pub fn lock_tuple(x: &Transaction, t: &HeapTuple) {
 
 /// [`Transaction::serializable_snapshot`]'s id for an index scan to lock
 /// index pages with ([`lock_page`]).
+/// Inline for its usual answer (not serializable), as index-only scans
+/// ask it per heap block.
+#[inline]
 pub fn sxact(x: &Transaction) -> Option<u64> {
+    x.sxact.get()?;
     read_state(x).map(|(id, _)| id)
 }
 
