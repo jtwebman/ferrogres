@@ -684,6 +684,9 @@ impl Drop for Returned {
     }
 }
 
+/// A [`Node::next_probe`] test over a scan's deformed tuple.
+pub type Keep<'k> = dyn FnMut(&[Option<Datum>]) -> Result<bool> + 'k;
+
 /// A plan node's run-time state (`PlanState`).
 pub enum Node {
     Result {
@@ -2471,6 +2474,33 @@ impl<'a> Node {
         }
     }
 
+    /// Where a [`Node::next_probe`] test finds row position `j`: the
+    /// deformed tuple's index, for a direct seq scan (not under
+    /// instrumentation, which counts the rows it returns).
+    pub fn probe_col(&self, j: usize) -> Option<usize> {
+        match self {
+            Node::SeqScan {
+                cols,
+                direct: true,
+                sample: None,
+                ..
+            } => Some(cols[j] as usize - 1),
+            _ => None,
+        }
+    }
+
+    /// [`Node::next`] leaving out the rows `keep` rejects: a seq scan
+    /// tests each passing tuple's deformed values (see
+    /// [`Node::probe_col`]) before it builds the row (a hash join's probe
+    /// of a selective join: most outer rows find no candidate). Other
+    /// nodes don't test.
+    pub fn next_probe(&mut self, cx: &ExecCx<'a>, keep: &mut Keep) -> Result<Option<Row>> {
+        match self {
+            Node::SeqScan { .. } => self.seq_next(cx, Some(keep)),
+            _ => self.next(cx),
+        }
+    }
+
     pub fn recycle(&mut self, r: Row) {
         match self {
             Node::SeqScan { spare, .. } | Node::Result { spare, .. } => *spare = r,
@@ -2486,14 +2516,14 @@ impl<'a> Node {
     #[inline]
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         match self {
-            Node::SeqScan { .. } => self.seq_next(cx),
+            Node::SeqScan { .. } => self.seq_next(cx, None),
             Node::IndexScan(n) => n.next(cx),
             _ => self.next_node(cx),
         }
     }
 
     #[inline(never)]
-    fn seq_next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+    fn seq_next(&mut self, cx: &ExecCx<'a>, mut keep: Option<&mut Keep>) -> Result<Option<Row>> {
         let Node::SeqScan {
             scan,
             relid,
@@ -2630,6 +2660,12 @@ impl<'a> Node {
                 }
             }
             if pass {
+                if let Some(k) = keep.as_mut()
+                    && *direct
+                    && !k(vals)?
+                {
+                    continue;
+                }
                 *last = Some(t.tid);
                 if *direct {
                     let mut out = std::mem::take(spare);
