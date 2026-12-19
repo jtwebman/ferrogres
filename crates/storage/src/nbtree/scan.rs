@@ -1115,6 +1115,7 @@ impl<'a> BtScan<'a> {
 
     /// The next match's heap TID, its index tuple left in place for
     /// [`Self::last_tuple`] (no handle on the page copy per match).
+    #[inline]
     pub fn next_tid(&mut self) -> Option<Result<Tid>> {
         Some(self.next_match()?.map(|m| m.0))
     }
@@ -1232,6 +1233,7 @@ impl Iterator for BtScan<'_> {
 
 impl BtScan<'_> {
     /// [`Self::step`], ending the scan on an error.
+    #[inline]
     fn next_match(&mut self) -> Option<Result<Match>> {
         match self.step() {
             Ok(v) => v.map(Ok),
