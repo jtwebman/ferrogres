@@ -11,10 +11,7 @@ that isn't in this file is done.
 - **History rewrite 2026-12-17 (owner OK):** main rewritten to drop fuzz/target (old tip c98bd946); p5-58 and p5-60 transplanted onto it; nothing old left.
 
 - **Phase:** 5, speed (owner: functionality first, then perf to 1.0x stock judged on Linux, then the soak run P9-11).
-- **PAUSED 2026-12-18:** owner needed the machine for day-job work; no agents running, no servers left. Two paused
-  branches with worktrees kept: P5-75 (`p5-75`, agent-a12566248545afc8e) and P5-71 (`p5-71`, agent-ab3c0dc1e34203f0b);
-  their status lines say what is committed and what is not. Resume each in a new agent from its branch (read its
-  `git log main..p5-7x` and uncommitted diff first), or restart. Ask the owner before restarting agents.
+- **Resumed 2026-12-19:** P5-75 and P5-71 agents restarted in their existing worktrees (paused 2026-12-18).
 - **Last batch check** (P5-68 merge b025dda2, 2026-12-18): stock 576 + 1 ignored, regress 243/243, isolation 139/139,
   contrib 197/197, modules 8/8, ecpg 66/66; crashtest 20/20 on P5-74 and P5-70. TAP 25,277/25,485 (`tests/tap-passcount.txt`;
   not re-saved since 100_bugs / 038 were fixed: a full `tap.sh --save` is due).
@@ -509,7 +506,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: syscalls/xact table ours vs stock before/after; CPU/xact before/after (c=1, c=8); crashtest + stock binary green.
 
 ### P5-71 TPC-H Q13 / Q17 remaining gap (default 1.93x / 1.74x)
-- status: paused 2026-12-18 (owner needed the machine; branch p5-71 in .claude/worktrees/agent-ab3c0dc1e34203f0b, 3 commits: LIKE literal runs by substring search (like_match.c), hashed agg states in one array per set, int4 keys hash with hash_uint32; uncommitted agg.rs = half-done restructure of hash_groups' group storage (finish or drop). No timings or stock-binary run yet; measure on macOS with scripts/bench-tpch.sh, Linux by the lead after)
+- status: doing (p5-71, resumed 2026-12-19) (paused 2026-12-18; branch p5-71 in .claude/worktrees/agent-ab3c0dc1e34203f0b, 3 commits: LIKE literal runs by substring search (like_match.c), hashed agg states in one array per set, int4 keys hash with hash_uint32; uncommitted agg.rs = half-done restructure of hash_groups' group storage (finish or drop). No timings or stock-binary run yet; measure on macOS with scripts/bench-tpch.sh, Linux by the lead after)
 - deps: none
 - owns: crates/query/src/exec (agg, hash join, gather), crates/types (like)
 - do: from P5-32c: Q13 1.47 serial / 1.93 default, Q17 1.30 / 1.74; in default mode most of Q17's work lands on the leader (parallel work distribution: compare per-worker rows in EXPLAIN ANALYZE VERBOSE with stock; leader participation, parallel_leader_participation, Gather pulling). Q13: two-literal matcher for `not like '%special%requests%'`, int-key fast path in hash aggregate, bulk free of hash rows; check EXPLAIN = stock first.
@@ -537,7 +534,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: preads/statement and -S tps at c=1/8/32 before/after on Linux; crashtest + stock binary green.
 
 ### P5-75 tpcb executor startup and prepare extras (CPU/xact c=8 ~1.16x)
-- status: paused 2026-12-18 (owner needed the machine; branch p5-75 in .claude/worktrees/agent-a12566248545afc8e, 7 commits: btree IndexInfo per snapshot, index scan keeps the shared btree descriptor, per-thread shards for btree/rel_derived caches, one fold ExecCx per prepare, toast map FxHash, RelationIsScannable walk only with unpopulated matviews, RelPerm bitsets; uncommitted parity.md notes; was adding a Cols unit test. Resume: finish, measure on Linux (P5-70 method), clippy + stock binary; nothing verified yet)
+- status: doing (p5-75, resumed 2026-12-19) (paused 2026-12-18; branch p5-75 in .claude/worktrees/agent-a12566248545afc8e, 7 commits: btree IndexInfo per snapshot, index scan keeps the shared btree descriptor, per-thread shards for btree/rel_derived caches, one fold ExecCx per prepare, toast map FxHash, RelationIsScannable walk only with unpopulated matviews, RelPerm bitsets; uncommitted parity.md notes; was adding a Cols unit test. Resume: finish, measure on Linux (P5-70 method), clippy + stock binary; nothing verified yet)
 - deps: P5-73
 - owns: crates/catalog (relcache-like per-snapshot caches), crates/query (exec init, prepare)
 - do: from P5-70's per-xact split (c=1, us stock/ours): executor startup 8.1/15.8: the target relation's index info (ExecOpenIndices / BuildIndexInfo) is rebuilt every statement (2.2-2.7): cache it per catalog snapshot like rel_derived (P5-36f); index scan startup 5.4, target-list compile 2.3. Prepare work stock has no counterpart for: constant folding 2.9, permission marking 2.4 (fold into analyze/plan like stock's eval_const_expressions + setrefs). Simple-query rest 3.3/13.4: profile what is left after P5-69. From P5-74 (-S c=8: user CPU outside storage 24 vs stock 12.5 us/statement): CatalogSnapshot::btree_shared, relation_info and rel_derived grow 0.07 -> 0.31 us from c=1 to c=8 (shared cache contention: make them per-session or lock-free reads).
