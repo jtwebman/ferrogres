@@ -173,7 +173,10 @@ pub(crate) fn encode_into(b: &mut Vec<u8>, prefix: &[u8], row: &[Option<Datum>])
             Some(Datum::ByVal(v)) => {
                 let n = (8 - v.leading_zeros() as usize / 8).max(1);
                 b.push(n as u8);
-                b.extend_from_slice(&v.to_le_bytes()[..n]);
+                // (all 8 bytes, then the high zeros dropped: a fixed-size
+                // copy, not a memcpy call per value)
+                b.extend_from_slice(&v.to_le_bytes());
+                b.truncate(b.len() - (8 - n));
             }
             Some(v @ (Datum::ByRef(_) | Datum::Inline(_))) => {
                 let v = v.as_bytes();
@@ -248,9 +251,9 @@ pub(crate) fn decode_into(b: &[u8], row: &mut Row) {
         row.push(match c.take(1)[0] {
             NULL => None,
             t @ 1..=8 => {
-                let mut v = [0; 8];
-                v[..t as usize].copy_from_slice(c.take(t as usize));
-                Some(Datum::ByVal(u64::from_le_bytes(v)))
+                // (byte by byte: a variable-length copy is a memcpy call)
+                let v = (c.take(t as usize).iter().rev()).fold(0, |v, &b| v << 8 | b as u64);
+                Some(Datum::ByVal(v))
             }
             LONG => {
                 let n = c.u32() as usize;

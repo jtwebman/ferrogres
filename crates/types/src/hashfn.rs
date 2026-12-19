@@ -82,8 +82,29 @@ pub fn hash_bytes(k: &[u8]) -> u32 {
     hash(k, 0).1
 }
 
+/// `hash_bytes_uint32` (`hash_uint32`): `hash_bytes` of the value's four
+/// bytes, without the loop.
+// matches src/common/hashfn.c hash_bytes_uint32
+#[inline]
+pub fn hash_uint32(k: u32) -> u32 {
+    let init = 0x9e3779b9u32.wrapping_add(4).wrapping_add(3923095);
+    let (mut a, mut b, mut c) = (init.wrapping_add(k), init, init);
+    finish(&mut a, &mut b, &mut c);
+    c
+}
+
 /// `hash_bytes_extended` (`hash_any_extended`)
 pub fn hash_bytes_extended(k: &[u8], seed: u64) -> u64 {
     let (b, c) = hash(k, seed);
     ((b as u64) << 32) | c as u64
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hash_uint32_is_hash_bytes() {
+        for k in [0u32, 1, 42, 0x8000_0000, u32::MAX, 123_456_789] {
+            assert_eq!(super::hash_uint32(k), super::hash_bytes(&k.to_le_bytes()));
+        }
+    }
 }

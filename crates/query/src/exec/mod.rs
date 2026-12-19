@@ -1860,6 +1860,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     .collect(),
                 sets,
                 out: None,
+                hashed: None,
                 aggs: aggs
                     .iter()
                     .map(|a| agg::AggRun::new_split(&cx.io, a, &input, *split))

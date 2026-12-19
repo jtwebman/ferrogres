@@ -24,9 +24,7 @@ fn is_builtin(f: &Support, name: &str) -> bool {
 #[inline]
 pub fn hash_datum(f: &Support, int4: bool, v: &Datum) -> Result<u32> {
     if int4 {
-        return Ok(types::hashfn::hash_bytes(
-            &(v.as_i32() as u32).to_le_bytes(),
-        ));
+        return Ok(types::hashfn::hash_uint32(v.as_i32() as u32));
     }
     Ok(f.call(std::slice::from_ref(v))?.as_i32() as u32)
 }
@@ -110,9 +108,38 @@ const GROW_MAX_MOVE: u32 = 150;
 const GROW_MIN_FILLFACTOR: f64 = 0.1;
 const MAX_SIZE: u64 = u32::MAX as u64 + 1;
 
+/// A bucket: hash value and group number (`u32::MAX`: empty). Eight bytes,
+/// so the array stays as cache-friendly as stock's; a group number fits,
+/// as a table holds fewer than 0.98 * 2^32 entries.
+#[derive(Clone, Copy)]
+struct Bucket {
+    hash: u32,
+    g: u32,
+}
+
+const EMPTY: Bucket = Bucket {
+    hash: 0,
+    g: u32::MAX,
+};
+
+impl Bucket {
+    fn new(hash: u32, g: usize) -> Bucket {
+        Bucket { hash, g: g as u32 }
+    }
+
+    #[inline]
+    fn get(self) -> Option<(u32, usize)> {
+        (self.g != u32::MAX).then_some((self.hash, self.g as usize))
+    }
+
+    fn is_none(self) -> bool {
+        self.g == u32::MAX
+    }
+}
+
 /// `tuplehash_hash`: buckets of (hash, group number).
 pub struct SimpleHash {
-    data: Vec<Option<(u32, usize)>>,
+    data: Vec<Bucket>,
     members: u64,
     /// uint32 in stock: truncated, so a table never fills up (`SH_GROW`
     /// needs an empty bucket to start from).
@@ -135,7 +162,7 @@ impl SimpleHash {
     /// `SH_COMPUTE_SIZE` + `SH_UPDATE_PARAMETERS`: a fresh empty array.
     fn resize(&mut self, newsize: u64) {
         let size = newsize.max(2).next_power_of_two();
-        self.data = vec![None; size as usize];
+        self.data = vec![EMPTY; size as usize];
         let ff = if size == MAX_SIZE {
             MAX_FILLFACTOR
         } else {
@@ -158,22 +185,23 @@ impl SimpleHash {
         let start = old
             .iter()
             .enumerate()
-            .find(|(i, e)| e.is_none_or(|(h, _)| h as usize & mask == *i))
+            .find(|(i, e)| e.get().is_none_or(|(h, _)| h as usize & mask == *i))
             .map_or(0, |(i, _)| i);
         for k in 0..old.len() {
-            if let Some((h, g)) = old[(start + k) % old.len()] {
-                let mut cur = h as usize & mask;
-                while self.data[cur].is_some() {
+            let b = old[(start + k) % old.len()];
+            if !b.is_none() {
+                let mut cur = b.hash as usize & mask;
+                while !self.data[cur].is_none() {
                     cur = (cur + 1) & mask;
                 }
-                self.data[cur] = Some((h, g));
+                self.data[cur] = b;
             }
         }
     }
 
     /// `SH_RESET`: empty, the same size.
     pub fn reset(&mut self) {
-        self.data.iter_mut().for_each(|b| *b = None);
+        self.data.fill(EMPTY);
         self.members = 0;
     }
 
@@ -198,9 +226,9 @@ impl SimpleHash {
             let mut cur = hash as usize & mask;
             let mut insertdist: u32 = 0;
             loop {
-                let Some((h, g)) = self.data[cur] else {
+                let Some((h, g)) = self.data[cur].get() else {
                     self.members += 1;
-                    self.data[cur] = Some((hash, new));
+                    self.data[cur] = Bucket::new(hash, new);
                     return Ok((new, false));
                 };
                 if h == hash && eq(g)? {
@@ -233,7 +261,7 @@ impl SimpleHash {
                         empty = prev;
                     }
                     self.members += 1;
-                    self.data[cur] = Some((hash, new));
+                    self.data[cur] = Bucket::new(hash, new);
                     return Ok((new, false));
                 }
                 cur = (cur + 1) & mask;
@@ -259,7 +287,7 @@ impl SimpleHash {
     ) -> Result<Option<usize>> {
         let mask = self.mask();
         let mut cur = hash as usize & mask;
-        while let Some((h, g)) = self.data[cur] {
+        while let Some((h, g)) = self.data[cur].get() {
             if h == hash && eq(g)? {
                 return Ok(Some(g));
             }
@@ -277,9 +305,9 @@ impl SimpleHash {
     /// (backwards from the first empty bucket, wrapping around).
     pub fn order(&self) -> Vec<usize> {
         let size = self.data.len();
-        let start = self.data.iter().position(Option::is_none).unwrap_or(0);
+        let start = self.data.iter().position(|b| b.is_none()).unwrap_or(0);
         (0..size)
-            .filter_map(|k| self.data[(start + size - k) % size].map(|(_, g)| g))
+            .filter_map(|k| self.data[(start + size - k) % size].get().map(|(_, g)| g))
             .collect()
     }
 }

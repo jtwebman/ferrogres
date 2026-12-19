@@ -35,7 +35,80 @@ fn next_char(t: &[u8], utf8: bool) -> &[u8] {
 // ponytail: recursion depth = number of `%` runs in the pattern; upstream's
 // check_stack_depth error is not reproduced (add a depth limit if it matters).
 fn match_text(t: &[u8], p: &[u8], utf8: bool, lower: bool) -> Result<Like> {
+    if !lower && let Some(m) = match_literals(t, p) {
+        return Ok(if m { Like::True } else { Like::False });
+    }
     match_nd(t, p, utf8, lower, None)
+}
+
+/// A pattern of literals between `%`s (no `_`, no escapes), matched by
+/// substring search: the first literal a prefix unless a `%` leads, the
+/// last a suffix unless one trails, the ones between found leftmost in
+/// turn. That is what `MatchText`'s backtracking finds (a leftmost match
+/// of each literal leaves the most text for the rest); `None` for other
+/// patterns. Byte-wise is character-wise for UTF8: a literal starts with
+/// a lead byte, so it only matches at a character boundary.
+// matches src/backend/utils/adt/like_match.c MatchText
+fn match_literals(mut t: &[u8], p: &[u8]) -> Option<bool> {
+    if p.iter().any(|&c| c == b'_' || c == b'\\') {
+        return None;
+    }
+    let mut lits = p.split(|&c| c == b'%');
+    let first = lits.next().unwrap_or_default();
+    let Some(last) = lits.next_back() else {
+        return Some(t == p);
+    };
+    // (an empty literal: no compare, it is a memcmp call)
+    if !first.is_empty() {
+        let Some(rest) = t.strip_prefix(first) else {
+            return Some(false);
+        };
+        t = rest;
+    }
+    if !last.is_empty() {
+        let Some(rest) = t.strip_suffix(last) else {
+            return Some(false);
+        };
+        t = rest;
+    }
+    for lit in lits.filter(|l| !l.is_empty()) {
+        match find(t, lit) {
+            Some(i) => t = &t[i + lit.len()..],
+            None => return Some(false),
+        }
+    }
+    Some(true)
+}
+
+/// The bytes of `x` that are zero, as their high bits.
+fn zero_bytes(x: u64) -> u64 {
+    const LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    !(((x & LO7) + LO7) | x | LO7)
+}
+
+/// The leftmost occurrence of `n` (not empty) in `h`: eight places at a
+/// time, those whose first and last bytes both match checked in full.
+fn find(h: &[u8], n: &[u8]) -> Option<usize> {
+    let k = n.len();
+    let ends = h.len().checked_sub(k)? + 1;
+    let (f, l) = (
+        u64::from_ne_bytes([n[0]; 8]),
+        u64::from_ne_bytes([n[k - 1]; 8]),
+    );
+    let word = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().unwrap());
+    let mut i = 0;
+    while i + 8 <= ends {
+        let mut m = zero_bytes(word(i) ^ f) & zero_bytes(word(i + k - 1) ^ l);
+        while m != 0 {
+            let j = i + m.trailing_zeros() as usize / 8;
+            if &h[j..j + k] == n {
+                return Some(j);
+            }
+            m &= m - 1;
+        }
+        i += 8;
+    }
+    (i..ends).find(|&j| &h[j..j + k] == n)
 }
 
 /// Equality of two strings under a nondeterministic collation.
@@ -375,5 +448,67 @@ mod tests {
         assert_eq!(like_escape(b"a#%b\\", b"#", false).unwrap(), b"a\\%b\\\\");
         assert_eq!(like_escape(b"a\\b", b"", false).unwrap(), b"a\\\\b");
         assert!(like_escape(b"a", b"ab", false).is_err());
+    }
+
+    /// The literal-run search answers as `MatchText` does.
+    #[test]
+    fn literals_match_text() {
+        let texts = [
+            "",
+            "a",
+            "ab",
+            "aab",
+            "abab",
+            "special requests",
+            "xspecialyrequestsz",
+            "requests special",
+            "specialrequests",
+            "spec ial requests",
+            "ééa",
+            "aéé",
+            "carefully final deposits detect slyly agai",
+            "special special special requests requests special",
+        ];
+        let pats = [
+            "%",
+            "%%",
+            "a",
+            "a%",
+            "%a",
+            "%a%",
+            "a%b",
+            "%a%b%",
+            "ab%ab",
+            "%ab%ab%",
+            "%special%requests%",
+            "special%",
+            "%requests",
+            "%é%",
+            "é%a",
+            "%éa",
+            "%%a%%b%%",
+            "a%%",
+            "%b%a",
+            "aab",
+            "%x%",
+            "%s%s%s%s%s%s%",
+            "%requests%special%",
+        ];
+        for t in texts {
+            for p in pats {
+                let (t, p) = (t.as_bytes(), p.as_bytes());
+                let want = match_nd(t, p, true, false, None).unwrap() == Like::True;
+                assert_eq!(match_literals(t, p), Some(want), "{t:?} {p:?}");
+            }
+        }
+        // a longer text: every place in an eight-byte step
+        let long = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        for i in 0..long.len() {
+            for k in 1..=long.len() - i {
+                assert_eq!(find(long, &long[i..i + k]), Some(i));
+            }
+        }
+        assert_eq!(find(b"aaab", b"ab"), Some(2));
+        assert_eq!(find(b"abc", b"abcd"), None);
     }
 }
