@@ -1403,11 +1403,13 @@ pub(crate) fn prepare_full(
     lockcmds::lock_query(ctx, &query, Some(&cx))?;
     let orig_cmd = query.command_type;
     let rls = rowsecurity::RlsEnv::of(ctx.guc, ctx.role);
-    let (queries, tag) =
-        rewrite::query_rewrite(ctx.catalog, ctx.search_path, ctx.dt, Some(rls), query)?;
+    let (queries, tag, plain) =
+        rewrite::query_rewrite_plain(ctx.catalog, ctx.search_path, ctx.dt, Some(rls), query)?;
     // AcquireRewriteLocks: what views and rules brought in
-    for q in &queries {
-        lockcmds::lock_query(ctx, q, None)?;
+    if !plain {
+        for q in &queries {
+            lockcmds::lock_query(ctx, q, None)?;
+        }
     }
     let mut env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
     // (taken: statements planned while this one is, by functions it

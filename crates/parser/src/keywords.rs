@@ -36,36 +36,58 @@ impl Keyword {
     /// Case-insensitive lookup that folds only ASCII `A`-`Z`, like
     /// `src/common/kwlookup.c` ScanKeywordLookup.
     pub fn lookup(word: &str) -> Option<Keyword> {
-        if word.len() > MAX_KEYWORD_LEN {
+        let w = word.as_bytes();
+        if w.len() > MAX_KEYWORD_LEN {
             return None;
         }
-        let mut buf = [0u8; MAX_KEYWORD_LEN];
-        let lower = &mut buf[..word.len()];
-        lower.copy_from_slice(word.as_bytes());
-        lower.make_ascii_lowercase();
-        let &c @ b'a'..=b'z' = lower.first()? else {
-            return None;
-        };
-        let (lo, hi) = BY_FIRST[(c - b'a') as usize];
-        let ks = &KEYWORDS[lo as usize..hi as usize];
-        ks.binary_search_by(|k| k.0.as_bytes().cmp(lower))
-            .ok()
-            .map(|i| ks[i].1)
+        // (an open-addressed table built at compile time, like
+        // kwlookup.c's generated perfect hash: one or two probes)
+        let mut i = kw_hash(w, true) as usize;
+        loop {
+            let slot = KW_TABLE[i & (KW_SLOTS - 1)];
+            if slot == 0 {
+                return None;
+            }
+            let k = &KEYWORDS[slot as usize - 1];
+            if k.0.len() == w.len()
+                && (w.iter().zip(k.0.as_bytes())).all(|(a, b)| a.to_ascii_lowercase() == *b)
+            {
+                return Some(k.1);
+            }
+            i += 1;
+        }
     }
 }
 
-/// `KEYWORDS`' range of each first letter (the lookup searches one
-/// letter's, P5-36c).
-static BY_FIRST: [(u16, u16); 26] = {
-    let mut t = [(0u16, 0u16); 26];
+const KW_SLOTS: usize = 1024;
+
+/// FNV-1a over the bytes, `fold`ing ASCII `A`-`Z`.
+const fn kw_hash(w: &[u8], fold: bool) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
     let mut i = 0;
-    while i < KEYWORDS.len() {
-        let c = (KEYWORDS[i].0.as_bytes()[0] - b'a') as usize;
-        if t[c].1 == 0 {
-            t[c].0 = i as u16;
-        }
-        t[c].1 = i as u16 + 1;
+    while i < w.len() {
+        let b = if fold {
+            w[i].to_ascii_lowercase()
+        } else {
+            w[i]
+        };
+        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
         i += 1;
+    }
+    h
+}
+
+/// `KEYWORDS` index + 1 by [`kw_hash`] slot (0: empty), linear probing.
+static KW_TABLE: [u16; KW_SLOTS] = {
+    let mut t = [0u16; KW_SLOTS];
+    let mut k = 0;
+    while k < KEYWORDS.len() {
+        let mut i = kw_hash(KEYWORDS[k].0.as_bytes(), false) as usize;
+        while t[i & (KW_SLOTS - 1)] != 0 {
+            i += 1;
+        }
+        t[i & (KW_SLOTS - 1)] = k as u16 + 1;
+        k += 1;
     }
     t
 };

@@ -53,6 +53,21 @@ pub(crate) fn query_rewrite(
     rls: Option<RlsEnv>,
     q: Box<Query>,
 ) -> Result<(Vec<Box<Query>>, Option<usize>)> {
+    query_rewrite_plain(cat, sp, dt, rls, q).map(|(qs, tag, _)| (qs, tag))
+}
+
+/// [`query_rewrite`], also telling whether the result is just the original
+/// query with nothing for [`fire_rir_rules`] to do: no rule actions, views,
+/// sublinks or row security brought relations in (SQL-function inlining
+/// takes no FROM or sublinks), so `AcquireRewriteLocks` has nothing new to lock.
+#[allow(clippy::vec_box)]
+pub(crate) fn query_rewrite_plain(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    dt: &types::DateTimeConfig,
+    rls: Option<RlsEnv>,
+    q: Box<Query>,
+) -> Result<(Vec<Box<Query>>, Option<usize>, bool)> {
     let orig_cmd = q.command_type;
     let list = rewrite_query(
         cat,
@@ -64,8 +79,11 @@ pub(crate) fn query_rewrite(
         rls.is_some_and(|e| e.restrict_view),
     )?;
     let (mut out, mut tag, mut last_instead) = (Vec::new(), None, None);
+    let mut all_plain = list.len() == 1;
     for (i, (mut q, src)) in list.into_iter().enumerate() {
-        if !plain(cat, &q) {
+        let is_plain = plain(cat, &q);
+        all_plain &= is_plain && src == Source::Original;
+        if !is_plain {
             let mut r = Rls::new(rls);
             fire_rir_rules(cat, sp, &mut q, &mut Vec::new(), &mut r)?;
             crate::inline::inline_srfs(cat, sp, dt, rls.map(|e| e.user), &mut q, &mut |body| {
@@ -87,7 +105,7 @@ pub(crate) fn query_rewrite(
         }
         out.push(q);
     }
-    Ok((out, tag.or(last_instead)))
+    Ok((out, tag.or(last_instead), all_plain))
 }
 
 /// Nothing for [`fire_rir_rules`] or `inline_srfs` to do in `q` (the
@@ -312,7 +330,12 @@ fn rewrite_query(
             vec![],
         ));
     }
-    if q.result_relation > 0 && q.result_select.is_none() {
+    // (only row security asks, of a table with it or one a view expands to)
+    if q.result_relation > 0
+        && q.result_select.is_none()
+        && let RteKind::Relation { relid, relkind, .. } = q.rte(q.result_relation).kind
+        && (relkind == b'v' || cat.rel(relid).is_none_or(|r| r.relrowsecurity))
+    {
         q.result_select = Some(crate::rowsecurity::reads_result(&q));
     }
     values_defaults(cat, sp, &mut q)?;
