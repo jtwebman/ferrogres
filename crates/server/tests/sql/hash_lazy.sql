@@ -87,3 +87,36 @@ create table hl_up2 partition of hl_up for values from (100) to (300);
 insert into hl_up select g, g % 10, 'c' || g from generate_series(1, 200) g;
 update hl_up set a = a + 100 where c like '%9' and b = 9;
 select count(*), sum(a), md5(string_agg(c || b, ',' order by a, c)) from hl_up;
+-- P5-86: a lone int4 probe key in the leading fixed-width columns, no quals
+-- on the outer scan: read in place (tuples with NULLs, older tuples without
+-- the column and keys after a varlena are deformed)
+set max_parallel_workers_per_gather = 0;
+set enable_mergejoin = off;
+set enable_nestloop = off;
+select count(*), sum(hl_o.price), md5(string_agg(hl_o.note || hl_i.name, ',' order by hl_o.id))
+  from hl_o join hl_i on hl_o.k = hl_i.k;
+select count(*), sum(price) from hl_o where hl_o.k in (select k from hl_i where flag = 2);
+select count(*), sum(hl_o.price) from hl_o join hl_i on hl_o.id = hl_i.k where hl_i.flag = 3;
+create table hl_k (a int, b int, t text, n int) with (autovacuum_enabled = off);
+insert into hl_k select g, g % 1200, case when g % 7 = 0 then null else 't' || g end, g % 900
+  from generate_series(1, 6000) g;
+alter table hl_k add column c int default 7;
+insert into hl_k select g, g % 1200, 'u', g % 900, g % 11 from generate_series(6001, 7000) g;
+analyze hl_k;
+select count(*), sum(hl_k.a), md5(string_agg(coalesce(hl_k.t, '-') || hl_i.name, ',' order by hl_k.a))
+  from hl_k join hl_i on hl_k.b = hl_i.k;
+select count(*), sum(hl_k.a) from hl_k join hl_i on hl_k.c = hl_i.k;
+select count(*), sum(hl_k.a) from hl_k join hl_i on hl_k.n = hl_i.k where hl_i.flag = 0;
+set work_mem = '64kB';
+select count(*), sum(hl_k.a), md5(string_agg(coalesce(hl_k.t, '-') || hl_w.wide, ',' order by hl_k.a, hl_w.wide))
+  from hl_k join hl_w on hl_k.b = hl_w.k;
+reset work_mem;
+set max_parallel_workers_per_gather = 2;
+set parallel_setup_cost = 0;
+set parallel_tuple_cost = 0;
+set min_parallel_table_scan_size = 0;
+select count(*), sum(hl_k.a) from hl_k join hl_i on hl_k.b = hl_i.k;
+reset max_parallel_workers_per_gather;
+reset parallel_setup_cost;
+reset parallel_tuple_cost;
+reset min_parallel_table_scan_size;
