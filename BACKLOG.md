@@ -700,11 +700,12 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: linux-bench.sh tpcb c=1 CPU ratio within 0.05 of baseline/p570/bench.sh's.
 
 ### P5-91 EXPLAIN: an Agg whose aggregates were all dropped shows `Group`, stock `GroupAggregate`
-- status: doing (p5-91)
+- status: done (p5-91 2026-12-19: Plan::Agg.has_aggs from the query; Group label and costing only when the query had no aggregates (stock parse->hasAggs), incl. Partial/Finalize and grouping sets; stock test agg_unused_outputs)
 - deps: none
 - owns: crates/query/src/plan (agg removal), crates/query/src/explain
 - do: from P5-77a: `explain select count(*) from (select o_custkey, count(o_orderkey) from orders group by o_custkey) s` (TPC-H orders) prints `Group` where stock prints `GroupAggregate` (stock keeps an Agg node with no aggregates when the subquery's unused aggregate columns are removed: remove_unused_subquery_outputs; it does not turn it into a Group node). Match stock's node and its EXPLAIN text; check the HashAggregate variant too.
 - done when: plan and EXPLAIN text equal stock's for that query and its hashed variant; a stock test covers it.
+- note (p5-91): `Plan::Agg` has a new `has_aggs` field (`parse->hasAggs`, set from `q.has_aggs` where the planner builds groupings; carried through partial/finalize); EXPLAIN's `Group` label and the estimator's cost_group branch need it false, so an Agg whose aggregates were all nulled stays `GroupAggregate` / `Partial`/`Finalize GroupAggregate` with cost_agg's cpu_tuple_cost per group. Hashed variant already matched. Stock test `agg_unused_outputs` (sorted, hashed, verbose, grouping sets, redundant keys, parallel).
 
 ## Phase 6 — Threads, embedded library, WASM
 

@@ -30911,6 +30911,18 @@ fn agg_zero_keys() {
     );
 }
 
+/// `sql/agg_unused_outputs.sql` (P5-91: a subquery's aggregates all
+/// nulled as unused outputs still give an Agg node, not a Group; sorted,
+/// hashed, grouping sets, partial).
+#[test]
+fn agg_unused_outputs() {
+    difftest_file(
+        "agg_unused_outputs.sql",
+        include_str!("sql/agg_unused_outputs.sql"),
+        20,
+    );
+}
+
 /// `sql/typmod_exprs.sql` (P1-331: RowDescription typmods of set operations,
 /// NULLIF, COALESCE, CASE, GREATEST/LEAST, ARRAY); both protocols.
 #[test]

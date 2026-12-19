@@ -3025,6 +3025,11 @@ pub enum Plan {
         /// redundant, planner.c `processed_groupClause`): one group, but no
         /// row at all for no input (unlike plain aggregation).
         grouped: bool,
+        /// The query has aggregates (`parse->hasAggs`): with no `aggs` left
+        /// (a FROM subquery's unused aggregate outputs became NULLs,
+        /// remove_unused_subquery_outputs) it is still an Agg node, not
+        /// a Group (create_group_path is for queries without aggregates).
+        has_aggs: bool,
         child: Box<Plan>,
     },
     /// The rows of a parallel plan (nodeGather.c; with `merge` keys

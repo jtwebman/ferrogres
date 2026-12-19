@@ -588,6 +588,7 @@ impl super::Planner<'_, '_> {
                 aggs,
                 layout,
                 grouped,
+                has_aggs,
                 child,
                 ..
             }) = child.map(|c| *c)
@@ -614,6 +615,7 @@ impl super::Planner<'_, '_> {
                     layout: playout,
                     split: AggSplit::Initial,
                     grouped,
+                    has_aggs,
                     child,
                 },
                 sorted.is_some(),
@@ -684,6 +686,7 @@ impl super::Planner<'_, '_> {
                 layout: flayout.clone(),
                 split: AggSplit::Final,
                 grouped,
+                has_aggs: self.q.has_aggs,
                 child: Box::new(child),
             })),
         };

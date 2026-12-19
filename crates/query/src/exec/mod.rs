@@ -1781,6 +1781,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             layout,
             split,
             grouped,
+            has_aggs: _,
             child,
         } => {
             let width = layout.len() - aggs.len() - grouping.len();

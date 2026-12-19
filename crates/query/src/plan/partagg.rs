@@ -923,6 +923,7 @@ pub(super) struct Shape {
     pub(super) aggs: Vec<Aggref>,
     pub(super) layout: Vec<(usize, i16)>,
     grouped: bool,
+    has_aggs: bool,
 }
 
 impl Shape {
@@ -945,6 +946,7 @@ impl Shape {
                 layout: flayout,
                 split: AggSplit::Final,
                 grouped: self.grouped,
+                has_aggs: self.has_aggs,
                 child: Box::new(child),
             })),
         }
@@ -1052,6 +1054,7 @@ pub(super) fn to_partial(plan: Plan) -> Option<(Plan, Shape)> {
         child,
         sets: None,
         grouped,
+        has_aggs,
         ..
     }) = child.map(|c| *c)
     else {
@@ -1067,6 +1070,7 @@ pub(super) fn to_partial(plan: Plan) -> Option<(Plan, Shape)> {
         aggs: aggs.clone(),
         layout,
         grouped,
+        has_aggs,
     };
     Some((
         Plan::Agg {
@@ -1078,6 +1082,7 @@ pub(super) fn to_partial(plan: Plan) -> Option<(Plan, Shape)> {
             layout: playout,
             split: AggSplit::Initial,
             grouped,
+            has_aggs,
             child,
         },
         shape,

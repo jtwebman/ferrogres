@@ -2859,6 +2859,7 @@ impl<'a> Ex<'a> {
                     aggs,
                     hashed,
                     grouping,
+                    has_aggs: false,
                     ..
                 } if aggs.is_empty() && grouping.is_empty() && hashed.is_none() => {
                     ("Group".into(), "Group", None, None)
@@ -6450,6 +6451,7 @@ impl<'a> Estimator<'a> {
                 split,
                 grouped,
                 grouping,
+                has_aggs,
                 child,
             } => {
                 let input = self.est(child, lvl);
@@ -6581,7 +6583,7 @@ impl<'a> Estimator<'a> {
                         rows: ng,
                         width: input.width,
                     }
-                } else if aggs.is_empty() && grouping.is_empty() {
+                } else if aggs.is_empty() && grouping.is_empty() && !has_aggs {
                     // cost_group
                     let ng = self.groups(child, lvl, group.iter().map(|k| k.col), input.rows);
                     Est {
