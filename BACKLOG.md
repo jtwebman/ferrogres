@@ -20,7 +20,7 @@ that isn't in this file is done.
   0.85-0.97 c=32 (P5-74: block reads = stock; the gap is ~2x user CPU per statement outside storage: P5-75);
   COPY plain 1.08x, with btree 1.57x (P5-72); create/drop macOS 0.96-1.03x after P5-73 (no Linux number: P5-76).
 - **Perf next, by impact:**
-  P5-81 (EXPLAIN ANALYZE overhead, doing), P5-84 (IOS returning columns), P5-79 (hash join probe per row, Q17), P5-80 (EXPLAIN parity), P5-77 (HashAgg
+  P5-79 (Q17 hash join probe, doing), P5-84 (IOS returning columns), P5-80 (EXPLAIN parity), P5-85 (ANALYZE per-row leftovers), P5-77 (HashAgg
   leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
 - **Measurement scripts:** build/scratch/p570/ (tpcb stock/main/branch rotation, strace, per-function buckets) and
   build/scratch/p574/ (-S reads, strace, profiles); gitignored, main checkout only.
@@ -569,11 +569,18 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: those lines match stock's shape (numbers equal where deterministic) on Q13/Q18 and a spilling hashagg test; a stock test.
 
 ### P5-81 EXPLAIN ANALYZE timing overhead ~4x stock
-- status: doing (p5-81)
+- status: done (p5-81 2026-12-19: macOS Instant::now called mach_timebase_info per read: exec/clock.rs reads mach_absolute_time and scales once per node call (unsafe-ffi-only file; non-macOS = Instant since a OnceLock origin); stats maps use a one-multiply hasher; ExecCx::blocks reads session counters directly; IOS VM pins under ANALYZE bump pending counters + a vm_pins cell instead of a stats call (Buffers = stock). macOS SF1 serial overhead (ANALYZE - plain) main/branch/stock ms: Q13 +276/+7/+30, TIMING OFF +234/~0/~0; IOS count(*) +584/+175/+106, TIMING OFF +227/+91/+23. 11 related stock tests green. Left -> P5-85)
 - deps: none
 - owns: crates/query exec instrumentation
 - do: from P5-71: EXPLAIN ANALYZE on Q13 adds ~190 ms over the plain run vs stock ~50 ms. Stock (instrument.c) reads the clock twice per node call with INSTR_TIME (clock_gettime / rdtsc on newer builds) and accumulates without allocation; profile ours for per-row clock reads, allocations, or locking. Matters for users who EXPLAIN ANALYZE big queries and for every TPC-H measurement taken under EXPLAIN.
 - done when: EXPLAIN ANALYZE overhead on Q13 and a 6M-row seq scan within ~1.3x of stock's overhead.
+
+### P5-85 EXPLAIN ANALYZE per-row instrumentation leftovers
+- status: todo
+- deps: P5-81
+- owns: crates/query/src/exec/instr.rs (+ call sites)
+- do: from P5-81: IOS count(*) on lineitem: ANALYZE overhead 175 ms vs stock 106, TIMING OFF 91 vs 23. InstrNode::next does a stats-map lookup, two block snapshots and Instr adds per node per row; keep the counters in the node (as stock's Instrumentation struct in PlanState) and take buffer snapshots only with BUFFERS on, flush at end/drop. Check a plain 6M-row seq scan too; Linux check of the non-macOS clock path.
+- done when: those overheads within ~1.3x of stock's on macOS; EXPLAIN output unchanged.
 
 ### P5-82 index-only scan count(*) 1.5x stock
 - status: done (p5-82 2026-12-19: the gap was VM page switching: the (l_partkey, l_suppkey) index visits heap blocks randomly, switching among 4 VM pages per row (unpin, size check, lookup, stats). VmBuffer keeps up to 8 VM pages pinned + cached VM size (each switch still one hit: Buffers = stock, shared hit=2622695 both), per-row pgstat counts summed and counted on drop (immediately under EXPLAIN ANALYZE), VM bit reused per heap block per leaf copy, rows read in place from the leaf copy (BtScan::next_tid/last_tuple), leading-column deform straight into the row, no per-column encoding check in UTF8, Node::next calls index scans directly. macOS serial: count(*) 352-361 -> 243-256 ms (stock 231-242); sum(l_orderkey) 378 -> 245 (stock 137); count(*) where l_partkey < 100000 229 -> 149 (117). 17 related stock tests green. Left -> P5-84; EXPLAIN ANALYZE still counts stats per VM switch (871 vs 368 ms) -> P5-81)
@@ -791,6 +798,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-19 P5-81: EXPLAIN ANALYZE overhead: Q13 +276 -> +7 ms (stock +30) on macOS; new P5-85.
 - 2026-12-19 P5-76: DROP/TRUNCATE drop small relations' buffers by lookup; macOS create/drop ~1.3x -> ~1.15x stock.
 - 2026-12-19 P5-82: index-only scan count(*) ~1.5x -> ~1.05x stock (macOS), Buffers = stock; new P5-84.
 - 2026-12-19 P5-72: COPY into an indexed table server CPU 1.29x -> 1.18x stock (macOS), btree WAL = stock; new P5-83.
