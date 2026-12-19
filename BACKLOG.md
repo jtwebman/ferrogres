@@ -569,7 +569,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: those lines match stock's shape (numbers equal where deterministic) on Q13/Q18 and a spilling hashagg test; a stock test.
 
 ### P5-81 EXPLAIN ANALYZE timing overhead ~4x stock
-- status: todo
+- status: doing (p5-81)
 - deps: none
 - owns: crates/query exec instrumentation
 - do: from P5-71: EXPLAIN ANALYZE on Q13 adds ~190 ms over the plain run vs stock ~50 ms. Stock (instrument.c) reads the clock twice per node call with INSTR_TIME (clock_gettime / rdtsc on newer builds) and accumulates without allocation; profile ours for per-row clock reads, allocations, or locking. Matters for users who EXPLAIN ANALYZE big queries and for every TPC-H measurement taken under EXPLAIN.
