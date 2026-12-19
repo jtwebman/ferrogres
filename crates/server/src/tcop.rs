@@ -1219,9 +1219,10 @@ impl Session {
                 let (sent, queued) = (out.len(), self.notices.len());
                 loop {
                     // (one query context for both: setting one up is
-                    // per-statement work)
+                    // per-statement work; boxed: a Prepared is 1.6 kB, each
+                    // closure layer it is returned through copied it)
                     let (p, perm) = self.with_query_ctx_retry(|ctx| {
-                        let p = query::prepare(sql, raw, ctx)?;
+                        let p = Box::new(query::prepare(sql, raw, ctx)?);
                         let perm = query::check_permissions(&p, ctx);
                         Ok((p, perm))
                     })?;
