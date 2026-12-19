@@ -1758,7 +1758,7 @@ fn same_member(a: &Expr, b: &Expr) -> bool {
 /// path's relation: the members of its equivalence class there).
 #[derive(Clone, Debug, PartialEq)]
 struct Pk {
-    vars: Vec<VarKey>,
+    vars: Rc<[VarKey]>,
     opfamily: Oid,
     coll: Oid,
     reverse: bool,
@@ -2768,7 +2768,9 @@ impl<'a> Solver<'_, 'a> {
         let keys = outer
             .iter()
             .map(|pk| Pk {
-                vars: self.closure(&pk.vars, Some(s.jrels), pk.opfamily, pk.coll),
+                vars: self
+                    .closure(&pk.vars, Some(s.jrels), pk.opfamily, pk.coll)
+                    .into(),
                 ..pk.clone()
             })
             .collect();
@@ -2818,7 +2820,7 @@ impl<'a> Solver<'_, 'a> {
         for &(c, left) in mcs {
             let (m, o, _) = self.sides(c, left);
             let pk = Pk {
-                vars: self.closure(&[o], Some(s.orels), m.family, m.coll),
+                vars: self.closure(&[o], Some(s.orels), m.family, m.coll).into(),
                 opfamily: m.family,
                 coll: m.coll,
                 reverse: false,
@@ -2905,7 +2907,7 @@ impl<'a> Solver<'_, 'a> {
             }
             let Some(op) = opk else { break };
             let pk = Pk {
-                vars: self.closure(&[i], Some(s.irels), m.family, m.coll),
+                vars: self.closure(&[i], Some(s.irels), m.family, m.coll).into(),
                 opfamily: op.opfamily,
                 coll: op.coll,
                 reverse: op.reverse,
@@ -5232,7 +5234,7 @@ impl<'a> Solver<'_, 'a> {
                             .iter()
                             .map_while(|pk| {
                                 Some(Pk {
-                                    vars: vec![self.members.find(&pk.expr)?],
+                                    vars: [self.members.find(&pk.expr)?].into(),
                                     opfamily: pk.opfamily,
                                     coll: pk.collation,
                                     reverse: pk.reverse,
@@ -6648,7 +6650,7 @@ impl<'a> Solver<'_, 'a> {
                     continue;
                 }
                 let pk = Pk {
-                    vars,
+                    vars: vars.into(),
                     opfamily: ec.family(),
                     coll: ec.coll,
                     reverse: false,
@@ -6667,7 +6669,7 @@ impl<'a> Solver<'_, 'a> {
                     _ => continue,
                 };
                 let pk = Pk {
-                    vars: self.closure(&[side], Some(jrels), m.family, m.coll),
+                    vars: self.closure(&[side], Some(jrels), m.family, m.coll).into(),
                     opfamily: m.family,
                     coll: m.coll,
                     reverse: false,
@@ -7289,9 +7291,10 @@ impl<'a> Solver<'_, 'a> {
                         let family = f.expect("btree");
                         let m = self.members.find(v);
                         Pk {
-                            vars: m.map_or(Vec::new(), |m| {
+                            vars: (m.map_or(Vec::new(), |m| {
                                 self.closure(&[m], Some(&x.relids), family, *c)
-                            }),
+                            }))
+                            .into(),
                             opfamily: family,
                             coll: *c,
                             reverse: false,
@@ -8764,7 +8767,7 @@ impl Planner<'_, '_> {
                     .map(|pk| {
                         let k = members.find(&pk.expr)?;
                         Some(Pk {
-                            vars: solver.closure(&[k], None, pk.opfamily, pk.collation),
+                            vars: solver.closure(&[k], None, pk.opfamily, pk.collation).into(),
                             opfamily: pk.opfamily,
                             coll: pk.collation,
                             reverse: pk.reverse,
@@ -8779,7 +8782,7 @@ impl Planner<'_, '_> {
                         .map(|pk| {
                             let k = members.find(&pk.expr)?;
                             Some(Pk {
-                                vars: solver.closure(&[k], None, pk.opfamily, pk.collation),
+                                vars: solver.closure(&[k], None, pk.opfamily, pk.collation).into(),
                                 opfamily: pk.opfamily,
                                 coll: pk.collation,
                                 reverse: pk.reverse,
@@ -9800,7 +9803,7 @@ pub(super) fn with_phvs(
 /// matches pathkeys.c pathkey_is_redundant: a key on a class an earlier
 /// key has sorts nothing more.
 fn drop_redundant(pks: &mut Vec<Pk>) {
-    let mut seen: Vec<Vec<VarKey>> = Vec::new();
+    let mut seen: Vec<Rc<[VarKey]>> = Vec::new();
     pks.retain(|p| {
         let new = !seen.contains(&p.vars);
         seen.push(p.vars.clone());

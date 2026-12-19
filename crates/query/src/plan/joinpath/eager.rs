@@ -507,7 +507,7 @@ impl Solver<'_, '_> {
             crate::analyze::ordering_op_properties(self.est.cat, sgc.sortop)?;
         let k = self.members.find(&Expr::Var(v.clone()))?;
         Some(Pk {
-            vars: self.closure(&[k], None, family, v.varcollid),
+            vars: self.closure(&[k], None, family, v.varcollid).into(),
             opfamily: family,
             coll: v.varcollid,
             reverse: strategy == 5,
