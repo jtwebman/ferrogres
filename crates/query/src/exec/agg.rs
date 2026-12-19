@@ -986,8 +986,11 @@ impl AggRun {
             (Trans::IntSum, State::Value { v, .. }) => {
                 if let Some(x) = &a[0] {
                     let x = self.int_arg(x);
-                    let sum = v.as_ref().map_or(x, |s| s.as_i64().wrapping_add(x));
-                    *v = Some(Datum::from_i64(sum));
+                    match v {
+                        // (in place: no old value to drop)
+                        Some(Datum::ByVal(s)) => *s = (*s as i64).wrapping_add(x) as u64,
+                        _ => *v = Some(Datum::from_i64(x)),
+                    }
                 }
             }
             (Trans::IntAvg, State::IntAvg { count, sum }) => {
@@ -2081,6 +2084,12 @@ impl<'a> AggNode {
                 continue;
             }
             if a.order.is_empty() && a.args.len() <= 1 {
+                // A column as is: read in the row, no copy to drop.
+                if let (Some(ExprState::Slot(i)), None) = (a.args.first(), &mem) {
+                    let v = std::slice::from_ref(&r[*i]);
+                    a.advance(cx, g.state.as_mut().unwrap(), &v[..a.nargs])?;
+                    continue;
+                }
                 // The common zero/one-argument cases: no Vec per row.
                 let v = match a.args.first() {
                     Some(e) => [e.eval(r, cx, None)?],

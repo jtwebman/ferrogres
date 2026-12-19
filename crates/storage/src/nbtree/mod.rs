@@ -178,7 +178,19 @@ impl BtIndex {
         out.clear();
         let mut cur = AttCursor::new(t)?;
         for a in self.atts.iter().take(n) {
-            out.push(cur.next(a)?);
+            // (an index-only scan's usual integer keys: loaded in line)
+            let v = match a.byval && a.len > 0 {
+                true => cur.next_fixed(a)?.map(|b| {
+                    Datum::ByVal(match b.len() {
+                        4 => u32::from_le_bytes(b.try_into().unwrap()) as u64,
+                        8 => u64::from_le_bytes(b.try_into().unwrap()),
+                        2 => u16::from_le_bytes(b.try_into().unwrap()) as u64,
+                        _ => b[0] as u64,
+                    })
+                }),
+                false => cur.next(a)?,
+            };
+            out.push(v);
         }
         // (per tuple of an index-only scan: no per-column check in a UTF8
         // database)
@@ -328,6 +340,7 @@ pub(crate) fn write_meta(p: &mut [u8], m: &Meta) {
 
 // --- index tuples ---
 
+#[inline]
 pub(crate) fn read_tid(b: &[u8], at: usize) -> Tid {
     (
         (u16_at(b, at) as u32) << 16 | u16_at(b, at + 2) as u32,

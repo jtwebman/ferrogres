@@ -1130,6 +1130,12 @@ impl<'a> BtScan<'a> {
         Some(self.next_match()?.map(|m| m.0))
     }
 
+    /// The heap TIDs of the matches still to come from the page the last
+    /// one came from, in order.
+    pub fn queued_tids(&self) -> impl Iterator<Item = Tid> + '_ {
+        self.buf.iter().map(|m| m.0)
+    }
+
     /// The index tuple of the match [`Self::next_tid`] returned last.
     pub fn last_tuple(&mut self) -> &[u8] {
         let (at, len) = self.last_at;
