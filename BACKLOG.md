@@ -619,7 +619,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q17 within ~1.15x stock on Linux serial and default (scripts/linux-check.sh bench with FERRO_BENCH="tpch 3 17"), md5 = stock.
 
 ### P5-87 TPC-H residue on Linux (Q10, Q15, Q7, Q2, Q1, Q12, Q18, Q21)
-- status: doing (p5-87b, slice b: Q10, Q15), slice a done p5-87a 2026-12-19: Q1 Linux serial 1.30 -> 1.04-1.13x, default 1.27 -> 1.07-1.13x, macOS 0.89x; numeric +,-,* chained unpacked (ExprState::Num, SmallNum), sum/avg in an i128; next: Q10, Q15, Q7, Q2 and Q1's agg overhead)
+- status: doing (p5-87b, slice b: Q10, Q15 — by-value stage rule landed, Linux gap analysed, see slice-b note), slice a done p5-87a 2026-12-19: Q1 Linux serial 1.30 -> 1.04-1.13x, default 1.27 -> 1.07-1.13x, macOS 0.89x; numeric +,-,* chained unpacked (ExprState::Num, SmallNum), sum/avg in an i128; next: Q10, Q15, Q7, Q2 and Q1's agg overhead)
 - deps: P5-86 (shares the scan/hash paths)
 - owns: crates/query/src/exec
 - do: from P5-32d: serial Q10 1.37, Q15 1.32, Q12 1.23, Q18 1.23, Q19 1.23, Q21 1.17, Q1 1.18 (largest: 0.42 s of the 1.52 s total serial gap); default Q7 1.32, Q2 1.31, Q10 1.36, Q8 1.28, Q11 1.38 (50 ms). Profile each on Linux (`FERRO_PROFILE=tpch:10:serial ...`) against stock's perf of the same query; split into one task per query where the causes differ. Q1 first (biggest absolute): per-row numeric/agg transition cost.
@@ -641,6 +641,29 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
   Num still pack then get decoded again by accum (pass SmallNum straight in); seq_next. No Linux after-profile taken.
   Linux volume note: my first after-run collided with another container using the same volume (two ferro servers on port 54392's data
   dir at once, ours failed to bind); rerun when no other ferro container ran.
+- slice b (p5-87b, 2026-12-19, Q10/Q15): **no Linux ratio change I can show: host noise (+-15% run to run, stock Q10 0.38-0.60 s)
+  is larger than the change.** Same plans as stock (Q15: ours a Nested Loop where stock merge-joins, both trivial); md5 = stock.
+  Linux `linux-bench.sh tpch 3|5 10 15`, serial: before Q10 1.37 (0.599/0.819 s), Q15 1.35 (0.524/0.707), load 6-15; five runs during
+  the session Q10 1.34-1.54, Q15 1.17-1.35; last (load 6-9) Q10 1.52 (0.407/0.618), Q15 1.29 (0.517/0.667); default Q10 1.20-1.25,
+  Q15 1.00-1.08. macOS best of 7 (load 17, base vs new side by side): serial Q10 0.564 -> 0.521 s (stock 0.638: 0.82x), Q15
+  0.617 -> 0.588 (stock 0.716: 0.82x), plain scans -4%; default unchanged within noise. Landed: `scan_stages` no longer pulls a
+  by-value column into the first stage of a *direct* scan (its later stage reads it with `walked_value`, only for rows passing the
+  quals); in Q10's Linux profile that fetch (deform_into's `one` closure + its flag loop) was ~8% of samples. Unit test
+  `byval_columns_wait_in_direct_scans`.
+  **Where the Linux gap is** (both queries are ~65% seq scan + qual over lineitem; profiles in the volume's build/scratch/
+  profile-tpch-{10,15}-serial.txt): plain `count(*) ... where l_returnflag = 'R'` is 1.26-1.35x on Linux, a date-range one
+  1.09-1.38x, but on macOS ours beats stock on both (0.80/0.85x): **stock runs these scans ~30% faster on Linux than on macOS
+  (0.22 vs 0.33 s), ours the same on both**, so the gap is Linux-specific (gcc/glibc stock build vs our generic-armv8 Rust
+  codegen?). Per lineitem row, Linux, ours vs stock: deform 14 vs 6.5 ns (`deform_some` 29% self: the varlena header chain
+  plus ~30% call overhead: a 432-byte frame, spills, `end`/`begin` per call), seq_next 21 ns vs ~12 (scan loop + qual), page
+  copy (`take_copy` + libc memcpy 7-8% of session samples; stock reads the pinned page in place) ~4 ns. Tried and dropped
+  (no gain measured): inline branch-free bpchar `=` (the 19% "hot" instruction after the byte compare is the qual's own
+  mispredict, stock has it too); reading the qual's column in place instead of reloading the just-deformed Datum (no
+  store-forwarding stall there, unlike P5-86's probe key). Next: (1) page copy -> a storage task (read tuples from the pinned
+  frame, as stock's pagemode does); (2) a lean `deform_some` for the staged no-NULL path (precomputed `end`, general path
+  `#[inline(never)]` out of the hot frame); (3) try `-C target-cpu=neoverse-n1` on the container to see whether codegen explains
+  the Linux-only gap; (4) Q10's join/sort/agg part (EXPLAIN ANALYZE Linux: hash join excl. scans 182 vs 127 ms, external sort
+  47 vs 24 ms with 4.6 vs 3.5 MB on disk, merge join + incsort + group agg 164 vs 111 ms).
 
 ### P5-88 per-statement overhead outside the planner (executor startup, session code, rewrite)
 - status: todo (slice b done p5-88b 2026-12-19: shared tuple descs per snapshot, PerThread shard per thread, send_notices fast path, boxed Prepared, no utility clock read; macOS -1% instructions/xact; Linux after-numbers lost to a shared-volume collision. Next slice c: Prepared drop, expression compile, target-table setup, IndexKeys::new cache (see slice-b note)), slice a done p5-88a 2026-12-19: rewrite fast path, prune_opt not a bug; slice b p5-88b 2026-12-19: shared tuple descs, send_notices fast path, boxed Prepared, session per-statement trims (~1% instr/xact); next: Linux after-numbers on a quiet volume, then the gaps in the slice-b note)
