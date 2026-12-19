@@ -2359,6 +2359,62 @@ fn index_fetch_keeps_pin() {
     assert!(a.contains("row: \"(0,35)\"\ntag: \"UPDATE 1\""), "{a}");
 }
 
+/// P5-94: an index scan reads a heap block's later tuples from a copy of
+/// its page (taken at the block's third fetch): a cursor resumed after
+/// another session and its own transaction changed rows of that block
+/// still answers as of its snapshot, as stock does.
+#[test]
+fn index_fetch_page_copy() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let steps: &[(usize, &str)] = &[
+        (
+            0,
+            "create table pc (id int4 primary key, v int4) with (autovacuum_enabled = off); \
+             insert into pc select g, g from generate_series(1, 40) g",
+        ),
+        (0, "vacuum pc"),
+        (
+            0,
+            "begin; set local enable_seqscan = off; set local enable_bitmapscan = off; \
+             declare c cursor for select ctid, id, v from pc where id > 0 order by id; fetch 5 from c",
+        ),
+        (
+            1,
+            "delete from pc where id = 10; update pc set v = -1 where id = 12; \
+             insert into pc values (41, 41)",
+        ),
+        (
+            0,
+            "delete from pc where id = 14; update pc set v = -2 where id = 16",
+        ),
+        (0, "fetch all from c"),
+        (0, "select ctid, id, v from pc where id > 0 order by id"),
+        (0, "commit"),
+        (0, "select ctid, id, v from pc where id > 0 order by id"),
+    ];
+    let run = |srv: &Server| {
+        let mut ss = [0, 1].map(|_| difftest::Session::connect(config(srv)).unwrap());
+        let out: Vec<String> = (steps.iter())
+            .map(|&(i, sql)| {
+                let o = ss[i].run(sql, None, false, false);
+                difftest::diff::render(&o, false, &Default::default()).join("\n")
+            })
+            .collect();
+        out.join("\n")
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = (run(&stock), run(&ours));
+    assert!(a == b, "{}", first_diff(&a, &b));
+    // the cursor still saw the rows deleted and the old versions
+    assert!(
+        a.contains("row: \"(0,14)\" | \"14\" | \"14\"\nrow: \"(0,15)\""),
+        "{a}"
+    );
+}
+
 /// P5-33: index-only scans take rows from the index on all-visible heap
 /// pages: EXPLAIN (ANALYZE, BUFFERS) buffer counts and Heap Fetches as
 /// stock's on a vacuumed table and after updates, backward and covering

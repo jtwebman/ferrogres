@@ -810,9 +810,14 @@ fn setup(
 
 /// A worker thread (`ParallelWorkerMain`, `ParallelQueryMain`): run the
 /// plan, send its rows, then its end.
-fn worker_main(s: Setup, n: usize, tx: SyncSender<(usize, Msg)>, stop: &Arc<AtomicBool>) {
+fn worker_main(mut s: Setup, n: usize, tx: SyncSender<(usize, Msg)>, stop: &Arc<AtomicBool>) {
     let send = |m: Msg| tx.send((n, m)).is_ok();
+    // its own buffer accounting, added to the leader's once its plan is gone
+    let leader = s.cluster.io.clone();
+    s.cluster = Arc::new(s.cluster.worker());
+    let io = s.cluster.io.clone();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_worker(s, stop, &send)));
+    leader.absorb(&io);
     let (r, end) = r.unwrap_or_else(|_| (Err(lost()), None));
     send(Msg::End(r, end));
 }

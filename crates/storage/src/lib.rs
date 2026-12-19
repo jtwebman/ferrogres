@@ -310,6 +310,15 @@ impl Cluster {
         }
     }
 
+    /// A parallel worker's handle: the same cluster, its own accounting
+    /// ([`bufmgr::SessionIo::worker`]).
+    pub fn worker(&self) -> Cluster {
+        Cluster {
+            st: self.st.clone(),
+            io: self.io.worker(),
+        }
+    }
+
     /// Read and check `global/pg_control`.
     pub fn open(datadir: impl Into<PathBuf>) -> Result<Cluster> {
         let smgr = Smgr::new(datadir);

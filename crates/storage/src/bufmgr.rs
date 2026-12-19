@@ -530,6 +530,9 @@ pub struct SessionIo {
     /// The empty held/touched maps of its last writing [`Pool`], for the
     /// next (a btree insert makes a pool per entry: no table alloc each).
     spare: Spare,
+    /// The accounting of this session's running parallel workers
+    /// ([`Self::worker`]), whose pins are the session's too.
+    workers: Mutex<Vec<std::sync::Weak<SessionIo>>>,
 }
 
 #[derive(Default)]
@@ -559,6 +562,55 @@ impl SessionIo {
     pub fn holds_pin(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
         let tag = (rel, fork, blk);
         lk(&self.pins[partition(&tag) % 16]).contains(&tag)
+            || (lk(&self.workers).iter())
+                .filter_map(std::sync::Weak::upgrade)
+                .any(|w| w.holds_pin(rel, fork, blk))
+    }
+
+    /// A parallel worker's own accounting (a backend's own globals in
+    /// stock): its counters, pins and file caches apart from the
+    /// leader's, so the participants of a parallel scan don't write one
+    /// set of cache lines per page they touch (TPC-H Q8's index probes:
+    /// ~20% more CPU per row in parallel than serial). The statement's
+    /// settings come along; [`Self::absorb`] adds the counts back.
+    pub fn worker(&self) -> Arc<SessionIo> {
+        let w = Arc::new(SessionIo::default());
+        for (to, from) in [
+            (&w.zero_damaged_pages, &self.zero_damaged_pages),
+            (&w.ignore_checksum_failure, &self.ignore_checksum_failure),
+        ] {
+            to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        (w.wal_compression).store(
+            self.wal_compression.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        let mut ws = lk(&self.workers);
+        ws.retain(|w| w.strong_count() > 0);
+        ws.push(Arc::downgrade(&w));
+        w
+    }
+
+    /// `InstrAccumParallelQuery`: a finished worker's buffer and WAL usage
+    /// added to the leader's, its damaged-page reports handed over.
+    // matches src/backend/executor/instrument.c InstrAccumParallelQuery
+    pub fn absorb(&self, w: &SessionIo) {
+        let b = w.buffer_usage();
+        self.hits.fetch_add(b.hits, Ordering::Relaxed);
+        self.count_usage(|u| {
+            u.reads += b.reads;
+            u.dirtied += b.dirtied;
+            u.written += b.written;
+            u.local_hits += b.local_hits;
+            u.local_reads += b.local_reads;
+            u.local_dirtied += b.local_dirtied;
+            u.local_written += b.local_written;
+        });
+        self.add_wal(w.wal_usage());
+        let (msgs, fails) = w.take_damaged();
+        let mut d = lk(&self.damaged);
+        d.0.extend(msgs);
+        d.1.extend(fails);
     }
 
     pub(crate) fn note_pin(&self, tag: Tag, pinned: bool) {

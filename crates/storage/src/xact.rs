@@ -2616,7 +2616,7 @@ impl Transaction {
         if !self.is_serializable() {
             let visible =
                 |t: &heap::HeapTuple<&[u8]>| heap::satisfies_mvcc_no_hints(t, snapshot, self);
-            if let Some(r) = f.hot_search_in_place(tid, visible, &mut make) {
+            if let Some(r) = f.hot_search_in_place(tid, snapshot, visible, &mut make) {
                 return Ok(r?.map(|r| (r, tid)));
             }
         }
