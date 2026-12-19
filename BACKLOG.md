@@ -562,7 +562,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q17 serial/default within ~1.05x stock on macOS; plans/md5 unchanged.
 
 ### P5-80 EXPLAIN parity gaps seen in P5-71
-- status: todo
+- status: doing (p5-80)
 - deps: none
 - owns: crates/query explain, exec instrumentation (agg, buffers)
 - do: HashAggregate under Gather prints no per-worker "Worker N:  Batches: ... Memory Usage: ... Disk Usage" lines (explain.c show_hashagg_info per worker); the Buffers line omits `temp read=... written=...` (show_buffer_usage, temp blocks from BufFile I/O); no "Planning:" Buffers line (P5-82). Compare with stock on TPC-H Q13 EXPLAIN (ANALYZE, BUFFERS, VERBOSE) at small work_mem.
