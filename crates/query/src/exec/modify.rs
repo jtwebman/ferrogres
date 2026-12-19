@@ -598,7 +598,7 @@ fn concurrent(xact_snapshot: bool, update: bool, f: TmFailure) -> PgError {
 struct Target<'c> {
     rel: &'c PgClass,
     attrs: &'c [PgAttribute],
-    desc: Vec<Attr>,
+    desc: std::sync::Arc<[Attr]>,
     loc: storage::RelFileLocator,
     checks: Vec<(String, ExprState)>,
     /// The STORED generated columns: index into the row and expression.
@@ -646,7 +646,7 @@ fn target<'c>(
         return Ok(Target {
             rel,
             attrs,
-            desc: attrs.iter().map(PgAttribute::attr).collect(),
+            desc: cat.tuple_desc_shared(relid),
             loc: storage::RelFileLocator {
                 spc: 0,
                 db: 0,
@@ -667,7 +667,7 @@ fn target<'c>(
         return Ok(Target {
             rel,
             attrs,
-            desc: attrs.iter().map(PgAttribute::attr).collect(),
+            desc: cat.tuple_desc_shared(relid),
             loc: storage::RelFileLocator {
                 spc: 0,
                 db: 0,
@@ -703,7 +703,7 @@ fn target<'c>(
         part_check,
         rel,
         attrs,
-        desc: attrs.iter().map(PgAttribute::attr).collect(),
+        desc: cat.tuple_desc_shared(relid),
         loc,
         checks: match operation {
             CmdType::Delete => Vec::new(),

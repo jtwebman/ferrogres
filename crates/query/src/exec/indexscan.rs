@@ -28,14 +28,14 @@ use parser::ast::NullTestType;
 use std::collections::BTreeSet;
 use storage::nbtree::BtIndex;
 use storage::nbtree::scan::{BT_EQUAL, BtScan, ScanKey};
-use storage::{Attr, Oid, RelFileLocator, Tid};
+use storage::{Oid, RelFileLocator, Tid};
 use types::Datum;
 
 /// A table's rows as a scan returns them (`cols` of the plan).
 pub struct HeapCols {
     loc: RelFileLocator,
     relid: Oid,
-    desc: Vec<Attr>,
+    desc: super::Desc,
     /// The columns `cols` reads: only those are deformed.
     need: Vec<bool>,
     /// The deform buffer, reused across rows.
@@ -75,7 +75,7 @@ impl HeapCols {
         Ok(HeapCols {
             loc,
             relid,
-            desc: attrs[..maxatt].iter().map(|a| a.attr()).collect(),
+            desc: super::Desc::new(cat, relid, maxatt),
             need: (1..=maxatt as i16).map(|a| cols.contains(&a)).collect(),
             vals: Default::default(),
             pos: Default::default(),

@@ -766,13 +766,24 @@ impl Session {
     /// lets through. Err: one has no equivalent in the client encoding (the
     /// rest are dropped, as the statement fails).
     pub fn send_notices(&mut self, out: &mut Vec<u8>) -> Result<(), PgError> {
+        // (storage's: pages read damaged)
+        let damaged = self.flags.io.get().map(|io| io.take_damaged());
+        // (several calls per statement: most find nothing queued)
+        if damaged
+            .as_ref()
+            .is_none_or(|(n, f)| n.is_empty() && f.is_empty())
+            && self.notices.is_empty()
+            && self.query.notices.borrow().is_empty()
+            && !self.xact.has_queued()
+            && !self.guc.has_messages()
+        {
+            return Ok(());
+        }
         for e in self.xact.take_log() {
             self.log.log(&e);
         }
         let mut all = std::mem::take(&mut self.notices);
-        // (storage's: pages read damaged)
-        if let Some(io) = self.flags.io.get() {
-            let (mut n, failures) = io.take_damaged();
+        if let Some((mut n, failures)) = damaged {
             all.append(&mut n);
             if let Some(h) = &self.query.stats_hub {
                 for (db, k) in failures {
@@ -1208,9 +1219,10 @@ impl Session {
                 let (sent, queued) = (out.len(), self.notices.len());
                 loop {
                     // (one query context for both: setting one up is
-                    // per-statement work)
+                    // per-statement work; boxed: a Prepared is 1.6 kB, each
+                    // closure layer it is returned through copied it)
                     let (p, perm) = self.with_query_ctx_retry(|ctx| {
-                        let p = query::prepare(sql, raw, ctx)?;
+                        let p = Box::new(query::prepare(sql, raw, ctx)?);
                         let perm = query::check_permissions(&p, ctx);
                         Ok((p, perm))
                     })?;
@@ -1440,12 +1452,24 @@ impl Session {
         if !matches!(&self.dt, Some((c, _)) if *c == changes) {
             let dt = self.read_datetime_config();
             self.dt = Some((changes, dt));
+            self.dt_catalog = std::sync::Weak::new();
         }
         let dt = &mut self.dt.as_mut().unwrap().1;
-        // (a fresh sink: a clone kept elsewhere has the last one)
-        dt.warnings = Default::default();
-        dt.case_mode = self.catalog.case_mode(100);
-        dt.encoding = self.catalog.encoding();
+        // (read again for a new catalog snapshot only)
+        if !std::ptr::eq(self.dt_catalog.as_ptr(), Arc::as_ptr(&self.catalog)) {
+            dt.case_mode = self.catalog.case_mode(100);
+            dt.encoding = self.catalog.encoding();
+            self.dt_catalog = Arc::downgrade(&self.catalog);
+        }
+        // (a fresh sink: a clone kept elsewhere has the last one; an
+        // unshared one is just emptied, no allocation per statement)
+        match Arc::get_mut(&mut dt.warnings) {
+            Some(w) => {
+                w.clear_poison();
+                w.get_mut().unwrap_or_else(|e| e.into_inner()).clear()
+            }
+            None => dt.warnings = Default::default(),
+        }
         errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);
         dt.stmt_start = self.xact.stmt_start;
         (dt.xact_start).set(

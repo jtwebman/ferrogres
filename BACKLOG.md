@@ -626,7 +626,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: every query above <= 1.15x on Linux, or an open task with its profile.
 
 ### P5-88 per-statement overhead outside the planner (executor startup, session code, rewrite)
-- status: doing (p5-88b), slice a done p5-88a 2026-12-19: rewrite fast path, prune_opt not a bug; next slice b: exec_init + session code hot spots below, then Linux after-numbers)
+- status: todo (slice b done p5-88b 2026-12-19: shared tuple descs per snapshot, PerThread shard per thread, send_notices fast path, boxed Prepared, no utility clock read; macOS -1% instructions/xact; Linux after-numbers lost to a shared-volume collision. Next slice c: Prepared drop, expression compile, target-table setup, IndexKeys::new cache (see slice-b note)), slice a done p5-88a 2026-12-19: rewrite fast path, prune_opt not a bug; slice b p5-88b 2026-12-19: shared tuple descs, send_notices fast path, boxed Prepared, session per-statement trims (~1% instr/xact); next: Linux after-numbers on a quiet volume, then the gaps in the slice-b note)
 - deps: none
 - owns: crates/query/src/exec/init, crates/query/src/rewrite, crates/server/src/session.rs
 - do: from P5-32d tpcb buckets (us/xact stock -> ours, Linux): exec_init 4.6 -> 10.5 (c=1) / 6.5 -> 15.0 (c=8); rewrite 0.5 -> 3.4 / 1.2 -> 4.4 (a no-op rewrite on plain tables); simple_query_other 2.7 -> 8.9 / 5.3 -> 16.5 plus prepare_other + other(session) 3.3 -> 10.9 / 5.0 -> 17.6. Also select-only c=1 profile: `vacuumlazy::prune_opt_then` 6.9% on the read path (stock's heap_page_prune_opt only prunes when the page's prune hint says so and it is nearly full; check ours does not enter prune_and_freeze per fetch), `Session::hot` 0.6%, `rel_by_name` 1.2%. Use build/scratch-style buckets (`baseline/p570/buckets.sh`, LEAF=1 DRILL="exec_init rewrite simple_query_other").
@@ -646,6 +646,25 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
   1 ms, session threads only), so the Linux gap needs Linux drills. No Linux after-numbers: the shared volume was in use by another agent;
   my one Linux tpcb c=1 bucket run (exec_init 11.3, simple_query_other 13.8, other(session) 9.0, rewrite 3.4 us/xact) may have been built
   from a clobbered tree, read it as "before".
+- slice b (p5-88b, 2026-12-19): **landed**: `CatalogSnapshot::tuple_desc_shared` (relcache `rd_att`: the storage desc built once per
+  snapshot; `exec::Desc` = shared desc + column count for SeqScan/`HeapCols`, `modify::Target.desc` an `Arc<[Attr]>`: no attname String per
+  column per statement); `PerThread` (rel_derived/btrees) shard index in a thread-local (no `thread::current()` handle per lookup);
+  `send_notices` returns at once when nothing is queued (`Xact::has_queued`, `Transaction::has_notices`, `Guc::has_messages`; the damaged-page
+  lock is still taken); `sync_datetime_config` empties the warnings sink in place when unshared (was an Arc<Mutex> alloc/free per statement) and
+  re-reads case mapping/encoding only for a new catalog snapshot (a `Weak` identity); `simple_query` boxes its `Prepared` (1632 B; memmove
+  of it through the closure layers was 0.43 us/xact); `utility_begin` reads the clock only when a hook watches (BEGIN/END). **macOS**
+  (scale 10, c=1, `sample` 1 ms, session-thread buckets, load 5-12): exec_init 5.4-5.8 -> 4.8-5.5 us/xact, simple_query_other 5.4-6.2 ->
+  4.8-5.4, but per-run swings are +-15% with host load, so the firm number is instructions retired (`/usr/bin/time -l` on the server, autovacuum
+  off, 3 alternating pairs): tpcb 1.604M -> 1.588M instr/xact (-16k, -1.0%, every pair), select-only 202.9k -> 200.4k (-1.2%). **Linux**: not
+  conclusive: tpcb:1 buckets base/branch exec_init 10.0/10.4, simple_query_other 10.8/10.3, other(session) 7.1/6.3, prepare_other 5.9/4.9
+  (2100-2500 samples each, +-8%); another agent's run synced into `ferro-linux-work` and started stock 54391 at 15:13 UTC while mine ran, so
+  the branch profile may have been built from their tree and bench.sh died (stock postmaster gone mid-round). Re-run on a quiet volume:
+  `sh /src/baseline/p570/bench.sh 3 20 "1 8"` + `linux-profile.sh` tpcb:1 base vs branch. **Gaps left** (macOS us/xact after): dropping
+  `Prepared` 0.9 (Query 0.5 + Planned 0.5, all free() of tree nodes: fewer allocations in analyzer/planner output, or keep `Planned.levels`
+  only for EXPLAIN); AST drop ~0.4; expr compile ~1.5 (diffuse: `implementation_in` rel_derived probe ~0.3, arg Vec collects); `IndexKeys::new`
+  ~0.5 (recheck + arg compile, btree_shared probe, opfamily lookups per qual: cacheable per index+opno); `target` ~0.85 (open_indexes_as 0.23,
+  open_toast rebuilding ToastInfo per statement 0.10, RelTriggers::load 0.08); Layout hash maps per node ~0.3; exec_init memmove of `Node`
+  (432 B) / `Prepared` returns inside prepare_full ~0.45; `statement_snapshot` 0.3; `session_cx` authid_by_name per utility statement 0.1.
 
 ### P5-89 COPY into a btree-indexed table: 1.35x on Linux
 - status: todo (slice a done p5-89 2026-12-19: numeric_in fast path for plain decimals, held-map reuse per writing pool, Buffers::log copies in a Vec; Linux copyidx 1.31 -> 1.27x, plain COPY 1.07 -> 0.91-0.94x. Next slice b: btree insert ~0.8 vs 0.36 us/row: one pool per COPY batch or a last-hit held slot, Rel::log into one buffer (see note))

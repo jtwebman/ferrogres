@@ -296,6 +296,14 @@ impl Xact {
         std::mem::take(&mut self.to_log.borrow_mut())
     }
 
+    /// Whether anything is queued: [`Self::take_log`], `notices` or the
+    /// storage transaction's ([`Transaction::take_notices`]).
+    pub fn has_queued(&self) -> bool {
+        !self.to_log.borrow().is_empty()
+            || !self.notices.is_empty()
+            || self.tx.as_ref().is_some_and(|t| t.has_notices())
+    }
+
     /// The session's handle on the cluster (none in bootstrap).
     pub fn cluster(&self) -> Option<&Arc<Cluster>> {
         self.storage.as_ref().map(|s| &s.cluster)
