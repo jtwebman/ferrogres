@@ -1208,8 +1208,17 @@ impl<'a> HashJoin {
                     self.outer.recycle(r);
                     continue;
                 }
-                let head = Tab::of(&self.t, &self.par).head(h);
-                self.cur = Some((r, h, head, false, lazy));
+                let tab = Tab::of(&self.t, &self.par);
+                let first = tab.find(h, tab.head(h));
+                if first == NONE && !fill_outer {
+                    // no candidate, the usual outer row of a selective
+                    // join: on to the next one
+                    if r.capacity() > 0 {
+                        self.outer.recycle(r);
+                    }
+                    continue;
+                }
+                self.cur = Some((r, h, first, false, lazy));
             }
             let (outer, h, pos, matched, lacks) = self.cur.as_mut().unwrap();
             loop {
