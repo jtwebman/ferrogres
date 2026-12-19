@@ -1434,15 +1434,9 @@ pub(crate) fn prepare_full(
     let mut rls_used = false;
     // (query_rewrite inlined the SQL functions)
     let mut plan_one = |mut query: Box<Query>| -> Result<(Box<Query>, plan::Planned)> {
-        let mut mine = Vec::new();
-        aclchk::gather_with_funcs(&query, &mut mine, &mut perms);
-        // subquery_planner checks the views first thing (stock plans at
-        // Bind: [`check_view_permissions`] there)
-        if !defer {
-            aclchk::check(ctx, &views_of(ctx.catalog, &mine))?;
-        }
-        perms.rels.append(&mut mine);
-        perms.rels.extend(std::mem::take(&mut query.rls_perms));
+        // (stock plans at Bind: [`check_view_permissions`] there)
+        let check_views = (!defer).then_some((ctx.role, ctx.superuser));
+        plan::flatten_perms(ctx.catalog, &mut query, &mut perms, check_views)?;
         rls_used |= query.has_row_security;
         // (a deferred error plans the unfolded query: fold a copy then)
         let mut spare = defer.then(|| query.clone());
@@ -1674,7 +1668,7 @@ pub fn check_view_permissions(p: &Prepared, ctx: &QueryCtx) -> Result<()> {
 
 /// The view entries of `p` (not ON CONFLICT's EXCLUDED, a composite type
 /// entry in stock).
-fn views_of(cat: &catalog::CatalogSnapshot, rels: &[aclchk::RelPerm]) -> aclchk::Perms {
+pub(crate) fn views_of(cat: &catalog::CatalogSnapshot, rels: &[aclchk::RelPerm]) -> aclchk::Perms {
     aclchk::Perms {
         rels: (rels.iter())
             .filter(|r| !r.excluded && cat.rel(r.relid).is_some_and(|c| c.relkind == b'v'))

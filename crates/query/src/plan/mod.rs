@@ -2240,11 +2240,37 @@ pub(crate) fn walk_lateral(sq: &Query, f: &mut dyn FnMut(&Expr, u32) -> bool) {
     }
 }
 
+/// Add to `perms` what rewritten statement `q` needs: its relation entries'
+/// permissions (setrefs.c `add_rtes_to_flat_rtable`'s flattened
+/// `permInfos`, then row security's) and the functions it calls
+/// (`record_plan_function_dependency`; [`crate::aclchk::gather_with_funcs`]).
+/// With `check_views` (role, superuser), the views' are checked first, as
+/// subquery_planner does first thing.
+// (not inlined: profiles count it as planning)
+#[inline(never)]
+pub(crate) fn flatten_perms(
+    cat: &CatalogSnapshot,
+    q: &mut Query,
+    perms: &mut crate::aclchk::Perms,
+    check_views: Option<(Oid, bool)>,
+) -> Result<()> {
+    let mut mine = Vec::new();
+    crate::aclchk::gather_with_funcs(q, &mut mine, perms);
+    if let Some((role, superuser)) = check_views {
+        crate::aclchk::check_as(cat, role, superuser, &crate::views_of(cat, &mine))?;
+    }
+    perms.rels.append(&mut mine);
+    perms.rels.extend(std::mem::take(&mut q.rls_perms));
+    Ok(())
+}
+
 /// subquery_planner's preprocessing of rewritten statement `q` (and the
 /// queries nested in it) before [`plan_with`]: whole-row references under
 /// outer joins (`pullup_replace_vars`), unused subquery outputs, then
 /// constant folding (`eval_const_expressions`; with `bound`, a custom
 /// plan's Param values).
+// (not inlined: profiles count it as planning)
+#[inline(never)]
 pub(crate) fn preprocess_query(
     cat: &CatalogSnapshot,
     cx: &crate::exec::ExecCx,
