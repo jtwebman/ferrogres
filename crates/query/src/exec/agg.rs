@@ -2197,20 +2197,27 @@ impl<'a> AggNode {
         let mut hashed_out = Tuplestore::new(cx)?;
         let mut st = HashStats::default();
         if !s.hashed.sets.is_empty() {
+            let naggs = self.aggs.len();
+            let mut run = HashRun::new(cx, &s.hashed, &mut st)?;
             let mut next = 0;
-            self.hash_groups(
-                cx,
-                &s.hashed,
-                &mut |_| {
-                    next += 1;
-                    rows.get(next - 1)
-                },
-                &mut st,
-                &mut |set, first, states| {
-                    let states = states.iter_mut().map(std::mem::take);
-                    hashed_out.put(self.finish_set(cx, first, states, &s.hashed.sets[set].cols)?)
-                },
-            )?;
+            let mut input = |_| {
+                next += 1;
+                rows.get(next - 1)
+            };
+            while let Some(mut p) = run.pass(self, cx, &s.hashed, &mut input, &mut st)? {
+                while let Some((set, g)) = p.next() {
+                    let gs = &mut p.groups[set];
+                    let first = std::mem::take(&mut gs.first[g]);
+                    let states = gs.states[g * naggs..(g + 1) * naggs].iter_mut();
+                    let cols = &s.hashed.sets[set].cols;
+                    hashed_out.put(self.finish_set(
+                        cx,
+                        first,
+                        states.map(std::mem::take),
+                        cols,
+                    )?)?;
+                }
+            }
             st.report(cx);
         }
         for (phase, (keys, lens)) in s.sorted.iter().enumerate() {
@@ -2361,29 +2368,6 @@ impl<'a> AggNode {
             .collect();
         let ntrans = self.share.iter().filter(|s| s.is_none()).count();
         (maxalign(mintuple_len_ty(&key, &tys)) + 16 * ntrans) as f64
-    }
-
-    /// Every group of the hashed sets over `input`'s rows to `emit`, with
-    /// its set: [`HashRun`]'s passes one after another.
-    fn hash_groups(
-        &self,
-        cx: &ExecCx<'a>,
-        hp: &HashPlan,
-        // (gets the previous input row back, done with)
-        input: &mut dyn FnMut(Option<Row>) -> Result<Option<Row>>,
-        st: &mut HashStats,
-        emit: &mut dyn FnMut(usize, Row, &mut [Group]) -> Result<()>,
-    ) -> Result<()> {
-        let naggs = self.aggs.len();
-        let mut run = HashRun::new(cx, hp, st)?;
-        while let Some(mut p) = run.pass(self, cx, hp, input, st)? {
-            while let Some((set, g)) = p.next() {
-                let gs = &mut p.groups[set];
-                let first = std::mem::take(&mut gs.first[g]);
-                emit(set, first, &mut gs.states[g * naggs..(g + 1) * naggs])?;
-            }
-        }
-        Ok(())
     }
 
     /// `agg_retrieve_hash_table`: the next group of the pass in memory;
