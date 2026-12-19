@@ -23,6 +23,9 @@ pub(crate) struct LogSet {
     /// `enable_prealloc` (`LogicalTapeSetCreate(true, ...)`: hash
     /// aggregation's spill tapes).
     prealloc: bool,
+    /// The session's temp block counts, which each block written or read
+    /// adds to (`pgBufferUsage.temp_blks_*`).
+    counter: Option<std::rc::Rc<storage::buffile::TempFiles>>,
 }
 
 /// One `LogicalTape`.
@@ -44,10 +47,19 @@ pub(crate) struct LogTape {
 }
 
 impl LogSet {
+    /// A set counting its block I/O in `t`.
+    pub(crate) fn counted(t: std::rc::Rc<storage::buffile::TempFiles>) -> LogSet {
+        LogSet {
+            counter: Some(t),
+            ..LogSet::default()
+        }
+    }
+
     /// A set whose tapes preallocate their write blocks.
-    pub(crate) fn preallocating() -> LogSet {
+    pub(crate) fn preallocating(t: Option<std::rc::Rc<storage::buffile::TempFiles>>) -> LogSet {
         LogSet {
             prealloc: true,
+            counter: t,
             ..LogSet::default()
         }
     }
@@ -77,7 +89,12 @@ impl LogSet {
     /// `ltsWriteBlock`: only the file's size matters (holes are zero
     /// filled).
     fn write_block(&mut self, b: u64) {
+        // the zero blocks that fill a hole are written too
+        let n = b.saturating_sub(self.written) + 1;
         self.written = self.written.max(b + 1);
+        if let Some(t) = &self.counter {
+            t.add_temp_blocks(0, n);
+        }
     }
 
     /// `ltsReleaseBlock`.
@@ -149,6 +166,9 @@ impl LogTape {
         self.rnbytes = 0;
         while let Some(b) = self.chain.pop_front() {
             s.release(b);
+            if let Some(t) = &s.counter {
+                t.add_temp_blocks(1, 0);
+            }
             if self.chain.is_empty() {
                 self.rnbytes += self.last_nbytes;
                 break;

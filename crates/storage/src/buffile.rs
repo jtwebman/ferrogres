@@ -58,6 +58,9 @@ pub struct TempFiles {
     log_kb: Cell<i32>,
     /// [`BufFile`]s not yet dropped.
     alive: Cell<usize>,
+    /// `pgBufferUsage.temp_blks_read` / `_written`: BLCKSZ blocks this
+    /// session's [`BufFile`]s read from and wrote to disk.
+    temp_blks: Cell<(u64, u64)>,
     /// Called with a deleted file's path and size
     /// (`ReportTemporaryFileUsage`: statistics and `log_temp_files`).
     on_close: OnClose,
@@ -78,8 +81,28 @@ impl TempFiles {
             limit_kb: Cell::new(-1),
             log_kb: Cell::new(-1),
             alive: Cell::new(0),
+            temp_blks: Cell::new((0, 0)),
             on_close,
         })
+    }
+
+    /// Temp blocks (read, written) so far.
+    pub fn temp_blocks(&self) -> (u64, u64) {
+        self.temp_blks.get()
+    }
+
+    /// Add temp blocks that stock's logical tapes would have read and
+    /// written (the [`BufFile`]s under them are [`Self::create_untracked`]).
+    pub fn add_temp_blocks(&self, read: u64, written: u64) {
+        let (r, w) = self.temp_blks.get();
+        self.temp_blks.set((r + read, w + written));
+    }
+
+    fn count_temp(&self, bytes: usize, write: bool) {
+        let (r, w) = self.temp_blks.get();
+        let n = bytes.div_ceil(crate::BLCKSZ) as u64;
+        self.temp_blks
+            .set(if write { (r, w + n) } else { (r + n, w) });
     }
 
     /// `temp_file_limit` for the writes to come and `log_temp_files`
@@ -98,6 +121,13 @@ impl TempFiles {
     // matches src/backend/storage/file/fd.c OpenTemporaryFileInTablespace,
     // TempTablespacePath
     pub fn create(self: &Rc<Self>, spc: Oid) -> Result<BufFile> {
+        let mut f = self.create_untracked(spc)?;
+        f.counted = true;
+        Ok(f)
+    }
+
+    /// [`Self::create`] without counting temp blocks (the caller counts).
+    pub fn create_untracked(self: &Rc<Self>, spc: Oid) -> Result<BufFile> {
         let (path, file) = self.open_new(spc)?;
         self.alive.set(self.alive.get() + 1);
         Ok(BufFile {
@@ -110,6 +140,7 @@ impl TempFiles {
             rbuf: Vec::new(),
             rstart: 0,
             kept: false,
+            counted: false,
         })
     }
 
@@ -189,6 +220,8 @@ pub struct BufFile {
     rstart: u64,
     /// Handed to a [`SharedStore`]: not deleted when dropped.
     kept: bool,
+    /// Counts temp blocks read and written ([`TempFiles::temp_blocks`]).
+    counted: bool,
 }
 
 impl BufFile {
@@ -254,6 +287,10 @@ impl BufFile {
             self.file = None;
         }
         self.size += self.buf.len() as u64;
+        // matches src/backend/storage/file/buffile.c BufFileDumpBuffer
+        if self.counted {
+            self.space.count_temp(self.buf.len(), true);
+        }
         self.space.used.set(total);
         self.buf.clear();
         Ok(())
@@ -350,6 +387,10 @@ impl BufFile {
             self.reopen()?;
         }
         let f = self.file.as_ref().unwrap();
+        // matches src/backend/storage/file/buffile.c BufFileLoadBuffer
+        if self.counted {
+            self.space.count_temp(n, false);
+        }
         let r = std::os::unix::fs::FileExt::read_exact_at(f, &mut self.rbuf, self.rstart);
         if let Err(e) = r {
             self.rbuf.clear();

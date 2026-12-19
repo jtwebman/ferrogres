@@ -713,7 +713,7 @@ impl Tapes {
     /// `selectnewtape`: a new tape up to `max_tapes`, then round robin.
     fn select_new_tape(&mut self) -> Result<()> {
         if self.outputs.len() < self.max_tapes {
-            self.outputs.push(self.spill.file()?);
+            self.outputs.push(self.spill.tape_file()?);
             self.sout.push(LogTape::default());
             self.dest = self.outputs.len() - 1;
         } else {
@@ -962,6 +962,7 @@ impl Tuplesort {
         if tape_space + chunk_space(self.memtupsize * SORTTUPLE_SIZE) < self.allowed {
             self.avail -= tape_space;
         }
+        let set = LogSet::counted(spill.space());
         let mut tapes = Tapes {
             spill,
             max_tapes,
@@ -971,7 +972,7 @@ impl Tuplesort {
             n_input_runs: 0,
             current_run: 0,
             dest: 0,
-            set: LogSet::default(),
+            set,
             sout: Vec::new(),
             sin: Vec::new(),
         };
@@ -1136,14 +1137,14 @@ impl Tuplesort {
                 }
                 if tapes.n_input_runs <= tapes.inputs.len() && !self.random_access {
                     tapes.set.forget_free_space();
-                    let heap = self.begin_merge(scx, &mut tapes, false)?;
+                    let heap = self.begin_merge(scx, &mut tapes)?;
                     self.out = Out::Merge(heap);
                     self.tapes = Some(tapes);
                     return Ok(());
                 }
             }
             tapes.select_new_tape()?;
-            let mut heap = self.begin_merge(scx, &mut tapes, true)?;
+            let mut heap = self.begin_merge(scx, &mut tapes)?;
             let (ds, ra, tys) = (self.datum_sort, self.random_access, self.tys.clone());
             while !heap.is_empty() {
                 let i = heap[0].src;
@@ -1185,13 +1186,12 @@ impl Tuplesort {
         &self,
         scx: Option<&dyn SupportCx>,
         tapes: &mut Tapes,
-        sim: bool,
     ) -> Result<Vec<SortTuple>> {
         let active = tapes.inputs.len().min(tapes.n_input_runs);
         let mut heap = Vec::with_capacity(active);
         for i in 0..active {
             let t = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)?;
-            if sim {
+            {
                 tapes.sim_read(
                     i,
                     t.as_ref(),
@@ -1214,7 +1214,10 @@ impl Tuplesort {
             Out::Mem(it) => Ok(it.next().map(|t| t.row)),
             Out::Tape => {
                 let tapes = self.tapes.as_mut().unwrap();
-                read_tape(&self.cmp, self.lead, &mut tapes.inputs[0], 0).map(|t| t.map(|t| t.row))
+                let t = read_tape(&self.cmp, self.lead, &mut tapes.inputs[0], 0)?;
+                let (ds, ra) = (self.datum_sort, self.random_access);
+                tapes.sim_read(0, t.as_ref(), ds, ra, &self.tys);
+                Ok(t.map(|t| t.row))
             }
             Out::Merge(heap) => {
                 if heap.is_empty() {
@@ -1223,6 +1226,8 @@ impl Tuplesort {
                 let i = heap[0].src;
                 let tapes = self.tapes.as_mut().unwrap();
                 let next = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)?;
+                let (ds, ra) = (self.datum_sort, self.random_access);
+                tapes.sim_read(i, next.as_ref(), ds, ra, &self.tys);
                 let top = take(&mut heap[0]);
                 match next {
                     Some(t) => self.cmp.heap_replace_top(scx, heap, t)?,

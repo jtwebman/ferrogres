@@ -129,6 +129,18 @@ impl Spill {
         self.space.create(self.spcs[n % self.spcs.len()])
     }
 
+    /// A file under logical tapes, which count their own temp blocks
+    /// ([`LogSet`](super::logtape::LogSet)).
+    pub(crate) fn tape_file(&self) -> Result<BufFile> {
+        let n = self.next.get();
+        self.next.set(n + 1);
+        self.space.create_untracked(self.spcs[n % self.spcs.len()])
+    }
+
+    pub(crate) fn space(&self) -> Rc<TempFiles> {
+        self.space.clone()
+    }
+
     /// A shared tuplestore for a parallel query's participants
     /// (`sts_initialize`); each writes its own files with [`Self::file`].
     pub(crate) fn store(&self) -> SharedStore {

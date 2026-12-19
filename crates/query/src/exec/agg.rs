@@ -1672,6 +1672,7 @@ impl HashRun {
             .map(|h| SimpleHash::new(h.nbuckets.min(cap)))
             .collect();
         let meta = Meta::new(&tables, &hp.sets);
+        let lset_space = spill.as_ref().map(|s| s.space());
         Ok(HashRun {
             hash_mem,
             spill,
@@ -1682,7 +1683,7 @@ impl HashRun {
             meta,
             batches: Vec::new(),
             source: None,
-            lset: LogSet::preallocating(),
+            lset: LogSet::preallocating(lset_space),
             started: false,
         })
     }
@@ -2935,7 +2936,7 @@ impl HashSpill {
         let shift = 32 - used_bits - bits;
         Ok(HashSpill {
             parts: (0..npartitions)
-                .map(|_| spill.file())
+                .map(|_| spill.tape_file())
                 .collect::<Result<_>>()?,
             lts: (0..npartitions).map(|_| LogTape::default()).collect(),
             ntuples: vec![0; npartitions],

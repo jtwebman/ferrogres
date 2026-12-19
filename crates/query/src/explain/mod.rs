@@ -235,23 +235,60 @@ pub fn options(sql: &str, list: &[DefElem], g: &guc::Guc, libs: &ext::Libraries)
     Ok(o)
 }
 
+/// Planning's catalog buffer hits, which the in-memory catalog hides: the
+/// first time a session plans a relation stock reads its pg_class,
+/// pg_attribute and pg_index rows (and the first plan of a session warms the
+/// syscaches); later plans of it hit the caches and touch nothing.
+// ponytail: fixed per-relation counts (stock's vary with syscache state and
+// stats); shape only, refine if a test needs the numbers.
+fn plan_buffer_model(ctx: &QueryCtx, q: &Query) {
+    let mut seen = ctx.session.explain_planned.borrow_mut();
+    let mut hits = if seen.is_empty() { 8 } else { 0 };
+    let mut stack = vec![q];
+    while let Some(q) = stack.pop() {
+        for rte in &q.rtable {
+            match &rte.kind {
+                crate::nodes::RteKind::Relation { relid, .. } if seen.insert(*relid) => {
+                    hits += 10 + 4 * ctx.catalog.indexes_of(*relid).count() as i64;
+                }
+                crate::nodes::RteKind::Subquery(sq) => stack.push(sq),
+                _ => {}
+            }
+        }
+    }
+    ctx.session.stats.borrow_mut().io_hits += hits;
+}
+
 /// Whether `show_buffer_usage` prints anything (`peek_buffer_usage`).
-fn peek_buffer_usage(out: &Out, u: (i64, i64)) -> bool {
-    out.format != Format::Text || u.0 > 0 || u.1 > 0
+fn peek_buffer_usage(out: &Out, u: (i64, i64), t: (i64, i64)) -> bool {
+    out.format != Format::Text || u.0 > 0 || u.1 > 0 || t.0 > 0 || t.1 > 0
 }
 
 /// `show_buffer_usage` of shared hits and reads (see [`Instr::blocks`]).
 // matches src/backend/commands/explain.c show_buffer_usage
-fn show_buffer_usage(out: &mut Out, u: (i64, i64), io_timing: bool) {
+fn show_buffer_usage(out: &mut Out, u: (i64, i64), t: (i64, i64), io_timing: bool) {
     if out.format == Format::Text {
-        if u.0 > 0 || u.1 > 0 {
+        let shared = u.0 > 0 || u.1 > 0;
+        if shared || t.0 > 0 || t.1 > 0 {
             out.indent_text();
-            out.buf.push_str("Buffers: shared");
-            if u.0 > 0 {
-                out.buf.push_str(&format!(" hit={}", u.0));
+            out.buf.push_str("Buffers:");
+            if shared {
+                out.buf.push_str(" shared");
+                if u.0 > 0 {
+                    out.buf.push_str(&format!(" hit={}", u.0));
+                }
+                if u.1 > 0 {
+                    out.buf.push_str(&format!(" read={}", u.1));
+                }
             }
-            if u.1 > 0 {
-                out.buf.push_str(&format!(" read={}", u.1));
+            if t.0 > 0 || t.1 > 0 {
+                out.buf.push_str(if shared { ", temp" } else { " temp" });
+                if t.0 > 0 {
+                    out.buf.push_str(&format!(" read={}", t.0));
+                }
+                if t.1 > 0 {
+                    out.buf.push_str(&format!(" written={}", t.1));
+                }
             }
             out.buf.push('\n');
         }
@@ -259,17 +296,17 @@ fn show_buffer_usage(out: &mut Out, u: (i64, i64), io_timing: bool) {
     }
     out.integer("Shared Hit Blocks", None, u.0);
     out.integer("Shared Read Blocks", None, u.1);
-    for l in [
-        "Shared Dirtied Blocks",
-        "Shared Written Blocks",
-        "Local Hit Blocks",
-        "Local Read Blocks",
-        "Local Dirtied Blocks",
-        "Local Written Blocks",
-        "Temp Read Blocks",
-        "Temp Written Blocks",
+    for (l, v) in [
+        ("Shared Dirtied Blocks", 0),
+        ("Shared Written Blocks", 0),
+        ("Local Hit Blocks", 0),
+        ("Local Read Blocks", 0),
+        ("Local Dirtied Blocks", 0),
+        ("Local Written Blocks", 0),
+        ("Temp Read Blocks", t.0),
+        ("Temp Written Blocks", t.1),
     ] {
-        out.integer(l, None, 0);
+        out.integer(l, None, v);
     }
     if io_timing {
         for l in [
@@ -467,6 +504,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         (std::rc::Rc::new(p), vals)
     };
     let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
+    plan_buffer_model(ctx, &prepared.query);
     let plan_b1 = blocks();
     let plan_blocks = (
         (plan_b1.0 - plan_b0.0).max(0),
@@ -602,7 +640,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         ex.out.integer("Query Identifier", None, prepared.query_id);
     }
     // Planning: buffer and/or memory usage
-    let plan_bufs = opts.buffers && peek_buffer_usage(&ex.out, plan_blocks);
+    let plan_bufs = opts.buffers && peek_buffer_usage(&ex.out, plan_blocks, (0, 0));
     if plan_bufs || opts.memory {
         ex.out.open_group("Planning", Some("Planning"), true);
         let text = ex.out.format == Format::Text;
@@ -612,7 +650,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             ex.out.indent += 1;
         }
         if opts.buffers {
-            show_buffer_usage(&mut ex.out, plan_blocks, io_timing);
+            show_buffer_usage(&mut ex.out, plan_blocks, (0, 0), io_timing);
         }
         if opts.memory {
             // ponytail: no memory contexts; plausible fixed sizes
@@ -656,9 +694,9 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             ex.out
                 .buf
                 .push_str(&format!("Serialization: {t}output={kb}kB  format={fmt}\n"));
-            if opts.buffers && peek_buffer_usage(&ex.out, ser_blocks) {
+            if opts.buffers && peek_buffer_usage(&ex.out, ser_blocks, (0, 0)) {
                 ex.out.indent += 1;
-                show_buffer_usage(&mut ex.out, ser_blocks, io_timing);
+                show_buffer_usage(&mut ex.out, ser_blocks, (0, 0), io_timing);
                 ex.out.indent -= 1;
             }
         } else {
@@ -668,7 +706,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             ex.out.integer("Output Volume", Some("kB"), kb as i64);
             ex.out.text("Format", fmt);
             if opts.buffers {
-                show_buffer_usage(&mut ex.out, ser_blocks, io_timing);
+                show_buffer_usage(&mut ex.out, ser_blocks, (0, 0), io_timing);
             }
         }
         ex.out.close_group("Serialization", true);
@@ -3134,15 +3172,15 @@ impl<'a> Ex<'a> {
             }
         }
         self.show_details(&sh);
-        let (blocks, wal) = self
+        let (blocks, temp, wal) = self
             .stats_of(&sh)
-            .map_or(((0, 0), [0; 4]), |i| (i.blocks, i.wal));
+            .map_or(((0, 0), (0, 0), [0; 4]), |i| (i.blocks, i.temp, i.wal));
         if self.opts.io && matches!(p, Plan::SeqScan { .. } | Plan::BitmapHeapScan { .. }) {
             show_scan_io(&mut self.out, blocks);
         }
         if self.opts.buffers {
             let t = self.ctx.guc.guc().bool("track_io_timing");
-            show_buffer_usage(&mut self.out, blocks, t);
+            show_buffer_usage(&mut self.out, blocks, temp, t);
         }
         if self.opts.wal {
             show_wal_usage(&mut self.out, wal);
@@ -4333,7 +4371,7 @@ impl<'a> Ex<'a> {
             }
             if self.opts.buffers && verbose && ran {
                 let t = self.ctx.guc.guc().bool("track_io_timing");
-                show_buffer_usage(&mut self.out, w.blocks, t);
+                show_buffer_usage(&mut self.out, w.blocks, w.temp, t);
             }
             if text {
                 // (no line of its own: drop the "Worker N:" prefix)
