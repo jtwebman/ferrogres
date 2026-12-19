@@ -611,7 +611,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: prepare extras bucket ~0 in the P5-70 per-xact split; related stock tests green.
 
 ### P5-86 TPC-H Q17 on Linux: 1.45x serial / 1.43x default
-- status: todo
+- status: doing (p5-86)
 - deps: none
 - owns: crates/query/src/exec (hashjoin.rs, scan), crates/storage/src/heap.rs
 - do: from P5-32d (Linux): P5-79's macOS gain (serial 1.18 -> 0.93) is not there on Linux. Profile (tpch:17:serial): `seq_next` 65% incl. (13.4% self), `deform_some` 11.8% + `deform_into` 4.7%, `hashjoin::hash_value` 11.3% self (15.1% incl.) + `tuplehash::hash_datum` 5.1%, `next_outer::{closure#0}` 6%, `HeapScan::take_copy` 3.2%, I/O worker `checksum_rows` 5.6%; correlated subplan `SubPlanState::scan` 21% via `BitmapHeapNode::next` 19.5%. Profile stock's Q17 on the same box (perf of postgres backend) and compare per-row cost of scan+deform+hash (stock: slot_deform with attcacheoff, hash via ExecEvalExpr hashint4); int4-key hash_value without generic dispatch; deform only the needed columns once.
@@ -625,7 +625,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: every query above <= 1.15x on Linux, or an open task with its profile.
 
 ### P5-88 per-statement overhead outside the planner (executor startup, session code, rewrite)
-- status: todo
+- status: doing (p5-88a)
 - deps: none
 - owns: crates/query/src/exec/init, crates/query/src/rewrite, crates/server/src/session.rs
 - do: from P5-32d tpcb buckets (us/xact stock -> ours, Linux): exec_init 4.6 -> 10.5 (c=1) / 6.5 -> 15.0 (c=8); rewrite 0.5 -> 3.4 / 1.2 -> 4.4 (a no-op rewrite on plain tables); simple_query_other 2.7 -> 8.9 / 5.3 -> 16.5 plus prepare_other + other(session) 3.3 -> 10.9 / 5.0 -> 17.6. Also select-only c=1 profile: `vacuumlazy::prune_opt_then` 6.9% on the read path (stock's heap_page_prune_opt only prunes when the page's prune hint says so and it is nearly full; check ours does not enter prune_and_freeze per fetch), `Session::hot` 0.6%, `rel_by_name` 1.2%. Use build/scratch-style buckets (`baseline/p570/buckets.sh`, LEAF=1 DRILL="exec_init rewrite simple_query_other").
