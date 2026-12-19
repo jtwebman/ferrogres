@@ -273,7 +273,11 @@ impl HeapCols {
 
     /// Keep `r` as the next row's buffer.
     pub(super) fn recycle(&self, r: Row) {
-        *self.spare.borrow_mut() = r;
+        let old = std::mem::replace(&mut *self.spare.borrow_mut(), r);
+        if old.capacity() == 0 {
+            // (nothing to free: no drop glue per row)
+            std::mem::forget(old);
+        }
     }
 }
 
@@ -888,6 +892,9 @@ struct IndexCols {
     /// `cols` are the index's first `natts` columns, in order (no name
     /// padding): the row is the deformed columns.
     direct: bool,
+    /// `direct`, and the columns are by-value and fixed-width: their
+    /// offsets in a tuple without NULLs ([`BtIndex::deform_fixed`]).
+    fixed: Option<Vec<usize>>,
 }
 
 impl IndexCols {
@@ -912,18 +919,27 @@ impl IndexCols {
             .iter()
             .enumerate()
             .all(|(i, &(j, name))| i == j && !name);
+        let offs = storage::nbtree::cache_offsets(&bt.atts);
+        let fixed = (direct && natts <= offs.len() && bt.atts[..natts].iter().all(|a| a.byval))
+            .then(|| offs[..natts].to_vec());
         Some(IndexCols {
             cols,
             natts,
             vals: Default::default(),
             direct,
+            fixed,
         })
     }
 
     /// The row of index tuple `itup`, in `out` (a recycled buffer).
     fn row(&self, bt: &BtIndex, itup: &[u8], mut out: Row) -> Result<Row> {
-        out.clear();
+        clear_byval(&mut out);
         if self.natts == 0 {
+            return Ok(out);
+        }
+        if let Some(offs) = &self.fixed
+            && bt.deform_fixed(itup, offs, &mut out)?
+        {
             return Ok(out);
         }
         // (the usual case: the leading columns in order, deformed in place)
@@ -1276,6 +1292,15 @@ impl<'a> IndexScanNode {
                 self.last = Some(tid);
                 return Ok(Some(row));
             }
+        }
+    }
+}
+
+/// `v.clear()`, the by-value datums let go without a drop call each.
+fn clear_byval(v: &mut Row) {
+    while let Some(d) = v.pop() {
+        if matches!(d, None | Some(Datum::ByVal(_))) {
+            std::mem::forget(d);
         }
     }
 }
