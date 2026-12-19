@@ -562,6 +562,27 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: prepare extras bucket ~0 in the P5-70 per-xact split; related stock tests green.
 
 ## Phase 6 — Threads, embedded library, WASM
+
+### P6-1 storage I/O interface under every file access (VFS)
+- status: todo
+- deps: none
+- owns: crates/storage (smgr, xlog, clog/subtrans/commit_ts/multixact SLRUs, control, relmap, twophase, slot, buffile, fsync)
+- do: plan.md phase 6 "single-file storage" option. One trait for opening/reading/writing/syncing/truncating/removing named files, passed in shared state (no globals); the directory layout implementation keeps today's behaviour byte for byte. Route every direct std::fs call in crates/storage through it (today: smgr, xlog, xlogarchive, clog, subtrans, commit_ts, multixact, control, relmap, twophase, slot, logical, backup, buffile, fsync, localbuf/bufmgr spots). Also what a WASM build plugs into.
+- done when: no std::fs in crates/storage outside the directory implementation (grep check in check.sh); stock binary + crashtest green; no measurable perf change.
+
+### P6-2 single-file storage backend (option)
+- status: todo
+- deps: P6-1
+- owns: crates/storage (new single-file implementation of the P6-1 interface)
+- do: `app.db` = header (control data) + page map (relfilenode, fork, block) -> file page + relation pages + SLRU pages + free list; `app.db-wal` = WAL, reset at checkpoint. Page map updates WAL-logged/crash-safe; CREATE/DROP touch only the map; exclusive file lock (one owning process); free pages reused, compaction (VACUUM-like) to shrink; temp files stay anonymous. One database per file at first. Crashtest variant for the single-file mode.
+- done when: regress suite passes on a single-file cluster at the directory mode's count; crashtest green; create/drop loop and pgbench numbers vs directory mode recorded in baseline/parity.md.
+
+### P6-3 embedded library API: open(path) in process
+- status: todo
+- deps: P6-2 (directory mode works without it)
+- owns: new crate (e.g. crates/embed), server session entry points it needs
+- do: a Rust API (and a C ABI later) that opens a single-file database or a data directory in-process, runs SQL on sessions without the wire protocol, returns rows/errors; optional socket listener so other processes can connect. Creates the database on first open (no initdb step).
+- done when: an example opens app.db, creates a table, inserts and queries, closes, reopens with the data there; a small in-process vs socket latency number.
 ## Phase 7 — Rust client, psql, pg_dump
 
 - P7-x Branding: list every user-visible "PostgreSQL" string (messages, `version()`, banners); change only what clients don't parse (keep `server_version`/ParameterStatus as stock for driver compatibility), each with a `DEVIATIONS.md` entry + `tests/overrides/` file. Do it once the suite mostly passes.
