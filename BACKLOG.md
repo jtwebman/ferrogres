@@ -548,7 +548,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: create/drop loop before/after on macOS and Linux; crashtest + stock binary green.
 
 ### P5-77 HashAgg spill accounting leftovers
-- status: todo
+- status: doing (p5-77a, slice a: Q13 Partial HashAggregate insert path)
 - deps: none
 - owns: crates/query/src/exec/agg.rs, crates/query planner agg costing
 - do: from P5-79: Q13 default is 1.09x stock and the rest is the Partial HashAggregate: HashRun::pass + SimpleHash::insert ~30% of worker samples vs the join ~12%: profile against stock's execGrouping.c/simplehash.h insert path first. From P5-68: not modelled: jsonb_agg (64kB: 283 batches stock vs 85 ours), array_agg of arrays, range_agg, interval avg, numeric carry digit after 9999 inputs/group. Hash table tuple assumed to hold only the group keys; full-width spill tuple only under a plain seq scan child. Planner: sum(int8) + avg(int8) share one transition state but ours costs it twice (cost 5044 vs 4744), so partitions differ at 256kB/1MB (count_agg_clauses / shared transfn costing).
