@@ -103,7 +103,7 @@ A blank page gives no test signal until the server can run. So we build one thin
      - No sequences, serial or identity columns on replicated tables (error at DDL). Unique ids instead: UUIDv7, UUIDv4, and a few more formats (e.g. ULID, a Snowflake-style bigint from HLC time + node id + counter).
      - CRDT counter type (`ferrogres_extras`): `SET c = c + n` replicates as a delta, merged by sum. Read-modify-write on a plain column (`SET col = f(col)` or using other columns of the row) raises a WARNING (an error under a strict setting); app-side read-then-write can't be detected.
      - Foreign keys must be `ON DELETE CASCADE`; deleted keys keep a tombstone with their HLC, and an incoming child whose parent is tombstoned is deleted on apply, so a delete on one node and a child insert on another converge on every node.
-     - Unique constraints on non-id columns: the losing row by HLC is removed and logged (a conflict report table), not silently kept.
+     - No unique constraints or unique indexes (nor exclusion constraints) other than the primary key, which must be one of the unique id formats above.
      - Stock Postgres can join only as a read-only copy or a source of rows only it writes (no HLC/LWW there).
      - Clients get filtered sync: publication row filters/column lists tied to the user's RLS, writes coming up permission-checked; offline copies catch up through their slot within a retention limit, else re-snapshot.
      Not stock behaviour: lives behind an explicit mode, with DEVIATIONS.md entries. Backlog: P6-4..P6-9.

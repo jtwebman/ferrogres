@@ -595,14 +595,14 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - status: todo
 - deps: P6-4
 - owns: crates/server logrep apply/conflict code, crates/storage (tombstone store)
-- do: subscription option for LWW: on insert_exists/update_exists/update_origin_differs keep the higher HLC; deleted keys keep (key, HLC) tombstones (retention GUC) so late updates/inserts lose to a newer delete; unique-constraint losers removed and logged to a conflict report table; incoming FK children of tombstoned parents deleted on apply. Bidirectional setup with origin = none.
+- do: subscription option for LWW: on insert_exists/update_exists/update_origin_differs keep the higher HLC; deleted keys keep (key, HLC) tombstones (retention GUC) so late updates/inserts lose to a newer delete; incoming FK children of tombstoned parents deleted on apply. Bidirectional setup with origin = none.
 - done when: 3-node test (random concurrent inserts/updates/deletes, partitions healed) converges to identical table contents on every node.
 
 ### P6-6 multi-node sync: schema rules for the mode
 - status: todo
 - deps: P6-5
 - owns: crates/catalog (DDL checks), crates/query (analysis warning)
-- do: when a table is in a multi-master publication: reject sequences/serial/identity defaults and FKs without ON DELETE CASCADE (errors at CREATE/ALTER and when adding the table to the publication); WARNING on UPDATE SET col = expr reading the row's plain columns (strict GUC turns it into an error). DEVIATIONS.md entry.
+- do: when a table is in a multi-master publication: reject sequences/serial/identity defaults, unique constraints/indexes and exclusion constraints other than a primary key of a unique id type (uuid, ulid, Snowflake bigint), and FKs without ON DELETE CASCADE (errors at CREATE/ALTER and when adding the table to the publication); WARNING on UPDATE SET col = expr reading the row's plain columns (strict GUC turns it into an error). DEVIATIONS.md entry.
 - done when: stock tests unchanged outside the mode; mode tests for each rule.
 
 ### P6-7 unique id generators and the CRDT counter type
