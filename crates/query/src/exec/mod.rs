@@ -611,9 +611,12 @@ fn lock_row(
 /// [`ExprState::slots`] doesn't follow, or a text encoding conversion
 /// (which converts the whole buffer), gets all the rest at once.
 /// `direct`: the quals read the deformed tuple (attno - 1), not the row.
-/// A by-value column a later stage would read comes along with the first
-/// stage whose walk passes it (reading it there is one load, cheaper than
-/// another deform call; stock's slot has every value up to `tts_nvalid`).
+/// Not `direct`: a by-value column a later stage would read comes along
+/// with the first stage whose walk passes it (reading it there is one
+/// load, cheaper than another deform call; stock's slot has every value
+/// up to `tts_nvalid`). `direct` reads a later stage's columns the walk
+/// passed where they start ([`storage::heap::HeapTuple::walked_value`]),
+/// so they wait for the rows that pass the quals.
 fn scan_stages(
     cols: &[i16],
     desc: &[Attr],
@@ -638,7 +641,7 @@ fn scan_stages(
     }
     let byval = |a: i16| a > 0 && desc[a as usize - 1].len > 0 && desc[a as usize - 1].byval;
     let mut walked = 0;
-    for k in 0..qual.len() {
+    for k in (0..qual.len()).filter(|_| !direct) {
         for j in (0..cols.len()).filter(|&j| stage[j] == k) {
             walked = walked.max(cols[j].max(0) as usize);
         }
@@ -3817,5 +3820,36 @@ impl types::SupportCx for ExecCx<'_> {
         let params = a.iter().cloned().map(Some).collect();
         spi.eval(cat, &node, params)?
             .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "function %u returned NULL", proc))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExprState, scan_stages};
+    use storage::heap::Attr;
+
+    /// Columns int4, numeric, int4, bpchar (lineitem's shape): a qual on
+    /// column 4 deforms only that; the by-value column 1 the row returns
+    /// comes along with the first stage only when the quals read the row
+    /// (a direct scan reads it after the quals, where the walk put it).
+    #[test]
+    fn byval_columns_wait_in_direct_scans() {
+        let a = |len: i16, byval| Attr {
+            name: String::new(),
+            typid: 0,
+            len,
+            byval,
+            align: b'i',
+            storage: b'p',
+        };
+        let desc = [a(4, true), a(-1, false), a(4, true), a(-1, false)];
+        let cols = [1, 2, 4];
+        // direct: the qual reads attno - 1; else row position 2
+        let direct = scan_stages(&cols, &desc, &[ExprState::Slot(3)], false, true);
+        assert_eq!(direct[0], (vec![false, false, false, true], vec![2]));
+        assert_eq!(direct[1], (vec![true, true], vec![0, 1]));
+        let rows = scan_stages(&cols, &desc, &[ExprState::Slot(2)], false, false);
+        assert_eq!(rows[0], (vec![true, false, false, true], vec![0, 2]));
+        assert_eq!(rows[1], (vec![false, true], vec![1]));
     }
 }
