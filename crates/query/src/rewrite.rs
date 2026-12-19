@@ -328,7 +328,7 @@ fn rewrite_query(
         let RteKind::Relation { relid, relkind, .. } = q.rtable[rti - 1].kind else {
             unreachable!("result relation is a relation")
         };
-        let relname = cat.rel(relid).map_or("", |r| &r.relname).to_string();
+        let relname: &str = cat.rel(relid).map_or("", |r| &r.relname);
         let has_returning = !q.returning_list.is_empty();
         let has_on_conflict = q.on_conflict.is_some();
         let (locks, has_update) = match_locks(cat, sp, relid, &q, replica)?;
@@ -374,7 +374,7 @@ fn rewrite_query(
             if events.contains(&(relid, event)) {
                 return Err(error!(
                     sqlstate::INVALID_OBJECT_DEFINITION,
-                    "infinite recursion detected in rules for relation \"%s\"", &relname
+                    "infinite recursion detected in rules for relation \"%s\"", relname
                 ));
             }
             events.push((relid, event));
@@ -409,7 +409,7 @@ fn rewrite_query(
                 errors::Severity::Error,
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 msg,
-                errors::args![relname.as_str()],
+                errors::args![relname],
             )
             .hint(hint, vec![]));
         }
