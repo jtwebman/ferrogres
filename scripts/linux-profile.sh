@@ -14,7 +14,8 @@
 # FERRO_PROFILE_MODE=offcpu: off-CPU time instead (P5-38): `perf record -e context-switches -c 1 --switch-events
 # --call-graph fp` (no tracefs in the VM), then each switch-out of a server thread is charged the time until that thread runs again, summed per stack
 # (syscall + top user frames; futex = a mutex/condvar wait, recvfrom = waiting on the client); preemptions are
-# listed as [preempted]. FERRO_PROFILE_MODE=waits: sample pg_stat_activity wait_event_type/wait_event every
+# listed as [preempted]. On linuxkit 7.0 the switch events have no stacks (all "?", the report says so):
+# use FERRO_PROFILE_MODE=threads, per-thread on-CPU vs off-CPU wall time from the switch events alone (P5-94 method). FERRO_PROFILE_MODE=waits: sample pg_stat_activity wait_event_type/wait_event every
 # 10 ms instead (no perf); with FERRO_PROFILE_SERVER=stock it runs against stock (port 54391) for comparison.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -28,6 +29,7 @@ if [ "${FERRO_PROFILE_SERVER:-ours}" = stock ]; then
   port=54391; out="$out-stock"
   "$root/scripts/stock-server.sh" start $port > /dev/null
   trap '"$root/scripts/stock-server.sh" stop $port' EXIT
+  pid=$(head -1 "$build/stock-$port/postmaster.pid")   # perf follows backends forked after attach; pgbench's are set below
 else
   # RUSTFLAGS replaces .cargo/config.toml rustflags, so repeat +lse here (else every atomic is an outlined call
   # and profiles overstate atomics; benchmark builds already get +lse from the config)
@@ -67,6 +69,14 @@ case $kind in
 esac
 wl=$!
 sleep 5   # warm up
+if [ "${FERRO_PROFILE_SERVER:-ours}" = stock ] && [ "$mode" != waits ]; then
+  # stock = one process per backend. pgbench's connections predate the perf attach, so attach to them directly
+  # (`perf -a` is blocked in the container); other workloads fork a backend per psql, which perf follows from the postmaster.
+  case $kind in select-only|tpcb)
+    pid=$(psql -d postgres -Atc "select string_agg(pid::text, ',') from pg_stat_activity where backend_type = 'client backend' and application_name = 'pgbench'") ;;
+  esac
+  [ -n "$pid" ] || { echo "no stock backend pid found" >&2; exit 1; }
+fi
 if [ "$mode" = waits ]; then
   printf '%s\n\\watch interval=0.01 count=%d\n' "select coalesce(wait_event_type, 'CPU') || ' ' || coalesce(wait_event, '')
     from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid() and state <> 'idle'" \
@@ -75,6 +85,23 @@ if [ "$mode" = waits ]; then
   wait $wl || true
   { echo "# $w, ${secs}s, pg_stat_activity samples of active client backends"; cat "$out.waits"; } > "$out-waits.txt"
   head -40 "$out-waits.txt"; exit
+fi
+if [ "$mode" = threads ]; then
+  # per-thread on/off-CPU wall split from switch events alone (works without stacks; the P5-94 method)
+  perf record -q -e context-switches -c 1 --switch-events -p $pid -o "$out-threads.data" -- sleep "$secs" 2>&1 | grep -v schedstat || true
+  wait $wl || true
+  perf script -i "$out-threads.data" -F comm,tid,time --show-switch-events 2>/dev/null | perl -e '
+    my (%last, %on, %off, %n, %comm, $t0, $t1);
+    while (<STDIN>) { next unless /^\s*(\S.*?)\s+(\d+)\s+(\d+\.\d+):\s*PERF_RECORD_SWITCH (IN|OUT)/;
+      my ($c, $tid, $t, $d) = ($1, $2, $3, $4); $comm{$tid} = $c; $t0 //= $t; $t1 = $t;
+      if ($d eq "OUT") { $on{$tid} += $t - $last{$tid} if defined $last{$tid}; $n{$tid}++; } elsif (defined $last{$tid}) { $off{$tid} += $t - $last{$tid}; }
+      $last{$tid} = $t; }
+    printf "window %.1f s; per thread (first-to-last switch): tid comm on-CPU ms, off-CPU ms, on%%, switch-outs\n", $t1 - $t0;
+    printf "%8s %-16s %9.0f %9.0f %5.1f%% %7d\n", $_, $comm{$_}, 1000 * ($on{$_} // 0), 1000 * ($off{$_} // 0),
+      100 * ($on{$_} // 0) / (($on{$_} // 0) + ($off{$_} // 0) || 1), $n{$_}
+      for sort { ($on{$b} // 0) <=> ($on{$a} // 0) } keys %comm;
+  ' > "$out-threads.txt"
+  head -45 "$out-threads.txt"; echo "(full report: $out-threads.txt)"; exit
 fi
 if [ "$mode" = offcpu ]; then
   perf record -q -e context-switches -c 1 --switch-events --call-graph fp -p $pid -o "$out-offcpu.data" -- sleep "$secs" \
@@ -96,6 +123,9 @@ if [ "$mode" = offcpu ]; then
     flush(); printf "total off-CPU %.0f ms over all server threads\n", $total;
     printf "%9.1f ms %5.1f%%  %s\n", $ms{$_}, 100 * $ms{$_} / $total, $_ for grep { defined } (sort { $ms{$b} <=> $ms{$a} } keys %ms)[0..59];
   ' > "$out-offcpu.txt"
+  # linuxkit 7.0 (no tracefs, no BPF --off-cpu): switch events carry no stacks, so everything lands in "?"
+  [ "$(awk 'NR==2 {print $4}' "$out-offcpu.txt")" != "?" ] ||
+    echo "NOTE: no call stacks in switch events on this kernel; use FERRO_PROFILE_MODE=threads for the per-thread on/off-CPU split" >> "$out-offcpu.txt"
   head -45 "$out-offcpu.txt"; echo "(full report: $out-offcpu.txt)"; exit
 fi
 perf record -q -e cpu-clock -F 499 --call-graph fp -p $pid -o "$out.data" -- sleep "$secs" 2>&1 | grep -v schedstat || true

@@ -32,8 +32,10 @@ if [ $what = pgbench ]; then
     psql -p $p -d postgres -c "drop database if exists bench" -c "create database bench"
     "$bin/pgbench" -q -i -s "$scale" -h "$build/sock" -p $p -U postgres bench > /dev/null 2>&1
   done
-  # server CPU (us): stock = the postmaster's exited children (backends), ours = all threads
-  cpu() { if [ "$1" = 54391 ]; then awk '{print ($16+$17)*1000000/'"$(getconf CLK_TCK)"'}' "/proc/$(head -1 "$build/stock-54391/postmaster.pid")/stat"
+  # server CPU (us): stock = postmaster's exited children + its live children (as baseline/p570/bench.sh), ours = all threads
+  cpu() { if [ "$1" = 54391 ]; then pm=$(head -1 "$build/stock-54391/postmaster.pid")
+      { cat /proc/$pm/stat; for c in $(pgrep -P "$pm"); do awk '{print "C", $14, $15}' /proc/$c/stat 2>/dev/null; done; } |
+        awk -v t="$(getconf CLK_TCK)" '$1=="C" {s+=$2+$3; next} {s+=$16+$17} END {print s*1000000/t}'
     else awk '{print ($14+$15)*1000000/'"$(getconf CLK_TCK)"'}' "/proc/$(cat "$build/ferro-bench-54392.pid")/stat"; fi; }
   # prints "tps cpu_us_per_xact"
   tps() { c0=$(cpu "$3"); out=$("$bin/pgbench" $1 -c "$2" -j "$2" -T "$secs" -h "$build/sock" -p "$3" -U postgres bench 2>/dev/null); sleep 1; c1=$(cpu "$3")
