@@ -1120,7 +1120,13 @@ pub fn mkscankey(ix: &BtIndex, t: &[u8], allequalimage: bool) -> Result<ScanInse
     let mut offs = [0usize; INDEX_MAX_KEYS];
     let mut nfixed = 0;
     let mut off = 0;
-    for (a, o) in ix.atts.iter().take(n).take_while(|a| a.len > 0).zip(&mut offs) {
+    for (a, o) in ix
+        .atts
+        .iter()
+        .take(n)
+        .take_while(|a| a.len > 0)
+        .zip(&mut offs)
+    {
         let mask = crate::heap::alignby(a.align) - 1;
         off = (off + mask) & !mask;
         *o = off;
