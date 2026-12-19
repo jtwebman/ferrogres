@@ -522,6 +522,18 @@ pub struct SessionIo {
     /// The xmin and fast-path lock slots its last transaction had.
     pub(crate) xmin_hint: crate::xact::SlotHint<crate::xact::XminSlot>,
     pub(crate) fast_hint: crate::xact::SlotHint<crate::lmgr::FastSlot>,
+    /// The empty held/touched maps of its last writing [`Pool`], for the
+    /// next (a btree insert makes a pool per entry: no table alloc each).
+    spare: Spare,
+}
+
+#[derive(Default)]
+struct Spare(Mutex<(TagMap<Tag, Held>, TagMap<Tag, Option<Page>>)>);
+
+impl std::fmt::Debug for Spare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Spare")
+    }
 }
 
 /// Messages for the session to send (or log), and checksum failures per
@@ -1843,6 +1855,10 @@ impl Pool {
         if global {
             sh.acquire_writer();
         }
+        let (held, touched) = match io.spare.0.try_lock() {
+            Ok(mut m) if !share => std::mem::take(&mut *m),
+            _ => Default::default(),
+        };
         Pool {
             sh,
             io,
@@ -1851,8 +1867,8 @@ impl Pool {
             share,
             local: RefCell::new(None),
             local_io: RefCell::default(),
-            held: TagMap::default(),
-            touched: TagMap::default(),
+            held,
+            touched,
             std_pages: FastSet::default(),
             bulk: false,
         }
@@ -1901,6 +1917,20 @@ impl Pool {
     /// writer lock go.
     fn release(&mut self) {
         self.return_held();
+        // (a pool's maps that grew big are not kept; nor none: a second
+        // release would put back empty ones over the spare)
+        if !self.share
+            && (self.held.capacity() | self.touched.capacity()) != 0
+            && self.held.capacity() <= 16
+            && self.touched.capacity() <= 16
+            && let Ok(mut m) = self.io.spare.0.try_lock()
+        {
+            self.touched.clear();
+            *m = (
+                std::mem::take(&mut self.held),
+                std::mem::take(&mut self.touched),
+            );
+        }
         if let Some((b, lb)) = self.local.get_mut().take() {
             self.sh.put_local(b, lb);
         }
@@ -1933,7 +1963,13 @@ impl Pool {
     /// Put back the pages `pick` picks (`UnlockReleaseBuffer`); one with
     /// no frame is written out now if dirty (an eviction).
     fn return_held_where(&mut self, pick: &dyn Fn(&Tag) -> bool) {
-        if self.held.is_empty() {
+        if self.held.len() <= 1 {
+            // (no Vec for the usual one page)
+            if let Some(&t) = self.held.keys().next()
+                && pick(&t)
+            {
+                self.return_one(t);
+            }
             return;
         }
         let tags: Vec<Tag> = self.held.keys().filter(|t| pick(t)).copied().collect();
@@ -2009,7 +2045,7 @@ impl Pool {
             return false;
         }
         self.touched.remove(&tag);
-        self.return_held_where(&|t| *t == tag);
+        self.return_one(tag);
         true
     }
 
@@ -2029,7 +2065,7 @@ impl Pool {
             let h = self.held.get_mut(&tag).unwrap();
             self.sh.write_page(smgr, tag, &mut h.page)?;
             h.dirty = false;
-            self.return_held_where(&|t| *t == tag);
+            self.return_one(tag);
         }
         Ok(b)
     }
