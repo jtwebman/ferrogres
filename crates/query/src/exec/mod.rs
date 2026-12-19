@@ -611,9 +611,12 @@ fn lock_row(
 /// [`ExprState::slots`] doesn't follow, or a text encoding conversion
 /// (which converts the whole buffer), gets all the rest at once.
 /// `direct`: the quals read the deformed tuple (attno - 1), not the row.
-/// A by-value column a later stage would read comes along with the first
-/// stage whose walk passes it (reading it there is one load, cheaper than
-/// another deform call; stock's slot has every value up to `tts_nvalid`).
+/// Not `direct`: a by-value column a later stage would read comes along
+/// with the first stage whose walk passes it (reading it there is one
+/// load, cheaper than another deform call; stock's slot has every value
+/// up to `tts_nvalid`). `direct` reads a later stage's columns the walk
+/// passed where they start ([`storage::heap::HeapTuple::walked_value`]),
+/// so they wait for the rows that pass the quals.
 fn scan_stages(
     cols: &[i16],
     desc: &[Attr],
@@ -638,7 +641,7 @@ fn scan_stages(
     }
     let byval = |a: i16| a > 0 && desc[a as usize - 1].len > 0 && desc[a as usize - 1].byval;
     let mut walked = 0;
-    for k in 0..qual.len() {
+    for k in (0..qual.len()).filter(|_| !direct) {
         for j in (0..cols.len()).filter(|&j| stage[j] == k) {
             walked = walked.max(cols[j].max(0) as usize);
         }
