@@ -626,7 +626,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: every query above <= 1.15x on Linux, or an open task with its profile.
 
 ### P5-88 per-statement overhead outside the planner (executor startup, session code, rewrite)
-- status: todo (slice a done p5-88a 2026-12-19: rewrite fast path, prune_opt not a bug; next slice b: exec_init + session code hot spots below, then Linux after-numbers)
+- status: doing (p5-88b), slice a done p5-88a 2026-12-19: rewrite fast path, prune_opt not a bug; next slice b: exec_init + session code hot spots below, then Linux after-numbers)
 - deps: none
 - owns: crates/query/src/exec/init, crates/query/src/rewrite, crates/server/src/session.rs
 - do: from P5-32d tpcb buckets (us/xact stock -> ours, Linux): exec_init 4.6 -> 10.5 (c=1) / 6.5 -> 15.0 (c=8); rewrite 0.5 -> 3.4 / 1.2 -> 4.4 (a no-op rewrite on plain tables); simple_query_other 2.7 -> 8.9 / 5.3 -> 16.5 plus prepare_other + other(session) 3.3 -> 10.9 / 5.0 -> 17.6. Also select-only c=1 profile: `vacuumlazy::prune_opt_then` 6.9% on the read path (stock's heap_page_prune_opt only prunes when the page's prune hint says so and it is nearly full; check ours does not enter prune_and_freeze per fetch), `Session::hot` 0.6%, `rel_by_name` 1.2%. Use build/scratch-style buckets (`baseline/p570/buckets.sh`, LEAF=1 DRILL="exec_init rewrite simple_query_other").
