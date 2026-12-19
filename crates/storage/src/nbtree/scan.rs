@@ -1154,6 +1154,7 @@ impl<'a> BtScan<'a> {
     }
 
     /// Return match `m`.
+    #[inline]
     fn give(&mut self, m: Match) -> Match {
         let (tid, at, len, off) = m;
         self.last = Some((off, tid));
@@ -1178,6 +1179,13 @@ impl<'a> BtScan<'a> {
     /// [`Self::last_tuple`] (no handle on the page copy per match).
     #[inline]
     pub fn next_tid(&mut self) -> Option<Result<Tid>> {
+        // (the usual case in line: the next match of the page read)
+        if self.started
+            && self.par.is_none()
+            && let Some(m) = self.buf.pop_front()
+        {
+            return Some(Ok(self.give(m).0));
+        }
         Some(self.next_match()?.map(|m| m.0))
     }
 

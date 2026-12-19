@@ -905,6 +905,13 @@ impl AggRun {
         }
     }
 
+    /// `int2_sum`/`int4_sum` advanced in the group's row.
+    #[inline]
+    fn int_sum(&self) -> bool {
+        matches!(self.trans, Trans::IntSum) && self.split != AggSplit::Final
+    }
+
+    #[inline]
     fn int_arg(&self, d: &Datum) -> i64 {
         match self.argtype {
             typoid::INT2 => d.as_i16().into(),
@@ -2089,6 +2096,17 @@ impl<'a> AggNode {
             if a.order.is_empty() && a.args.len() <= 1 {
                 // A column as is: read in the row, no copy to drop.
                 if let (Some(ExprState::Slot(i)), None) = (a.args.first(), &mem) {
+                    // sum(int2/int4) in line: AggRun::advance's frame is big
+                    if a.int_sum()
+                        && let Some(State::Value {
+                            v: Some(Datum::ByVal(s)),
+                            ..
+                        }) = &mut g.state
+                        && let Some(x) = &r[*i]
+                    {
+                        *s = (*s as i64).wrapping_add(a.int_arg(x)) as u64;
+                        continue;
+                    }
                     let v = std::slice::from_ref(&r[*i]);
                     a.advance(cx, g.state.as_mut().unwrap(), &v[..a.nargs])?;
                     continue;

@@ -2540,6 +2540,7 @@ impl<'a> Node {
         }
     }
 
+    #[inline]
     pub fn recycle(&mut self, r: Row) {
         match self {
             Node::SeqScan { spare, .. } | Node::Result { spare, .. } => *spare = r,

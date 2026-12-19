@@ -272,6 +272,7 @@ impl HeapCols {
     }
 
     /// Keep `r` as the next row's buffer.
+    #[inline]
     pub(super) fn recycle(&self, r: Row) {
         let old = std::mem::replace(&mut *self.spare.borrow_mut(), r);
         if old.capacity() == 0 {
@@ -1083,6 +1084,7 @@ impl<'a> IndexScanNode {
         true
     }
 
+    #[inline]
     pub fn recycle(&self, r: Row) {
         self.heap.recycle(r);
     }
