@@ -156,12 +156,20 @@ impl NumOp {
     }
 }
 
-/// A numeric value inside an [`ExprState::Num`] chain: unpacked if it
-/// fits, else the datum.
-type NumVal = std::result::Result<SmallNum, Datum>;
+/// An [`ExprState::Num`] operand on the fast path: NULL, a value that
+/// fits, or `Slow` (anything else: evaluate the general way).
+enum NumOut {
+    Null,
+    Small(SmallNum),
+    Slow,
+}
 
-fn num_val(d: &Datum) -> NumVal {
-    SmallNum::of(d.as_bytes()).ok_or_else(|| d.clone())
+#[inline(always)]
+fn num_out(d: &Option<Datum>) -> NumOut {
+    match d {
+        None => NumOut::Null,
+        Some(d) => SmallNum::of(d.as_bytes()).map_or(NumOut::Slow, NumOut::Small),
+    }
 }
 
 /// A datum built from bytes (`SmallNum::pack`'s output).
@@ -172,17 +180,18 @@ impl From<&[u8]> for Packed {
     }
 }
 
-fn num_datum(v: NumVal) -> Result<Datum> {
-    match v {
-        Ok(s) => s.pack::<Packed>().map(|p| p.0),
-        Err(d) => Ok(d),
-    }
-}
-
 /// A built-in's call, [`ExprState::FuncLeaves`] when it fits.
 fn func(f: Builtin, strict: bool, args: Vec<ExprState>) -> ExprState {
+    // (operands the fast path reads; others would make every row Slow)
+    let num_arg = |a: &ExprState| {
+        matches!(
+            a,
+            ExprState::Slot(_) | ExprState::Const(_) | ExprState::Num(..)
+        )
+    };
     if strict
         && args.len() == 2
+        && args.iter().all(num_arg)
         && let Some(op) = NumOp::of(&f.into())
     {
         let Ok(ab) = <[ExprState; 2]>::try_from(args) else {
@@ -2235,34 +2244,25 @@ fn call_strict(
 }
 
 impl ExprState {
-    /// The value of an [`ExprState::Num`] operand, None if NULL. Strict
-    /// like [`ExprState::Func2`]: the second operand isn't evaluated
-    /// after a NULL first.
-    fn num(
-        &self,
-        row: &[Option<Datum>],
-        cx: &ExecCx,
-        case: Option<&Option<Datum>>,
-    ) -> Result<Option<NumVal>> {
+    /// An [`ExprState::Num`] tree's value without errors or packing:
+    /// operands left to right, NULL at the first NULL one (strict, as the
+    /// general path stops there too), `Slow` when some step doesn't fit.
+    fn num_fast(&self, row: &[Option<Datum>]) -> NumOut {
         match self {
-            ExprState::Num(f, op, ab) => {
-                let Some(x) = ab[0].num(row, cx, case)? else {
-                    return Ok(None);
+            ExprState::Num(_, op, ab) => {
+                let x = match ab[0].num_fast(row) {
+                    NumOut::Small(x) => x,
+                    o => return o,
                 };
-                let Some(y) = ab[1].num(row, cx, case)? else {
-                    return Ok(None);
+                let y = match ab[1].num_fast(row) {
+                    NumOut::Small(y) => y,
+                    o => return o,
                 };
-                if let (Ok(a), Ok(b)) = (&x, &y)
-                    && let Some(r) = op.apply(*a, *b)
-                {
-                    return Ok(Some(Ok(r)));
-                }
-                let r = f(&[num_datum(x)?, num_datum(y)?])?;
-                Ok(Some(num_val(&r)))
+                op.apply(x, y).map_or(NumOut::Slow, NumOut::Small)
             }
-            ExprState::Slot(i) => Ok(row[*i].as_ref().map(num_val)),
-            ExprState::Const(v) => Ok(v.as_ref().map(num_val)),
-            _ => Ok(self.eval(row, cx, case)?.as_ref().map(num_val)),
+            ExprState::Slot(i) => num_out(&row[*i]),
+            ExprState::Const(v) => num_out(v),
+            _ => NumOut::Slow,
         }
     }
 
@@ -2355,9 +2355,20 @@ impl ExprState {
                 };
                 f(&[x, y]).map(Some)
             }
-            ExprState::Num(..) => match self.num(row, cx, case)? {
-                Some(v) => num_datum(v).map(Some),
-                None => Ok(None),
+            ExprState::Num(f, _, ab) => match self.num_fast(row) {
+                NumOut::Small(v) => v.pack::<Packed>().map(|p| Some(p.0)),
+                NumOut::Null => Ok(None),
+                // the strict call, as Func2 (the fast attempt had no
+                // effects to repeat)
+                NumOut::Slow => {
+                    let Some(x) = ab[0].eval(row, cx, case)? else {
+                        return Ok(None);
+                    };
+                    let Some(y) = ab[1].eval(row, cx, case)? else {
+                        return Ok(None);
+                    };
+                    f(&[x, y]).map(Some)
+                }
             },
             // a strict built-in of one column (a cast): read in the row
             ExprState::Func {
