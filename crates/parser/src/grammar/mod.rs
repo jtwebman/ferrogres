@@ -68,6 +68,7 @@ pub fn raw_parser(
     let mut p = Parser {
         ts: TokenStream::new(sql, opts),
         buf: VecDeque::new(),
+        t0: None,
         last: (0, 0),
         create_loc: -1,
         expr_start: -1,
@@ -100,6 +101,7 @@ fn new_parser<'a, 'n>(
     Parser {
         ts: TokenStream::new(sql, opts),
         buf: VecDeque::new(),
+        t0: None,
         last: (0, 0),
         create_loc: -1,
         expr_start: -1,
@@ -277,6 +279,9 @@ pub(crate) struct Parser<'a, 'n> {
     ts: TokenStream<'a>,
     /// Tokens lexed but not consumed yet.
     buf: VecDeque<Token>,
+    /// The current token's kind once asked for: the grammar asks many
+    /// times per token (one per alternative it tries).
+    t0: Option<T>,
     /// Span of the most recently lexed token: bison's `yylloc`, where
     /// `parser_yyerror` errors from grammar actions point.
     last: (usize, usize),
@@ -307,7 +312,12 @@ impl<'a> Parser<'a, '_> {
 
     /// The current token's kind.
     pub(crate) fn tok(&mut self) -> Result<T> {
-        self.tok_n(0)
+        if let Some(t) = self.t0 {
+            return Ok(t);
+        }
+        let t = self.tok_n(0)?;
+        self.t0 = Some(t);
+        Ok(t)
     }
 
     /// The kind of the token `n` places ahead (0 = current).
@@ -324,6 +334,7 @@ impl<'a> Parser<'a, '_> {
 
     pub(crate) fn next(&mut self) -> Result<Token> {
         self.fill(0)?;
+        self.t0 = None;
         Ok(self.buf.pop_front().expect("filled"))
     }
 
