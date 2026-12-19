@@ -1221,7 +1221,7 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     let n = match &cx.instr {
         // (EvalPlanQual's run of the plan isn't counted)
         Some(i) if cx.epq.scans.borrow().is_none() => {
-            Node::Instr(Box::new(instr::InstrNode::new(i.resolve(plan), n)))
+            Node::Instr(Box::new(instr::InstrNode::new(i, i.resolve(plan), n)))
         }
         _ => n,
     };
@@ -1836,8 +1836,6 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 && hashed.is_none()
                 && sets.is_none()
                 && *split != crate::nodes::AggSplit::Final
-                // (EXPLAIN ANALYZE shows the Result's counts as the child's)
-                && cx.instr.is_none()
             {
                 let gl = gc.layout();
                 let at = |(j, e): (usize, &crate::nodes::Expr)| match e {
@@ -1853,6 +1851,10 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 {
                     feed = gc;
                     proj = Some(p);
+                    // (EXPLAIN ANALYZE shows the Result's counts: the child's)
+                    if let Some(i) = &cx.instr {
+                        i.share(child, gc);
+                    }
                 }
             }
             let input = match proj {
@@ -2548,10 +2550,10 @@ impl<'a> Node {
     }
 
     /// Where a [`Node::next_probe`] test finds row position `j`: the
-    /// deformed tuple's index, for a direct seq scan (not under
-    /// instrumentation, which counts the rows it returns).
+    /// deformed tuple's index, for a direct seq scan.
     pub fn probe_col(&self, j: usize) -> Option<usize> {
         match self {
+            Node::Instr(i) => i.inner.probe_col(j),
             Node::SeqScan {
                 cols,
                 direct: true,
@@ -2568,6 +2570,7 @@ impl<'a> Node {
     /// first) does.
     pub fn probe_int4(&mut self, i: usize) -> bool {
         match self {
+            Node::Instr(n) => n.inner.probe_int4(i),
             Node::SeqScan {
                 desc,
                 qual,
@@ -2591,6 +2594,7 @@ impl<'a> Node {
     pub fn next_probe(&mut self, cx: &ExecCx<'a>, keep: &mut Keep) -> Result<Option<Row>> {
         match self {
             Node::SeqScan { .. } => self.seq_next(cx, Some(keep)),
+            Node::Instr(i) => i.next_probe(cx, keep),
             _ => self.next(cx),
         }
     }
@@ -2613,6 +2617,7 @@ impl<'a> Node {
         match self {
             Node::SeqScan { .. } => self.seq_next(cx, None),
             Node::IndexScan(n) => n.next(cx),
+            Node::Instr(i) => i.next(cx),
             _ => self.next_node(cx),
         }
     }

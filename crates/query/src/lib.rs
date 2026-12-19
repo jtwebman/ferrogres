@@ -1853,7 +1853,9 @@ fn execute_params_ex(
         if let Some(i) = watch.as_ref().map(|w| w.instrument)
             && (i.rows || i.timer)
         {
-            cx.instr = Some(exec::instr::Instrumentation::new(i.timer));
+            let mut ins = exec::instr::Instrumentation::new(i.timer);
+            ins.buffers = i.buffers;
+            cx.instr = Some(ins);
             cx.instrument_ctes()?;
         }
         count = run_datums(&cx, p, early_rows, &mut |r| {

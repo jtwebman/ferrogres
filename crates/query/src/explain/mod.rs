@@ -507,6 +507,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         cx.ext_params = ext.clone();
         let mut ins = Instrumentation::new(opts.timing);
         ins.wal = opts.wal;
+        ins.buffers = opts.buffers;
         cx.instr = Some(ins);
         cx.instrument_ctes()?;
         if ctas.is_some_and(|(i, _)| i.skip_data) {
@@ -4113,21 +4114,29 @@ impl<'a> Ex<'a> {
         let Some(st) = &self.stats else { return 0.0 };
         let (mut cur, mut sum) = (sh.raw, 0.0);
         loop {
-            if let Some(i) = st.get(cur) {
+            let next = match cur {
+                _ if std::ptr::eq(cur, sh.p) => None,
+                Plan::Result { child: Some(c), .. } | Plan::SubqueryScan { child: c, .. } => {
+                    Some(&**c)
+                }
+                Plan::Append { children, .. } if children.len() == 1 => Some(&children[0]),
+                _ => None,
+            };
+            // (a Result that didn't run counts as its child: once)
+            if let Some(i) = st
+                .get(cur)
+                .filter(|_| !next.is_some_and(|n| st.shared(cur, n)))
+            {
                 sum += if which == 2 {
                     i.nfiltered2
                 } else {
                     i.nfiltered1
                 };
             }
-            if std::ptr::eq(cur, sh.p) {
-                return sum;
+            match next {
+                Some(n) => cur = n,
+                None => return sum,
             }
-            cur = match cur {
-                Plan::Result { child: Some(c), .. } | Plan::SubqueryScan { child: c, .. } => c,
-                Plan::Append { children, .. } if children.len() == 1 => &children[0],
-                _ => return sum,
-            };
         }
     }
 
