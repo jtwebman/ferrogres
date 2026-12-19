@@ -1180,7 +1180,7 @@ impl Cluster {
     pub(crate) fn drop_rel_files(&self, rel: RelFileLocator, later: bool) -> Result<()> {
         // before the unlink: stale catalog snapshots look here
         self.note_dropped(rel);
-        self.buffers.write(&self.io).forget(rel);
+        self.buffers.write(&self.io).forget(&self.smgr, rel);
         // the file is gone for good: its per-file registries can go too
         self.target_blocks
             .lock()

@@ -1615,6 +1615,21 @@ impl Shared {
         gone
     }
 
+    /// Unmap the blocks of `rel` below `sizes[fork]`, one lookup each
+    /// (`FindAndDropRelationBuffers`).
+    fn unmap_blocks(&self, rel: RelFileLocator, sizes: &[(Fork, u32)]) -> Vec<(Tag, usize)> {
+        let mut gone = Vec::new();
+        for &(fork, n) in sizes {
+            for b in 0..n {
+                let tag = (rel, fork, b);
+                if let Some(i) = wr(&self.parts[partition(&tag)].0).remove(&tag) {
+                    gone.push((tag, i));
+                }
+            }
+        }
+        gone
+    }
+
     /// Forget what frames unmapped by [`Self::unmap_where`] hold,
     /// unwritten (`InvalidateBuffer`), once no one has them out.
     fn invalidate(&self, gone: Vec<(Tag, usize)>) {
@@ -2439,6 +2454,11 @@ impl Pool {
     /// Forget the shared blocks `drop` picks, unwritten.
     fn drop_where(&mut self, drop: impl Fn(&Tag) -> bool) {
         let gone = self.sh.unmap_where(&drop);
+        self.drop_held(drop, gone);
+    }
+
+    /// [`Self::drop_where`] after the pool's map was done with.
+    fn drop_held(&mut self, drop: impl Fn(&Tag) -> bool, gone: Vec<(Tag, usize)>) {
         for (t, h) in self.held.extract_if(|t, _| drop(t)) {
             if let Some(i) = h.idx {
                 self.sh.put_back_invalid(i, t, h.page);
@@ -2473,11 +2493,36 @@ impl Pool {
     }
 
     /// Drop a relation's pages without writing them (`DropRelationBuffers`).
-    pub fn forget(&mut self, rel: RelFileLocator) {
+    /// Like `FindAndDropRelationBuffers`: a relation under
+    /// `NBuffers / 32` blocks (the larger of the size cell and the file
+    /// for each fork, so no mapped block is past it) is looked up block
+    /// by block, else the whole map is scanned.
+    pub fn forget(&mut self, smgr: &Smgr, rel: RelFileLocator) {
         if let Some(b) = rel.backend {
             self.local_mut(b).0.drop_rel(rel, None);
         }
-        self.drop_where(|t| t.0 == rel);
+        let mut sizes = Vec::new();
+        let mut total = 0u64;
+        for fork in [Fork::Main, Fork::Fsm, Fork::Vm, Fork::Init] {
+            let cell = rd(&self.sh.nblocks)
+                .get(&(rel, fork))
+                .map_or(0, |n| n.load(Ordering::SeqCst));
+            // (an unreadable size: scan)
+            let file = if smgr.exists(&rel, fork) {
+                smgr.nblocks(&rel, fork).unwrap_or(u32::MAX)
+            } else {
+                0
+            };
+            let n = cell.max(file);
+            total += n as u64;
+            sizes.push((fork, n));
+        }
+        if total <= (self.sh.nbuffers() / 32) as u64 {
+            let gone = self.sh.unmap_blocks(rel, &sizes);
+            self.drop_held(|t| t.0 == rel, gone);
+        } else {
+            self.drop_where(|t| t.0 == rel);
+        }
         self.sh.forget_nblocks(|t| t.0 == rel);
         lk(&self.sh.unsynced).retain(|t| t.0 != rel);
         wr(&self.sh.logged).remove(&rel);
@@ -2486,7 +2531,7 @@ impl Pool {
     /// Empty a relation now, not at commit (`RelationTruncate` to 0 blocks
     /// of every fork; heap_truncate's non-transactional truncation).
     pub fn truncate(&mut self, smgr: &Smgr, rel: RelFileLocator) -> Result<()> {
-        self.forget(rel);
+        self.forget(smgr, rel);
         for fork in [Fork::Main, Fork::Fsm, Fork::Vm] {
             smgr.truncate(&rel, fork, 0)?;
         }
@@ -3804,6 +3849,35 @@ mod tests {
         pool.get(&smgr, false, rel(1), Fork::Main, 20, &mut buf)
             .unwrap();
         assert_eq!(buf[202], 9);
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `forget` leaves no block of the relation mapped, by block lookups
+    /// (under `NBuffers / 32` blocks) and by the full scan, and none of
+    /// another relation's goes.
+    #[test]
+    fn forget_drops_every_block() {
+        let (dir, smgr) = scratch("forget");
+        for r in [2, 3] {
+            smgr.create(&rel(r), Fork::Main).unwrap();
+        }
+        let mut pool = Pool::for_redo(&smgr, 128, false);
+        // threshold 128 / 32 = 4 blocks: rel 1 is 3 (lookups), rel 2 is 20 (scan)
+        for (r, n) in [(1, 3), (2, 20), (3, 3)] {
+            for _ in 0..n {
+                pool.extend(&smgr, rel(r), Fork::Main, |p| page::init(p, 0))
+                    .unwrap();
+                pool.touched.clear();
+                pool.return_held();
+            }
+        }
+        for (r, n) in [(1, 3), (2, 20)] {
+            assert!((0..n).all(|b| pool.is_cached(rel(r), Fork::Main, b)));
+            pool.forget(&smgr, rel(r));
+            assert!((0..n + 2).all(|b| !pool.is_cached(rel(r), Fork::Main, b)));
+        }
+        assert!((0..3).all(|b| pool.is_cached(rel(3), Fork::Main, b)));
         drop(pool);
         let _ = std::fs::remove_dir_all(&dir);
     }
