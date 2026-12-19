@@ -2989,14 +2989,15 @@ impl Buffers {
         // A block registered only for its cleanup lock (REGBUF_NO_CHANGE:
         // hash's primary bucket page, pinned but not locked by the writer)
         // isn't taken: a copy does for the record.
-        let mut copies: HashMap<Tag, Page> = HashMap::new();
+        // (a Vec: a record has few blocks, and no hasher state to make)
+        let mut copies: Vec<(Tag, Page)> = Vec::new();
         for b in &rec.blocks {
             let tag = (b.rel, b.fork, b.blk);
             if b.flags & xlog::REGBUF_NO_CHANGE != 0 && !pool.held.contains_key(&tag) {
                 let mut p = new_page();
                 let checksums = pool.sh.checksums;
                 pool.get(&self.smgr, checksums, b.rel, b.fork, b.blk, &mut p)?;
-                copies.insert(tag, p);
+                copies.push((tag, p));
                 continue;
             }
             // Changed under this guard, so held already.
@@ -3005,8 +3006,8 @@ impl Buffers {
         let lsn = {
             let page_of = |b: &xlog::BlockRef| {
                 let tag = (b.rel, b.fork, b.blk);
-                match copies.get(&tag) {
-                    Some(p) => &p[..],
+                match copies.iter().find(|(t, _)| *t == tag) {
+                    Some((_, p)) => &p[..],
                     None => &pool.held[&tag].page[..],
                 }
             };
