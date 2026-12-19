@@ -88,6 +88,9 @@ pub struct Session {
     /// The date/time settings statements run with, and the settings
     /// ([`guc::Guc::changes`]) they were read for.
     pub(crate) dt: Option<(u64, types::DateTimeConfig)>,
+    /// The catalog snapshot `dt`'s database settings (case mapping,
+    /// encoding) were read from (weak: its address is not reused).
+    pub(crate) dt_catalog: std::sync::Weak<CatalogSnapshot>,
     /// The loaded `timezone_abbreviations` set and its name.
     pub abbrevs: Option<(String, Arc<types::datetime::AbbrevTable>)>,
     /// The `lc_monetary`, `lc_numeric`, `lc_time` values the cached locale data was read for.
@@ -254,6 +257,7 @@ impl Session {
             conn_check: None,
             xact_timer: (None, xact_key, 0),
             dt: None,
+            dt_catalog: std::sync::Weak::new(),
             abbrevs: None,
             locale: None,
             temp_buffers: 0,

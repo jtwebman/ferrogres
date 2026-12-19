@@ -1027,7 +1027,8 @@ pub struct UtilityWatch {
     level: u32,
     prev_span: (i32, i32),
     watching: Vec<&'static dyn eh::StatementHook>,
-    start: std::time::Instant,
+    /// (only with hooks watching: the clock read costs per statement)
+    start: Option<std::time::Instant>,
 }
 
 /// `ProcessUtility_hook` of the loaded libraries before utility statement
@@ -1078,8 +1079,8 @@ pub fn utility_begin(
         span,
         level,
         prev_span,
+        start: (!watching.is_empty()).then(std::time::Instant::now),
         watching,
-        start: std::time::Instant::now(),
     })
 }
 
@@ -1113,7 +1114,7 @@ pub fn utility_end(
         nesting_level: w.level,
         utility: Some(w.kind),
     };
-    let elapsed = w.start.elapsed();
+    let elapsed = w.start.map(|s| s.elapsed()).unwrap_or_default();
     for h in w.watching {
         ext::host::host_result(h.utility(cx, &info, elapsed, rows))?;
     }

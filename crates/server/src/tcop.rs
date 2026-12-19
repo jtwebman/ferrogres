@@ -1452,8 +1452,15 @@ impl Session {
         if !matches!(&self.dt, Some((c, _)) if *c == changes) {
             let dt = self.read_datetime_config();
             self.dt = Some((changes, dt));
+            self.dt_catalog = std::sync::Weak::new();
         }
         let dt = &mut self.dt.as_mut().unwrap().1;
+        // (read again for a new catalog snapshot only)
+        if !std::ptr::eq(self.dt_catalog.as_ptr(), Arc::as_ptr(&self.catalog)) {
+            dt.case_mode = self.catalog.case_mode(100);
+            dt.encoding = self.catalog.encoding();
+            self.dt_catalog = Arc::downgrade(&self.catalog);
+        }
         // (a fresh sink: a clone kept elsewhere has the last one; an
         // unshared one is just emptied, no allocation per statement)
         match Arc::get_mut(&mut dt.warnings) {
@@ -1463,8 +1470,6 @@ impl Session {
             }
             None => dt.warnings = Default::default(),
         }
-        dt.case_mode = self.catalog.case_mode(100);
-        dt.encoding = self.catalog.encoding();
         errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);
         dt.stmt_start = self.xact.stmt_start;
         (dt.xact_start).set(
