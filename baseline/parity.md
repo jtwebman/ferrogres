@@ -8,6 +8,172 @@ ours side by side in the same container, stock initdb data dirs, default config,
 shares it, so only the ratios mean anything. Runs alternate stock/ours.
 macOS column: the latest figure in BACKLOG done notes (busy machine, +-2x; older than the Linux column).
 
+## P5-93 (2026-12-19, after P5-86..P5-87b)
+
+Same method as P5-32d: `scripts/linux-check.sh bench` (stock 54391, ours 54392 side by side, stock-initdb data dirs, default config,
+alternating runs), arm64 Linux container (6 of the VM's 8 CPUs), ours `--release`, main at 868d4587 (+ the lead's later README
+commit, no code change), the volume's existing `stock-54391` / `ferro-bench-54392` data dirs (they behaved; no recreate). pgbench
+scale 100, 30 s, best of 3 rounds (`FERRO_BENCH_ROUNDS=3`); ddl best of 5; tpcb CPU by `baseline/p570/bench.sh 5 10 "1 8"`
+(base and branch are the same binary); buckets by perf cpu-clock 499 Hz over 20 s (`linux-check.sh profile` for ours,
+`profstock.sh` for stock, `buckets.sh`). One agent only; nothing else of ours on the machine.
+
+**Host conditions.** Mac load average (1 min) at each step: TPC-H run 1 2.9 -> 4.9 (9:00-9:03); pgbench 4.4 -> 7.5 (9:03-9:26,
+container load 3-4 tpcb c=8, ~10 c=32, 5-7 select-only c<=8, 17-25 select-only c=32 from pgbench's threads); ddl 7.0 -> 3.2
+(9:26-9:28); bench.sh 3.0 -> 6.1 (9:29-9:36, container load 1.3-1.5 c=1, 3.3-4.5 c=8); profiles/buckets 3.8-5.9 (9:36-9:49);
+TPC-H run 2 4.9 (9:50-9:53). Only `drops_pgadmin` and `redis` (idle) were running besides. Docker VM: swap 0/3072 MiB, `pswpout` 0
+at the start of TPC-H, pgbench and ddl; 10 GB buff/cache. Same quiet class as P5-32d (load 3-7).
+
+### Headline (P5-93 against P5-32d)
+
+| benchmark | P5-93 | P5-32d |
+|---|---|---|
+| TPC-H serial total | **1.08** (9.95 s stock, 10.72 s ours; best of 6 per side) | 1.15 |
+| TPC-H default total | **1.08** (5.63 s, 6.11 s) | 1.13 |
+| tpcb c=1 tps / CPU (P5-70 method) | 1.01 / **1.09** (168 vs 183-185 us) | 0.95 / 1.14 |
+| tpcb c=8 tps / CPU (P5-70 method) | 0.75 (noise) / **1.13-1.17** (245 vs 277-286 us) | 0.60 / 1.10 |
+| tpcb c=32 tps | 0.93 | 0.97 |
+| tpcb CPU by linux-bench.sh (biased, P5-90) c=1 / 8 / 32 | 1.36 / 1.29 / 1.19 | 1.42 / 1.33 / 1.23 |
+| select-only c=1 tps / CPU per statement | 0.74 / **1.52** | 0.77 / 1.48 |
+| select-only prepared c=1 tps / CPU | 0.89 / 1.23 | 0.87 / 1.33 |
+| select-only c=8 tps / CPU | 0.72 / **1.47** | 0.68 / 1.53 |
+| select-only c=32 tps / CPU | 0.84 / 1.23 | 0.82 / 1.23 |
+| 100x create/drop | 0.90 | 1.09 |
+| \copy SF1 lineitem, no index | 1.02 | 1.07 |
+| \copy with btree on l_orderkey | **1.13** | 1.35 |
+
+So: TPC-H and COPY moved as hoped (P5-86 Q17, P5-87a Q1, P5-89/89b copy+btree 1.35 -> 1.13). **The per-statement CPU did not move**
+(select-only 1.52/1.47 against 1.48/1.53; tpcb buckets below): P5-88a/b and P5-36 left no visible Linux trace.
+
+### TPC-H SF1 (md5 equal to stock for all 22 queries, 44/44)
+
+Two full runs (`linux-bench.sh tpch`, best of 3 each); the table takes the best of 6 per side and per query, the last column
+lists each run's own ratio so noise is visible (Q3, Q17, Q20 swing 30-50% between runs on stock itself). "32d" = the P5-32d ratio.
+
+| query | serial stock s | serial ours s | serial ratio | 32d | default stock s | default ours s | default ratio | 32d | run1 / run2 ratios (serial; default) |
+|---|---|---|---|---|---|---|---|---|---|
+| Q1 | 2.193 | 2.433 | 1.11 | 1.18 | 0.751 | 0.825 | 1.10 | 1.18 | 1.11/1.08; 1.18/1.04 |
+| Q2 | 0.169 | 0.153 | 0.91 | 1.09 | 0.138 | 0.147 | 1.07 | 1.31 | 0.96/0.91; 1.05/1.07 |
+| Q3 | 0.353 | 0.393 | 1.11 | 0.85 | 0.183 | 0.174 | 0.95 | 1.07 | 1.20/0.67; 0.98/0.94 |
+| Q4 | 0.200 | 0.180 | 0.90 | 0.95 | 0.095 | 0.079 | 0.83 | 0.93 | 0.93/0.90; 0.83/0.89 |
+| Q5 | 0.571 | 0.556 | 0.97 | 1.05 | 0.226 | 0.272 | 1.20 | 1.15 | 0.96/0.97; 1.20/1.16 |
+| Q6 | 0.271 | 0.299 | 1.10 | 1.11 | 0.122 | 0.129 | 1.06 | 0.99 | 1.09/1.13; 1.06/1.02 |
+| Q7 | 0.636 | 0.660 | 1.04 | 1.14 | 0.285 | 0.343 | 1.20 | 1.32 | 1.04/0.98; 1.20/1.08 |
+| Q8 | 0.217 | 0.244 | 1.12 | 1.08 | 0.118 | 0.155 | 1.31 | 1.28 | 1.05/1.20; 1.31/1.35 |
+| Q9 | 1.099 | 1.151 | 1.05 | 0.99 | 0.699 | 0.546 | 0.78 | 0.78 | 1.04/1.15; 0.72/0.78 |
+| Q10 | 0.440 | 0.558 | 1.27 | 1.37 | 0.186 | 0.224 | 1.20 | 1.36 | 1.27/1.25; 1.00/1.20 |
+| Q11 | 0.040 | 0.047 | 1.18 | 1.22 | 0.041 | 0.053 | 1.29 | 1.38 | 1.07/1.18; 1.33/1.29 |
+| Q12 | 0.546 | 0.584 | 1.07 | 1.23 | 0.212 | 0.193 | 0.91 | 0.99 | 1.14/1.07; 0.91/0.91 |
+| Q13 | 0.441 | 0.471 | 1.07 | 1.17 | 0.253 | 0.300 | 1.19 | 1.20 | 1.07/1.11; 1.19/1.14 |
+| Q14 | 0.251 | 0.302 | 1.20 | 1.18 | 0.135 | 0.146 | 1.08 | 1.13 | 1.20/1.08; 1.08/1.09 |
+| Q15 | 0.510 | 0.611 | 1.20 | 1.32 | 0.263 | 0.295 | 1.12 | 1.12 | 1.19/1.20; 1.12/1.14 |
+| Q16 | 0.163 | 0.169 | 1.04 | 1.13 | 0.086 | 0.102 | 1.19 | 1.18 | 1.08/1.04; 1.19/1.20 |
+| Q17 | 0.296 | 0.249 | 0.84 | 1.45 | 0.353 | 0.267 | 0.76 | 1.43 | 0.84/0.53; 0.76/0.54 |
+| Q18 | 0.875 | 0.925 | 1.06 | 1.23 | 1.067 | 1.450 | 1.36 | 1.17 | 1.07/1.06; 1.34/1.95 |
+| Q19 | 0.027 | 0.031 | 1.15 | 1.23 | 0.025 | 0.021 | 0.84 | 1.00 | 1.03/1.15; 0.84/0.92 |
+| Q20 | 0.149 | 0.135 | 0.91 | 0.92 | 0.153 | 0.136 | 0.89 | 0.94 | 0.74/0.91; 0.90/0.59 |
+| Q21 | 0.447 | 0.522 | 1.17 | 1.17 | 0.208 | 0.227 | 1.09 | 1.14 | 1.17/1.09; 1.10/1.08 |
+| Q22 | 0.055 | 0.051 | 0.93 | 1.06 | 0.034 | 0.023 | 0.68 | 0.66 | 0.93/0.90; 0.68/0.68 |
+| total | 9.949 | 10.724 | 1.08 | 1.15 | 5.633 | 6.107 | 1.08 | 1.13 | |
+
+Moved since 32d: Q17 1.45 -> 0.84 serial (0.53-0.84 per run) / 1.43 -> 0.76; Q1 1.24 -> 1.11 serial, 1.18 -> 1.10; Q6 1.11 -> 1.10, Q3 serial,
+Q9/Q12/Q13/Q22 default under 1.0 or near. **Not moved or still above 1.15 in both runs:** serial Q10 1.27/1.25, Q15 1.19/1.20, Q21 1.17/1.09,
+Q11 (40 ms); default **Q18 1.34 then 1.95** (ours 1.45 s and 2.08 s, stock 1.07 s; serial Q18 is 1.06-1.07, so the parallel plan is the
+problem), Q8 1.31/1.35, Q11 1.33/1.29, Q16 1.19/1.20, Q5 1.20/1.16, Q10 1.00/1.20, Q13 1.19/1.14, Q15 1.12/1.14.
+
+### pgbench scale 100, 30 s, best of 3 rounds (`linux-bench.sh pgbench`; CPU = server us per transaction/statement, minimum over rounds)
+
+| mode | clients | stock tps | ours tps | ratio | 32d | stock cpu | ours cpu | cpu ratio | 32d cpu ratio |
+|---|---|---|---|---|---|---|---|---|---|
+| tpcb | 1 | 2193 | 2220 | 1.01 | 0.95 | 151 | 205 | 1.36 (biased) | 1.42 |
+| tpcb | 8 | 8317 | 6271 | 0.75 | 0.60 | 231 | 298 | 1.29 (biased) | 1.33 |
+| tpcb | 32 | 11837 | 11020 | 0.93 | 0.97 | 203 | 242 | 1.19 (biased) | 1.23 |
+| select-only | 1 | 20949 | 15595 | 0.74 | 0.77 | 29 | 44 | 1.52 | 1.48 |
+| select-only -M prepared | 1 | 24067 | 21492 | 0.89 | 0.87 | 22 | 27 | 1.23 | 1.33 |
+| select-only | 8 | 298506 | 214899 | 0.72 | 0.68 | 17 | 25 | 1.47 | 1.53 |
+| select-only | 32 | 236960 | 198066 | 0.84 | 0.82 | 22 | 27 | 1.23 | 1.23 |
+
+tpcb tps still swings 2x between rounds on stock itself (c=8 stock 2491-8317, ours 4579-6271): the VM's fsync, so do not read the ratios.
+
+### tpcb CPU per transaction, fair method (`baseline/p570/bench.sh 5 10 "1 8"`, us/xact incl. background processes, min over 5 rounds)
+
+| clients | stock | ours (base / branch, same binary) | ratio | P5-32d |
+|---|---|---|---|---|
+| 1 | 168 | 183 / 185 | 1.09 | 1.14 (173 vs 198/197) |
+| 8 | 245 | 277 / 286 | 1.13-1.17 | 1.10 (253 vs 278/281) |
+
+### Create/drop and COPY (`linux-bench.sh ddl 5`)
+
+| test | stock s | ours s | ours/stock | 32d |
+|---|---|---|---|---|
+| 100x create table + drop | 0.103 | 0.093 | 0.90 | 1.09 |
+| \copy SF1 lineitem, no indexes | 5.762 | 5.861 | 1.02 | 1.07 |
+| same with btree on l_orderkey | 7.612 | 8.617 | **1.13** | 1.35 |
+
+### Per-transaction buckets (tpcb, perf cpu-clock 499 Hz x 20 s, us per transaction; same caveats as P5-32d: stock = backends only, ours = all threads)
+
+Ours c=1 1510 tps, stock 1831; ours c=8 7896 tps, stock 7812. Ratio columns next to P5-32d's.
+
+| bucket | c=1 stock | c=1 ours | ratio | 32d | c=8 stock | c=8 ours | ratio | 32d |
+|---|---|---|---|---|---|---|---|---|
+| plan | 20.3 | 33.6 | 1.66 | 1.6 | 29.6 | 39.4 | 1.33 | 1.4 |
+| exec (run) | 22.1 | 35.8 | 1.62 | 1.4 | 25.4 | 42.1 | 1.66 | 1.7 |
+| analyze | 7.7 | 15.1 | 1.96 | 2.2 | 14.1 | 25.6 | 1.82 | 1.9 |
+| exec_init | 4.0 | 10.2 | **2.55** | 2.3 | 5.6 | 14.5 | **2.59** | 2.3 |
+| parse | 6.5 | 9.8 | 1.5 | 1.3 | 13.7 | 12.2 | 0.89 | 0.9 |
+| rewrite | 1.1 | 2.3 | 2.1 | 6.8 | 1.2 | 3.8 | 3.2 | 3.7 |
+| simple_query_other | 3.5 | 9.4 | **2.7** | 3.3 | 5.2 | 15.5 | **3.0** | 3.1 |
+| prepare_other + other(session) vs stock other(postgres) | 3.2 | 10.7 | **3.3** | 3.3 | 4.6 | 19.0 | **4.1** | 3.5 |
+| commit + wal_flush + start_xact | 4.8 | 4.9 | 1.0 | 1.9 | 8.4 | 10.1 | 1.2 | 1.3 |
+| recv + send | 2.3 | 1.4 | 0.6 | 0.6 | 9.0 | 6.5 | 0.72 | 0.7 |
+| evict + read_block | 4.6 | 3.8 | 0.8 | 0.6 | 4.0 | 3.5 | 0.88 | 1.0 |
+| exec_end (stock only) | 2.1 | | | | 2.4 | | | |
+| sampled total | 82.3 | 136.9 | 1.66 | 1.7 | 123.1 | 192.2 | 1.56 | 1.6 |
+
+Gains: rewrite 6.8x -> 2.1x at c=1 (P5-88a), commit side 1.9x -> 1.0x at c=1. No change: exec_init (10.5 -> 10.2 us), simple_query_other,
+other(session)+prepare_other, analyze, exec. P5-88b's trims are not measurable here (within the +-5% of the sampler).
+
+### Gap list (ranked by ratio times how common the workload is; everything above 1.05x)
+
+1. **Per-statement CPU on the simple read/write path**: select-only CPU/statement 1.52 (c=1), 1.47 (c=8), 1.23 (c=32), tps 0.72-0.84;
+   tpcb 1.09-1.17 CPU/xact. By bucket: exec_init 2.6x, simple_query_other 2.7-3.0x, session/prepare_other 3.3-4.1x, analyze 1.8-2.0x, exec 1.6x,
+   plan 1.3-1.7x, parse 1.5x (c=1), rewrite 2.1-3.2x. -> **P5-88** (slice c: exec_init, session/prepare_other, simple_query_other buckets
+   are the biggest absolute us: +6.2, +7.5, +5.9 per xact at c=1; +8.9, +14.4, +10.3 at c=8), **P5-36** (analyze +7.4/+11.5, plan +13.3/+9.8).
+2. **TPC-H parallel Q18 1.34-1.95** (worst single number; ours 1.45-2.08 s against stock 1.07 s; serial 1.06). -> **P5-94** (new).
+3. **TPC-H Q10 serial 1.25-1.27**, Q15 serial 1.20, Q21 serial 1.09-1.17, Q8 default 1.31-1.35, Q11 default 1.3 (40-50 ms), Q16/Q5 default
+   1.2. -> **P5-87** (Q10/Q15 are the lineitem scan: **P5-92**; Q8, Q16, Q5 default added to P5-94's list).
+4. **COPY into an indexed table 1.13** (was 1.35; P5-89/89b landed). -> **P5-89** (left: CSV parse 35%, btree insert 39%).
+5. tpcb tps ratio: noise (VM fsync); benchmark script bias -> **P5-90**. Plain COPY 1.02, create/drop 0.90, prepared select-only CPU 1.23
+   (vs 1.52 unprepared: the parse+plan share is ~0.3 of the statement) have no separate task.
+
+At or under 1.05: serial Q2, Q4, Q5, Q7, Q9 (1.05), Q16 (1.04), Q17, Q20, Q22; default Q3, Q4, Q6, Q9, Q12, Q17, Q19, Q20, Q22.
+
+### Profiles (Linux, `linux-check.sh profile`, perf cpu-clock 499 Hz, frame pointers; percentages of all server samples)
+
+**select-only c=1** (after a tpcb run on the same data). `simple_query` 93.4%: `query::prepare` 41.7% (`plan_with` 24.9%, of it
+`plan_level` 23.2%; `analyze_stmt` 7.4%; `raw_parser` 5.4%); execution `stream_plan` 36.6% (`IndexScanNode::next` 25.3%).
+**`vacuumlazy::prune_opt_then` 9.9% (`prune_and_freeze` 8.1%)** on the read path: P5-88a showed each hinted page is pruned once on first
+touch, and this select-only run follows the tpcb run that dirtied pages, so part of it is first-touch pruning of the tpcb leftovers
+(stock prunes the same pages); re-measure select-only on a freshly vacuumed pgbench db before treating it as a bug (task for P5-88).
+Self: `nbtree::compare` 3.3%, libc malloc ~4%, `checksum_rows` 1.7%, `rel_by_name` 1.1%, `ParseState::op` 1.1%, `errors::stack::too_deep` 0.8%
+(a stack-depth check on the hot path), `crc32c::update_hw` 1.1%. Nothing above 3.3%: spread over planner clones and catalog lookups.
+
+**tpcb c=1 / c=8:** the bucket table above.
+
+**TPC-H Q10 serial.** `seq_next` 20.6% self + `deform_some` 19.2% + `bpchar_eq` 7.9% (the `l_returnflag = 'R'` filter on lineitem) +
+`next_outer::{closure#0}` 4.6% + `take_copy` 2.9% + I/O worker `checksum_rows` 4.6%: 65.7% of the query is in the lineitem seq scan under the
+hash join, so this is **P5-92** (scan loop, deform call overhead, page copy; a filtered scan, so P5-86's key-in-place path does not apply; `bpchar_eq`
+at 7.9% self is a char(1) compare through the generic bpchar path: a fast path for a short constant would take most of it).
+
+**TPC-H Q18 default.** Workers carry 65.8% of samples (MergeJoin -> IncSort -> NestLoop -> HashJoin build -> AggNode over lineitem, `IndexScanNode::next`
+35.5% inclusive in the workers); top self costs are **`Buffers::read_frame` 8.9% (workers) + 4.9% (leader)**, `deform_some` 5.0 + 2.5%, `next_node` 3.4%,
+`IndexScanNode::next` 2.9%, `exec::compare` 2.7%. `read_frame` is the top self frame only here, which points at buffer-pool reads (misses or
+lookup contention between workers; stock's workers share the pool the same way) rather than operator code; run 2's 2.08 s against 1.07 s suggests
+contention or I/O waits that vary with timing. Needs an off-CPU look (`FERRO_PROFILE_MODE=offcpu`) next: -> P5-94.
+
+**COPY into btree-indexed table.** `copy_from` 99.7%: `insert_entries_of` 39.1% (`insert_once` 36.8%), `CopyReader::next` 35.0% (self 7.6%,
+`attrs_csv` 7.1% self, `read_line` 6.6% self), `heapam::insert_multi` 20.8%; top self `HeldMap::find` 4.2% (the Vec scan from P5-89b), `fill_data` 3.5%,
+`strtoint` 2.2%, `plain_numeric_in` 2.1%. The btree part dropped from 44.5% to 39.1%; CSV parsing is now as large as the btree work.
+
 ## P5-32d (2026-12-19): Linux re-baseline after P5-68..P5-84
 
 Method as in P5-32c: `scripts/linux-check.sh bench` (stock 54391 and ours 54392 side by side, stock-initdb data dirs, default

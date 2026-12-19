@@ -38,22 +38,21 @@ ported to Rust on our public extension API.
 The target is 1.0x stock, judged on Linux (macOS is secondary). For time, lower is better;
 for throughput, higher is better.
 
-| Benchmark (Linux) | Baseline 2026-12-19 | Since then (per-task checks) |
+| Benchmark (Linux, quiet host) | P5-93 (2026-12-19, after P5-86..P5-87b) | P5-32d (before) |
 |---|---|---|
-| TPC-H SF1, 22 queries, serial (time) | 1.15x | Q17 1.45x -> 0.66-0.81x, Q1 1.30x -> 1.04-1.13x |
-| TPC-H SF1, 22 queries, parallel (time) | 1.13x | Q17 1.43x -> 0.66-0.81x, Q1 1.27x -> 1.07-1.13x |
-| pgbench select-only, 1 / 8 / 32 clients (throughput) | 0.77 / 0.68 / 0.82 | |
-| pgbench select-only, prepared (throughput) | 0.87 | |
-| pgbench tpcb (writes), CPU per transaction | 1.10-1.14x | |
-| COPY 6M rows (time) | 1.07x | 0.91-0.94x |
-| COPY 6M rows into a table with a btree (time) | 1.35x | 1.27x, then ~1.0x on macOS (Linux re-check pending) |
-| create/drop table loop (time) | 1.09x | |
+| TPC-H SF1, 22 queries, serial (time) | 1.08x | 1.15x |
+| TPC-H SF1, 22 queries, parallel (time) | 1.08x | 1.13x |
+| pgbench select-only, 1 / 8 / 32 clients (throughput) | 0.74 / 0.72 / 0.84 | 0.77 / 0.68 / 0.82 |
+| pgbench select-only, prepared (throughput) | 0.89 | 0.87 |
+| pgbench tpcb (writes), CPU per transaction, c=1 / c=8 | 1.09x / 1.13x | 1.14x / 1.10x |
+| COPY 6M rows (time) | 1.02x | 1.07x |
+| COPY 6M rows into a table with a btree (time) | 1.13x | 1.35x |
+| create/drop table loop (time) | 0.90x | 1.09x |
 
-The per-task numbers were taken on a busy host; a full quiet-host Linux re-baseline (P5-93)
-is running and will replace this table. All 22 TPC-H results are identical to stock's. On
-macOS, Q1 (0.89x), Q10 and Q15 (0.82x), Q13 (0.96x) and Q17 (0.66x) are faster than stock.
-
-Measurements and write-ups: [baseline/parity.md](baseline/parity.md).
+All 22 TPC-H results are identical to stock's. The remaining gaps are CPU per short statement
+(select-only 1.5x stock's CPU at 1 and 8 clients), a few TPC-H queries (Q10 1.25x, Q15 1.20x,
+parallel Q18 1.3-1.9x, Q8 1.3x), and COPY into an indexed table. Details and profiles:
+[baseline/parity.md](baseline/parity.md).
 
 ## What's left
 
@@ -63,7 +62,7 @@ Measurements and write-ups: [baseline/parity.md](baseline/parity.md).
   - CPU per statement on short queries: planning, executor startup, session code
     (P5-36, P5-88);
   - the btree insert during COPY (P5-89);
-  - a few TPC-H queries (Q10, Q15, Q7, Q2) (P5-87);
+  - a few TPC-H queries (Q10, Q15, parallel Q18 and Q8) (P5-87, P5-94);
   - asynchronous reads and read-ahead (P5-37);
   - then a long soak run on an idle machine (P9-11).
 - **Production readiness (Phase 9 leftovers):**
