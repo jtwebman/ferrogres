@@ -60,6 +60,13 @@ impl Keys {
     /// the key hashes combined by rotating (a NULL adds nothing), then
     /// murmurhash32.
     pub fn hash(&self, row: &[Option<Datum>]) -> Result<u32> {
+        // a lone int4 key: no loop, no call
+        if let ([(col, _, _)], [(true, _)]) = (&self.0[..], &self.1[..]) {
+            let v = row[*col].as_ref();
+            return Ok(murmurhash32(
+                v.map_or(0, |v| types::hashfn::hash_uint32(v.as_i32() as u32)),
+            ));
+        }
         let mut h: u32 = 0;
         for ((col, f, _), &(int4, _)) in self.0.iter().zip(&self.1) {
             h = h.rotate_left(1);

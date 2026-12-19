@@ -896,6 +896,19 @@ impl AggRun {
         }
     }
 
+    /// Whether [`Self::track`] can count anything (else hashed
+    /// aggregation advances it like a plain one: no copy of the input).
+    #[inline]
+    fn tracks(&self) -> bool {
+        self.split != AggSplit::Final
+            && match self.trans {
+                Trans::Generic { .. } => self.transref.is_some(),
+                Trans::StringAgg | Trans::Numeric { .. } => true,
+                Trans::ArrayAgg { arrays, .. } => !arrays,
+                _ => false,
+            }
+    }
+
     /// A by-reference transition value before an advance, when tracking
     /// memory.
     fn old_value(&self, mem: &Option<&mut Aset>, g: &Group) -> Option<Option<Datum>> {
@@ -903,6 +916,12 @@ impl AggRun {
             (Some(_), Some(_), Some(State::Value { v, .. })) => Some(v.clone()),
             _ => None,
         }
+    }
+
+    /// `int8inc`/`int8inc_any` (count) advanced in the group's row.
+    #[inline]
+    fn count(&self) -> bool {
+        matches!(self.trans, Trans::Generic { count: true, .. }) && self.split != AggSplit::Final
     }
 
     /// `int2_sum`/`int4_sum` advanced in the group's row.
@@ -2094,21 +2113,36 @@ impl<'a> AggNode {
                 continue;
             }
             if a.order.is_empty() && a.args.len() <= 1 {
-                // A column as is: read in the row, no copy to drop.
-                if let (Some(ExprState::Slot(i)), None) = (a.args.first(), &mem) {
-                    // sum(int2/int4) in line: AggRun::advance's frame is big
-                    if a.int_sum()
-                        && let Some(State::Value {
-                            v: Some(Datum::ByVal(s)),
-                            ..
-                        }) = &mut g.state
-                        && let Some(x) = &r[*i]
+                // No argument or a column as is (read in the row, no copy
+                // to drop), when no memory is counted for the state.
+                let col = match a.args.first() {
+                    None => Some(&[][..]),
+                    Some(ExprState::Slot(i)) => Some(&std::slice::from_ref(&r[*i])[..a.nargs]),
+                    _ => None,
+                };
+                if let (Some(v), true) = (col, mem.is_none() || !a.tracks()) {
+                    // count and sum(int2/int4) in line: AggRun::advance's
+                    // frame is big
+                    if let Some(State::Value {
+                        v: Some(Datum::ByVal(s)),
+                        ..
+                    }) = &mut g.state
                     {
-                        *s = (*s as i64).wrapping_add(a.int_arg(x)) as u64;
-                        continue;
+                        if a.count()
+                            && v.iter().all(Option::is_some)
+                            && let Some(n) = (*s as i64).checked_add(1)
+                        {
+                            *s = n as u64;
+                            continue;
+                        }
+                        if a.int_sum()
+                            && let [Some(x)] = v
+                        {
+                            *s = (*s as i64).wrapping_add(a.int_arg(x)) as u64;
+                            continue;
+                        }
                     }
-                    let v = std::slice::from_ref(&r[*i]);
-                    a.advance(cx, g.state.as_mut().unwrap(), &v[..a.nargs])?;
+                    a.advance(cx, g.state.as_mut().unwrap(), v)?;
                     continue;
                 }
                 // The common zero/one-argument cases: no Vec per row.
@@ -2393,12 +2427,16 @@ impl<'a> AggNode {
     /// (a bump context's MAXALIGNed minimal tuple) and its per-group
     /// states (`AggStatePerGroupData`).
     fn entry_bytes(&self, keys: &Keys, row: &[Option<Datum>]) -> f64 {
-        let key: Row = keys.0.iter().map(|k| row[k.0].clone()).collect();
-        let tys: Vec<_> = (keys.0.iter())
-            .map(|k| self.tys.get(k.0).copied().flatten())
-            .collect();
+        // mintuple_len_ty over the key columns, without building them
+        let nulls = keys.0.iter().any(|k| row[k.0].is_none());
+        let hoff = maxalign(23 + if nulls { keys.0.len().div_ceil(8) } else { 0 });
+        let len = hoff - 8
+            + keys.0.iter().fold(0, |off, k| match &row[k.0] {
+                Some(d) => datum_end(off, d, self.tys.get(k.0).copied().flatten()),
+                None => off,
+            });
         let ntrans = self.share.iter().filter(|s| s.is_none()).count();
-        (maxalign(mintuple_len_ty(&key, &tys)) + 16 * ntrans) as f64
+        (maxalign(len) + 16 * ntrans) as f64
     }
 
     /// `agg_retrieve_hash_table`: the next group of the pass in memory;
