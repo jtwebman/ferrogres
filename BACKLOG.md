@@ -12,7 +12,7 @@ that isn't in this file is done.
 
 - **Phase:** 5, speed (owner: functionality first, then perf to 1.0x stock judged on Linux, then the soak run P9-11).
 - **Resumed 2026-12-19:** P5-75 and P5-71 agents restarted in their existing worktrees (paused 2026-12-18).
-- **Last batch check** (after P5-84, 6a8e4ddb, 2026-12-19, 10 merges since the last): stock 577 + 1 ignored, regress 243/243,
+- **Last batch check** (after P5-87b, 3528af13, 2026-12-19, 10 merges since the last): stock 578 + 1 ignored, regress 243/243,
   isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66; crashtest 20/20. TAP 25,277/25,485 (`tests/tap-passcount.txt`;
   not re-saved since 100_bugs / 038 were fixed: a full `tap.sh --save` is due).
 - **Linux ratios** (P5-32c + later): TPC-H SF1 serial 1.17x, default 1.19x (Q13 1.93 / Q17 1.74 default: P5-71);
@@ -737,6 +737,13 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - owns: crates/storage/src/heap.rs, crates/storage/src/bufmgr.rs (scan page access), .cargo/config.toml (Linux target flags), crates/query/src/exec (seq_next)
 - do: from P5-87b: plain filtered scans of lineitem are 0.80-0.85x stock on macOS but 1.09-1.38x on Linux (stock gets ~30% faster on Linux, ours runs the same). Per row on Linux ours/stock: deform 14 vs 6.5 ns (~30% of ours is call overhead in `deform_some`), scan loop + filter ~21 vs 12 ns, page copy out of the pool ~4 ns more (7-8% of samples; stock reads the pinned page in place). Try in order: (1) `-C target-cpu=neoverse-n1` (or the container's actual core) for Linux builds: does codegen explain it? measure Q6/Q10/Q15 and a plain `count(*) where` scan; (2) read tuples from the pinned page instead of copying it (keep the pin for the page's tuples, like heapgettup_pagemode); (3) a lean `deform_some` for tuples without NULLs (attcacheoff-style offsets, inlined). Q10's join/sort/agg part (hash join 182 vs 127 ms, external sort 47 vs 24 ms, merge join + incremental sort + group agg 164 vs 111 ms) stays in P5-87.
 - done when: a plain filtered lineitem scan and Q6 within ~1.1x stock on Linux, macOS not slower; one agent on the Linux container at a time (CLAUDE.md).
+
+### P5-93 Linux re-baseline after P5-86..P5-87b (quiet host, run alone)
+- status: doing (p5-93)
+- deps: none
+- owns: baseline/, README.md (Speed table), BACKLOG.md
+- do: same method as P5-32d (baseline/parity.md "P5-32d" section; scripts in baseline/p570/): TPC-H SF1 22 queries serial + default, pgbench tpcb (CPU/xact by baseline/p570/bench.sh) and select-only c=1/8/32, COPY plain + with btree, create/drop loop, per-xact buckets. Several of 2026-12-19's merges (P5-88a/b, P5-89b, P5-77a, P5-87b) have no usable Linux number (shared-volume collisions, noise). Note host load per step; new "P5-93" section at the top of parity.md with the P5-32d ratios alongside; update README; attach gaps to open tasks (P5-87, P5-88, P5-89, P5-92) or add new ones.
+- done when: parity.md section written, README updated, every benchmark above 1.05x has an open task.
 
 ## Phase 6 — Threads, embedded library, WASM
 
