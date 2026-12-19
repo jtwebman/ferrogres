@@ -2252,6 +2252,20 @@ impl ExprState {
                 };
                 f(&[x, y]).map(Some)
             }
+            // a strict built-in of one column (a cast): read in the row
+            ExprState::Func {
+                f,
+                strict: true,
+                args,
+            } if matches!(args[..], [ExprState::Slot(_)]) => {
+                let [ExprState::Slot(i)] = args[..] else {
+                    unreachable!()
+                };
+                match &row[i] {
+                    Some(x) => f(std::slice::from_ref(x)).map(Some),
+                    None => Ok(None),
+                }
+            }
             _ => self.eval_node(row, cx, case),
         }
     }

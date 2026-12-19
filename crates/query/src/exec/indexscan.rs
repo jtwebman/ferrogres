@@ -160,6 +160,9 @@ impl HeapCols {
         let Some(vm) = &mut *self.vm.borrow_mut() else {
             return false;
         };
+        if !same_leaf {
+            vm.new_leaf();
+        }
         let (vis, pinned) = match self.vm_last.get() {
             Some((b, vis)) if same_leaf && b == blk => (vis, None),
             _ => vm.all_visible(blk),
@@ -269,8 +272,13 @@ impl HeapCols {
     }
 
     /// Keep `r` as the next row's buffer.
+    #[inline]
     pub(super) fn recycle(&self, r: Row) {
-        *self.spare.borrow_mut() = r;
+        let old = std::mem::replace(&mut *self.spare.borrow_mut(), r);
+        if old.capacity() == 0 {
+            // (nothing to free: no drop glue per row)
+            std::mem::forget(old);
+        }
     }
 }
 
@@ -885,6 +893,9 @@ struct IndexCols {
     /// `cols` are the index's first `natts` columns, in order (no name
     /// padding): the row is the deformed columns.
     direct: bool,
+    /// The columns are by-value and fixed-width: per column, its index
+    /// column and offset in a tuple without NULLs ([`BtIndex::deform_fixed`]).
+    fixed: Option<Vec<(usize, usize)>>,
 }
 
 impl IndexCols {
@@ -909,18 +920,28 @@ impl IndexCols {
             .iter()
             .enumerate()
             .all(|(i, &(j, name))| i == j && !name);
+        let offs = storage::nbtree::cache_offsets(&bt.atts);
+        let fixed = (cols.iter())
+            .map(|&(j, name)| (!name && j < offs.len() && bt.atts[j].byval).then(|| (j, offs[j])))
+            .collect();
         Some(IndexCols {
             cols,
             natts,
             vals: Default::default(),
             direct,
+            fixed,
         })
     }
 
     /// The row of index tuple `itup`, in `out` (a recycled buffer).
     fn row(&self, bt: &BtIndex, itup: &[u8], mut out: Row) -> Result<Row> {
-        out.clear();
+        clear_byval(&mut out);
         if self.natts == 0 {
+            return Ok(out);
+        }
+        if let Some(offs) = &self.fixed
+            && bt.deform_fixed(itup, offs, &mut out)?
+        {
             return Ok(out);
         }
         // (the usual case: the leading columns in order, deformed in place)
@@ -1063,6 +1084,7 @@ impl<'a> IndexScanNode {
         true
     }
 
+    #[inline]
     pub fn recycle(&self, r: Row) {
         self.heap.recycle(r);
     }
@@ -1273,6 +1295,15 @@ impl<'a> IndexScanNode {
                 self.last = Some(tid);
                 return Ok(Some(row));
             }
+        }
+    }
+}
+
+/// `v.clear()`, the by-value datums let go without a drop call each.
+fn clear_byval(v: &mut Row) {
+    while let Some(d) = v.pop() {
+        if matches!(d, None | Some(Datum::ByVal(_))) {
+            std::mem::forget(d);
         }
     }
 }

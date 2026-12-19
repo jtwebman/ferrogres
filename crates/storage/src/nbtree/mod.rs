@@ -178,7 +178,19 @@ impl BtIndex {
         out.clear();
         let mut cur = AttCursor::new(t)?;
         for a in self.atts.iter().take(n) {
-            out.push(cur.next(a)?);
+            // (an index-only scan's usual integer keys: loaded in line)
+            let v = match a.byval && a.len > 0 {
+                true => cur.next_fixed(a)?.map(|b| {
+                    Datum::ByVal(match b.len() {
+                        4 => u32::from_le_bytes(b.try_into().unwrap()) as u64,
+                        8 => u64::from_le_bytes(b.try_into().unwrap()),
+                        2 => u16::from_le_bytes(b.try_into().unwrap()) as u64,
+                        _ => b[0] as u64,
+                    })
+                }),
+                false => cur.next(a)?,
+            };
+            out.push(v);
         }
         // (per tuple of an index-only scan: no per-column check in a UTF8
         // database)
@@ -192,6 +204,34 @@ impl BtIndex {
             &self.atts,
             out,
         )
+    }
+
+    /// Columns `cols` (index column, offset as [`cache_offsets`] gives
+    /// it), all by-value and fixed-width, appended to `out`: false
+    /// (nothing done) for a tuple with NULLs.
+    #[inline]
+    pub fn deform_fixed(
+        &self,
+        t: &[u8],
+        cols: &[(usize, usize)],
+        out: &mut Vec<Option<Datum>>,
+    ) -> Result<bool> {
+        if has_nulls(t) {
+            return Ok(false);
+        }
+        let tp = t.get(ITUP_HDR..).ok_or_else(|| corrupted(t))?;
+        for &(j, off) in cols {
+            let b = tp
+                .get(off..off + self.atts[j].len as usize)
+                .ok_or_else(|| corrupted(t))?;
+            out.push(Some(Datum::ByVal(match b.len() {
+                4 => u32::from_le_bytes(b.try_into().unwrap()) as u64,
+                8 => u64::from_le_bytes(b.try_into().unwrap()),
+                2 => u16::from_le_bytes(b.try_into().unwrap()) as u64,
+                _ => b[0] as u64,
+            })));
+        }
+        Ok(true)
     }
 
     fn nkeyatts(&self) -> usize {
@@ -328,10 +368,12 @@ pub(crate) fn write_meta(p: &mut [u8], m: &Meta) {
 
 // --- index tuples ---
 
+#[inline(always)]
 pub(crate) fn read_tid(b: &[u8], at: usize) -> Tid {
+    let b: &[u8; 6] = b[at..at + 6].try_into().unwrap();
     (
-        (u16_at(b, at) as u32) << 16 | u16_at(b, at + 2) as u32,
-        u16_at(b, at + 4),
+        (u16::from_le_bytes([b[0], b[1]]) as u32) << 16 | u16::from_le_bytes([b[2], b[3]]) as u32,
+        u16::from_le_bytes([b[4], b[5]]),
     )
 }
 pub(crate) fn write_tid(b: &mut [u8], at: usize, (blk, off): Tid) {

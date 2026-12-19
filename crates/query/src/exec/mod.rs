@@ -1786,7 +1786,45 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             } else {
                 aggs
             };
-            let input = layout_of(&layout[..width]);
+            // A plain aggregate whose input is only a choice of its
+            // child's columns reads them in the child's rows: no Result
+            // copying each row (stock evaluates the arguments over the
+            // scan's slot). `proj`: where its input columns are.
+            let mut feed: &Plan = child;
+            let mut proj = None;
+            if let Plan::Result {
+                tlist,
+                qual,
+                child: Some(gc),
+            } = &**child
+                && qual.is_empty()
+                && group.is_empty()
+                && hashed.is_none()
+                && sets.is_none()
+                && *split != crate::nodes::AggSplit::Final
+                // (EXPLAIN ANALYZE shows the Result's counts as the child's)
+                && cx.instr.is_none()
+            {
+                let gl = gc.layout();
+                let at = |(j, e): (usize, &crate::nodes::Expr)| match e {
+                    crate::nodes::Expr::Var(v)
+                        if v.varlevelsup == 0 && layout.get(j) == Some(&(v.varno, v.varattno)) =>
+                    {
+                        gl.iter().position(|&k| k == (v.varno, v.varattno))
+                    }
+                    _ => None,
+                };
+                if tlist.len() == width
+                    && let Some(p) = tlist.iter().enumerate().map(at).collect::<Option<Vec<_>>>()
+                {
+                    feed = gc;
+                    proj = Some(p);
+                }
+            }
+            let input = match proj {
+                Some(_) => layout_of(&feed.layout()),
+                None => layout_of(&layout[..width]),
+            };
             let f = |p, c: Option<Oid>| expr::collated_support(cat, p, c.unwrap_or(0));
             let hash = match hashed {
                 Some(h) => Some(agg::HashPlan {
@@ -1850,7 +1888,8 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             };
             let aggs = &aggs;
             Node::Agg(Box::new(agg::AggNode {
-                child: init(cx, child)?,
+                child: init(cx, feed)?,
+                proj,
                 group: match (&hash, &sets) {
                     (Some(_), _) | (_, Some(_)) => Vec::new(),
                     _ => group
@@ -2501,6 +2540,7 @@ impl<'a> Node {
         }
     }
 
+    #[inline]
     pub fn recycle(&mut self, r: Row) {
         match self {
             Node::SeqScan { spare, .. } | Node::Result { spare, .. } => *spare = r,

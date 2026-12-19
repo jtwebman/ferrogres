@@ -269,6 +269,12 @@ pub struct VmBuffer {
     /// The map's size in blocks last seen (it doesn't shrink under the
     /// scan's lock).
     nblocks: u32,
+    /// Bumped by [`Self::new_leaf`]; per pin, the `leaf` its bits were
+    /// last read in, how often, and whether `copy` holds them (read
+    /// under one lock, so the rest of the leaf's entries take no lock).
+    leaf: u64,
+    reads: Vec<(u64, u8, bool)>,
+    copy: Vec<u8>,
 }
 
 /// How many map blocks a [`VmBuffer`] keeps pinned (each covers 32672
@@ -284,7 +290,18 @@ impl VmBuffer {
             cur: 0,
             victim: 0,
             nblocks: 0,
+            leaf: 1,
+            reads: Vec::new(),
+            copy: Vec::new(),
         }
+    }
+
+    /// The entries asked about next come from a new copy of a leaf: map
+    /// bits copied for earlier ones are read again (bits read after the
+    /// leaf are what `IndexOnlyNext` needs, read per entry or not).
+    #[inline]
+    pub fn new_leaf(&mut self) {
+        self.leaf += 1;
     }
 
     /// `VM_ALL_VISIBLE(rel, blk, &vmbuffer)`, and whether stock would
@@ -298,15 +315,45 @@ impl VmBuffer {
             if self.rel.backend.is_some() {
                 return (vm_all_visible(&self.c, self.rel, blk), None);
             }
-            let Some(hit) = self.switch(map_blk) else {
+            // (one of ours: in line, as an index out of heap order
+            // switches on most entries)
+            let hit = match self.pins.iter().position(|&(b, _)| b == map_blk) {
+                Some(k) => {
+                    self.cur = k;
+                    Some(true)
+                }
+                None => self.switch(map_blk),
+            };
+            let Some(hit) = hit else {
                 return (false, None);
             };
             pinned = Some(hit);
         }
-        let (b, i) = self.pins[self.cur];
-        let bits = (self.c.buffers).read_frame(i, self.rel, Fork::Vm, b, |p| {
-            p[page::HEADER_SIZE + rest as usize / 4] >> ((rest % 4) * 2)
-        });
+        let (k, (b, i)) = (self.cur, self.pins[self.cur]);
+        let byte = rest as usize / 4;
+        const MAP: usize = VM_PER_PAGE as usize / 4;
+        let r = &mut self.reads[k];
+        if r.0 != self.leaf {
+            *r = (self.leaf, 0, false);
+        }
+        let bits = match r {
+            (_, _, true) => Some(self.copy[k * MAP + byte]),
+            // A map block's second read in a leaf copies all of its bits.
+            (_, n, _) if *n > 0 => {
+                let dst = &mut self.copy[k * MAP..][..MAP];
+                let ok = (self.c.buffers).read_frame(i, self.rel, Fork::Vm, b, |p| {
+                    dst.copy_from_slice(&p[page::HEADER_SIZE..])
+                });
+                r.2 = ok.is_some();
+                ok.map(|_| dst[byte])
+            }
+            (_, n, _) => {
+                *n += 1;
+                (self.c.buffers)
+                    .read_frame(i, self.rel, Fork::Vm, b, |p| p[page::HEADER_SIZE + byte])
+            }
+        };
+        let bits = bits.map(|v| v >> ((rest % 4) * 2));
         (bits.is_some_and(|v| v & VM_ALL_VISIBLE != 0), pinned)
     }
 
@@ -329,10 +376,14 @@ impl VmBuffer {
         if self.pins.len() < VM_PINS {
             self.cur = self.pins.len();
             self.pins.push((map_blk, i));
+            self.reads.push((0, 0, false));
+            self.copy
+                .resize(self.pins.len() * (VM_PER_PAGE as usize / 4), 0);
         } else {
             self.cur = self.victim;
             self.victim = (self.victim + 1) % VM_PINS;
             let (_, j) = std::mem::replace(&mut self.pins[self.cur], (map_blk, i));
+            self.reads[self.cur] = (0, 0, false);
             c.buffers.unpin_frame(j);
         }
         Some(hit)

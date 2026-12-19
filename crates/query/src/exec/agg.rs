@@ -905,6 +905,13 @@ impl AggRun {
         }
     }
 
+    /// `int2_sum`/`int4_sum` advanced in the group's row.
+    #[inline]
+    fn int_sum(&self) -> bool {
+        matches!(self.trans, Trans::IntSum) && self.split != AggSplit::Final
+    }
+
+    #[inline]
     fn int_arg(&self, d: &Datum) -> i64 {
         match self.argtype {
             typoid::INT2 => d.as_i16().into(),
@@ -986,8 +993,11 @@ impl AggRun {
             (Trans::IntSum, State::Value { v, .. }) => {
                 if let Some(x) = &a[0] {
                     let x = self.int_arg(x);
-                    let sum = v.as_ref().map_or(x, |s| s.as_i64().wrapping_add(x));
-                    *v = Some(Datum::from_i64(sum));
+                    match v {
+                        // (in place: no old value to drop)
+                        Some(Datum::ByVal(s)) => *s = (*s as i64).wrapping_add(x) as u64,
+                        _ => *v = Some(Datum::from_i64(x)),
+                    }
                 }
             }
             (Trans::IntAvg, State::IntAvg { count, sum }) => {
@@ -1945,6 +1955,9 @@ impl SetsRun {
 /// The `Agg` node's run-time state.
 pub struct AggNode {
     pub(super) child: Node,
+    /// A plain aggregate reading its input columns in its child's rows
+    /// (no Result between): where they are.
+    pub(super) proj: Option<Vec<usize>>,
     /// Group keys (the first input columns); empty for plain or hashed
     /// aggregation.
     pub(super) group: Vec<(SortKey, Support)>,
@@ -2081,6 +2094,23 @@ impl<'a> AggNode {
                 continue;
             }
             if a.order.is_empty() && a.args.len() <= 1 {
+                // A column as is: read in the row, no copy to drop.
+                if let (Some(ExprState::Slot(i)), None) = (a.args.first(), &mem) {
+                    // sum(int2/int4) in line: AggRun::advance's frame is big
+                    if a.int_sum()
+                        && let Some(State::Value {
+                            v: Some(Datum::ByVal(s)),
+                            ..
+                        }) = &mut g.state
+                        && let Some(x) = &r[*i]
+                    {
+                        *s = (*s as i64).wrapping_add(a.int_arg(x)) as u64;
+                        continue;
+                    }
+                    let v = std::slice::from_ref(&r[*i]);
+                    a.advance(cx, g.state.as_mut().unwrap(), &v[..a.nargs])?;
+                    continue;
+                }
                 // The common zero/one-argument cases: no Vec per row.
                 let v = match a.args.first() {
                     Some(e) => [e.eval(r, cx, None)?],
@@ -2496,7 +2526,14 @@ impl<'a> AggNode {
         if first.is_none() {
             self.done = true;
         }
-        let out = first.unwrap_or_else(|| vec![None; self.width]);
+        let out = match (first, &self.proj) {
+            (Some(r), Some(p)) => {
+                let out = p.iter().map(|&i| r[i].clone()).collect();
+                self.child.recycle(r);
+                out
+            }
+            (first, _) => first.unwrap_or_else(|| vec![None; self.width]),
+        };
         Ok(Some(self.finish_all(cx, out, groups)?))
     }
 }
