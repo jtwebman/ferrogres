@@ -19,7 +19,9 @@ in batches.
 4. Done = the task's `done when` holds and `scripts/check.sh` passes. Merge to `main`
    (rebase first), push to origin, set `status: done`,
    add a one-line note on what landed and anything the next task must know.
-5. Found new work? Append tasks to the backlog (next free ID in that phase). Split big
+5. Found new work? Append tasks to the backlog (next free ID in that phase; an agent on a branch while a lead
+   coordinates names it `P5-NEW-<branch>` instead, and the lead gives it the next free ID at merge: parallel agents
+   picked the same ID twice on 2026-12-19). Split big
    tasks instead of half-finishing them. Blocked on a human decision? Put it under
    `## Questions` in `BACKLOG.md` and move on to something else.
 
