@@ -2427,12 +2427,16 @@ impl<'a> AggNode {
     /// (a bump context's MAXALIGNed minimal tuple) and its per-group
     /// states (`AggStatePerGroupData`).
     fn entry_bytes(&self, keys: &Keys, row: &[Option<Datum>]) -> f64 {
-        let key: Row = keys.0.iter().map(|k| row[k.0].clone()).collect();
-        let tys: Vec<_> = (keys.0.iter())
-            .map(|k| self.tys.get(k.0).copied().flatten())
-            .collect();
+        // mintuple_len_ty over the key columns, without building them
+        let nulls = keys.0.iter().any(|k| row[k.0].is_none());
+        let hoff = maxalign(23 + if nulls { keys.0.len().div_ceil(8) } else { 0 });
+        let len = hoff - 8
+            + keys.0.iter().fold(0, |off, k| match &row[k.0] {
+                Some(d) => datum_end(off, d, self.tys.get(k.0).copied().flatten()),
+                None => off,
+            });
         let ntrans = self.share.iter().filter(|s| s.is_none()).count();
-        (maxalign(mintuple_len_ty(&key, &tys)) + 16 * ntrans) as f64
+        (maxalign(len) + 16 * ntrans) as f64
     }
 
     /// `agg_retrieve_hash_table`: the next group of the pass in memory;

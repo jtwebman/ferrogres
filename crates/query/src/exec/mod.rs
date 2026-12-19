@@ -2792,7 +2792,11 @@ impl<'a> Node {
                     out.clear();
                     out.reserve(tlist.len());
                     for e in tlist.iter() {
-                        out.push(e.eval(&input, cx, None)?);
+                        // (a column, the usual entry: no call)
+                        out.push(match e {
+                            ExprState::Slot(i) => input[*i].clone(),
+                            e => e.eval(&input, cx, None)?,
+                        });
                     }
                     if let Some(c) = child {
                         c.recycle(input);
