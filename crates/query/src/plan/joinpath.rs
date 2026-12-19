@@ -2049,11 +2049,20 @@ struct Path {
 /// `compare_path_costs_fuzzily`; `None` = different (one cheaper in
 /// total, the other at startup, with `startup`: `consider_startup`).
 fn compare(a: &Path, b: &Path, fuzz: f64, startup: bool) -> Option<std::cmp::Ordering> {
+    compare_costs((a.disabled, a.est), (b.disabled, b.est), fuzz, startup)
+}
+
+/// [`compare`] of (disabled nodes, estimate) pairs.
+fn compare_costs(
+    (ad, a): (u32, Est),
+    (bd, b): (u32, Est),
+    fuzz: f64,
+    startup: bool,
+) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering::*;
-    if a.disabled != b.disabled {
-        return Some(a.disabled.cmp(&b.disabled));
+    if ad != bd {
+        return Some(ad.cmp(&bd));
     }
-    let (a, b) = (a.est, b.est);
     Some(if a.total > b.total * fuzz {
         if startup && b.startup > a.startup * fuzz {
             return None;
@@ -2141,6 +2150,45 @@ fn add_path(list: &mut Vec<Path>, new: Path, startup: bool) {
         }
     }
     list.insert(insert_at, new);
+}
+
+/// `add_path_precheck`: false if [`add_path`] would reject a path of
+/// `disabled` nodes, estimate `est`, `pathkeys` and `par_unsafe` (an old
+/// path cheaper, its pathkeys as good), so the caller needn't build it.
+/// Like stock's it stops at the first old path not cheaper (the list is
+/// in cost order). Stock's runs on initial (lower bound) costs and
+/// ignores parallel safety; ours gets final costs, so it checks parallel
+/// safety as add_path does and rejects exactly what add_path would (no
+/// old path it passes could be one add_path removes: those are cheaper).
+// matches src/backend/optimizer/util/pathnode.c add_path_precheck
+fn precheck(
+    list: &[Path],
+    disabled: u32,
+    est: Est,
+    pathkeys: &[Pk],
+    par_unsafe: bool,
+    startup: bool,
+) -> bool {
+    use std::cmp::Ordering::*;
+    for old in list {
+        if old.disabled != disabled {
+            if disabled < old.disabled {
+                break;
+            }
+        } else if est.total <= old.est.total * FUZZ {
+            break;
+        }
+        if compare_costs((disabled, est), (old.disabled, old.est), FUZZ, startup) == Some(Greater)
+            && matches!(
+                compare_pathkeys(pathkeys, &old.pathkeys),
+                Some(Equal | Greater)
+            )
+            && par_unsafe >= old.par_unsafe
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// `compare_path_costs`: `startup` (STARTUP_COST) or total first.
@@ -4025,6 +4073,38 @@ impl<'a> Solver<'_, 'a> {
         }
     }
 
+    /// [`Self::join_path`] into `list` ([`add_path`]), unless [`precheck`]
+    /// shows `add_path` would reject it: then it isn't built.
+    #[allow(clippy::too_many_arguments)]
+    fn add_join(
+        &self,
+        list: &mut Vec<Path>,
+        s: &JoinSides,
+        method: Method,
+        o: &Path,
+        i: &Path,
+        conds: Vec<(usize, bool)>,
+        est: Est,
+        disabled: u32,
+        pathkeys: &[Pk],
+    ) {
+        // (join_path's disabled count and parallel safety)
+        let all_off = o.disabled + i.disabled + disabled + self.advice_off(s, &method, o, i);
+        let par_unsafe = o.par_unsafe || i.par_unsafe || !s.safe;
+        if !precheck(
+            list,
+            all_off,
+            est,
+            pathkeys,
+            par_unsafe,
+            self.limit.is_some(),
+        ) {
+            return;
+        }
+        let p = self.join_path(s, method, o, i, conds, est, disabled, pathkeys.to_vec());
+        self.add_path(list, p);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn join_path(
         &self,
@@ -4267,10 +4347,7 @@ impl<'a> Solver<'_, 'a> {
             strategies,
         };
         let est = if mat { matest } else { bare };
-        self.add_path(
-            list,
-            self.join_path(s, method, o, i, commuted, est, disabled, pathkeys),
-        );
+        self.add_join(list, s, method, o, i, commuted, est, disabled, &pathkeys);
     }
 
     /// `sort_inner_and_outer` of outer path `o` and inner path `i` (the
@@ -4432,18 +4509,8 @@ impl<'a> Solver<'_, 'a> {
                 );
                 let pathkeys = self.join_pathkeys(s, &o.pathkeys);
                 let off = !self.en.nestloop as u32;
-                let p = self.join_path(
-                    s,
-                    Method::Nest,
-                    o,
-                    &ci,
-                    Vec::new(),
-                    e,
-                    off,
-                    pathkeys.clone(),
-                );
                 if plain {
-                    self.add_path(list, p);
+                    self.add_join(list, s, Method::Nest, o, &ci, Vec::new(), e, off, &pathkeys);
                 }
                 // (a unique inner side needs a parameterized path with
                 // every join clause)
@@ -4472,17 +4539,7 @@ impl<'a> Solver<'_, 'a> {
                         s.factors,
                         false,
                     );
-                    let p = self.join_path(
-                        s,
-                        Method::Nest,
-                        o,
-                        &mp,
-                        Vec::new(),
-                        e,
-                        off,
-                        pathkeys.clone(),
-                    );
-                    self.add_path(list, p);
+                    self.add_join(list, s, Method::Nest, o, &mp, Vec::new(), e, off, &pathkeys);
                 }
                 // (and its parameterized paths: a LATERAL relation's paths
                 // are all parameterized, by its references at least)
@@ -4550,7 +4607,8 @@ impl<'a> Solver<'_, 'a> {
                         s.factors,
                         false,
                     );
-                    let p = self.join_path(
+                    self.add_join(
+                        list,
                         s,
                         Method::Nest,
                         o,
@@ -4558,9 +4616,8 @@ impl<'a> Solver<'_, 'a> {
                         Vec::new(),
                         e,
                         !self.en.nestloop as u32,
-                        pathkeys.clone(),
+                        &pathkeys,
                     );
-                    self.add_path(list, p);
                     if let Some(m) = matpath {
                         let e = cp.nestloop_ex(
                             o.est,
@@ -4571,7 +4628,8 @@ impl<'a> Solver<'_, 'a> {
                             s.factors,
                             false,
                         );
-                        let p = self.join_path(
+                        self.add_join(
+                            list,
                             s,
                             Method::NestMat,
                             o,
@@ -4579,9 +4637,8 @@ impl<'a> Solver<'_, 'a> {
                             Vec::new(),
                             e,
                             0,
-                            pathkeys.clone(),
+                            &pathkeys,
                         );
-                        self.add_path(list, p);
                     }
                     // (a LATERAL inner side's references as cache keys too)
                     let lat = match self.req(s.irels).is_empty() {
@@ -4602,8 +4659,7 @@ impl<'a> Solver<'_, 'a> {
             let (so, to) = (cheapest_of(s.outer, true), cheapest_of(s.outer, false));
             let outers = if so == to { vec![so] } else { vec![so, to] };
             for k in outers {
-                let p = self.hash_path(s, &h, &s.outer[k], &ci, false);
-                self.add_path(list, p);
+                self.hash_path(list, s, &h, &s.outer[k], &ci, false);
             }
         }
     }
@@ -4701,7 +4757,8 @@ impl<'a> Solver<'_, 'a> {
                 s.factors,
                 indexed,
             );
-            let p = self.join_path(
+            self.add_join(
+                list,
                 &s2,
                 Method::NestParam { rows: s.rows },
                 o,
@@ -4709,9 +4766,8 @@ impl<'a> Solver<'_, 'a> {
                 Vec::new(),
                 e,
                 !self.en.nestloop as u32,
-                pathkeys.to_vec(),
+                &pathkeys,
             );
-            self.add_path(list, p);
             // get_memoize_path: with a unique inner side, every
             // qual of the join must be the scan's
             let blocked = (!rest.is_empty() || !s.filter.is_empty()) && s.unique;
@@ -4749,7 +4805,8 @@ impl<'a> Solver<'_, 'a> {
                     s.factors,
                     false,
                 );
-                let p = self.join_path(
+                self.add_join(
+                    list,
                     &s2,
                     Method::NestParam { rows: s.rows },
                     o,
@@ -4757,9 +4814,8 @@ impl<'a> Solver<'_, 'a> {
                     Vec::new(),
                     e,
                     !self.en.nestloop as u32,
-                    pathkeys.to_vec(),
+                    &pathkeys,
                 );
-                self.add_path(list, p);
             }
         }
     }
@@ -4796,15 +4852,17 @@ impl<'a> Solver<'_, 'a> {
     }
 
     /// A hash join path of `o` and `i` (`parallel`: a Parallel Hash Join
-    /// of partial sides); with a partial outer side, a partial path.
+    /// of partial sides) into `list`; with a partial outer side, a partial
+    /// path.
     fn hash_path(
         &self,
+        list: &mut Vec<Path>,
         s: &JoinSides,
         h: &HashParts<'a>,
         o: &Path,
         i: &Path,
         parallel: bool,
-    ) -> Path {
+    ) {
         let (hash, keys, others, sc) = h;
         let hc: Vec<&'a Expr> = hash.iter().map(|h| &self.clauses[h.0]).collect();
         let cp = self.est.cp;
@@ -4821,7 +4879,8 @@ impl<'a> Solver<'_, 'a> {
         let (e, batches) = self
             .est
             .hashjoin_est(o.est, i.est, &hc, others, keys, rows, sc, sel, LVL);
-        self.join_path(
+        self.add_join(
+            list,
             s,
             Method::Hash {
                 batches,
@@ -4833,8 +4892,8 @@ impl<'a> Solver<'_, 'a> {
             hash.clone(),
             e,
             !self.en.hashjoin as u32,
-            Vec::new(),
-        )
+            &[],
+        );
     }
 
     /// A join's rows per worker of a partial path with `workers`.
@@ -4959,7 +5018,8 @@ impl<'a> Solver<'_, 'a> {
                 if ci_safe {
                     let e =
                         cp.nestloop_ex(o.est, ci.est, self.rescan(&ci), rows, qc, s.factors, false);
-                    let p = self.join_path(
+                    self.add_join(
+                        plist,
                         s,
                         Method::Nest,
                         o,
@@ -4967,9 +5027,8 @@ impl<'a> Solver<'_, 'a> {
                         Vec::new(),
                         e,
                         off,
-                        pathkeys.clone(),
+                        &pathkeys,
                     );
-                    self.add_partial_path(plist, p);
                 }
                 for (r, _, pp) in &pps {
                     let ip = Path {
@@ -4998,7 +5057,8 @@ impl<'a> Solver<'_, 'a> {
                         s.factors,
                         indexed,
                     );
-                    let p = self.join_path(
+                    self.add_join(
+                        plist,
                         &s2,
                         // (the relation's rows: EXPLAIN divides them)
                         Method::NestParam { rows: s.rows },
@@ -5007,9 +5067,8 @@ impl<'a> Solver<'_, 'a> {
                         Vec::new(),
                         e,
                         off,
-                        pathkeys.clone(),
+                        &pathkeys,
                     );
-                    self.add_partial_path(plist, p);
                     // consider_parallel_nestloop: and a Memoize over it
                     // (get_memoize_path, as add_paths)
                     let blocked = (!rest.is_empty() || !s.filter.is_empty()) && s.unique;
@@ -5026,7 +5085,8 @@ impl<'a> Solver<'_, 'a> {
                             s.factors,
                             false,
                         );
-                        let p = self.join_path(
+                        self.add_join(
+                            plist,
                             &s2,
                             Method::NestParam { rows: s.rows },
                             o,
@@ -5034,9 +5094,8 @@ impl<'a> Solver<'_, 'a> {
                             Vec::new(),
                             e,
                             off,
-                            pathkeys.clone(),
+                            &pathkeys,
                         );
-                        self.add_partial_path(plist, p);
                     }
                 }
                 if let Some(m) = matpath {
@@ -5049,8 +5108,17 @@ impl<'a> Solver<'_, 'a> {
                         s.factors,
                         false,
                     );
-                    let p = self.join_path(s, Method::NestMat, o, &ci, Vec::new(), e, 0, pathkeys);
-                    self.add_partial_path(plist, p);
+                    self.add_join(
+                        plist,
+                        s,
+                        Method::NestMat,
+                        o,
+                        &ci,
+                        Vec::new(),
+                        e,
+                        0,
+                        &pathkeys,
+                    );
                 }
             }
         }
@@ -5104,16 +5172,14 @@ impl<'a> Solver<'_, 'a> {
             if let Some(pi) = ipartial.first()
                 && self.env.par.hash
             {
-                let p = self.hash_path(s, &h, co, pi, true);
-                self.add_partial_path(plist, p);
+                self.hash_path(plist, s, &h, co, pi, true);
             }
             if !matches!(
                 s.jointype,
                 JoinType::Full | JoinType::Right | JoinType::RightAnti
             ) && let Some(si) = safe_inner
             {
-                let p = self.hash_path(s, &h, co, si, false);
-                self.add_partial_path(plist, p);
+                self.hash_path(plist, s, &h, co, si, false);
             }
         }
     }
