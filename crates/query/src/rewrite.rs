@@ -65,13 +65,15 @@ pub(crate) fn query_rewrite(
     )?;
     let (mut out, mut tag, mut last_instead) = (Vec::new(), None, None);
     for (i, (mut q, src)) in list.into_iter().enumerate() {
-        let mut r = Rls::new(rls);
-        fire_rir_rules(cat, sp, &mut q, &mut Vec::new(), &mut r)?;
-        crate::inline::inline_srfs(cat, sp, dt, rls.map(|e| e.user), &mut q, &mut |body| {
-            fire_rir_rules(cat, sp, body, &mut Vec::new(), &mut r)
-        })?;
-        q.has_row_security = r.used;
-        q.rls_perms = r.perms;
+        if !plain(cat, &q) {
+            let mut r = Rls::new(rls);
+            fire_rir_rules(cat, sp, &mut q, &mut Vec::new(), &mut r)?;
+            crate::inline::inline_srfs(cat, sp, dt, rls.map(|e| e.user), &mut q, &mut |body| {
+                fire_rir_rules(cat, sp, body, &mut Vec::new(), &mut r)
+            })?;
+            q.has_row_security = r.used;
+            q.rls_perms = r.perms;
+        }
         crate::generated::expand_virtual(cat, &mut q);
         crate::inline::inline_query(cat, sp, dt, rls.map(|e| e.user), &mut q)?;
         match src {
@@ -86,6 +88,36 @@ pub(crate) fn query_rewrite(
         out.push(q);
     }
     Ok((out, tag.or(last_instead)))
+}
+
+/// Nothing for [`fire_rir_rules`] or `inline_srfs` to do in `q` (the
+/// common case, checked without walking it more than once): no WITH, no
+/// views, subqueries or functions in FROM, no tables with row security
+/// and no sublinks.
+fn plain(cat: &CatalogSnapshot, q: &Query) -> bool {
+    if !q.cte_list.is_empty() {
+        return false;
+    }
+    let rels_plain = q.rtable.iter().all(|rte| match rte.kind {
+        RteKind::Relation { relid, relkind, .. } => {
+            relkind != b'v'
+                && (relid < storage::xact::FIRST_NORMAL_OBJECT_ID
+                    || cat.rel(relid).is_some_and(|r| !r.relrowsecurity))
+        }
+        RteKind::Join { .. } | RteKind::Values { .. } | RteKind::Group { .. } => true,
+        _ => false,
+    });
+    if !rels_plain {
+        return false;
+    }
+    let mut sublink = false;
+    q.for_each_expr(|e| {
+        walk_expr(e, 0, &mut |e, _| {
+            sublink |= matches!(e, Expr::SubLink(_));
+            !sublink
+        })
+    });
+    !sublink
 }
 
 /// BeginCopy's check of what `COPY (INSERT/UPDATE/DELETE ...)` rewrites to.
