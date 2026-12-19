@@ -283,7 +283,23 @@ pub fn bpchar_cmp(a: &[u8], b: &[u8]) -> Ordering {
 /// `bpchareq`: equal ignoring trailing spaces. The common prefix, then
 /// the longer one's rest must be all spaces (a mismatch stops at its first
 /// byte, no trim of either side).
+#[inline]
 pub fn bpchar_eq(a: &[u8], b: &[u8]) -> bool {
+    // fast path (P5-92): same length, the common case for a char(n) column
+    // against a char(n) constant such as `l_returnflag = 'R'`. Short values
+    // compare byte by byte inline instead of through a memcmp call.
+    if a.len() == b.len() {
+        return match a.len() {
+            0 => true,
+            1 => a[0] == b[0],
+            n if n <= 8 => a.iter().zip(b).all(|(x, y)| x == y),
+            _ => a == b,
+        };
+    }
+    bpchar_eq_padded(a, b)
+}
+
+fn bpchar_eq_padded(a: &[u8], b: &[u8]) -> bool {
     let n = a.len().min(b.len());
     a[..n] == b[..n] && a[n..].iter().chain(&b[n..]).all(|&c| c == b' ')
 }
@@ -518,6 +534,18 @@ mod tests {
         assert!(
             !bpchar_eq(b"a ", b"ab") && !bpchar_eq(b"a\t", b"a") && !bpchar_eq(b"MAIL  ", b"SHIP")
         );
+        // the same-length fast path agrees with the padded compare
+        for (a, b) in [
+            (&b"R"[..], &b"R"[..]),
+            (b"R", b"A"),
+            (b"", b""),
+            (b"ab  ", b"ab  "),
+            (b"MAIL      ", b"MAIL      "),
+            (b"MAIL      ", b"MAIL     x"),
+            (b"ab ", b"abc"),
+        ] {
+            assert_eq!(bpchar_eq(a, b), bpchar_eq_padded(a, b), "{a:?} {b:?}");
+        }
         assert_eq!(bpcharlen(b"ab  "), 2);
         assert_eq!(rtrim1(b"ab  "), b"ab");
     }

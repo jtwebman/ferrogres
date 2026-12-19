@@ -402,23 +402,30 @@ impl Datum {
         if b.len() > Inline::MAX {
             return Datum::ByRef(b.into());
         }
-        // (two overlapping fixed-size copies, not a memcpy call: this runs
-        // for every short value deform reads and every numeric result)
+        // (two overlapping fixed-size loads, not a memcpy call: this runs
+        // for every short value deform reads and every numeric result. The
+        // two words are put together in registers: narrow stores into a
+        // stack buffer that is then copied out whole stall store-to-load
+        // forwarding, P5-92.)
         let n = b.len();
-        let mut data = [0; Inline::MAX + 1];
-        if n >= 8 {
-            data[..8].copy_from_slice(&b[..8]);
-            data[n - 8..n].copy_from_slice(&b[n - 8..]);
+        let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as u64;
+        let (lo, hi) = if n >= 8 {
+            // the last 8 bytes, shifted so byte 8 lands at the second word's start
+            (
+                u64_at(0),
+                u64_at(n - 8).checked_shr(8 * (16 - n) as u32).unwrap_or(0),
+            )
         } else if n >= 4 {
-            data[..4].copy_from_slice(&b[..4]);
-            data[n - 4..n].copy_from_slice(&b[n - 4..]);
+            (u32_at(0) | u32_at(n - 4) << (8 * (n - 4)), 0)
         } else if n > 0 {
-            data[0] = b[0];
-            data[n / 2] = b[n / 2];
-            data[n - 1] = b[n - 1];
-        }
-        data[Inline::MAX] = n as u8;
-        Datum::Inline(Inline(data))
+            let at = |i: usize| (b[i] as u64) << (8 * i);
+            (at(0) | at(n / 2) | at(n - 1), 0)
+        } else {
+            (0, 0)
+        };
+        let hi = hi | (n as u64) << 56;
+        Datum::Inline(Inline((lo as u128 | (hi as u128) << 64).to_le_bytes()))
     }
 
     /// The raw by-value word. Panics on a by-reference datum (a caller bug,
@@ -1053,6 +1060,23 @@ pub(crate) fn getmsgtext<'a>(buf: &mut &'a [u8]) -> Result<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn from_slice_inline_layout() {
+        // the register-built words match a zeroed buffer with the bytes
+        // copied in and the length last
+        let src: Vec<u8> = (1..=20).collect();
+        for n in 0..=Inline::MAX + 1 {
+            let mut want = [0u8; Inline::MAX + 1];
+            want[..n.min(Inline::MAX)].copy_from_slice(&src[..n.min(Inline::MAX)]);
+            want[Inline::MAX] = n as u8;
+            match super::Datum::from_slice(&src[..n]) {
+                super::Datum::Inline(i) => assert_eq!(i.0, want, "n={n}"),
+                super::Datum::ByRef(r) => assert!(n > Inline::MAX && *r == src[..n]),
+                _ => unreachable!(),
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
