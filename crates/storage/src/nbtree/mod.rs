@@ -465,22 +465,35 @@ pub fn form_tuple(atts: &[Attr], values: &[Option<Datum>], tid: Tid) -> Result<V
     }
     let hasnull = values.iter().any(Option::is_none);
     let hoff = if hasnull { 16 } else { 8 };
-    let mut raw = Vec::new();
-    for (a, v) in atts.iter().zip(values) {
-        let big = v.as_ref().filter(|v| {
+    fn big<'v>(a: &Attr, v: &'v Option<Datum>) -> Option<&'v Datum> {
+        v.as_ref().filter(|v| {
             a.len == -1
                 && matches!(a.storage, b'x' | b'm')
                 && v.as_bytes().len() + 4 > TOAST_INDEX_TARGET
-        });
-        // ponytail: always lz4 (default_toast_compression's default); stock
-        // uses the column's attcompression or the session's
-        // default_toast_compression (it reads either back).
-        raw.push(match big {
-            Some(v) => crate::toast::compress_datum(v.as_bytes(), b'l')?,
-            None => None,
-        });
+        })
     }
-    let mut t = vec![0u8; hoff];
+    let mut raw = Vec::new();
+    if atts.iter().zip(values).any(|(a, v)| big(a, v).is_some()) {
+        for (a, v) in atts.iter().zip(values) {
+            // ponytail: always lz4 (default_toast_compression's default); stock
+            // uses the column's attcompression or the session's
+            // default_toast_compression (it reads either back).
+            raw.push(match big(a, v) {
+                Some(v) => crate::toast::compress_datum(v.as_bytes(), b'l')?,
+                None => None,
+            });
+        }
+    }
+    // room for the data as laid out (alignment padding, varlena headers)
+    let room = (atts.iter().zip(values))
+        .map(|(a, v)| match v {
+            None => 0,
+            Some(_) if a.len > 0 => a.len as usize + 7,
+            Some(v) => v.bytes().map_or(8, <[u8]>::len) + 7,
+        })
+        .sum::<usize>();
+    let mut t = Vec::with_capacity(maxalign(hoff + room));
+    t.resize(hoff, 0);
     let mask = crate::heap::fill_data(atts, values, &raw, &mut t, hasnull.then_some(ITUP_HDR))?;
     let size = maxalign(t.len());
     t.resize(size, 0);
@@ -843,33 +856,53 @@ pub(crate) fn truncate(ix: &BtIndex, lastleft: &[u8], firstright: &[u8]) -> Resu
 
 /// `_bt_form_posting`: `base`'s key with `htids` (one TID: a plain tuple).
 pub fn form_posting(base: &[u8], htids: &[Tid]) -> Vec<u8> {
+    let mut raw = vec![0u8; htids.len() * TID_SIZE];
+    for (i, &tid) in htids.iter().enumerate() {
+        write_tid(&mut raw, i * TID_SIZE, tid);
+    }
+    let mut t = Vec::new();
+    form_posting_into(base, &raw, &mut t);
+    t
+}
+
+/// [`form_posting`] into `t` (cleared first), the TIDs as stored
+/// (`ItemPointerData`s, as a posting list holds them).
+pub(crate) fn form_posting_into(base: &[u8], raw: &[u8], t: &mut Vec<u8>) {
+    let n = raw.len() / TID_SIZE;
     let keysize = if is_posting(base) {
         posting_offset(base)
     } else {
         tuple_size(base)
     };
-    let newsize = if htids.len() > 1 {
-        maxalign(keysize + htids.len() * TID_SIZE)
+    let newsize = if n > 1 {
+        maxalign(keysize + raw.len())
     } else {
         keysize
     };
-    let mut t = vec![0u8; newsize];
-    t[..keysize].copy_from_slice(&base[..keysize]);
-    set_size(&mut t, newsize);
-    if htids.len() > 1 {
-        let info = t_info(&t);
-        set_t_info(&mut t, info | INDEX_ALT_TID_MASK);
-        set_tid_off(&mut t, htids.len() as u16 | BT_IS_POSTING);
-        set_tid_block(&mut t, keysize as u32);
-        for (i, &tid) in htids.iter().enumerate() {
-            write_tid(&mut t, keysize + i * TID_SIZE, tid);
-        }
+    t.clear();
+    t.extend_from_slice(&base[..keysize]);
+    t.resize(newsize, 0);
+    set_size(t, newsize);
+    let info = t_info(t);
+    if n > 1 {
+        set_t_info(t, info | INDEX_ALT_TID_MASK);
+        set_tid_off(t, n as u16 | BT_IS_POSTING);
+        set_tid_block(t, keysize as u32);
+        t[keysize..keysize + raw.len()].copy_from_slice(raw);
     } else {
-        let info = t_info(&t);
-        set_t_info(&mut t, info & !INDEX_ALT_TID_MASK);
-        write_tid(&mut t, 0, htids[0]);
+        set_t_info(t, info & !INDEX_ALT_TID_MASK);
+        t[..TID_SIZE].copy_from_slice(&raw[..TID_SIZE]);
     }
-    t
+}
+
+/// A leaf tuple's heap TIDs as stored, appended to `out`.
+pub(crate) fn push_heap_tid_bytes(t: &[u8], out: &mut Vec<u8>) {
+    if is_posting(t) {
+        let at = posting_offset(t);
+        out.extend_from_slice(&t[at..at + nposting(t) * TID_SIZE]);
+    } else {
+        out.extend_from_slice(&t[..TID_SIZE]);
+    }
 }
 
 // --- page items (bufpage.c, for index pages) ---
@@ -1081,9 +1114,26 @@ pub fn mkscankey(ix: &BtIndex, t: &[u8], allequalimage: bool) -> Result<ScanInse
         allequalimage,
         anynullkeys,
         fast: key_fast(ix),
-        inline: Vec::new(),
+        inline: Vec::with_capacity(n),
     };
-    key.prepare(ix, &cache_offsets(&ix.atts));
+    // (cache_offsets of the key columns, on the stack)
+    let mut offs = [0usize; INDEX_MAX_KEYS];
+    let mut nfixed = 0;
+    let mut off = 0;
+    for (a, o) in ix
+        .atts
+        .iter()
+        .take(n)
+        .take_while(|a| a.len > 0)
+        .zip(&mut offs)
+    {
+        let mask = crate::heap::alignby(a.align) - 1;
+        off = (off + mask) & !mask;
+        *o = off;
+        off += a.len as usize;
+        nfixed += 1;
+    }
+    key.prepare(ix, &offs[..nfixed]);
     Ok(key)
 }
 
@@ -1307,6 +1357,7 @@ impl Rel<'_> {
     ) -> Result<()> {
         let mut r = crate::xlog::Record::new(crate::xlog::RM_BTREE_ID, info, self.xid);
         r.main = main;
+        r.blocks.reserve_exact(blocks.len());
         for (id, blk, flags, data) in blocks {
             *r.block(id, self.ix.loc, Fork::Main, blk, flags) = data;
         }

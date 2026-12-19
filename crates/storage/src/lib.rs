@@ -248,6 +248,9 @@ pub struct ClusterState {
     /// smgr / relcache invalidation every backend gets): a session's
     /// [`TargetBlocks`] entry from an earlier count is stale.
     pub(crate) target_gens: std::sync::Mutex<FastMap<RelFileLocator, u64>>,
+    /// Bumped with any relation's forget count: an entry checked at the
+    /// current value is good without a look at `target_gens`.
+    pub(crate) target_epoch: std::sync::atomic::AtomicU64,
     /// Relation files removed by an ended transaction: a catalog snapshot
     /// that still names one is stale ([`Cluster::locator`], [`dropped`]).
     pub(crate) dropped_files: dropped::Registry,
@@ -348,6 +351,7 @@ impl Cluster {
                 record_types: Default::default(),
                 target_blocks: Default::default(),
                 target_gens: Default::default(),
+                target_epoch: Default::default(),
                 bt_heights: Default::default(),
                 bt_meta_gen: Default::default(),
                 dropped_files: Default::default(),
@@ -548,12 +552,15 @@ impl Cluster {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&rel);
         let mut g = self.target_gens.lock().unwrap_or_else(|e| e.into_inner());
+        (self.target_epoch).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *g.entry(rel).or_default() += 1;
     }
 
-    fn target_gen(&self, rel: RelFileLocator) -> u64 {
+    /// `rel`'s forget count and the epoch it was read at.
+    fn target_gen(&self, rel: RelFileLocator) -> (u64, u64) {
         let g = self.target_gens.lock().unwrap_or_else(|e| e.into_inner());
-        g.get(&rel).copied().unwrap_or(0)
+        let epoch = (self.target_epoch).load(std::sync::atomic::Ordering::Acquire);
+        (g.get(&rel).copied().unwrap_or(0), epoch)
     }
 
     pub(crate) fn target_block(&self, rel: RelFileLocator) -> Option<u32> {
@@ -962,7 +969,11 @@ mod tests {
 /// relation's forget count when set ([`Cluster::forget_target_block`]),
 /// and a flag kept with it (a btree's `allequalimage`).
 #[derive(Default, Debug)]
-pub struct TargetBlocks(std::cell::RefCell<FastMap<RelFileLocator, (u32, u64, bool)>>);
+pub struct TargetBlocks(std::cell::RefCell<FastMap<RelFileLocator, TargetEntry>>);
+
+/// A [`TargetBlocks`] entry: block, forget count, flag, and the
+/// [`Cluster::target_epoch`] it was last checked at.
+type TargetEntry = (u32, u64, bool, u64);
 
 impl TargetBlocks {
     pub(crate) fn get(&self, c: &Cluster, rel: RelFileLocator) -> Option<u32> {
@@ -972,12 +983,17 @@ impl TargetBlocks {
     /// [`Self::get`] and the flag set with it; a stale entry goes.
     pub(crate) fn get_with(&self, c: &Cluster, rel: RelFileLocator) -> Option<(u32, bool)> {
         let mut m = self.0.borrow_mut();
-        let (blk, n, flag) = *m.get(&rel)?;
-        if n != c.target_gen(rel) {
-            m.remove(&rel);
-            return None;
+        let e = m.get_mut(&rel)?;
+        // (no relation's target forgotten since the last check: no lock)
+        if e.3 != c.target_epoch.load(std::sync::atomic::Ordering::Acquire) {
+            let (n, epoch) = c.target_gen(rel);
+            if n != e.1 {
+                m.remove(&rel);
+                return None;
+            }
+            e.3 = epoch;
         }
-        Some((blk, flag))
+        Some((e.0, e.2))
     }
 
     pub(crate) fn set(&self, c: &Cluster, rel: RelFileLocator, blk: u32) {
@@ -992,7 +1008,8 @@ impl TargetBlocks {
         if m.get(&rel).is_some_and(|e| e.0 == blk && e.2 == flag) {
             return;
         }
-        m.insert(rel, (blk, c.target_gen(rel), flag));
+        let (n, epoch) = c.target_gen(rel);
+        m.insert(rel, (blk, n, flag, epoch));
     }
 
     pub(crate) fn forget(&self, rel: RelFileLocator) {

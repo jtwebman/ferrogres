@@ -2605,7 +2605,8 @@ fn insert_entries_of<'i>(
             continue;
         }
         let dup = || ix.dup_error(cx, &values);
-        let w = cx.wait("");
+        // (only a unique check waits: no lock_timeout lookup per entry otherwise)
+        let w = ix.bt.unique.then(|| cx.wait(""));
         if no_dup && ix.bt.unique {
             // UNIQUE_CHECK_PARTIAL
             spec_conflict |= !nbtree::insert::insert_partial(cx.xact, &ix.bt, heap, &values, tid)?;
@@ -2614,7 +2615,7 @@ fn insert_entries_of<'i>(
             // its unique_key_recheck trigger
             nbtree::insert::insert_wait(
                 cx.xact,
-                Some(&w),
+                w.as_ref(),
                 &ix.bt,
                 heap,
                 &values,

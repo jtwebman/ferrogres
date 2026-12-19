@@ -574,6 +574,16 @@ impl Rel<'_> {
             return Ok(low);
         }
         if !st.bounds_valid {
+            // An append (ascending keys: serials, timestamps, COPY of
+            // sorted data) goes after the last item: one compare instead of
+            // the search, with the bounds the search would leave (no item
+            // equal, so no posting list split).
+            if compare(ix, &st.key, p, high)? >= 1 {
+                st.low = high + 1;
+                st.stricthigh = high + 1;
+                st.bounds_valid = true;
+                return Ok(high + 1);
+            }
             high += 1;
         }
         let mut stricthigh = high;
@@ -862,9 +872,7 @@ impl Rel<'_> {
         checkingunique: bool,
         mut uniquedup: bool,
     ) -> Result<()> {
-        // (on a copy, written back with each pass's record: rare)
-        let mut page = self.read(st.blk)?;
-        let p = &page[..];
+        let p = self.held(st.blk)?;
         let dead: Vec<u16> = (first_data_key(p)..=page::max_offset(p))
             .filter(|&o| item_is_dead(p, o))
             .collect();
@@ -873,7 +881,11 @@ impl Rel<'_> {
             loc: hloc,
             horizon: c.removable_horizon(hloc, top),
         };
+        // The deletion passes work on a copy, written back with each
+        // pass's record (rare); deduplication alone changes the page in place.
+        let mut copy: Option<Page> = None;
         if !dead.is_empty() {
+            let page = copy.insert(self.read(st.blk)?);
             let h = heap(self.c);
             super::delete::simpledel_pass(self, st.blk, &mut page[..], &h, &dead, &st.itup)?;
             st.bounds_valid = false;
@@ -888,17 +900,39 @@ impl Rel<'_> {
         st.bounds_valid = false;
         let bottomup = st.unchanged || uniquedup;
         if bottomup {
+            let page = match &mut copy {
+                Some(p) => p,
+                None => copy.insert(self.read(st.blk)?),
+            };
             let h = heap(self.c);
             if super::delete::bottomupdel_pass(self, st.blk, &mut page[..], &h, st.itemsz)? {
                 return Ok(());
             }
         }
-        if self.ix.deduplicate
-            && st.key.allequalimage
-            && let Some(intervals) =
-                dedup_pass(self.ix, &mut page[..], &st.itup, st.itemsz, bottomup)?
-        {
-            self.write(st.blk, &page[..])?;
+        if !self.ix.deduplicate || !st.key.allequalimage {
+            return Ok(());
+        }
+        let intervals = match &mut copy {
+            Some(page) => {
+                let iv = dedup_pass(self.ix, &mut page[..], &st.itup, st.itemsz, bottomup)?;
+                if iv.is_some() {
+                    self.write(st.blk, &page[..])?;
+                }
+                iv
+            }
+            None => {
+                // in place: an unchanged page is no unlogged change
+                let (ix, loc) = (self.ix, self.ix.loc);
+                let before = self.pool.has_unlogged(loc, Fork::Main, st.blk);
+                let page = self.held_mut(st.blk)?;
+                let iv = dedup_pass(ix, &mut page[..], &st.itup, st.itemsz, bottomup)?;
+                if iv.is_none() && !before {
+                    self.pool.skip_wal(loc, Fork::Main, st.blk);
+                }
+                iv
+            }
+        };
+        if let Some(intervals) = intervals {
             // xl_btree_dedup {nintervals}; the intervals (baseoff, nitems)
             // on the page's block
             let mut main = Vec::new();
@@ -1004,23 +1038,27 @@ impl Rel<'_> {
         }
         // xl_btree_insert {offnum}; the new item (or postingoff and the
         // original item) on the page's block.
-        let mut main = Vec::new();
-        main.u16(newitemoff);
-        let mut data = Vec::new();
-        let info = match (&origitup, cbuf) {
+        let main = newitemoff.to_le_bytes().to_vec();
+        let (info, data) = match (origitup, cbuf) {
             (Some(o), _) => {
+                let mut data = Vec::with_capacity(2 + tuple_size(&o));
                 data.u16(postingoff as u16);
-                data.extend_from_slice(&o[..tuple_size(o)]);
-                XLOG_BTREE_INSERT_POST
+                data.extend_from_slice(&o[..tuple_size(&o)]);
+                (XLOG_BTREE_INSERT_POST, data)
             }
-            (None, None) => XLOG_BTREE_INSERT_LEAF,
-            (None, Some(_)) if meta.is_some() => XLOG_BTREE_INSERT_META,
-            (None, Some(_)) => XLOG_BTREE_INSERT_UPPER,
+            (None, c) => {
+                let info = match c {
+                    None => XLOG_BTREE_INSERT_LEAF,
+                    Some(_) if meta.is_some() => XLOG_BTREE_INSERT_META,
+                    Some(_) => XLOG_BTREE_INSERT_UPPER,
+                };
+                // (the item itself is the data: no copy)
+                itup.truncate(tuple_size(&itup));
+                (info, itup)
+            }
         };
-        if origitup.is_none() {
-            data.extend_from_slice(&itup[..tuple_size(&itup)]);
-        }
-        let mut blocks = vec![(0, blk, REGBUF_STANDARD | force, data)];
+        let mut blocks = Vec::with_capacity(3);
+        blocks.push((0, blk, REGBUF_STANDARD | force, data));
         if let (Some(c), Some(f)) = (cbuf, cforce) {
             blocks.push((1, c, REGBUF_STANDARD | f, Vec::new()));
         }
@@ -1507,10 +1545,14 @@ pub(crate) struct Dedup {
     pub maxpostingsize: usize,
     pub base: Vec<u8>,
     pub basetupsize: usize,
-    pub htids: Vec<Tid>,
+    /// The pending heap TIDs as stored (`ItemPointerData`s), copied in and
+    /// out of posting lists as they are.
+    pub htids: Vec<u8>,
     pub nitems: usize,
     pub phystupsize: usize,
     pub nintervals: usize,
+    /// The posting list [`Self::finish_pending`] forms (its room reused).
+    posting: Vec<u8>,
 }
 
 impl Dedup {
@@ -1525,13 +1567,19 @@ impl Dedup {
             nitems: 0,
             phystupsize: 0,
             nintervals: 0,
+            posting: Vec::new(),
         }
+    }
+
+    /// The number of pending heap TIDs.
+    pub fn nhtids(&self) -> usize {
+        self.htids.len() / TID_SIZE
     }
 
     /// `_bt_dedup_start_pending`.
     pub fn start_pending(&mut self, base: &[u8]) {
         self.htids.clear();
-        push_heap_tids(base, &mut self.htids);
+        push_heap_tid_bytes(base, &mut self.htids);
         self.basetupsize = if is_posting(base) {
             posting_offset(base)
         } else {
@@ -1546,17 +1594,24 @@ impl Dedup {
     /// `_bt_dedup_save_htid`.
     pub fn save_htid(&mut self, t: &[u8]) -> bool {
         let ntids = if is_posting(t) { nposting(t) } else { 1 };
-        let merged = maxalign(self.basetupsize + (self.htids.len() + ntids) * TID_SIZE);
+        let merged = maxalign(self.basetupsize + (self.nhtids() + ntids) * TID_SIZE);
         if merged > self.maxpostingsize {
-            if self.htids.len() > 50 {
+            if self.nhtids() > 50 {
                 self.nmaxitems += 1;
             }
             return false;
         }
         self.nitems += 1;
-        push_heap_tids(t, &mut self.htids);
+        push_heap_tid_bytes(t, &mut self.htids);
         self.phystupsize += maxalign(tuple_size(t)) + ITEMID;
         true
+    }
+
+    /// The pending items as one posting list (`_bt_form_posting`), in a
+    /// buffer reused from one call to the next.
+    pub(crate) fn form_posting(&mut self) -> &[u8] {
+        form_posting_into(&self.base, &self.htids, &mut self.posting);
+        &self.posting
     }
 
     /// `_bt_dedup_finish_pending`: add the pending item to `newpage`.
@@ -1569,9 +1624,9 @@ impl Dedup {
             }
             0
         } else {
-            let fin = form_posting(&self.base, &self.htids);
-            let n = tuple_size(&fin);
-            if !add_item(newpage, &fin, n, off) {
+            let fin = self.form_posting();
+            let n = tuple_size(fin);
+            if !add_item(newpage, fin, n, off) {
                 return Err(dedup_failed());
             }
             self.nintervals += 1;

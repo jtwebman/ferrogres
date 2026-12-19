@@ -1918,6 +1918,9 @@ impl Pool {
     /// Put back the pages `pick` picks (`UnlockReleaseBuffer`); one with
     /// no frame is written out now if dirty (an eviction).
     fn return_held_where(&mut self, pick: &dyn Fn(&Tag) -> bool) {
+        if self.held.is_empty() {
+            return;
+        }
         let tags: Vec<Tag> = self.held.keys().filter(|t| pick(t)).copied().collect();
         for tag in tags {
             self.return_one(tag);
@@ -2919,18 +2922,28 @@ impl Buffers {
             pool.hold(&self.smgr, tag, false)?;
         }
         let lsn = {
-            let pages: Vec<&[u8]> = (rec.blocks.iter())
-                .map(|b| {
-                    let tag = (b.rel, b.fork, b.blk);
-                    match copies.get(&tag) {
-                        Some(p) => &p[..],
-                        None => &pool.held[&tag].page[..],
-                    }
-                })
-                .collect();
-            let a = xlog::assemble_for(rec, &pages, &pool.io);
+            let page_of = |b: &xlog::BlockRef| {
+                let tag = (b.rel, b.fork, b.blk);
+                match copies.get(&tag) {
+                    Some(p) => &p[..],
+                    None => &pool.held[&tag].page[..],
+                }
+            };
+            // (on the stack: a record has at most MAX_BLOCKS blocks)
+            let mut on_stack: [&[u8]; xlog::MAX_BLOCKS] = [&[]; xlog::MAX_BLOCKS];
+            let many: Vec<&[u8]>;
+            let pages: &[&[u8]] = if rec.blocks.len() <= xlog::MAX_BLOCKS {
+                for (p, b) in on_stack.iter_mut().zip(&rec.blocks) {
+                    *p = page_of(b);
+                }
+                &on_stack[..rec.blocks.len()]
+            } else {
+                many = rec.blocks.iter().map(page_of).collect();
+                &many
+            };
+            let a = xlog::assemble_for(rec, pages, &pool.io);
             self.with_wal(true, |w, smgr| {
-                xlog::insert_counted(w, smgr, a, rec, &pages, &pool.io)
+                xlog::insert_counted(w, smgr, a, rec, pages, &pool.io)
             })?
         };
         for b in &rec.blocks {
