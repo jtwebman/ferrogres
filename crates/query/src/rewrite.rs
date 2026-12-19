@@ -329,7 +329,12 @@ fn rewrite_query(
             vec![],
         ));
     }
-    if q.result_relation > 0 && q.result_select.is_none() {
+    // (only row security asks, of a table with it or one a view expands to)
+    if q.result_relation > 0
+        && q.result_select.is_none()
+        && let RteKind::Relation { relid, relkind, .. } = q.rte(q.result_relation).kind
+        && (relkind == b'v' || cat.rel(relid).is_none_or(|r| r.relrowsecurity))
+    {
         q.result_select = Some(crate::rowsecurity::reads_result(&q));
     }
     values_defaults(cat, sp, &mut q)?;
