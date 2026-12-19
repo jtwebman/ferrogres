@@ -619,7 +619,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q17 within ~1.15x stock on Linux serial and default (scripts/linux-check.sh bench with FERRO_BENCH="tpch 3 17"), md5 = stock.
 
 ### P5-87 TPC-H residue on Linux (Q10, Q15, Q7, Q2, Q1, Q12, Q18, Q21)
-- status: todo
+- status: doing (p5-87a, slice a: Q1)
 - deps: P5-86 (shares the scan/hash paths)
 - owns: crates/query/src/exec
 - do: from P5-32d: serial Q10 1.37, Q15 1.32, Q12 1.23, Q18 1.23, Q19 1.23, Q21 1.17, Q1 1.18 (largest: 0.42 s of the 1.52 s total serial gap); default Q7 1.32, Q2 1.31, Q10 1.36, Q8 1.28, Q11 1.38 (50 ms). Profile each on Linux (`FERRO_PROFILE=tpch:10:serial ...`) against stock's perf of the same query; split into one task per query where the causes differ. Q1 first (biggest absolute): per-row numeric/agg transition cost.
