@@ -584,47 +584,26 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - do: a Rust API (and a C ABI later) that opens a single-file database or a data directory in-process, runs SQL on sessions without the wire protocol, returns rows/errors; optional socket listener so other processes can connect. Creates the database on first open (no initdb step).
 - done when: an example opens app.db, creates a table, inserts and queries, closes, reopens with the data there; a small in-process vs socket latency number.
 
-### P6-4 multi-node sync: HLC commit timestamps
+### P6-4 local-first read sync: filtered per-client streams and catch-up
 - status: todo
-- deps: none
-- owns: crates/storage (commit_ts, xact), crates/server logrep apply
-- do: plan.md phase 6 "multi-node sync" option. Hybrid logical clock per node (shared state, no globals): commit stamps (wall us, counter, node id), max(local, received)+1 on applying a remote change, max-drift GUC (warn, then refuse writes). Store it where commit_ts keeps per-xact timestamps; carry it in the logical stream (origin message or a pgoutput extension negotiated by protocol option, stock subscribers unaffected).
-- done when: two nodes with skewed clocks (fake clock source in tests) order commits causally; stock logical replication tests unchanged.
-
-### P6-5 multi-node sync: last-writer-wins apply with tombstones
-- status: todo
-- deps: P6-4
-- owns: crates/server logrep apply/conflict code, crates/storage (tombstone store)
-- do: subscription option for LWW: on insert_exists/update_exists/update_origin_differs keep the higher HLC; deleted keys keep (key, HLC) tombstones (retention GUC) so late updates/inserts lose to a newer delete; incoming FK children of tombstoned parents deleted on apply. Bidirectional setup with origin = none.
-- done when: 3-node test (random concurrent inserts/updates/deletes, partitions healed) converges to identical table contents on every node.
-
-### P6-6 multi-node sync: schema rules for the mode
-- status: todo
-- deps: P6-5
-- owns: crates/catalog (DDL checks), crates/query (analysis warning)
-- do: when a table is in a multi-master publication: reject sequences/serial/identity defaults, unique constraints/indexes and exclusion constraints other than a primary key of a unique id type (uuid, ulid, Snowflake bigint), and FKs without ON DELETE CASCADE (errors at CREATE/ALTER and when adding the table to the publication); WARNING on UPDATE SET col = expr reading the row's plain columns (strict GUC turns it into an error). DEVIATIONS.md entry.
-- done when: stock tests unchanged outside the mode; mode tests for each rule.
-
-### P6-7 unique id generators and the CRDT counter type
-- status: todo
-- deps: P6-4 (Snowflake ids use the HLC)
-- owns: crates/extras (ferrogres_extras)
-- do: uuidv7()/gen_random_uuid() already stock; add ulid type + generator, Snowflake-style bigint (HLC ms + node id + counter); `counter` type (PN-counter: per-node increment/decrement sums) whose `c = c + n` updates replicate as deltas and merge by sum.
-- done when: generators unique under concurrency across nodes; counter converges in the P6-5 3-node test with concurrent increments.
-
-### P6-8 multi-node sync: filtered client sync and catch-up
-- status: todo
-- deps: P6-5
+- deps: none (P6-2/P6-3 for app.db clients)
 - owns: crates/server logrep (walsender side), publication filtering
-- do: per-client publications driven by the user's RLS (row filter + column list), upstream writes permission-checked like normal statements; per-client slot with a retention limit, re-snapshot past it; client copy bootstrap from a snapshot.
-- done when: two clients with different RLS see only their rows; an offline client catches up, one past retention re-snapshots.
+- do: plan.md phase 6 "local-first read sync" option. Per-client publication driven by the user's RLS (row filter + column list), initial snapshot bootstrap of a client copy, per-client slot with a retention limit (re-snapshot past it), DDL on a synced table re-snapshots that table for its clients.
+- done when: two clients with different RLS see only their rows and follow server changes; an offline client catches up, one past retention re-snapshots; ALTER TABLE on a synced table reaches clients.
 
-### P6-9 multi-node sync: WebSocket transport + browser/app.db/server test
+### P6-5 local-first read sync: WebSocket transport + browser/app.db/server test
 - status: todo
-- deps: P6-8, P6-2, WASM build
+- deps: P6-4, P6-2, WASM build
 - owns: new transport module, crates/embed
-- do: replication protocol over WebSocket (server endpoint + client side in the embedded/WASM build); end-to-end test: WASM copy, single-file app.db, server, writes on all three converge in near real time.
-- done when: the three-copy test converges; latency number recorded.
+- do: replication protocol (and normal queries) over WebSocket: server endpoint + client side in the embedded/WASM build; end-to-end test with a WASM copy, a single-file app.db and the server.
+- done when: both client copies follow server writes in near real time; latency number recorded.
+
+### P6-6 local-first: optimistic writes through the server
+- status: todo
+- deps: P6-5
+- owns: crates/embed (client write path)
+- do: client sends its transaction to the server as a normal transaction; meanwhile applies it locally as a pending overlay (visible to local reads), replaced by the confirmed rows from the stream or dropped on server error (error returned to the app). Offline: queue pending transactions, send in order on reconnect, each may fail independently.
+- done when: local read-your-writes before confirmation; rejected write (constraint/RLS) rolls back locally; offline queue replays in order.
 ## Phase 7 — Rust client, psql, pg_dump
 
 - P7-x Branding: list every user-visible "PostgreSQL" string (messages, `version()`, banners); change only what clients don't parse (keep `server_version`/ParameterStatus as stock for driver compatibility), each with a `DEVIATIONS.md` entry + `tests/overrides/` file. Do it once the suite mostly passes.
