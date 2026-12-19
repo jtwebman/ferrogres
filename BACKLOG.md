@@ -513,7 +513,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q13/Q17 serial+default before/after on Linux; per-worker row split like stock's; md5 = stock.
 
 ### P5-72 COPY into an indexed table (1.41-1.57x): btree inserts by leaf run
-- status: todo
+- status: doing (p5-72)
 - deps: none
 - owns: crates/storage (nbtree insert), crates/query copy.rs
 - do: from P5-32c: COPY lineitem with btree on l_orderkey: 46% btree insert, 27% CSV parse. Stock inserts one index tuple at a time too, so first compare per-insert cost (re-profile with the +lse fix): leaf binary search, index tuple build allocations (P5-59: 5%), dedup passes (5%), WAL record assembly. Then consider keeping the leaf locked across consecutive inserts into the same rightmost leaf only if stock-identical WAL can be kept (one INSERT_LEAF per tuple).
