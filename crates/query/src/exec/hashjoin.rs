@@ -340,6 +340,9 @@ impl Table {
 
 pub struct HashJoin {
     jointype: JoinType,
+    /// `js.single_match`: an outer row joins its first matching inner row
+    /// only (inner unique, semi join).
+    single_match: bool,
     outer: Node,
     inner: Option<Node>,
     /// Where the Hash node's statistics go.
@@ -587,6 +590,7 @@ impl<'a> HashJoin {
             hashclauses,
             joinqual,
             qual,
+            inner_unique,
             ..
         } = plan
         else {
@@ -707,6 +711,7 @@ impl<'a> HashJoin {
         let lazy = outer_keys.iter().all(|k| k.0.slots(&mut keys)) && outer_node.defer(&keys);
         Ok(HashJoin {
             jointype: *jointype,
+            single_match: inner_unique.is_some() || *jointype == JoinType::Semi,
             outer: outer_node,
             lazy,
             inner: Some(init(cx, hash_plan)?),
@@ -1220,8 +1225,14 @@ impl<'a> HashJoin {
                 // The outer row's last candidate takes the outer row (no
                 // clone of its values); the others get a copy in a
                 // recycled buffer. Put back below when not returned.
-                *pos = tab.find(*h, tab.next(j));
-                let last = *pos == NONE;
+                // With single_match every candidate may be the last: the
+                // next is looked for only when this one doesn't match.
+                let single = self.single_match;
+                *pos = match single {
+                    true => j,
+                    false => tab.find(*h, tab.next(j)),
+                };
+                let last = single || *pos == NONE;
                 let olen = outer.len();
                 let mut row = match last {
                     true => std::mem::take(outer),
@@ -1246,28 +1257,25 @@ impl<'a> HashJoin {
                     *matched = true;
                     // matches nodeHashjoin.c ExecHashJoinImpl HJ_SCAN_BUCKET
                     let seen = mark(&mut self.t, &self.par, j);
-                    match self.jointype {
-                        JoinType::RightSemi if seen => {
-                            put_back(row);
-                            continue;
-                        }
-                        JoinType::Anti => {
+                    let jt = self.jointype;
+                    if !(jt == JoinType::RightSemi && seen) {
+                        // ExecHashJoinImpl: anti joins and single_match go
+                        // on with the next outer row
+                        if jt == JoinType::Anti || single {
                             *pos = NONE;
-                            put_back(row);
-                            continue;
                         }
-                        JoinType::RightAnti => {
-                            put_back(row);
-                            continue;
+                        if !matches!(jt, JoinType::Anti | JoinType::RightAnti)
+                            && qual_n(&self.qual, &row, cx, 2)?
+                        {
+                            return Ok(Some(row));
                         }
-                        JoinType::Semi => *pos = NONE,
-                        _ => {}
-                    }
-                    if qual_n(&self.qual, &row, cx, 2)? {
-                        return Ok(Some(row));
                     }
                 }
                 put_back(row);
+                if *pos == j {
+                    let tab = Tab::of(&self.t, &self.par);
+                    *pos = tab.find(*h, tab.next(j));
+                }
             }
             let (outer, _, _, matched, lacks) = self.cur.take().unwrap();
             if fill_outer && !matched {
