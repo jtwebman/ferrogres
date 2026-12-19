@@ -349,7 +349,8 @@ impl VmBuffer {
             }
             (_, n, _) => {
                 *n += 1;
-                (self.c.buffers).read_frame(i, self.rel, Fork::Vm, b, |p| p[page::HEADER_SIZE + byte])
+                (self.c.buffers)
+                    .read_frame(i, self.rel, Fork::Vm, b, |p| p[page::HEADER_SIZE + byte])
             }
         };
         let bits = bits.map(|v| v >> ((rest % 4) * 2));
@@ -376,7 +377,8 @@ impl VmBuffer {
             self.cur = self.pins.len();
             self.pins.push((map_blk, i));
             self.reads.push((0, 0, false));
-            self.copy.resize(self.pins.len() * (VM_PER_PAGE as usize / 4), 0);
+            self.copy
+                .resize(self.pins.len() * (VM_PER_PAGE as usize / 4), 0);
         } else {
             self.cur = self.victim;
             self.victim = (self.victim + 1) % VM_PINS;

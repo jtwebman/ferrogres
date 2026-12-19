@@ -2258,7 +2258,9 @@ impl ExprState {
                 strict: true,
                 args,
             } if matches!(args[..], [ExprState::Slot(_)]) => {
-                let [ExprState::Slot(i)] = args[..] else { unreachable!() };
+                let [ExprState::Slot(i)] = args[..] else {
+                    unreachable!()
+                };
                 match &row[i] {
                     Some(x) => f(std::slice::from_ref(x)).map(Some),
                     None => Ok(None),
