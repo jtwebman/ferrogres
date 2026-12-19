@@ -541,7 +541,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: per-xact bucket table before/after on Linux (P5-70 method, build/scratch/p570/); stock binary green.
 
 ### P5-76 DROP's buffer pool scan: per-block lookups for small relations
-- status: todo
+- status: doing (p5-76)
 - deps: P5-74
 - owns: crates/storage (bufmgr Pool::forget / unmap_where)
 - do: from P5-73: DROP/TRUNCATE call Pool::forget -> unmap_where, which walks the whole buffer map keyed (RelFileLocator, Fork, u32): 1.4% of the create/drop loop on macOS, 4.95% in the P5-32c Linux profile. Stock (bufmgr.c DropRelationsAllBuffers / FindAndDropRelationBuffers) looks up each block when the relation's blocks total under BUF_DROP_FULL_SCAN_THRESHOLD (NBuffers/32), else scans once for all relations. Do the same on top of whatever map P5-74 leaves; then the create/drop number on Linux (P5-73 had none).
