@@ -853,6 +853,9 @@ struct IndexCols {
     /// The index columns to deform, and the buffer they go to.
     natts: usize,
     vals: std::cell::RefCell<Row>,
+    /// `cols` are the index's first `natts` columns, in order (no name
+    /// padding): the row is the deformed columns.
+    direct: bool,
 }
 
 impl IndexCols {
@@ -873,10 +876,15 @@ impl IndexCols {
             })
             .collect::<Option<Vec<_>>>()?;
         let natts = cols.iter().map(|&(j, _)| j + 1).max().unwrap_or(0);
+        let direct = cols
+            .iter()
+            .enumerate()
+            .all(|(i, &(j, name))| i == j && !name);
         Some(IndexCols {
             cols,
             natts,
             vals: Default::default(),
+            direct,
         })
     }
 
@@ -884,6 +892,11 @@ impl IndexCols {
     fn row(&self, bt: &BtIndex, itup: &[u8], mut out: Row) -> Result<Row> {
         out.clear();
         if self.natts == 0 {
+            return Ok(out);
+        }
+        // (the usual case: the leading columns in order, deformed in place)
+        if self.direct {
+            bt.deform_into(itup, self.natts, &mut out)?;
             return Ok(out);
         }
         let vals = &mut *self.vals.borrow_mut();
