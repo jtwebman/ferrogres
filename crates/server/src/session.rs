@@ -1602,10 +1602,15 @@ fn set_log_query(log: &crate::elog::Log, q: &str) {
         x.query = Some(q.to_string());
         // ps display: the first word of the command, like a command tag
         // ponytail: not the real tag (CREATE TABLE shows CREATE)
-        // (its buffer reused: per statement; uppercasing is per character)
+        // (its buffer reused: per statement)
         let word = q.split_whitespace().next().unwrap_or("");
         x.ps.clear();
-        x.ps.extend(word.chars().flat_map(char::to_uppercase));
+        if word.is_ascii() {
+            x.ps.push_str(word);
+            x.ps.make_ascii_uppercase();
+        } else {
+            x.ps.push_str(&word.to_uppercase());
+        }
     });
 }
 

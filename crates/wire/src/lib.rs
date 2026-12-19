@@ -243,10 +243,14 @@ pub fn read_body(r: &mut impl Read, max_len: usize) -> Result<Vec<u8>, Error> {
     if len < 4 || len > max_len {
         return Err(comm("invalid message length"));
     }
-    // Grow as data arrives instead of trusting the length up front (past
-    // 64 kB: a usual message is read in one go, without the doubling
-    // reads and probes from empty).
-    let mut body = Vec::with_capacity((len - 4).min(1 << 16));
+    // A usual message is read in one go; past 64 kB, grow as data arrives
+    // instead of trusting the length up front.
+    if len - 4 <= 1 << 16 {
+        let mut body = vec![0; len - 4];
+        read_full(r, &mut body, "incomplete message from client")?;
+        return Ok(body);
+    }
+    let mut body = Vec::new();
     r.by_ref().take(len as u64 - 4).read_to_end(&mut body)?;
     if body.len() != len - 4 {
         return Err(comm("incomplete message from client"));
