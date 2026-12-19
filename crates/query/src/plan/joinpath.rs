@@ -4766,7 +4766,7 @@ impl<'a> Solver<'_, 'a> {
                 Vec::new(),
                 e,
                 !self.en.nestloop as u32,
-                &pathkeys,
+                pathkeys,
             );
             // get_memoize_path: with a unique inner side, every
             // qual of the join must be the scan's
@@ -4814,7 +4814,7 @@ impl<'a> Solver<'_, 'a> {
                     Vec::new(),
                     e,
                     !self.en.nestloop as u32,
-                    &pathkeys,
+                    pathkeys,
                 );
             }
         }
