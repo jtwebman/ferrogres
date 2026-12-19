@@ -368,7 +368,7 @@ impl ExecCx<'_> {
 
     /// The session's shared block hits and reads ([`Self::blocks`]) and
     /// temp blocks read and written so far, in one read.
-    fn usage(&self) -> [i64; 4] {
+    pub(super) fn usage(&self) -> [i64; 4] {
         let Some(e) = self.io.env else {
             return [0; 4];
         };
