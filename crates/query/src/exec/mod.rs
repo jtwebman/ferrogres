@@ -3821,3 +3821,34 @@ impl types::SupportCx for ExecCx<'_> {
             .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "function %u returned NULL", proc))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ExprState, scan_stages};
+    use storage::heap::Attr;
+
+    /// Columns int4, numeric, int4, bpchar (lineitem's shape): a qual on
+    /// column 4 deforms only that; the by-value column 1 the row returns
+    /// comes along with the first stage only when the quals read the row
+    /// (a direct scan reads it after the quals, where the walk put it).
+    #[test]
+    fn byval_columns_wait_in_direct_scans() {
+        let a = |len: i16, byval| Attr {
+            name: String::new(),
+            typid: 0,
+            len,
+            byval,
+            align: b'i',
+            storage: b'p',
+        };
+        let desc = [a(4, true), a(-1, false), a(4, true), a(-1, false)];
+        let cols = [1, 2, 4];
+        // direct: the qual reads attno - 1; else row position 2
+        let direct = scan_stages(&cols, &desc, &[ExprState::Slot(3)], false, true);
+        assert_eq!(direct[0], (vec![false, false, false, true], vec![2]));
+        assert_eq!(direct[1], (vec![true, true], vec![0, 1]));
+        let rows = scan_stages(&cols, &desc, &[ExprState::Slot(2)], false, false);
+        assert_eq!(rows[0], (vec![true, false, false, true], vec![0, 2]));
+        assert_eq!(rows[1], (vec![false, true], vec![1]));
+    }
+}
