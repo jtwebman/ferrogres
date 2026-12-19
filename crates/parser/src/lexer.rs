@@ -154,10 +154,46 @@ fn is_dolq_cont(c: u8) -> bool {
 }
 fn is_op_char(c: u8) -> bool {
     // (a match, not `contains`: that is a memchr call per character)
-    matches!(c, b'~' | b'!' | b'@' | b'#' | b'^' | b'&' | b'|' | b'`' | b'?' | b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'=')
+    matches!(
+        c,
+        b'~' | b'!'
+            | b'@'
+            | b'#'
+            | b'^'
+            | b'&'
+            | b'|'
+            | b'`'
+            | b'?'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'<'
+            | b'>'
+            | b'='
+    )
 }
 fn is_self(c: u8) -> bool {
-    matches!(c, b',' | b'(' | b')' | b'[' | b']' | b'.' | b';' | b':' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'<' | b'>' | b'=')
+    matches!(
+        c,
+        b',' | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'.'
+            | b';'
+            | b':'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'^'
+            | b'<'
+            | b'>'
+            | b'='
+    )
 }
 
 pub(crate) fn is_surrogate_first(c: u32) -> bool {

@@ -66,7 +66,11 @@ const fn kw_hash(w: &[u8], fold: bool) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     let mut i = 0;
     while i < w.len() {
-        let b = if fold { w[i].to_ascii_lowercase() } else { w[i] };
+        let b = if fold {
+            w[i].to_ascii_lowercase()
+        } else {
+            w[i]
+        };
         h = (h ^ b as u32).wrapping_mul(0x0100_0193);
         i += 1;
     }

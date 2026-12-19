@@ -60,6 +60,7 @@ pub(crate) fn query_rewrite(
 /// query with nothing for [`fire_rir_rules`] to do: no rule actions, views,
 /// sublinks or row security brought relations in (SQL-function inlining
 /// takes no FROM or sublinks), so `AcquireRewriteLocks` has nothing new to lock.
+#[allow(clippy::vec_box)]
 pub(crate) fn query_rewrite_plain(
     cat: &CatalogSnapshot,
     sp: &SearchPath,
