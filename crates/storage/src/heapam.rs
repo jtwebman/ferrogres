@@ -168,11 +168,45 @@ pub struct IndexFetch {
     c: std::sync::Arc<Cluster>,
     rel: RelFileLocator,
     pin: Option<crate::BufPin>,
+    /// In-place fetches from the pinned block so far.
+    seen: std::cell::Cell<u32>,
+    /// The pinned block's page, copied at its [`COPY_AT`]th fetch (`Some`
+    /// while it holds that block), and the snapshot it is good for.
+    copy: std::cell::RefCell<Option<crate::bufmgr::Page>>,
+    copied: std::cell::Cell<Option<SnapKey>>,
 }
+
+/// What decides an MVCC snapshot's answers, for reusing a page copy:
+/// two snapshots with equal keys see the same (xids below `xmax` only
+/// leave `xip`/`subxip` as they finish, none join), so a copy made while
+/// one was in use answers for the other: every later change to the page
+/// is by a transaction both see as running, or by our own commands at or
+/// past `curcid`.
+type SnapKey = (TransactionId, TransactionId, CommandId, usize, usize, bool);
+
+fn snap_key(s: &crate::xact::Snapshot) -> SnapKey {
+    (s.xmin, s.xmax, s.curcid, s.xip.len(), s.subxip.len(), s.suboverflowed)
+}
+
+/// At which fetch from one pinned block [`IndexFetch::hot_search_in_place`]
+/// copies the page and reads later tuples from the copy, without the
+/// frame's share lock. Index scans along a correlated index fetch dozens
+/// of tuples per block; parallel participants scanning the same blocks
+/// otherwise take that lock once per tuple each and bounce its cache line
+/// between them (TPC-H Q18's three full lineitem index scans: the lock was
+/// ~15% of their time). A block read once or twice is never copied.
+const COPY_AT: u32 = 3;
 
 impl IndexFetch {
     pub fn new(c: std::sync::Arc<Cluster>, rel: RelFileLocator) -> IndexFetch {
-        IndexFetch { c, rel, pin: None }
+        IndexFetch {
+            c,
+            rel,
+            pin: None,
+            seen: Default::default(),
+            copy: Default::default(),
+            copied: Default::default(),
+        }
     }
 
     /// `ReleaseAndReadBuffer` + `heap_page_prune_opt`: pin block `blk`
@@ -200,6 +234,8 @@ impl IndexFetch {
 
     /// Let go of the block pinned (`heapam_index_fetch_reset`).
     pub fn release(&mut self) {
+        self.seen.set(0);
+        self.copied.set(None);
         if let Some(p) = self.pin.take() {
             self.c.unpin(p);
         }
@@ -234,6 +270,7 @@ impl IndexFetch {
     pub(crate) fn hot_search_in_place<R>(
         &self,
         tid: Tid,
+        snapshot: &crate::xact::Snapshot,
         visible: impl FnOnce(&HeapTuple<&[u8]>) -> Result<Option<bool>>,
         f: impl FnOnce(&HeapTuple<&[u8]>) -> Result<R>,
     ) -> Option<Result<Option<R>>> {
@@ -265,6 +302,22 @@ impl IndexFetch {
                 Ok(Some(false)) => None,
             }
         };
+        let n = self.seen.get() + 1;
+        self.seen.set(n);
+        let snap = snap_key(snapshot);
+        if self.copied.get() == Some(snap) {
+            return read(&self.copy.borrow().as_ref().unwrap()[..]);
+        }
+        if n >= COPY_AT {
+            // (a copy made under another snapshot is taken again)
+            let mut copy = self.copy.borrow_mut();
+            let buf = copy.get_or_insert_with(|| Box::new([0; BLCKSZ]));
+            (self.c.buffers).read_frame(p.frame?, self.rel, Fork::Main, blk, |p| {
+                buf.copy_from_slice(p)
+            })?;
+            self.copied.set(Some(snap));
+            return read(&buf[..]);
+        }
         (self.c.buffers).read_frame(p.frame?, self.rel, Fork::Main, blk, read)?
     }
 
