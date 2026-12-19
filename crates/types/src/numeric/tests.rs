@@ -182,6 +182,115 @@ fn small_paths_match_var() {
     }
 }
 
+#[test]
+fn small_num_chains_match_packed_steps() {
+    // The executor's `(a - b) * c` / `(a + b) * c` without packing in
+    // between (SmallNum, general call on the packed operands when a step
+    // returns None) against packing after each step: same bytes, same
+    // errors. Includes exponents near the format limits.
+    let mut vals = test_values();
+    for s in [
+        "1e4000",
+        "-1e4000",
+        "1e-4000",
+        "1e131000",
+        "1e-16000",
+        "99999999e3990",
+    ] {
+        vals.push(n(s));
+    }
+    let of = |b: &[u8]| SmallNum::of(b);
+    let dbg = |r: Result<Vec<u8>>| r.map_err(|e| format!("{e:?}"));
+    type Op = fn(SmallNum, SmallNum) -> Option<SmallNum>;
+    type Gen = fn(&[u8], &[u8]) -> Result<Vec<u8>>;
+    let ops: [(Op, Gen); 3] = [
+        (SmallNum::checked_add, numeric_add),
+        (SmallNum::checked_sub, numeric_sub),
+        (SmallNum::checked_mul, numeric_mul),
+    ];
+    for (i, a) in vals.iter().enumerate().step_by(3) {
+        for (j, b) in vals.iter().enumerate().step_by(5) {
+            let c = &vals[(i * 7 + j) % vals.len()];
+            for (k, &(op1, gen1)) in ops.iter().enumerate() {
+                let (op2, gen2) = ops[(k + i) % 3];
+                let want = gen1(a, b).and_then(|t| gen2(&t, c));
+                let step = match (of(a), of(b)) {
+                    (Some(x), Some(y)) => op1(x, y),
+                    _ => None,
+                };
+                let got = match step {
+                    Some(t) => match (op2(t, of(c).unwrap_or(t)), of(c)) {
+                        (Some(r), Some(_)) => r.pack::<Vec<u8>>(),
+                        _ => t.pack::<Vec<u8>>().and_then(|t| gen2(&t, c)),
+                    },
+                    None => gen1(a, b).and_then(|t| gen2(&t, c)),
+                };
+                assert_eq!(
+                    dbg(got),
+                    dbg(want),
+                    "{} {} {}",
+                    numeric_out(a),
+                    numeric_out(b),
+                    numeric_out(c)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn small_sum_matches_digit_sum() {
+    // accum's i128 sum (with overflow into the digit buckets, mixed with
+    // accum_i64, combine and discard) against the digit buckets alone.
+    let mut vals = test_values();
+    for s in [
+        "1e30",
+        "-1e-30",
+        "99999999999999999999999999.5",
+        "1e4000",
+        "0.00000000000000000000000000000001",
+    ] {
+        vals.push(n(s));
+    }
+    let mut fast = NumericAggState::new(false);
+    let mut slow = NumericAggState::new(false);
+    for (i, v) in vals.iter().cycle().take(5000).enumerate() {
+        fast.accum(v);
+        let x = num(v);
+        if x.is_special() {
+            slow.accum(v);
+        } else {
+            slow.accum_var(&x.var());
+        }
+        if i % 997 == 0 {
+            fast.accum_i64(i64::MAX - i as i64);
+            slow.accum_var(&Var::from_i64(i64::MAX - i as i64));
+        }
+        if i % 1000 == 999 {
+            assert_eq!(
+                fast.serialize().unwrap(),
+                slow.serialize().unwrap(),
+                "after {i}"
+            );
+        }
+    }
+    assert!(fast.discard(&n("1e30")));
+    assert!(slow.discard(&n("1e30")));
+    let half = NumericAggState::deserialize(&fast.serialize().unwrap());
+    fast.combine(&half);
+    slow.combine(&half);
+    assert_eq!(fast.sum().unwrap(), slow.sum().unwrap());
+    assert_eq!(fast.avg().unwrap(), slow.avg().unwrap());
+    // finite values only, no overflow: the whole sum in the i128
+    let (mut f, mut s) = (NumericAggState::new(false), NumericAggState::new(false));
+    for v in test_values().iter().filter(|v| !num(v).is_special()) {
+        f.accum(v);
+        s.accum_var(&num(v).var());
+    }
+    assert_eq!(f.sum().unwrap(), s.sum().unwrap());
+    assert_eq!(f.avg().unwrap(), s.avg().unwrap());
+}
+
 /// The previous numeric_cmp (digits decoded into a buffer), kept as the reference.
 fn cmp_ref(a: &[u8], b: &[u8]) -> Ordering {
     let (x, y) = (num(a), num(b));

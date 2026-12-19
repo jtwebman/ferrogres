@@ -12,7 +12,7 @@ use parser::ast::{BoolExprType, BoolTestType, NullTestType};
 use std::collections::HashMap;
 use storage::Oid;
 use types::array::{Array, Elem};
-use types::{Builtin, BuiltinCx, BuiltinFull, Datum};
+use types::{Builtin, BuiltinCx, BuiltinFull, Datum, SmallNum};
 
 pub type Row = Vec<Option<Datum>>;
 
@@ -122,8 +122,83 @@ impl Cmp {
     }
 }
 
+/// numeric `+`, `-`, `*`: what [`ExprState::Num`] chains unpacked.
+#[derive(Clone, Copy)]
+pub enum NumOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+impl NumOp {
+    fn of(f: &types::Support) -> Option<NumOp> {
+        static T: std::sync::LazyLock<Vec<(types::Support, NumOp)>> =
+            std::sync::LazyLock::new(|| {
+                [
+                    ("numeric_add", NumOp::Add),
+                    ("numeric_sub", NumOp::Sub),
+                    ("numeric_mul", NumOp::Mul),
+                ]
+                .into_iter()
+                .filter_map(|(n, op)| Some((types::builtin(n)?.into(), op)))
+                .collect()
+            });
+        T.iter().find(|(g, _)| g.same(f)).map(|(_, op)| *op)
+    }
+
+    #[inline(always)]
+    fn apply(self, a: SmallNum, b: SmallNum) -> Option<SmallNum> {
+        match self {
+            NumOp::Add => a.checked_add(b),
+            NumOp::Sub => a.checked_sub(b),
+            NumOp::Mul => a.checked_mul(b),
+        }
+    }
+}
+
+/// An [`ExprState::Num`] operand on the fast path: NULL, a value that
+/// fits, or `Slow` (anything else: evaluate the general way).
+enum NumOut {
+    Null,
+    Small(SmallNum),
+    Slow,
+}
+
+#[inline(always)]
+fn num_out(d: &Option<Datum>) -> NumOut {
+    match d {
+        None => NumOut::Null,
+        Some(d) => SmallNum::of(d.as_bytes()).map_or(NumOut::Slow, NumOut::Small),
+    }
+}
+
+/// A datum built from bytes (`SmallNum::pack`'s output).
+struct Packed(Datum);
+impl From<&[u8]> for Packed {
+    fn from(b: &[u8]) -> Packed {
+        Packed(Datum::from_slice(b))
+    }
+}
+
 /// A built-in's call, [`ExprState::FuncLeaves`] when it fits.
 fn func(f: Builtin, strict: bool, args: Vec<ExprState>) -> ExprState {
+    // (operands the fast path reads; others would make every row Slow)
+    let num_arg = |a: &ExprState| {
+        matches!(
+            a,
+            ExprState::Slot(_) | ExprState::Const(_) | ExprState::Num(..)
+        )
+    };
+    if strict
+        && args.len() == 2
+        && args.iter().all(num_arg)
+        && let Some(op) = NumOp::of(&f.into())
+    {
+        let Ok(ab) = <[ExprState; 2]>::try_from(args) else {
+            unreachable!()
+        };
+        return ExprState::Num(f, op, Box::new(ab));
+    }
     let leaf = |a: &ExprState| match a {
         ExprState::Slot(i) => Some(Leaf::Slot(*i)),
         ExprState::Const(Some(v)) => Some(Leaf::Const(v.clone())),
@@ -162,9 +237,14 @@ pub enum ExprState {
     /// general-path checks per row (execExprInterp.c's `ExecJust*` fast
     /// paths), a common comparison inline ([`Cmp`]). Built by [`func`].
     FuncLeaves(Builtin, [Leaf; 2], Option<Cmp>),
-    /// Any other strict built-in of two arguments (`a * (1 - b)`), also
-    /// evaluated in [`ExprState::eval`]. Built by [`func`].
+    /// Any other strict built-in of two arguments, also evaluated in
+    /// [`ExprState::eval`]. Built by [`func`].
     Func2(Builtin, Box<[ExprState; 2]>),
+    /// numeric `+`/`-`/`*` (built-in `f`, strict): nested ones (`a * (1 -
+    /// b)`, TPC-H Q1) pass values that fit on unpacked ([`SmallNum`]), packed
+    /// once at the top. A step that doesn't fit calls `f` on the packed
+    /// operands, so results and errors are `f`'s. Built by [`func`].
+    Num(Builtin, NumOp, Box<[ExprState; 2]>),
     /// A string comparison under an ICU collation (`collated_builtin`), or
     /// a strict function on the extension API.
     Collated {
@@ -2164,6 +2244,28 @@ fn call_strict(
 }
 
 impl ExprState {
+    /// An [`ExprState::Num`] tree's value without errors or packing:
+    /// operands left to right, NULL at the first NULL one (strict, as the
+    /// general path stops there too), `Slow` when some step doesn't fit.
+    fn num_fast(&self, row: &[Option<Datum>]) -> NumOut {
+        match self {
+            ExprState::Num(_, op, ab) => {
+                let x = match ab[0].num_fast(row) {
+                    NumOut::Small(x) => x,
+                    o => return o,
+                };
+                let y = match ab[1].num_fast(row) {
+                    NumOut::Small(y) => y,
+                    o => return o,
+                };
+                op.apply(x, y).map_or(NumOut::Slow, NumOut::Small)
+            }
+            ExprState::Slot(i) => num_out(&row[*i]),
+            ExprState::Const(v) => num_out(v),
+            _ => NumOut::Slow,
+        }
+    }
+
     /// Add the row slots this reads to `out`. `false` if it might read the
     /// row some other way than through the slots of the nodes walked here.
     pub fn slots(&self, out: &mut Vec<usize>) -> bool {
@@ -2195,9 +2297,10 @@ impl ExprState {
             ExprState::Not(e) | ExprState::NullTest(e, _) | ExprState::BoolTest(e, _) => {
                 e.slots(out)
             }
-            ExprState::Distinct(_, p) | ExprState::NullIf(_, p) | ExprState::Func2(_, p) => {
-                all(&p[..], out)
-            }
+            ExprState::Distinct(_, p)
+            | ExprState::NullIf(_, p)
+            | ExprState::Func2(_, p)
+            | ExprState::Num(_, _, p) => all(&p[..], out),
             ExprState::ScalarArrayOp {
                 sql: None,
                 scalar,
@@ -2252,6 +2355,21 @@ impl ExprState {
                 };
                 f(&[x, y]).map(Some)
             }
+            ExprState::Num(f, _, ab) => match self.num_fast(row) {
+                NumOut::Small(v) => v.pack::<Packed>().map(|p| Some(p.0)),
+                NumOut::Null => Ok(None),
+                // the strict call, as Func2 (the fast attempt had no
+                // effects to repeat)
+                NumOut::Slow => {
+                    let Some(x) = ab[0].eval(row, cx, case)? else {
+                        return Ok(None);
+                    };
+                    let Some(y) = ab[1].eval(row, cx, case)? else {
+                        return Ok(None);
+                    };
+                    f(&[x, y]).map(Some)
+                }
+            },
             // a strict built-in of one column (a cast): read in the row
             ExprState::Func {
                 f,
@@ -2298,7 +2416,8 @@ impl ExprState {
             ExprState::Slot(_)
             | ExprState::Const(_)
             | ExprState::FuncLeaves(..)
-            | ExprState::Func2(..) => unreachable!(),
+            | ExprState::Func2(..)
+            | ExprState::Num(..) => unreachable!(),
             ExprState::Func { f, strict, args } => call_strict(args, *strict, ev, f)?,
             ExprState::Collated { f, strict, args } => {
                 call_strict(args, *strict, ev, |v| f.call(v))?

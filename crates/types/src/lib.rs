@@ -402,9 +402,22 @@ impl Datum {
         if b.len() > Inline::MAX {
             return Datum::ByRef(b.into());
         }
+        // (two overlapping fixed-size copies, not a memcpy call: this runs
+        // for every short value deform reads and every numeric result)
+        let n = b.len();
         let mut data = [0; Inline::MAX + 1];
-        data[..b.len()].copy_from_slice(b);
-        data[Inline::MAX] = b.len() as u8;
+        if n >= 8 {
+            data[..8].copy_from_slice(&b[..8]);
+            data[n - 8..n].copy_from_slice(&b[n - 8..]);
+        } else if n >= 4 {
+            data[..4].copy_from_slice(&b[..4]);
+            data[n - 4..n].copy_from_slice(&b[n - 4..]);
+        } else if n > 0 {
+            data[0] = b[0];
+            data[n / 2] = b[n / 2];
+            data[n - 1] = b[n - 1];
+        }
+        data[Inline::MAX] = n as u8;
         Datum::Inline(Inline(data))
     }
 
@@ -1044,8 +1057,14 @@ mod tests {
 
     #[test]
     fn inline_datums_equal_their_byref_form() {
-        for n in [0, 1, Inline::MAX, Inline::MAX + 1, 40] {
-            let b: Vec<u8> = (0..n as u8).collect();
+        for n in (0..=Inline::MAX + 1).chain([40]) {
+            let b: Vec<u8> = (1..=n as u8).collect();
+            if let Datum::Inline(Inline(data)) = Datum::from_slice(&b) {
+                // the bytes, zero padding, the length
+                assert_eq!(&data[..n], &b[..]);
+                assert!(data[n..Inline::MAX].iter().all(|&x| x == 0));
+                assert_eq!(data[Inline::MAX] as usize, n);
+            }
             let d = Datum::from_slice(&b);
             assert_eq!(matches!(d, Datum::Inline(_)), n <= Inline::MAX);
             assert_eq!(d.as_bytes(), &b[..]);
