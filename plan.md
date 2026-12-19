@@ -148,20 +148,34 @@ Things engineers and DBAs have long wanted from Postgres. None of it competes wi
 
 About 2,000 to 4,000 AI hours. A blank page means we read and understand the C code instead of translating it line by line. Dropping libpq and old versions saves a little.
 
-## Progress (2026-12-16)
+## Progress (2026-12-19)
 
-- **Phases 0-4 done** (smaller leftovers stay in BACKLOG.md): upstream regression 243/243, isolation 139/139, contrib 197/197,
-  ecpg 66/66, modules 8/8, TAP 25,277/25,485. Stock opens our data folders and we open its.
+- **Phases 0-4 done** (smaller leftovers stay in BACKLOG.md):
+  - upstream regression 243/243, isolation 139/139, contrib 197/197, ecpg 66/66,
+    modules 8/8, TAP 25,277/25,485;
+  - stock opens our data folders and we open its.
+- **Phase 5 (speed) in progress.** On Linux (2026-12-19 baseline): TPC-H SF1 1.15x serial and
+  1.13x parallel; pgbench writes 1.10-1.14x CPU per transaction; select-only 0.68-0.82x
+  throughput; COPY 1.07x (1.35x with a btree); create/drop 1.09x.
+  - Same-day fixes took Q17 below stock, Q1 to ~1.1x and plain COPY below stock; a
+    re-baseline is running (P5-93).
+  - What remains, by size: a Linux-only scan gap (P5-92), CPU per statement (P5-36, P5-88),
+    the btree insert path (P5-89), TPC-H residue (P5-87), async reads (P5-37).
+  - Testing rhythm: per-task targeted tests; the full suites every ~10 merges.
 - **Phase 8 mostly done:** the public Rust extension API, with all of contrib on it.
   Third-party extensions in their own repos (pgvector first) not started.
 - **Phase 9 mostly done:** auth, post-quantum TLS, streaming replication, hot standby,
-  base backups/PITR, logical replication (leftovers open), our own initdb. Left: soak run
-  (P9-11), release builds, some tool rewrites (Q9).
-- **Phase 5 (speed) in progress:** TPC-H plans match stock; executor, planner CPU and
-  allocation work is closing the gap (see README and baseline/parity.md).
-- **Phases 6-7 not started** (threads already are the connection model; M:N scheduling,
-  embedded library, WASM, Rust client/psql/pg_dump to come).
-- About 765k lines of Rust across 19 crates.
+  base backups/PITR, logical replication (leftovers open), our own initdb.
+  - Left: soak run (P9-11), release builds (P9-10), extra auth methods (P9-16),
+    collations (P9-12), flaky tests (P9-55/57/58), some tool rewrites (Q9).
+- **Phase 6 planned, not started** (threads already are the connection model):
+  - P6-1: a storage I/O interface under every file access;
+  - P6-2: optional single-file storage;
+  - P6-3: an embedded `open(path)`;
+  - P6-4..P6-6: local-first read sync;
+  - M:N session scheduling and WASM after that.
+- **Phase 7 not started:** the Rust client, psql and pg_dump.
+- About 776k lines of Rust across 20 crates.
 
 ## Name
 

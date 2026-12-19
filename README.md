@@ -8,9 +8,10 @@ same on-disk format, same behaviour, checked against stock Postgres's own test s
 > slower than stock today and hasn't had a long soak run yet. Don't put data you care
 > about in it.
 
-## Status (2026-12-16)
+## Status (2026-12-19)
 
-Correctness is caught up with stock; the current phase is **Phase 5, speed**.
+Correctness is caught up with stock; the current phase is **Phase 5, speed**: within about
+15% of stock on Linux overall, faster than stock on some workloads.
 
 | Upstream suite, run against Ferrogres | Passing |
 |---|---|
@@ -21,7 +22,7 @@ Correctness is caught up with stock; the current phase is **Phase 5, speed**.
 | test modules | **8 / 8** |
 | TAP (recovery, replication, auth, bin tools, contrib, modules) | **25,277 / 25,485** (99.2%) |
 
-Plus our own ~570 stock-comparison tests (`crates/server/tests/stock.rs`), which run the
+Plus our own ~580 stock-comparison tests (`crates/server/tests/stock.rs`), which run the
 same SQL against stock and Ferrogres and compare the output byte for byte, a
 differential query fuzzer, and crash-recovery tests. Current counts live in `tests/*passcount.txt`.
 
@@ -34,25 +35,55 @@ ported to Rust on our public extension API.
 
 ### Speed
 
-The target is 1.0x stock, judged on Linux. Latest Linux baseline (2026-12-19, quiet host); for time,
-lower is better, for throughput, higher is better:
+The target is 1.0x stock, judged on Linux (macOS is secondary). For time, lower is better;
+for throughput, higher is better.
 
-| Benchmark | Ours vs stock | One day earlier |
+| Benchmark (Linux) | Baseline 2026-12-19 | Since then (per-task checks) |
 |---|---|---|
-| TPC-H SF1, 22 queries, serial (time) | 1.15x | 1.17x |
-| TPC-H SF1, 22 queries, parallel (time) | 1.13x | 1.19x |
-| pgbench select-only, 1 client (throughput) | 0.77 | 0.61-0.75 |
-| pgbench select-only, prepared (throughput) | 0.87 | 0.86 |
-| pgbench select-only, 8 / 32 clients (throughput) | 0.68 / 0.82 | 0.56 / 0.76 |
-| pgbench tpcb (writes, throughput) | 0.6-1.0 (noisy host; CPU per transaction 1.1x stock) | 0.6-1.0 (CPU 1.4x) |
-| COPY 6M rows (time) | 1.07x (1.35x with a btree) | 1.1x (1.6x) |
-| create/drop table loop (time) | 1.09x | 1.55x |
+| TPC-H SF1, 22 queries, serial (time) | 1.15x | Q17 1.45x -> 0.66-0.81x, Q1 1.30x -> 1.04-1.13x |
+| TPC-H SF1, 22 queries, parallel (time) | 1.13x | Q17 1.43x -> 0.66-0.81x, Q1 1.27x -> 1.07-1.13x |
+| pgbench select-only, 1 / 8 / 32 clients (throughput) | 0.77 / 0.68 / 0.82 | |
+| pgbench select-only, prepared (throughput) | 0.87 | |
+| pgbench tpcb (writes), CPU per transaction | 1.10-1.14x | |
+| COPY 6M rows (time) | 1.07x | 0.91-0.94x |
+| COPY 6M rows into a table with a btree (time) | 1.35x | 1.27x, then ~1.0x on macOS (Linux re-check pending) |
+| create/drop table loop (time) | 1.09x | |
 
-All 22 TPC-H results are identical to stock's. The biggest remaining costs are CPU per
-statement (parse/plan/executor startup), Q17, COPY into indexed tables, and a few TPC-H queries (Q10, Q15, Q7); each
-has a task in BACKLOG.md and a profile in baseline/parity.md.
+The per-task numbers were taken on a busy host; a full quiet-host Linux re-baseline (P5-93)
+is running and will replace this table. All 22 TPC-H results are identical to stock's. On
+macOS, Q1 (0.89x), Q10 and Q15 (0.82x), Q13 (0.96x) and Q17 (0.66x) are faster than stock.
 
 Measurements and write-ups: [baseline/parity.md](baseline/parity.md).
+
+## What's left
+
+- **Speed (Phase 5, now):**
+  - a Linux-only gap in table scans: stock scans about 30% faster on Linux than on macOS,
+    ours runs the same on both (P5-92);
+  - CPU per statement on short queries: planning, executor startup, session code
+    (P5-36, P5-88);
+  - the btree insert during COPY (P5-89);
+  - a few TPC-H queries (Q10, Q15, Q7, Q2) (P5-87);
+  - asynchronous reads and read-ahead (P5-37);
+  - then a long soak run on an idle machine (P9-11).
+- **Production readiness (Phase 9 leftovers):**
+  - release builds for Linux;
+  - extra auth methods (cert, LDAP, GSSAPI, OAuth);
+  - non-English and glibc collations;
+  - a few flaky tests;
+  - the last ~200 TAP checks.
+- **New powers (Phase 6):**
+  - connections as light sessions on a few worker threads, so 10,000 connections need
+    no pooler;
+  - an embedded library with `open(path)`;
+  - an optional SQLite-style single-file storage mode;
+  - WASM;
+  - local-first read sync to browser and app copies.
+- **Clients and extensions (Phases 7-8):**
+  - a Rust client, psql and pg_dump;
+  - third-party extensions in their own repos, pgvector then PostGIS first.
+
+The live task list is [BACKLOG.md](BACKLOG.md); the plan and its decisions are in [plan.md](plan.md).
 
 ## Docs
 
