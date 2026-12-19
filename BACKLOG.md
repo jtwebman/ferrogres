@@ -19,7 +19,7 @@ that isn't in this file is done.
   tpcb CPU/xact ~1.05x c=1, ~1.16x c=8 (P5-70 re-measure); select-only ours/stock tps ~0.91 c=1, 0.65-0.72 c=8,
   0.85-0.97 c=32 (P5-74: block reads = stock; the gap is ~2x user CPU per statement outside storage: P5-75);
   COPY plain 1.08x, with btree 1.57x (P5-72); create/drop macOS 0.96-1.03x after P5-73 (no Linux number: P5-76).
-- **Perf next, by impact:** P5-78 (prepare extras in one walk),
+- **Perf next, by impact:**
   P5-71 (Q13/Q17), P5-72 (COPY with index), P5-76 (DROP buffer scan, then create/drop on Linux), P5-77 (HashAgg
   leftovers), P5-36 rest (structural planner CPU), then a P5-32d re-baseline on Linux.
 - **Measurement scripts:** build/scratch/p570/ (tpcb stock/main/branch rotation, strace, per-function buckets) and
@@ -555,7 +555,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: hash_mem covers those aggregates and the shared-state case at 64kB and 256kB, equal to stock.
 
 ### P5-78 one walk for prepare's extras (from P5-75)
-- status: doing (p5-78)
+- status: done (p5-78 2026-12-19: functions collected inside the permission-marking walk and the post-rewrite gather (same orders), second SQL-function inlining pass dropped (query_rewrite inlines; recursive SQL functions no longer get one extra level, = stock), marking in analyze::analyze_stmt, perm gather/view check/RLS perms in plan::flatten_perms, whole-row nulling/subquery output pruning/const folding in plan::preprocess_query. macOS plan_timing prepare us: SELECT 5.64-6.00 -> 5.41-5.74, UPDATEs ~6.5 -> ~6.2, INSERT ~4.1 -> ~3.95; instr/statement UPDATE 121.5k -> 118.3k; 'prepare other' bucket ~1.3 -> ~0.25 us. 31 related stock tests green; whole stock binary waits for the batch check. Left: marking per RTE in the analyzer (~0.2 us, our UPDATE full-column tlists and join alias vars differ from stock); Linux bucket table goes into P5-32d (p570/buckets.sh plan regex updated))
 - deps: P5-75
 - owns: crates/query (analyze, prepare: permission marking, function collection, const folding)
 - do: prepare walks the statement separately for permission marking, function collection and constant folding (P5-70: 10.8 us/xact stock has no counterpart for). Fold them into analysis/planning like stock (perms in the analyzer's RTE setup, eval_const_expressions in the planner, setrefs collecting function OIDs). Notes in baseline/parity.md (P5-75 section).
@@ -749,6 +749,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 Newest first; the last 20 here, the full log in docs/backlog-done.md.
 
+- 2026-12-19 P5-78: prepare extras folded into analysis/planning, prepare 3-6% faster on macOS.
 - 2026-12-19 P5-75: per-statement executor startup/prepare caches (IndexInfo + btree descriptor per snapshot, per-thread cache shards, RelPerm bitsets); whole stock binary deferred to the batch check; new P5-78.
 - 2026-12-18 P5-68: spilled HashAggregate Batches/Memory/Disk = stock (block cap, physical-tlist spill tuples, by-ref state and bucket growth models); batch check green (stock 576, regress 243/243, isolation 139/139, contrib 197/197); new P5-77.
 - 2026-12-18 P5-74: select-only reads = stock's (the c=8 gap is CPU outside storage -> P5-75); session-local file handles, fork sizes and xact slots (~1 us/statement at c=8); batch check + crashtest 20/20 green.
