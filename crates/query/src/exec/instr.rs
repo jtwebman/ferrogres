@@ -456,12 +456,25 @@ impl<'a> InstrNode {
         self.inner.rescan()
     }
 
-    #[inline(never)]
+    #[inline]
     pub(super) fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         match &cx.instr {
             None => self.inner.next(cx),
-            Some(ins) => self.run(cx, ins, |n, cx| n.next(cx)),
+            Some(ins) if !(ins.timing || ins.buffers || ins.wal) => self.next_rows(cx, ins),
+            Some(ins) => self.next_all(cx, ins),
         }
+    }
+
+    /// [`Self::next`] counting rows only (TIMING, BUFFERS and WAL off): a
+    /// smaller frame.
+    #[inline(never)]
+    fn next_rows(&mut self, cx: &ExecCx<'a>, ins: &Instrumentation) -> Result<Option<Row>> {
+        self.run::<false>(cx, ins, |n, cx| n.next(cx))
+    }
+
+    #[inline(never)]
+    fn next_all(&mut self, cx: &ExecCx<'a>, ins: &Instrumentation) -> Result<Option<Row>> {
+        self.run::<true>(cx, ins, |n, cx| n.next(cx))
     }
 
     /// [`Node::next_probe`]: the rows `keep` drops count as returned, as
@@ -471,7 +484,7 @@ impl<'a> InstrNode {
             return self.inner.next_probe(cx, keep);
         };
         let mut dropped = 0u32;
-        let r = self.run(cx, ins, |n, cx| {
+        let r = self.run::<true>(cx, ins, |n, cx| {
             n.next_probe(cx, &mut |v, k| {
                 let ok = keep(v, k)?;
                 dropped += !ok as u32;
@@ -486,7 +499,7 @@ impl<'a> InstrNode {
 
     // matches src/backend/executor/execProcnode.c ExecProcNodeInstr
     #[inline(always)]
-    fn run(
+    fn run<const ALL: bool>(
         &mut self,
         cx: &ExecCx<'a>,
         ins: &Instrumentation,
@@ -496,9 +509,9 @@ impl<'a> InstrNode {
         if first {
             self.stat().nloops += 1.0;
         }
-        let t = ins.timing.then(super::clock::now);
-        let b0 = ins.buffers.then(|| cx.usage());
-        let w0 = cx.wal_usage();
+        let t = (ALL && ins.timing).then(super::clock::now);
+        let b0 = (ALL && ins.buffers).then(|| cx.usage());
+        let w0 = cx.wal_usage().filter(|_| ALL);
         // (moved, not cloned: no reference count per row)
         let prev = ins.cur.replace(self.stat.take());
         let r = f(&mut self.inner, cx);
