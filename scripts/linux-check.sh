@@ -9,6 +9,8 @@
 # Env: FERRO_LINUX_CPUS (default 6), FERRO_LINUX_ARGS (extra docker run args), FERRO_LINUX_CMD (cmd and shell steps).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
+# the rsync --delete below would wipe the volume's upstream/ copy from a worktree without the submodule
+[ -n "$(ls -A "$root/upstream" 2>/dev/null)" ] || { echo "upstream/ is empty: run 'git submodule update --init upstream' first" >&2; exit 1; }
 img=ferro-linux; vol=ferro-linux-work
 docker build -q -t "$img" "$root/docker" > /dev/null
 [ $# -gt 0 ] || set -- build stock check regress isolation contrib
