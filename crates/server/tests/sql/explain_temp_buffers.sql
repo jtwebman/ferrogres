@@ -1,8 +1,8 @@
 -- P5-80: EXPLAIN (ANALYZE, BUFFERS) against a stock server: the Buffers
 -- line's temp read/written of a spilling sort and hash aggregate (serial
 -- and under Gather Merge), the per-worker "Batches: .. Memory Usage: ..
--- Disk Usage: .." lines of a parallel hash aggregate, and the Planning
--- section's Buffers line. Shared block counts vary (hint bits, caches) and
+-- Disk Usage: .." lines of a parallel hash aggregate. The Planning section
+-- is skipped (DEVIATIONS.md: our planner touches no counted buffers). Shared block counts vary (hint bits, caches) and
 -- are masked; temp counts are exact. ANALYZE reads every row (statistics
 -- target 700 samples 210000), so both servers plan alike.
 
@@ -37,9 +37,6 @@ insert into tb select i, i % 5000, md5(i::text) from generate_series(1, 200000) 
 set default_statistics_target = 700;
 analyze tb;
 reset default_statistics_target;
-
--- the first plan of tb in the session reads catalog buffers
-select ef('explain (analyze, buffers, costs off, timing off, summary off) select count(*) from tb', true);
 
 set work_mem = '64kB';
 set hash_mem_multiplier = 1;

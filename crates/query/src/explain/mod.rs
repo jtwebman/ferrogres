@@ -235,30 +235,6 @@ pub fn options(sql: &str, list: &[DefElem], g: &guc::Guc, libs: &ext::Libraries)
     Ok(o)
 }
 
-/// Planning's catalog buffer hits, which the in-memory catalog hides: the
-/// first time a session plans a relation stock reads its pg_class,
-/// pg_attribute and pg_index rows (and the first plan of a session warms the
-/// syscaches); later plans of it hit the caches and touch nothing.
-// ponytail: fixed per-relation counts (stock's vary with syscache state and
-// stats); shape only, refine if a test needs the numbers.
-fn plan_buffer_model(ctx: &QueryCtx, q: &Query) {
-    let mut seen = ctx.session.explain_planned.borrow_mut();
-    let mut hits = if seen.is_empty() { 8 } else { 0 };
-    let mut stack = vec![q];
-    while let Some(q) = stack.pop() {
-        for rte in &q.rtable {
-            match &rte.kind {
-                crate::nodes::RteKind::Relation { relid, .. } if seen.insert(*relid) => {
-                    hits += 10 + 4 * ctx.catalog.indexes_of(*relid).count() as i64;
-                }
-                crate::nodes::RteKind::Subquery(sq) => stack.push(sq),
-                _ => {}
-            }
-        }
-    }
-    ctx.session.stats.borrow_mut().io_hits += hits;
-}
-
 /// Whether `show_buffer_usage` prints anything (`peek_buffer_usage`).
 fn peek_buffer_usage(out: &Out, u: (i64, i64), t: (i64, i64)) -> bool {
     out.format != Format::Text || u.0 > 0 || u.1 > 0 || t.0 > 0 || t.1 > 0
@@ -504,7 +480,6 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         (std::rc::Rc::new(p), vals)
     };
     let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
-    plan_buffer_model(ctx, &prepared.query);
     let plan_b1 = blocks();
     let plan_blocks = (
         (plan_b1.0 - plan_b0.0).max(0),

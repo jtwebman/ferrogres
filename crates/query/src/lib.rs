@@ -353,9 +353,6 @@ pub struct Session {
     pub ext_shared: ExtShared,
     /// Planning a statement for EXPLAIN (the planner hooks' `es`).
     pub(crate) planning_explain: Cell<bool>,
-    /// Relations EXPLAIN already planned in this session (relcache and
-    /// syscache warm: planning them again touches no buffers).
-    pub(crate) explain_planned: RefCell<std::collections::HashSet<Oid>>,
     /// A planner hook of the server's own, after the libraries' (a logical
     /// replication apply worker's choice of index per target table).
     pub server_planning: RefCell<Option<std::rc::Rc<dyn ext::hooks::Planning>>>,
