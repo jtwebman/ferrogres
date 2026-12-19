@@ -34,22 +34,23 @@ ported to Rust on our public extension API.
 
 ### Speed
 
-The target is 1.0x stock, judged on Linux. Latest Linux baseline (2026-12-18); for time,
+The target is 1.0x stock, judged on Linux. Latest Linux baseline (2026-12-19, quiet host); for time,
 lower is better, for throughput, higher is better:
 
 | Benchmark | Ours vs stock | One day earlier |
 |---|---|---|
-| TPC-H SF1, 22 queries, serial (time) | 1.17x | 1.37x |
-| TPC-H SF1, 22 queries, parallel (time) | 1.19x | 1.31x |
-| pgbench select-only, 1 client (throughput) | 0.61-0.75 | 0.69 |
-| pgbench select-only, prepared (throughput) | 0.86 | 0.79 |
-| pgbench tpcb (writes, throughput) | 0.6-1.0 (noisy host; CPU per transaction 1.4x stock) | 0.61-0.85 |
-| COPY 6M rows (time) | 1.1x (1.6x with a btree) | 2.6x |
-| create/drop table loop (time) | 1.55x | 2.9x |
+| TPC-H SF1, 22 queries, serial (time) | 1.15x | 1.17x |
+| TPC-H SF1, 22 queries, parallel (time) | 1.13x | 1.19x |
+| pgbench select-only, 1 client (throughput) | 0.77 | 0.61-0.75 |
+| pgbench select-only, prepared (throughput) | 0.87 | 0.86 |
+| pgbench select-only, 8 / 32 clients (throughput) | 0.68 / 0.82 | 0.56 / 0.76 |
+| pgbench tpcb (writes, throughput) | 0.6-1.0 (noisy host; CPU per transaction 1.1x stock) | 0.6-1.0 (CPU 1.4x) |
+| COPY 6M rows (time) | 1.07x (1.35x with a btree) | 1.1x (1.6x) |
+| create/drop table loop (time) | 1.09x | 1.55x |
 
 All 22 TPC-H results are identical to stock's. The biggest remaining costs are CPU per
-statement (parse/plan) and per write transaction, COPY into indexed tables, Q13/Q17, and DDL; each
-has a proposed task in baseline/parity.md.
+statement (parse/plan/executor startup), Q17, COPY into indexed tables, and a few TPC-H queries (Q10, Q15, Q7); each
+has a task in BACKLOG.md and a profile in baseline/parity.md.
 
 Measurements and write-ups: [baseline/parity.md](baseline/parity.md).
 
