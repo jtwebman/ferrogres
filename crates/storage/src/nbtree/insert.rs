@@ -1057,16 +1057,13 @@ impl Rel<'_> {
                 (info, itup)
             }
         };
-        let mut blocks = Vec::with_capacity(3);
-        blocks.push((0, blk, REGBUF_STANDARD | force, data));
-        if let (Some(c), Some(f)) = (cbuf, cforce) {
-            blocks.push((1, c, REGBUF_STANDARD | f, Vec::new()));
-        }
+        let child = cbuf
+            .zip(cforce)
+            .map(|(c, f)| (1, c, REGBUF_STANDARD | f, Vec::new()));
         let has_meta = meta.is_some();
-        if let Some(m) = meta {
-            blocks.push((2, BTREE_METAPAGE, REGBUF_WILL_INIT | REGBUF_STANDARD, m));
-        }
-        self.log(info, main, blocks)?;
+        let meta = meta.map(|m| (2, BTREE_METAPAGE, REGBUF_WILL_INIT | REGBUF_STANDARD, m));
+        let blocks = std::iter::once((0, blk, REGBUF_STANDARD | force, data));
+        self.log(info, main, blocks.chain(child).chain(meta))?;
         if has_meta {
             self.unlock(BTREE_METAPAGE)?;
         }

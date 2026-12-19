@@ -356,6 +356,9 @@ struct Shared {
     nblocks_gen: Arc<crate::smgr::Gen>,
     /// `RelationNeedsWAL` by relation: not temp, no init fork (unlogged).
     logged: RwLock<TagMap<RelFileLocator, bool>>,
+    /// Bumped whenever entries of `logged` go (a pool's own copy of one,
+    /// [`Pool::needs_wal`], is good while it stays).
+    logged_gen: AtomicU64,
     /// Fork files written since the last checkpoint, which fsyncs them
     /// (md.c `register_dirty_segment`).
     unsynced: Mutex<HashSet<(RelFileLocator, Fork)>>,
@@ -530,8 +533,13 @@ pub struct SessionIo {
 #[derive(Default)]
 struct Spare(Mutex<SpareMaps>);
 
-/// [`Pool`]'s `held` and `touched`.
-type SpareMaps = (TagMap<Tag, Held>, TagMap<Tag, Option<Page>>);
+/// [`Pool`]'s `held`, `touched`, `rec_buf` and `wal_rel`.
+type SpareMaps = (
+    HeldMap,
+    TagMap<Tag, Option<Page>>,
+    Vec<u8>,
+    Option<(RelFileLocator, bool, u64)>,
+);
 
 impl std::fmt::Debug for Spare {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -781,6 +789,7 @@ impl Shared {
             nblocks: RwLock::default(),
             nblocks_gen: Arc::default(),
             logged: RwLock::default(),
+            logged_gen: AtomicU64::new(0),
             unsynced: Mutex::default(),
             counters: Mutex::default(),
             sweep_evictions: Default::default(),
@@ -1701,6 +1710,7 @@ impl Shared {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.logged_gen.fetch_add(1, Ordering::SeqCst);
         *self.writer.get_mut().unwrap_or_else(|e| e.into_inner()) = true;
         self.wal = wal;
     }
@@ -1716,6 +1726,100 @@ struct Held {
     /// no copy kept to compare: logged as an image if no record covers
     /// it by the time it is let go.
     unlogged: bool,
+}
+
+/// The pages a [`Pool`] holds, by tag: a few (the usual one or two of an
+/// index insert) found by a scan of the Vec, with no hashing; past
+/// [`HeldMap::FEW`] a map of positions as well (bulk writes hold many).
+#[derive(Default)]
+struct HeldMap {
+    v: Vec<(Tag, Held)>,
+    /// Position in `v` by tag, kept once `v` outgrew `FEW` (else empty).
+    pos: TagMap<Tag, usize>,
+}
+
+impl HeldMap {
+    const FEW: usize = 8;
+
+    fn find(&self, tag: &Tag) -> Option<usize> {
+        if self.pos.is_empty() {
+            self.v.iter().position(|(t, _)| t == tag)
+        } else {
+            self.pos.get(tag).copied()
+        }
+    }
+    fn len(&self) -> usize {
+        self.v.len()
+    }
+    fn capacity(&self) -> usize {
+        self.v.capacity().max(self.pos.capacity())
+    }
+    fn contains_key(&self, tag: &Tag) -> bool {
+        self.find(tag).is_some()
+    }
+    fn get(&self, tag: &Tag) -> Option<&Held> {
+        self.find(tag).map(|i| &self.v[i].1)
+    }
+    fn get_mut(&mut self, tag: &Tag) -> Option<&mut Held> {
+        self.find(tag).map(|i| &mut self.v[i].1)
+    }
+    /// `h` held as `tag`, which isn't yet.
+    fn insert_new(&mut self, tag: Tag, h: Held) -> &mut Held {
+        self.v.push((tag, h));
+        let n = self.v.len();
+        if !self.pos.is_empty() {
+            self.pos.insert(tag, n - 1);
+        } else if n > Self::FEW {
+            self.pos = self
+                .v
+                .iter()
+                .enumerate()
+                .map(|(i, (t, _))| (*t, i))
+                .collect();
+        }
+        &mut self.v[n - 1].1
+    }
+    fn remove(&mut self, tag: &Tag) -> Option<Held> {
+        let i = self.find(tag)?;
+        let (_, h) = self.v.swap_remove(i);
+        if !self.pos.is_empty() {
+            self.pos.remove(tag);
+            if let Some((moved, _)) = self.v.get(i) {
+                self.pos.insert(*moved, i);
+            }
+        }
+        Some(h)
+    }
+    fn keys(&self) -> impl Iterator<Item = &Tag> {
+        self.v.iter().map(|(t, _)| t)
+    }
+    fn iter(&self) -> impl Iterator<Item = (&Tag, &Held)> {
+        self.v.iter().map(|(t, h)| (t, h))
+    }
+    /// Take out the pages `pick` picks.
+    fn extract_where(&mut self, pick: impl Fn(&Tag) -> bool) -> Vec<(Tag, Held)> {
+        let (out, keep) = std::mem::take(&mut self.v)
+            .into_iter()
+            .partition(|(t, _)| pick(t));
+        self.v = keep;
+        self.pos.clear();
+        if self.v.len() > Self::FEW {
+            self.pos = self
+                .v
+                .iter()
+                .enumerate()
+                .map(|(i, (t, _))| (*t, i))
+                .collect();
+        }
+        out
+    }
+}
+
+impl std::ops::Index<&Tag> for HeldMap {
+    type Output = Held;
+    fn index(&self, tag: &Tag) -> &Held {
+        self.get(tag).expect("a held page")
+    }
 }
 
 /// One connection's use of the pool: the pages it holds for change (out
@@ -1735,7 +1839,7 @@ pub struct Pool {
     /// them for, and the I/O done on them since.
     local: RefCell<Option<(u32, Box<LocalBuffers>)>>,
     local_io: RefCell<LocalCounters>,
-    held: TagMap<Tag, Held>,
+    held: HeldMap,
     /// Pages handed out for change under the current guard, with their
     /// content as of then or as last logged (`None`: a new block).
     touched: TagMap<Tag, Option<Page>>,
@@ -1745,6 +1849,12 @@ pub struct Pool {
     /// Extending under a `BulkInsertState` (BAS_BULKWRITE), for the
     /// extends' I/O context.
     pub(crate) bulk: bool,
+    /// The bytes of the record [`Buffers::log`] assembles (room reused).
+    rec_buf: Vec<u8>,
+    /// The last relation [`Self::needs_wal`] answered for (not its init
+    /// fork), the answer, and [`Shared::logged_gen`] as of then (kept
+    /// for the session's next pool with the maps).
+    wal_rel: Option<(RelFileLocator, bool, u64)>,
 }
 
 impl Pool {
@@ -1858,7 +1968,7 @@ impl Pool {
         if global {
             sh.acquire_writer();
         }
-        let (held, touched) = match io.spare.0.try_lock() {
+        let (held, touched, rec_buf, wal_rel) = match io.spare.0.try_lock() {
             Ok(mut m) if !share => std::mem::take(&mut *m),
             _ => Default::default(),
         };
@@ -1874,6 +1984,8 @@ impl Pool {
             touched,
             std_pages: FastSet::default(),
             bulk: false,
+            rec_buf,
+            wal_rel,
         }
     }
 
@@ -1929,9 +2041,16 @@ impl Pool {
             && let Ok(mut m) = self.io.spare.0.try_lock()
         {
             self.touched.clear();
+            // (a full-page image record's room is kept, not a bigger one)
+            let mut buf = std::mem::take(&mut self.rec_buf);
+            if buf.capacity() > 4 * BLCKSZ {
+                buf = Vec::new();
+            }
             *m = (
                 std::mem::take(&mut self.held),
                 std::mem::take(&mut self.touched),
+                buf,
+                self.wal_rel,
             );
         }
         if let Some((b, lb)) = self.local.get_mut().take() {
@@ -1968,7 +2087,8 @@ impl Pool {
     fn return_held_where(&mut self, pick: &dyn Fn(&Tag) -> bool) {
         if self.held.len() <= 1 {
             // (no Vec for the usual one page)
-            if let Some(&t) = self.held.keys().next()
+            let first = self.held.keys().next().copied();
+            if let Some(t) = first
                 && pick(&t)
             {
                 self.return_one(t);
@@ -2078,13 +2198,11 @@ impl Pool {
     /// checked like a scan checks it; `new`: a block being added, whose
     /// content the caller sets.
     fn hold(&mut self, smgr: &Smgr, tag: Tag, new: bool) -> Result<&mut Held> {
-        match self.held.entry(tag) {
-            std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let h = Self::take(&self.sh, &self.io, smgr, tag, new, false)?;
-                Ok(e.insert(h.expect("waited for it")))
-            }
+        if let Some(i) = self.held.find(&tag) {
+            return Ok(&mut self.held.v[i].1);
         }
+        let h = Self::take(&self.sh, &self.io, smgr, tag, new, false)?;
+        Ok(self.held.insert_new(tag, h.expect("waited for it")))
     }
 
     /// Take `tag` out of its frame: [`Self::hold`]'s work. `nowait`
@@ -2199,7 +2317,7 @@ impl Pool {
         self.need_writer();
         match Self::take(&self.sh, &self.io, smgr, tag, false, true)? {
             None => Ok(None),
-            Some(h) => Ok(Some(&self.held.entry(tag).or_insert(h).page)),
+            Some(h) => Ok(Some(&self.held.insert_new(tag, h).page)),
         }
     }
 
@@ -2283,6 +2401,9 @@ impl Pool {
         if h.is_some_and(|h| h.unlogged) {
             return true;
         }
+        if self.touched.is_empty() {
+            return false;
+        }
         match (self.touched.get(&tag), h.map(|h| &h.page)) {
             (Some(Some(before)), Some(p)) => before[..] != p[..],
             (Some(None), Some(p)) => !page::is_new(&p[..]),
@@ -2299,7 +2420,19 @@ impl Pool {
     /// `RelationNeedsWAL` for a relation's files: not temporary, and not
     /// unlogged (an unlogged relation has an init fork, which is logged).
     pub fn needs_wal(&mut self, smgr: &Smgr, rel: RelFileLocator, fork: Fork) -> bool {
-        self.sh.needs_wal(smgr, rel, fork)
+        if fork == Fork::Init {
+            return true;
+        }
+        let g = self.sh.logged_gen.load(Ordering::SeqCst);
+        if let Some((r, l, at)) = self.wal_rel
+            && r == rel
+            && at == g
+        {
+            return l;
+        }
+        let l = self.sh.needs_wal(smgr, rel, fork);
+        self.wal_rel = Some((rel, l, g));
+        l
     }
 
     /// Copy a block into `buf` (`ReadBuffer` + share lock; the block stays
@@ -2498,7 +2631,7 @@ impl Pool {
 
     /// [`Self::drop_where`] after the pool's map was done with.
     fn drop_held(&mut self, drop: impl Fn(&Tag) -> bool, gone: Vec<(Tag, usize)>) {
-        for (t, h) in self.held.extract_if(|t, _| drop(t)) {
+        for (t, h) in self.held.extract_where(&drop) {
             if let Some(i) = h.idx {
                 self.sh.put_back_invalid(i, t, h.page);
             }
@@ -2565,6 +2698,7 @@ impl Pool {
         self.sh.forget_nblocks(|t| t.0 == rel);
         lk(&self.sh.unsynced).retain(|t| t.0 != rel);
         wr(&self.sh.logged).remove(&rel);
+        self.sh.logged_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Empty a relation now, not at commit (`RelationTruncate` to 0 blocks
@@ -2742,6 +2876,7 @@ impl Pool {
         self.sh.forget_nblocks(|t| ours(&t.0));
         lk(&self.sh.unsynced).retain(|t| !ours(&t.0));
         wr(&self.sh.logged).retain(|r, _| !ours(r));
+        self.sh.logged_gen.fetch_add(1, Ordering::SeqCst);
         if let Some((_, l)) = self.local.get_mut() {
             l.retain(|r| !ours(r));
         }
@@ -2891,7 +3026,9 @@ impl Buffers {
             return Ok(());
         }
         self.log_changed_where(pool, &|t| *t == tag)?;
-        pool.touched.remove(&tag);
+        if !pool.touched.is_empty() {
+            pool.touched.remove(&tag);
+        }
         pool.return_one(tag);
         self.shared().jitter();
         Ok(())
@@ -3006,6 +3143,7 @@ impl Buffers {
             // Changed under this guard, so held already.
             pool.hold(&self.smgr, tag, false)?;
         }
+        let buf = std::mem::take(&mut pool.rec_buf);
         let lsn = {
             let page_of = |b: &xlog::BlockRef| {
                 let tag = (b.rel, b.fork, b.blk);
@@ -3026,10 +3164,12 @@ impl Buffers {
                 many = rec.blocks.iter().map(page_of).collect();
                 &many
             };
-            let a = xlog::assemble_for(rec, pages, &pool.io);
-            self.with_wal(true, |w, smgr| {
-                xlog::insert_counted(w, smgr, a, rec, pages, &pool.io)
-            })?
+            let mut a = xlog::assemble_for(rec, pages, &pool.io, buf);
+            let lsn = self.with_wal(true, |w, smgr| {
+                xlog::insert_counted(w, smgr, &mut a, rec, pages, &pool.io)
+            });
+            pool.rec_buf = a.bytes;
+            lsn?
         };
         for b in &rec.blocks {
             if b.flags & xlog::REGBUF_NO_CHANGE != 0 {
@@ -3044,7 +3184,9 @@ impl Buffers {
             // Logged as it is now: no unlogged change left (a later
             // [`Pool::page`] copies it again as the new baseline).
             h.unlogged = false;
-            pool.touched.remove(&tag);
+            if !pool.touched.is_empty() {
+                pool.touched.remove(&tag);
+            }
         }
         Ok(lsn)
     }
@@ -3773,12 +3915,12 @@ impl Buffers {
         let mut r = Record::new(xlog::RM_XLOG_ID, xlog::XLOG_FPI_FOR_HINT, 0);
         let flags = if std { xlog::REGBUF_STANDARD } else { 0 };
         r.block(0, tag.0, tag.1, tag.2, flags);
-        let a = xlog::assemble_for(&r, &[&p[..]], io);
+        let mut a = xlog::assemble_for(&r, &[&p[..]], io, Vec::new());
         let lsn = self.with_wal(true, |w, smgr| {
             if xlog::page_lsn(&p[..]) > w.redo {
                 return Ok(0);
             }
-            xlog::insert_counted(w, smgr, a, &r, &[&p[..]], io)
+            xlog::insert_counted(w, smgr, &mut a, &r, &[&p[..]], io)
         })?;
         if lsn != 0 {
             xlog::set_page_lsn(&mut p[..], lsn);
