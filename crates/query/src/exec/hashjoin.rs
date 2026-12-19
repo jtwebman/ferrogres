@@ -40,6 +40,7 @@ use crate::plan::cost::Params;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use parser::ast::JoinType;
+use std::cell::Cell;
 use storage::Oid;
 use storage::buffile::BufFile;
 use types::Support;
@@ -444,7 +445,7 @@ impl<'t> Tab<'t> {
         match self {
             Tab::Own(t) if j & SKEW_ID != 0 => t.skew.next[j ^ SKEW_ID],
             Tab::Own(t) => rec_next(&t.arena, j),
-            Tab::Shared(t) => t.next[j],
+            Tab::Shared(t) => t.entries[j].next,
         }
     }
 
@@ -456,7 +457,7 @@ impl<'t> Tab<'t> {
                 // (a skew bucket's rows all have its hash value)
                 Tab::Own(_) if j & SKEW_ID != 0 => return j,
                 Tab::Own(t) => rec_hash(&t.arena, j),
-                Tab::Shared(t) => t.hashes[j],
+                Tab::Shared(t) => t.entries[j].hash,
             };
             if hj == h {
                 return j;
@@ -476,7 +477,7 @@ impl<'t> Tab<'t> {
         match self {
             Tab::Own(t) if j & SKEW_ID != 0 => out.extend_from_slice(&t.skew.rows[j ^ SKEW_ID]),
             Tab::Own(t) => spill::decode_into(&t.arena[j + REC_ROW..rec_end(&t.arena, j)], out),
-            Tab::Shared(t) => out.extend_from_slice(&t.rows[j]),
+            Tab::Shared(t) => out.extend_from_slice(t.row(j)),
         }
         if let Some(cols) = cols {
             for &c in cols.iter().rev() {
@@ -489,7 +490,9 @@ impl<'t> Tab<'t> {
         match self {
             Tab::Own(t) if j & SKEW_ID != 0 => t.skew.matched[j ^ SKEW_ID],
             Tab::Own(t) => rd32(&t.arena, j + REC_SIZE) & MATCHED != 0,
-            Tab::Shared(t) => t.matched[j].load(std::sync::atomic::Ordering::Relaxed),
+            Tab::Shared(t) => t.entries[j]
+                .matched
+                .load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -515,7 +518,13 @@ impl<'t> Tab<'t> {
 /// Set row `j`'s match flag: whether it was set already.
 fn mark(t: &mut Table, par: &Option<phj::Part>, j: usize) -> bool {
     match par.as_ref().and_then(|p| p.table.as_deref()) {
-        Some(s) => s.matched[j].swap(true, std::sync::atomic::Ordering::Relaxed),
+        // (read first, like stock's HeapTupleHeaderHasMatch: no write to
+        // a line the other participants read, once it's set)
+        Some(s) => {
+            let m = &s.entries[j].matched;
+            m.load(std::sync::atomic::Ordering::Relaxed)
+                || m.swap(true, std::sync::atomic::Ordering::Relaxed)
+        }
         None if j & SKEW_ID != 0 => std::mem::replace(&mut t.skew.matched[j ^ SKEW_ID], true),
         None => t.mark(j),
     }
@@ -1052,21 +1061,21 @@ impl<'a> HashJoin {
             {
                 // what the caller would do with the row: on to the next
                 // one where its chain has no candidate
-                let (t, par, curbatch) = (&self.t, &self.par, self.curbatch);
+                // (the hash value of the row kept last: the one returned)
+                let (t, par, curbatch, kept) = (&self.t, &self.par, self.curbatch, Cell::new(0));
                 let mut keep = |vals: &[Option<types::Datum>]| -> Result<bool> {
                     let Some(h) = hash_value(keys, vals, cx)? else {
                         return Ok(false);
                     };
+                    kept.set(h);
                     if par.is_none() && t.batch_of(h) != curbatch && t.skew.bucket(h).is_none() {
                         return Ok(true);
                     }
                     let tab = Tab::of(t, par);
                     Ok(tab.find(h, tab.head(h)) != NONE)
                 };
-                while let Some(r) = self.outer.next_probe(cx, &mut keep)? {
-                    if let Some(h) = hash_value(&self.outer_keys, &r, cx)? {
-                        return Ok(Some((r, Some(h))));
-                    }
+                if let Some(r) = self.outer.next_probe(cx, &mut keep)? {
+                    return Ok(Some((r, Some(kept.get()))));
                 }
                 if let Some(p) = &mut self.par {
                     p.outer_eof = true;

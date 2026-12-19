@@ -140,39 +140,45 @@ struct Batch {
     skip_unmatched: bool,
 }
 
-/// A batch's hash table, built: its rows with their hash values, match
-/// flags and the next row of their bucket chains, and per bucket
-/// (`hashvalue & (nbuckets - 1)`) its newest row.
+/// A batch's hash table, built: per row its hash value, match flag and
+/// the next row of its bucket chain in one entry (a probe reads one line
+/// per candidate, like stock's `HashJoinTuple` header), its values flat
+/// (`width` per row), and per bucket (`hashvalue & (nbuckets - 1)`) its
+/// newest row.
 pub(crate) struct Table {
-    pub rows: Vec<Row>,
-    pub hashes: Vec<u32>,
-    pub next: Vec<usize>,
+    pub entries: Vec<Entry>,
+    vals: Vec<Option<types::Datum>>,
+    width: usize,
     pub buckets: Vec<usize>,
-    pub matched: Vec<AtomicBool>,
+}
+
+pub(crate) struct Entry {
+    pub next: usize,
+    pub hash: u32,
+    pub matched: AtomicBool,
 }
 
 impl Table {
     fn new(chunks: Vec<Vec<HRow>>, nbuckets: usize) -> Table {
         let mut buckets = vec![usize::MAX; nbuckets];
         let n = chunks.iter().map(Vec::len).sum();
-        let (mut out, mut hashes, mut next) = (
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-        );
+        let width = chunks.iter().flatten().next().map_or(0, |r| r.0.len());
+        let (mut entries, mut vals) = (Vec::with_capacity(n), Vec::with_capacity(n * width));
         for (i, (r, h, _)) in chunks.into_iter().flatten().enumerate() {
-            next.push(std::mem::replace(
-                &mut buckets[h as usize & (nbuckets - 1)],
-                i,
-            ));
-            out.push(r);
-            hashes.push(h);
+            let next = std::mem::replace(&mut buckets[h as usize & (nbuckets - 1)], i);
+            entries.push(Entry {
+                next,
+                hash: h,
+                matched: AtomicBool::new(false),
+            });
+            // (the inner rows all have the Hash node's columns)
+            assert_eq!(r.len(), width);
+            vals.extend(r);
         }
         Table {
-            matched: out.iter().map(|_| AtomicBool::new(false)).collect(),
-            rows: out,
-            hashes,
-            next,
+            entries,
+            vals,
+            width,
             buckets,
         }
     }
@@ -180,6 +186,11 @@ impl Table {
     /// The newest row of hash value `h`'s bucket.
     pub fn head(&self, h: u32) -> usize {
         self.buckets[h as usize & (self.buckets.len() - 1)]
+    }
+
+    /// Row `j`'s values.
+    pub fn row(&self, j: usize) -> &[Option<types::Datum>] {
+        &self.vals[j * self.width..(j + 1) * self.width]
     }
 }
 
@@ -1125,8 +1136,8 @@ mod tests {
             let mut n = 0;
             if b == 0 {
                 let t = bt.table.as_ref().unwrap();
-                n = t.hashes.len();
-                seen.extend(&t.hashes);
+                n = t.entries.len();
+                seen.extend(t.entries.iter().map(|e| e.hash));
             } else if let Some(store) = &bt.inner {
                 let mut r = StoreReader::new(store.clone());
                 while let Some(rec) = r.next_record().unwrap() {
