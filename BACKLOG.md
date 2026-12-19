@@ -633,7 +633,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: those buckets within ~1.3x of stock on tpcb c=1 and c=8 (Linux), select-only CPU/statement c=1 <= 1.3x.
 
 ### P5-89 COPY into a btree-indexed table: 1.35x on Linux
-- status: todo
+- status: doing (p5-89)
 - deps: none
 - owns: crates/storage/src/nbtree, crates/query/src/copy.rs
 - do: from P5-32d (copy:idx profile): `insert_entries_of` 44.5% (`insert_once` 42.6%: `insertonpg` 18.1%, `findinsertloc` 8.1%, `Rel::log` 8.8% with `assemble_counted` 3.7%, `delete_or_dedup` 4.1%, `Pool::hold` 6.8% incl. a `HashMap<(RelFileLocator,Fork,u32),Held>` 2.7% self, `add_item` 3.1%); `CopyReader::next` 34.7% (`attrs_csv` 6.1% self, `read_line` 4.8%, `numeric_in` 7.8%); `insert_multi` 16.7% (`form_tuple_raw` 7.9%); malloc/free ~7%. P5-72's leftovers: per-insert buffer-pool state, held-page lookups, WAL record assembly. Try: an array/last-hit slot instead of the Held hash map for the one leaf being appended to, a numeric fast path for plain decimal literals, per-batch arena for CSV fields.
@@ -644,6 +644,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - deps: none
 - owns: scripts/linux-bench.sh
 - do: from P5-32d: `cpu()` for stock sums the postmaster's exited children (backends) but ours counts every thread (WAL writer, checkpointer, autovacuum), so tpcb CPU ratios read 1.42/1.33 where `baseline/p570/bench.sh` (stock = exited children + live children) gives 1.14/1.10. Make `cpu()` add the live children as bench.sh does; rerun tpcb c=1/8 to confirm.
+- also (P5-86): `scripts/linux-profile.sh` can't profile stock in CPU mode (no backend pid set; `perf -a` blocked in the container: attach perf to one psql backend instead); `linux-check.sh` run from a worktree whose upstream/ submodule isn't checked out rsyncs `--delete` into the shared `ferro-linux-work` volume and wipes its upstream copy (exclude upstream/ when it's empty, or refuse).
 - done when: linux-bench.sh tpcb c=1 CPU ratio within 0.05 of baseline/p570/bench.sh's.
 
 ## Phase 6 — Threads, embedded library, WASM
