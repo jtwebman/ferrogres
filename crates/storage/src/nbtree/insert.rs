@@ -626,16 +626,19 @@ impl Rel<'_> {
     /// snapshot (`table_index_fetch_tuple_check` with `SnapshotDirty`):
     /// its running inserter and deleter, its own tid, and the inserter's
     /// speculative insertion token if it has one (`speculativeToken`).
+    /// None visible: whether every member of the chain is dead to every
+    /// transaction (`all_dead`; `horizon` caches `GlobalVisTestFor`'s).
     #[allow(clippy::type_complexity)]
     fn fetch_dirty(
         &mut self,
         x: &Transaction,
         heap: RelFileLocator,
         (blk, off): Tid,
-    ) -> Result<Option<((Option<TransactionId>, Option<TransactionId>), Tid, u32)>> {
+        horizon: &mut Option<TransactionId>,
+    ) -> Result<Result<((Option<TransactionId>, Option<TransactionId>), Tid, u32), bool>> {
         let c = self.c;
         if blk >= self.pool.nblocks(&c.smgr, heap, Fork::Main)? {
-            return Ok(None);
+            return Ok(Err(false));
         }
         // the HOT chain's tuples, read in place (no page copy); their
         // visibility is checked outside the frame's lock (hint bits)
@@ -679,14 +682,22 @@ impl Rel<'_> {
             }
             Ok::<_, PgError>(chain)
         })??;
-        for (t, off) in chain {
-            if let Some(v) = heap::satisfies_dirty(&t, x)? {
+        for (t, off) in &chain {
+            if let Some(v) = heap::satisfies_dirty(t, x)? {
                 let spec = v.0.is_some() && t.ctid.1 == crate::heapam::SPEC_TOKEN_OFFSET;
                 let token = if spec { t.ctid.0 } else { 0 };
-                return Ok(Some((v, (blk, off), token)));
+                return Ok(Ok((v, (blk, *off), token)));
             }
         }
-        Ok(None)
+        // heap_hot_search_buffer's all_dead: HeapTupleIsSurelyDead each
+        let oldest =
+            *horizon.get_or_insert_with(|| c.removable_horizon(heap, self.top_xid));
+        for (t, _) in &chain {
+            if heap::satisfies_vacuum(t, c, oldest)? != heap::VacStatus::Dead {
+                return Ok(Err(false));
+            }
+        }
+        Ok(Err(true))
     }
 
     /// `_bt_check_unique` (`UNIQUE_CHECK_YES`): look at every entry with
@@ -705,6 +716,9 @@ impl Rel<'_> {
         let mut inposting = false;
         let mut curposti = 0usize;
         let mut curitup: Vec<u8> = Vec::new();
+        // entries found dead to all on the insertion page, marked LP_DEAD
+        // at the end (stock marks those on later pages too)
+        let (mut horizon, mut killed, mut prevalldead) = (None, Vec::new(), true);
         loop {
             let p: &[u8] = match &nbuf {
                 Some(n) => &n[..],
@@ -725,13 +739,29 @@ impl Rel<'_> {
                         read_tid(&curitup, 0)
                     } else if !inposting {
                         inposting = true;
+                        prevalldead = true;
                         curposti = 0;
                         posting_tid(&curitup, 0)
                     } else {
                         posting_tid(&curitup, curposti)
                     };
-                    if Some(htid) != st.own
-                        && let Some(((xmin, xmax), at, token)) = self.fetch_dirty(x, heap, htid)?
+                    let found = if Some(htid) == st.own {
+                        Err(false)
+                    } else {
+                        self.fetch_dirty(x, heap, htid, &mut horizon)?
+                    };
+                    let all_dead = matches!(found, Err(true));
+                    if all_dead
+                        && nbuf.is_none()
+                        && st.writing
+                        && (!inposting || (prevalldead && curposti + 1 == nposting(&curitup)))
+                    {
+                        killed.push(offset);
+                    }
+                    if !all_dead && inposting {
+                        prevalldead = false;
+                    }
+                    if let Ok(((xmin, xmax), at, token)) = found
                         && Some(at) != st.own
                     {
                         // (the live member of a HOT chain: ON CONFLICT
@@ -758,7 +788,6 @@ impl Rel<'_> {
                         }
                         return Err(dup());
                     }
-                    // ponytail: dead entries aren't marked LP_DEAD.
                 }
             }
             if inposting && curposti + 1 < nposting(&curitup) {
@@ -793,6 +822,18 @@ impl Rel<'_> {
                 offset = first_data_key(&np[..]);
                 nbuf = Some(np);
             }
+        }
+        if !killed.is_empty() {
+            // a hint (MarkBufferDirtyHint): no record
+            let (c, loc) = (self.c, self.ix.loc);
+            (c.buffers).hint_held(self.pool, loc, Fork::Main, st.blk, true, |p| {
+                for &off in &killed {
+                    set_item_flags(p, off, page::LP_DEAD);
+                }
+                let f = opaque_flags(p);
+                set_flags(p, f | BTP_HAS_GARBAGE);
+                true
+            })?;
         }
         Ok(None)
     }
