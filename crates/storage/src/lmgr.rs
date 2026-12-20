@@ -537,7 +537,7 @@ impl LockTable {
     /// Wakes the [`Self::sleep`]ers after a change made under `map`.
     fn wake(&self) {
         if self.sleepers.load(Ordering::Relaxed) > 0 {
-            self.wake();
+            self.changed.notify_all();
         }
     }
 
