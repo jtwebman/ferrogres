@@ -6274,7 +6274,7 @@ impl<'a> Estimator<'a> {
                     parallel,
                 };
                 let sel = self.clause_sels(&hc, lvl);
-                self.hashjoin_est(o, i, &hc, &others, &keys, rows, sc, sel, lvl)
+                self.hashjoin_est(o, i, &hc, &others, &keys, rows, sc, sel, lvl, None)
                     .0
             }
             Plan::Hash { child, .. } => {
@@ -7228,7 +7228,9 @@ impl<'a> Estimator<'a> {
 
     /// A hash join's estimate and batches: `hashclauses` with inner sides
     /// `keys`, the other quals evaluated at the join `others`, `rows` the
-    /// join's rows.
+    /// join's rows. `cached`: key `k`'s bucket stats for `nbuckets`
+    /// (the join search caches them per clause and side, RestrictInfo's
+    /// left/right_bucketsize), else [`Self::bucketsize`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn hashjoin_est(
         &self,
@@ -7241,6 +7243,7 @@ impl<'a> Estimator<'a> {
         sc: cost::SemiCost,
         sel: f64,
         lvl: usize,
+        cached: Option<&dyn Fn(usize, f64) -> (f64, f64)>,
     ) -> (Est, f64) {
         let hqc = self.qual_cost(hashclauses.iter().copied());
         let oqc = self.qual_cost(others.iter().copied());
@@ -7252,7 +7255,10 @@ impl<'a> Estimator<'a> {
         });
         let bucket = |nb: f64| {
             (other.iter())
-                .map(|&k| self.bucketsize(keys[k], nb, lvl))
+                .map(|&k| match cached {
+                    Some(f) => f(k, nb),
+                    None => self.bucketsize(keys[k], nb, lvl),
+                })
                 .fold((mv_bucket, 1.0), |(b, m): (f64, f64), (tb, tm)| {
                     (b.min(tb), if tm > 0.0 { m.min(tm) } else { m })
                 })
@@ -7339,7 +7345,7 @@ impl<'a> Estimator<'a> {
 
     /// `estimate_hash_bucket_stats` without statistics: the fraction of
     /// the inner rows in the bucket of a value of `key`.
-    fn bucketsize(&self, key: &Expr, nbuckets: f64, lvl: usize) -> (f64, f64) {
+    pub(crate) fn bucketsize(&self, key: &Expr, nbuckets: f64, lvl: usize) -> (f64, f64) {
         let vs = key.vars();
         let rels = self.rels.borrow();
         let rel = vs

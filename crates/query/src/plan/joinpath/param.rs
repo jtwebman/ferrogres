@@ -293,8 +293,19 @@ impl<'a> Solver<'_, 'a> {
                     let others: Vec<&'a Expr> =
                         others.iter().copied().chain(self.exprs(&pcl)).collect();
                     let sel = self.clause_sels(hash.iter().map(|h| h.0));
-                    let (e, batches) = (self.est)
-                        .hashjoin_est(o.est, i.est, &hc, &others, keys, rows, *sc, sel, LVL);
+                    let bucket = |k: usize, nb: f64| self.bucket_stats(hash[k], keys[k], nb);
+                    let (e, batches) = (self.est).hashjoin_est(
+                        o.est,
+                        i.est,
+                        &hc,
+                        &others,
+                        keys,
+                        rows,
+                        *sc,
+                        sel,
+                        LVL,
+                        Some(&bucket),
+                    );
                     let used: Vec<usize> = hash.iter().map(|h| h.0).collect();
                     let rest: Vec<usize> = (s.quals.iter().copied())
                         .filter(|q| !used.contains(q))

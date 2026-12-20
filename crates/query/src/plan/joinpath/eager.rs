@@ -967,11 +967,12 @@ impl Solver<'_, '_> {
                 unique: false,
                 safe,
                 grouped_inner: !grouped_outer,
+                complete: None,
             };
             let s = self.with_unique(s, urels, urows);
             self.add_paths(&mut list, &s);
             if safe && matches!(kind, Kind::Inner | Kind::Left { .. }) {
-                self.add_partial(&mut plist, &s, op, ip);
+                self.add_partial(&mut plist, &s, op, ip, &list);
             }
         }
         let gj = grouped.get_mut(&jm).expect("made above");

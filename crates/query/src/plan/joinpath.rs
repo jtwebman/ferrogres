@@ -1762,7 +1762,7 @@ fn same_member(a: &Expr, b: &Expr) -> bool {
 /// A path's sort order (`PathKey`): by btree `opfamily` under collation
 /// `coll`, ascending unless `reverse`, on each of `vars` (all equal in the
 /// path's relation: the members of its equivalence class there).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Pk {
     vars: Rc<[VarKey]>,
     opfamily: Oid,
@@ -2191,6 +2191,95 @@ fn precheck(
     true
 }
 
+/// Stock's `add_path_precheck` on a join's initial (lower bound) costs
+/// `(startup, total)` and `disabled` nodes, before final costing: false
+/// if an old path of `list` beats them with pathkeys as good (parallel
+/// safety not looked at).
+// matches src/backend/optimizer/util/pathnode.c add_path_precheck
+fn precheck_initial(
+    list: &[Path],
+    disabled: u32,
+    (startup, total): (f64, f64),
+    pathkeys: &[Pk],
+    consider_startup: bool,
+) -> bool {
+    use std::cmp::Ordering::*;
+    for old in list {
+        if old.disabled != disabled {
+            if disabled < old.disabled {
+                break;
+            }
+        } else if total <= old.est.total * FUZZ {
+            break;
+        }
+        if (startup > old.est.startup * FUZZ || !consider_startup)
+            && matches!(
+                compare_pathkeys(pathkeys, &old.pathkeys),
+                Some(Equal | Greater)
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// `add_partial_path_precheck`: [`precheck_initial`] of a partial path
+/// against the partial paths `list` (decided by the first one clearly
+/// better or worse), else against the relation's complete paths.
+// matches src/backend/optimizer/util/pathnode.c add_partial_path_precheck
+fn partial_precheck_initial(
+    list: &[Path],
+    complete: &[Path],
+    disabled: u32,
+    (startup, total): (f64, f64),
+    pathkeys: &[Pk],
+    consider_startup: bool,
+) -> bool {
+    use std::cmp::Ordering::*;
+    for old in list {
+        // (Less: the new path is cheaper; None: each wins on one cost)
+        let costcmp = if old.disabled != disabled {
+            Some(disabled.cmp(&old.disabled))
+        } else if total > old.est.total * FUZZ {
+            if consider_startup && old.est.startup > startup * FUZZ {
+                None
+            } else {
+                Some(Greater)
+            }
+        } else if old.est.total > total * FUZZ {
+            if consider_startup && startup > old.est.startup * FUZZ {
+                None
+            } else {
+                Some(Less)
+            }
+        } else if startup > old.est.startup * FUZZ {
+            Some(Greater)
+        } else if old.est.startup > startup * FUZZ {
+            Some(Less)
+        } else {
+            Some(Equal)
+        };
+        let (Some(costcmp), Some(keyscmp)) = (costcmp, compare_pathkeys(pathkeys, &old.pathkeys))
+        else {
+            continue;
+        };
+        if costcmp == Greater && keyscmp != Less {
+            return false;
+        }
+        if costcmp == Less && keyscmp != Greater {
+            return true;
+        }
+    }
+    precheck_initial(
+        complete,
+        disabled,
+        (startup, total),
+        pathkeys,
+        consider_startup,
+    )
+}
+
 /// `compare_path_costs`: `startup` (STARTUP_COST) or total first.
 fn cheaper(a: &Path, b: &Path, startup: bool) -> std::cmp::Ordering {
     let (a1, a2, b1, b2) = if startup {
@@ -2359,6 +2448,9 @@ struct JoinSides<'p> {
     /// The inner side is a grouped relation (eager aggregation): no
     /// parameterized scans of its relations.
     grouped_inner: bool,
+    /// Making partial paths ([`Solver::add_partial`]): the join
+    /// relation's complete paths (for `add_partial_path_precheck`).
+    complete: Option<&'p [Path]>,
 }
 
 /// An inheritance parent of a join search: its members' scans (as
@@ -2495,6 +2587,21 @@ struct Solver<'s, 'a> {
     /// (`scansel_cache`): computed once, not per join pair.
     sel_cache: RefCell<HashMap<Vec<usize>, f64>>,
     scansel_cache: ScanselCache,
+    /// A hash clause's inner key's bucket stats by (clause, inner key is
+    /// its left arg): RestrictInfo's left/right_bucketsize and mcvfreq,
+    /// like stock kept from the first call though they depend on its
+    /// bucket count.
+    bucket_cache: RefCell<HashMap<(usize, bool), (f64, f64)>>,
+    /// [`Solver::join_pathkeys`] by join relation set (as a bit word),
+    /// then outer pathkeys (stock's are canonical: it only truncates them).
+    #[allow(clippy::type_complexity)]
+    jpk_cache: RefCell<HashMap<u64, Vec<(Vec<Pk>, Vec<Pk>)>>>,
+    /// Parallel safety of a base relation's plan (`(r, k)`), of a base
+    /// relation (`(r, usize::MAX)`): stock's RelOptInfo/Path parallel_safe,
+    /// set once.
+    safe_cache: RefCell<HashMap<(usize, usize), bool>>,
+    /// Parallel safety of a clause by index (RestrictInfo's).
+    clause_safe: RefCell<HashMap<usize, bool>>,
     /// [`super::type_hashable`] by type (the typcache's).
     hashable: RefCell<HashMap<Oid, bool>>,
     /// A child join's solver: the problem's relations (outside semi joins'
@@ -2513,6 +2620,24 @@ struct Solver<'s, 'a> {
 type ScanselCache = RefCell<HashMap<(usize, (Oid, bool, bool)), (f64, f64, f64, f64)>>;
 
 impl<'a> Solver<'_, 'a> {
+    /// The initial-cost precheck of a join path of `s` into `list`
+    /// ([`precheck_initial`], or [`partial_precheck_initial`] when making
+    /// partial paths); `disabled`: initial_cost_*'s disabled nodes.
+    fn pre(
+        &self,
+        list: &[Path],
+        s: &JoinSides,
+        disabled: u32,
+        cost: (f64, f64),
+        pathkeys: &[Pk],
+    ) -> bool {
+        let startup = self.limit.is_some();
+        match s.complete {
+            Some(c) => partial_precheck_initial(list, c, disabled, cost, pathkeys, startup),
+            None => precheck_initial(list, disabled, cost, pathkeys, startup),
+        }
+    }
+
     /// [`add_path`] into a relation's (not partial) path list.
     fn add_path(&self, list: &mut Vec<Path>, new: Path) {
         add_path(list, new, self.limit.is_some())
@@ -2810,6 +2935,13 @@ impl<'a> Solver<'_, 'a> {
         ) {
             return Vec::new();
         }
+        let word = s.jrels.word();
+        if let Some(w) = word
+            && let Some(es) = self.jpk_cache.borrow().get(&w)
+            && let Some(e) = es.iter().find(|e| e.0 == outer)
+        {
+            return e.1.clone();
+        }
         let keys = outer
             .iter()
             .map(|pk| Pk {
@@ -2819,7 +2951,12 @@ impl<'a> Solver<'_, 'a> {
                 ..pk.clone()
             })
             .collect();
-        self.useful(s.jrels, keys)
+        let v = self.useful(s.jrels, keys);
+        if let Some(w) = word {
+            let mut c = self.jpk_cache.borrow_mut();
+            c.entry(w).or_default().push((outer.to_vec(), v.clone()));
+        }
+        v
     }
 
     /// `select_mergejoin_clauses`: the merge clauses (with whether the
@@ -4091,6 +4228,23 @@ impl<'a> Solver<'_, 'a> {
         // (join_path's disabled count and parallel safety)
         let all_off = o.disabled + i.disabled + disabled + self.advice_off(s, &method, o, i);
         let par_unsafe = o.par_unsafe || i.par_unsafe || !s.safe;
+        // a nested loop's initial_cost_nestloop and precheck (merge and hash
+        // joins do theirs before final costing)
+        let cp = self.est.cp;
+        let semi = s.factors.is_some();
+        let init = match &method {
+            Method::Nest | Method::NestParam { .. } => {
+                Some(cp.nestloop_initial(o.est, i.est, self.rescan(i), semi))
+            }
+            Method::NestMat => {
+                let m = cp.material(i.est);
+                Some(cp.nestloop_initial(o.est, m, cp.rescan_of(Rescan::Materialized, m), semi))
+            }
+            _ => None,
+        };
+        if init.is_some_and(|c| !self.pre(list, s, all_off, c, pathkeys)) {
+            return;
+        }
         if !precheck(
             list,
             all_off,
@@ -4302,6 +4456,12 @@ impl<'a> Solver<'_, 'a> {
             }
             sel
         };
+        // initial_cost_mergejoin and the precheck (the merge join's own
+        // disabled bits are final_cost_mergejoin's)
+        let init = cp.mergejoin_initial(oe, ie, scansel);
+        if !self.pre(list, s, o.disabled + i.disabled + disabled, init, &pathkeys) {
+            return;
+        }
         let sel = self.clause_sels(mcs.iter().map(|m| m.0));
         let (bare, matest, mat_cheaper) = self
             .est
@@ -4875,25 +5035,45 @@ impl<'a> Solver<'_, 'a> {
             sc.parallel = Some((size.0, ow));
         }
         let rows = self.partial_rows(s.rows, ow);
+        // initial_cost_hashjoin and the precheck
+        let (startup, run, _, nbatch) = cp.hashjoin_initial(o.est, i.est, hash.len(), sc.parallel);
+        let method = Method::Hash {
+            batches: nbatch,
+            parallel,
+            size,
+        };
+        let disabled = !self.en.hashjoin as u32;
+        let off = o.disabled + i.disabled + disabled + self.advice_off(s, &method, o, i);
+        if !self.pre(list, s, off, (startup, startup + run), &[]) {
+            return;
+        }
         let sel = self.clause_sels(hash.iter().map(|h| h.0));
-        let (e, batches) = self
-            .est
-            .hashjoin_est(o.est, i.est, &hc, others, keys, rows, sc, sel, LVL);
-        self.add_join(
-            list,
-            s,
-            Method::Hash {
-                batches,
-                parallel,
-                size,
-            },
-            o,
-            i,
-            hash.clone(),
-            e,
-            !self.en.hashjoin as u32,
-            &[],
+        let bucket = |k: usize, nb: f64| self.bucket_stats(hash[k], keys[k], nb);
+        let (e, batches) = (self.est).hashjoin_est(
+            o.est,
+            i.est,
+            &hc,
+            others,
+            keys,
+            rows,
+            sc,
+            sel,
+            LVL,
+            Some(&bucket),
         );
+        debug_assert_eq!(batches, nbatch);
+        self.add_join(list, s, method, o, i, hash.clone(), e, disabled, &[]);
+    }
+
+    /// [`Solver::bucket_cache`]: hash clause `h`'s inner key `key`'s
+    /// bucket stats (first computed with `nbuckets`).
+    fn bucket_stats(&self, h: (usize, bool), key: &Expr, nbuckets: f64) -> (f64, f64) {
+        if let Some(v) = self.bucket_cache.borrow().get(&h) {
+            return *v;
+        }
+        let v = self.est.bucketsize(key, nbuckets, LVL);
+        self.bucket_cache.borrow_mut().insert(h, v);
+        v
     }
 
     /// A join's rows per worker of a partial path with `workers`.
@@ -4921,7 +5101,9 @@ impl<'a> Solver<'_, 'a> {
     fn safe(&self, s: &Shape) -> bool {
         let cat = self.est.cat;
         match s {
-            Shape::Rel(r, k) => super::parallel::plan_safe(cat, self.plan_of(*r, *k)),
+            Shape::Rel(r, k) => self.cached_safe((*r, *k), || {
+                super::parallel::plan_safe(cat, self.plan_of(*r, *k))
+            }),
             // (the nested loop's parameters are the worker's own)
             Shape::Param(r, _) => self.rel_safe(*r),
             Shape::Memo(c, m) => self.safe(c) && super::parallel::safe(cat, &m.keys),
@@ -4937,15 +5119,13 @@ impl<'a> Solver<'_, 'a> {
                     && self.safe(inner)
                     && (conds.iter().map(|c| c.0).chain(joinqual.iter().copied()))
                         .chain(qual.iter().copied())
-                        .all(|c| super::parallel::safe(cat, [&self.clauses[c]]))
+                        .all(|c| self.clause_safe(c))
             }
             Shape::Gather { .. } | Shape::Foreign(..) => false,
             Shape::Dummy(..) => true,
             Shape::PwAppend(..) => false,
             Shape::Unique { child, .. } => self.safe(child),
-            Shape::Gate(child, qs) => {
-                self.safe(child) && super::parallel::safe(cat, qs.iter().map(|&c| &self.clauses[c]))
-            }
+            Shape::Gate(child, qs) => self.safe(child) && qs.iter().all(|&c| self.clause_safe(c)),
             Shape::PartialAgg { child, aggs, .. } => {
                 self.safe(child)
                     && (aggs.iter())
@@ -4956,8 +5136,30 @@ impl<'a> Solver<'_, 'a> {
 
     /// A base relation's `consider_parallel`.
     fn rel_safe(&self, r: usize) -> bool {
-        (self.plans.get(&r).into_iter().flatten())
-            .any(|p| super::parallel::plan_safe(self.est.cat, &p.0))
+        self.cached_safe((r, usize::MAX), || {
+            (self.plans.get(&r).into_iter().flatten())
+                .any(|p| super::parallel::plan_safe(self.est.cat, &p.0))
+        })
+    }
+
+    /// [`Solver::safe_cache`].
+    fn cached_safe(&self, key: (usize, usize), f: impl FnOnce() -> bool) -> bool {
+        if let Some(&v) = self.safe_cache.borrow().get(&key) {
+            return v;
+        }
+        let v = f();
+        self.safe_cache.borrow_mut().insert(key, v);
+        v
+    }
+
+    /// Clause `c`'s parallel safety ([`Solver::clause_safe`]).
+    fn clause_safe(&self, c: usize) -> bool {
+        if let Some(&v) = self.clause_safe.borrow().get(&c) {
+            return v;
+        }
+        let v = super::parallel::safe(self.est.cat, [&self.clauses[c]]);
+        self.clause_safe.borrow_mut().insert(c, v);
+        v
     }
 
     /// The partial paths of a join (`consider_parallel_nestloop`,
@@ -4969,7 +5171,12 @@ impl<'a> Solver<'_, 'a> {
         s: &JoinSides,
         opartial: &[Path],
         ipartial: &[Path],
+        complete: &[Path],
     ) {
+        let s = &JoinSides {
+            complete: Some(complete),
+            ..*s
+        };
         let Some(co) = opartial.first() else {
             return;
         };
@@ -5509,11 +5716,12 @@ impl<'a> Solver<'_, 'a> {
                     unique: false,
                     safe,
                     grouped_inner: false,
+                    complete: None,
                 };
                 let s = self.with_unique(s, &brels, cb.est.rows);
                 self.add_paths(&mut list, &s);
                 if safe {
-                    self.add_partial(&mut plist, &s, op, ip);
+                    self.add_partial(&mut plist, &s, op, ip, &list);
                 }
             }
         }
@@ -5596,6 +5804,7 @@ impl<'a> Solver<'_, 'a> {
                 unique: false,
                 safe,
                 grouped_inner: false,
+                complete: None,
             };
             let s = self.with_unique(s, brels, cb.est.rows);
             self.add_paths(list, &s);
@@ -5612,7 +5821,7 @@ impl<'a> Solver<'_, 'a> {
                 } else {
                     (bp, ap)
                 };
-                self.add_partial(plist, &s, op, ip);
+                self.add_partial(plist, &s, op, ip, list);
             }
         }
     }
@@ -6347,9 +6556,7 @@ impl<'a> Solver<'_, 'a> {
     /// ([`Builder::gate`]): the relation isn't `consider_parallel`.
     fn gate_unsafe(&self, relids: &Relids) -> bool {
         *self.restricted.borrow() == *relids
-            || (self.scoped.iter()).any(|(c, s)| {
-                s.is_subset(relids) && !super::parallel::safe(self.est.cat, [&self.clauses[*c]])
-            })
+            || (self.scoped.iter()).any(|(c, s)| s.is_subset(relids) && !self.clause_safe(*c))
     }
 
     /// `join_is_legal`'s LATERAL checks of joining `a` and `b` (`m`: their
@@ -7100,6 +7307,7 @@ impl<'a> Solver<'_, 'a> {
                     unique: false,
                     safe: rels[j].safe,
                     grouped_inner: false,
+                    complete: None,
                 };
                 // (stock's dummy SpecialJoinInfo has rel2 on the right
                 // in both directions)
@@ -7110,7 +7318,7 @@ impl<'a> Solver<'_, 'a> {
                     self.param_join_paths(&mut pr, &mut list, &s, op, ip, &src, psjs);
                 }
                 if rels[j].safe {
-                    self.add_partial(&mut plist, &s, &rels[a].partial, &rels[b].partial);
+                    self.add_partial(&mut plist, &s, &rels[a].partial, &rels[b].partial, &list);
                 }
                 // GetForeignJoinPaths at the end of the first direction's
                 // add_paths_to_joinrel (GetExistingLocalJoinPath sees its
@@ -7190,6 +7398,7 @@ impl<'a> Solver<'_, 'a> {
                 unique: false,
                 safe: rels[j].safe,
                 grouped_inner: false,
+                complete: None,
             };
             let s = self.with_unique(s, rhs, rhs_rows);
             self.add_paths(&mut list, &s);
@@ -7201,7 +7410,7 @@ impl<'a> Solver<'_, 'a> {
             // (a SEMI or ANTI join of a partial LHS: add_paths_to_joinrel's
             // partial paths)
             if !swap && s.safe && matches!(jointype, JoinType::Semi | JoinType::Anti) {
-                self.add_partial(&mut plist, &s, &other.partial, &rels[b].partial);
+                self.add_partial(&mut plist, &s, &other.partial, &rels[b].partial, &list);
             }
         }
         rels[j].partial = plist;
@@ -8314,6 +8523,9 @@ impl Planner<'_, '_> {
                     }
                 }
             }
+            for &m in &keys {
+                info.class.entry((m, ec.family(), ec.coll)).or_insert(k);
+            }
             info.keys.push(keys);
             info.ecs.push(ec);
         }
@@ -8819,6 +9031,10 @@ impl Planner<'_, '_> {
                     ec_made: &ec_made,
                     sel_cache: RefCell::default(),
                     scansel_cache: RefCell::default(),
+                    bucket_cache: RefCell::default(),
+                    jpk_cache: RefCell::default(),
+                    safe_cache: RefCell::default(),
+                    clause_safe: RefCell::default(),
                     hashable: RefCell::default(),
                     kid_param: RefCell::default(),
                 };
@@ -9375,6 +9591,8 @@ struct EcInfo {
     kept: HashMap<usize, Expr>,
     /// The foreign keys the join quals match (class indexes).
     fks: Vec<Fk<usize>>,
+    /// The first class with a member by (member, family, collation).
+    class: HashMap<(VarKey, Oid, Oid), usize>,
 }
 
 impl EcInfo {
@@ -9390,12 +9608,7 @@ impl EcInfo {
     ) -> Vec<VarKey> {
         let mut out: Vec<VarKey> = Vec::new();
         for &v in seed {
-            let class = (0..self.ecs.len()).find(|&k| {
-                self.ecs[k].family() == family
-                    && self.ecs[k].coll == coll
-                    && self.keys[k].contains(&v)
-            });
-            match class {
+            match self.class.get(&(v, family, coll)).copied() {
                 Some(k) => {
                     for &m in &self.keys[k] {
                         let inside = rels.is_none_or(|r| members.0[m].relids.is_subset(r));

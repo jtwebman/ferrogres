@@ -786,27 +786,9 @@ impl Params {
         rows: f64,
         sc: SemiCost,
     ) -> (Est, f64) {
-        let n = nclauses as f64;
-        let mut startup = outer.startup + inner.total;
-        let mut run = outer.total - outer.startup;
-        startup += (self.cpu_operator_cost * n + self.cpu_tuple_cost) * inner.rows;
-        run += self.cpu_operator_cost * n * outer.rows;
-        // a Parallel Hash's shared table holds every participant's rows
-        let (inner_total, combined) = match sc.parallel {
-            Some((rows, w)) => (rows, Some(w)),
-            None => (inner.rows, None),
-        };
-        let (nbuckets, nbatch) = self.hash_table_size_ex(inner_total, inner.width, combined);
-        if nbatch > 1.0 {
-            let pages =
-                |rows: f64, w: i32| (relation_byte_size(rows, w) / storage::BLCKSZ as f64).ceil();
-            let (op, ip) = (
-                pages(outer.rows, outer.width),
-                pages(inner.rows, inner.width),
-            );
-            startup += self.seq_page_cost * ip;
-            run += self.seq_page_cost * (ip + 2.0 * op);
-        }
+        let (mut startup, mut run, nbuckets, nbatch) =
+            self.hashjoin_initial(outer, inner, nclauses, sc.parallel);
+        let inner_total = sc.parallel.map_or(inner.rows, |p| p.0);
         let virtualbuckets = nbuckets * nbatch;
         // a unique-ified inner side hashes well (RELATION_WAS_MADE_UNIQUE)
         let (bucket, mcvfreq) = if sc.unique_inner_rel {
@@ -848,6 +830,90 @@ impl Params {
             },
             nbatch,
         )
+    }
+
+    /// `initial_cost_hashjoin`: startup and run cost, buckets and batches
+    /// (`parallel`: a Parallel Hash's shared table rows and the outer
+    /// side's workers).
+    pub fn hashjoin_initial(
+        &self,
+        outer: Est,
+        inner: Est,
+        nclauses: usize,
+        parallel: Option<(f64, u32)>,
+    ) -> (f64, f64, f64, f64) {
+        let n = nclauses as f64;
+        let mut startup = outer.startup + inner.total;
+        let mut run = outer.total - outer.startup;
+        startup += (self.cpu_operator_cost * n + self.cpu_tuple_cost) * inner.rows;
+        run += self.cpu_operator_cost * n * outer.rows;
+        // a Parallel Hash's shared table holds every participant's rows
+        let (inner_total, combined) = match parallel {
+            Some((rows, w)) => (rows, Some(w)),
+            None => (inner.rows, None),
+        };
+        let (nbuckets, nbatch) = self.hash_table_size_ex(inner_total, inner.width, combined);
+        if nbatch > 1.0 {
+            let pages =
+                |rows: f64, w: i32| (relation_byte_size(rows, w) / storage::BLCKSZ as f64).ceil();
+            let (op, ip) = (
+                pages(outer.rows, outer.width),
+                pages(inner.rows, inner.width),
+            );
+            startup += self.seq_page_cost * ip;
+            run += self.seq_page_cost * (ip + 2.0 * op);
+        }
+        (startup, run, nbuckets, nbatch)
+    }
+
+    /// `initial_cost_mergejoin`'s startup and total cost of sorted inputs
+    /// `outer` and `inner` read through fractions `sel`
+    /// ([`Params::mergejoin_ex`]'s).
+    pub fn mergejoin_initial(
+        &self,
+        outer: Est,
+        inner: Est,
+        sel: (f64, f64, f64, f64),
+    ) -> (f64, f64) {
+        let outer_path_rows = if outer.rows <= 0.0 { 1.0 } else { outer.rows };
+        let inner_path_rows = if inner.rows <= 0.0 { 1.0 } else { inner.rows };
+        let outer_skip = (outer_path_rows * sel.0).round_ties_even();
+        let inner_skip = (inner_path_rows * sel.2).round_ties_even();
+        let outer_rows = clamp_row_est(outer_path_rows * sel.1);
+        let inner_rows = clamp_row_est(inner_path_rows * sel.3);
+        let (ostart, oend) = (outer_skip / outer_path_rows, outer_rows / outer_path_rows);
+        let (istart, iend) = (inner_skip / inner_path_rows, inner_rows / inner_path_rows);
+        let startup = outer.startup
+            + (outer.total - outer.startup) * ostart
+            + inner.startup
+            + (inner.total - inner.startup) * istart;
+        let run = (outer.total - outer.startup) * (oend - ostart);
+        let inner_run = (inner.total - inner.startup) * (iend - istart);
+        (startup, startup + run + inner_run)
+    }
+
+    /// `initial_cost_nestloop`'s startup and total cost; `semi`: a semi or
+    /// anti join or a unique inner side (the inner scans are final_cost's).
+    pub fn nestloop_initial(
+        &self,
+        outer: Est,
+        inner: Est,
+        rescan: (f64, f64),
+        semi: bool,
+    ) -> (f64, f64) {
+        let orows = outer.rows;
+        let startup = outer.startup + inner.startup;
+        let mut run = outer.total - outer.startup;
+        if orows > 1.0 {
+            run += (orows - 1.0) * rescan.0;
+        }
+        if !semi {
+            run += inner.total - inner.startup;
+            if orows > 1.0 {
+                run += (orows - 1.0) * (rescan.1 - rescan.0);
+            }
+        }
+        (startup, startup + run)
     }
 
     /// `initial_cost_mergejoin` + `final_cost_mergejoin` without
