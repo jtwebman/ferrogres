@@ -337,8 +337,9 @@ struct Shared {
     local_cv: Condvar,
     local_counters: Mutex<LocalCounters>,
     /// The relation extension locks held (lmgr.c
-    /// `LockRelationForExtension`, one per fork here).
-    ext: Mutex<HashSet<(RelFileLocator, Fork)>>,
+    /// `LockRelationForExtension`, one per fork here) and how many wait
+    /// for one (no futex wake per extension when nobody does).
+    ext: Mutex<(HashSet<(RelFileLocator, Fork)>, u32)>,
     ext_cv: Condvar,
     /// The page locks held (lmgr.c `LockPage`, ExclusiveLock only: GIN's
     /// pending-list cleanup lock on its metapage).
@@ -906,15 +907,22 @@ impl Shared {
     // matches src/backend/storage/lmgr/lmgr.c LockRelationForExtension
     fn lock_ext(&self, k: (RelFileLocator, Fork)) {
         let mut g = lk(&self.ext);
-        while !g.insert(k) {
+        while !g.0.insert(k) {
+            g.1 += 1;
             g = self.ext_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            g.1 -= 1;
         }
     }
 
     /// `UnlockRelationForExtension`.
     fn unlock_ext(&self, k: (RelFileLocator, Fork)) {
-        lk(&self.ext).remove(&k);
-        self.ext_cv.notify_all();
+        let mut g = lk(&self.ext);
+        g.0.remove(&k);
+        let waiters = g.1 > 0;
+        drop(g);
+        if waiters {
+            self.ext_cv.notify_all();
+        }
     }
 
     /// Until no pool holds `tag` without a frame.

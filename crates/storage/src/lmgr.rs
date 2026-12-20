@@ -376,6 +376,10 @@ pub(crate) struct LockTable {
     /// The transactions' fast-path slots, claimed per lock owner.
     fast: std::sync::RwLock<Vec<std::sync::Arc<FastSlot>>>,
     changed: Condvar,
+    /// Owners asleep on `changed` ([`Self::sleep`]): a release wakes
+    /// them only if there are any (std's notify is a futex call even
+    /// with nobody waiting).
+    sleepers: AtomicU32,
     next_owner: AtomicU64,
     /// The last speculative insertion token handed out.
     spec_token: AtomicU32,
@@ -512,6 +516,29 @@ impl Entry {
 impl LockTable {
     fn lock(&self) -> MutexGuard<'_, HashMap<RelTag, Entry>> {
         self.map.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits on `changed` with `map` (`m`) held, at most `d`.
+    fn sleep<'a>(
+        &self,
+        m: MutexGuard<'a, HashMap<RelTag, Entry>>,
+        d: Duration,
+    ) -> MutexGuard<'a, HashMap<RelTag, Entry>> {
+        // counted under `map`: a waker that changes the table under
+        // `map` afterwards sees the count (the mutex orders them)
+        self.sleepers.fetch_add(1, Ordering::Relaxed);
+        let m = (self.changed.wait_timeout(m, d))
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+        self.sleepers.fetch_sub(1, Ordering::Relaxed);
+        m
+    }
+
+    /// Wakes the [`Self::sleep`]ers after a change made under `map`.
+    fn wake(&self) {
+        if self.sleepers.load(Ordering::Relaxed) > 0 {
+            self.changed.notify_all();
+        }
     }
 
     pub(crate) fn new_owner(&self) -> u64 {
@@ -742,7 +769,7 @@ impl LockTable {
             !e.unused()
         });
         drop(m);
-        self.changed.notify_all();
+        self.wake();
         self.forget_owner(owner);
     }
 
@@ -805,12 +832,10 @@ impl LockTable {
                     m.remove(&tag);
                 }
                 drop(m);
-                self.changed.notify_all();
+                self.wake();
                 return;
             }
-            m = (self.changed.wait_timeout(m, Duration::from_millis(10)))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            m = self.sleep(m, Duration::from_millis(10));
         }
     }
 
@@ -840,7 +865,7 @@ impl LockTable {
             }
         }
         drop(m);
-        self.changed.notify_all();
+        self.wake();
     }
 }
 
@@ -1563,7 +1588,7 @@ impl Transaction {
                     }
                     drop(m);
                     // the queue moved
-                    lt.changed.notify_all();
+                    lt.wake();
                     // lock.c waitonlock_error_callback, lmgr.c DescribeLockTag
                     // (DeadLockReport runs after WaitOnLock pops it)
                     if err.code != sqlstate::T_R_DEADLOCK_DETECTED {
@@ -1576,9 +1601,7 @@ impl Transaction {
                 }
                 // The cancel flag isn't tied to the condition variable:
                 // wake now and then to look at it.
-                m = (lt.changed.wait_timeout(m, Duration::from_millis(10)))
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
+                m = lt.sleep(m, Duration::from_millis(10));
             }
             wl.report(&w, me, WaitEvent::Acquired, what, Default::default);
             Got::Waited
@@ -1684,11 +1707,7 @@ impl Transaction {
                 continue;
             }
             // wake now and then for the cancel flag
-            drop(
-                lt.changed
-                    .wait_timeout(m, Duration::from_millis(10))
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
+            drop(lt.sleep(m, Duration::from_millis(10)));
         }
     }
 
