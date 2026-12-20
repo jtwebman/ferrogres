@@ -99,9 +99,10 @@ pub(crate) const fn maxalign_down(n: usize) -> usize {
 }
 
 pub type Page = Box<[u8; BLCKSZ]>;
-/// A leaf page reached by a descent: its block, a copy, and the path
+/// A leaf page reached by a descent: its block, a copy (none for an
+/// insert's descent that found its leaf held in place), and the path
 /// (parent block, downlink offset), root first.
-pub(crate) type Descent = (u32, Page, Vec<(u32, u16)>);
+pub(crate) type Descent = (u32, Option<Page>, Vec<(u32, u16)>);
 
 pub(crate) fn new_page() -> Page {
     Box::new([0u8; BLCKSZ])
@@ -1643,7 +1644,17 @@ impl Rel<'_> {
         }
         let mut p = new_page();
         if forupdate {
-            self.lock_into(blk, &mut p)?;
+            // the leaf held for change, read in place when it is the one
+            // (moveright would stay): no copy
+            let lp = self.lock_in_place(blk)?;
+            let stays = !ignore(&lp[..])
+                && (is_rightmost(&lp[..])
+                    || (opaque_flags(&lp[..]) & BTP_INCOMPLETE_SPLIT == 0
+                        && compare(ix, key, &lp[..], P_HIKEY)? < cmpval));
+            if stays {
+                return Ok(Some((blk, None, stack)));
+            }
+            self.read_into(blk, &mut p)?;
         } else {
             self.read_into(blk, &mut p)?;
         }
@@ -1653,7 +1664,7 @@ impl Rel<'_> {
                 self.lock_into(blk, &mut p)?;
                 continue;
             }
-            return Ok(Some((blk, p, stack)));
+            return Ok(Some((blk, Some(p), stack)));
         }
     }
 
@@ -1685,7 +1696,7 @@ impl Rel<'_> {
                     self.lock_into(blk, &mut p)?;
                     continue;
                 }
-                return Ok(Some((blk, p, stack)));
+                return Ok(Some((blk, Some(p), stack)));
             }
             let off = binsrch(self.ix, key, &p[..])?;
             let child = downlink(item(&p[..], off));

@@ -242,15 +242,15 @@ fn insert_once(
             targets.forget(ix.loc);
         }
     }
-    // (a descent's copy of the leaf, kept for a unique check)
+    // (a descent's copy of the leaf, if it made one, for a unique check)
     let (blk, copy, stack) = match fast {
         Some(v) => v,
         None => loop {
-            if let Some((b, p, s)) = r.search(&key, true)? {
-                break (b, Some(p), s);
+            if let Some(d) = r.search(&key, true)? {
+                break d;
             }
-            if let Some((b, p, s)) = r.new_root()? {
-                break (b, Some(p), s);
+            if let Some(d) = r.new_root()? {
+                break d;
             }
         },
     };
@@ -272,11 +272,8 @@ fn insert_once(
         heap,
     };
     if checkingunique {
-        // (on a copy: the heap fetches go through the pool)
-        st.page = Some(match copy {
-            Some(p) => p,
-            None => r.read(st.blk)?,
-        });
+        // (the held leaf in place, or the copy a descent made)
+        st.page = copy;
         if let Some((xwait, token)) = r.check_unique(&mut st, x, heap, dup)? {
             return Ok(Err((xwait, token, st.conflict.unwrap_or(htid))));
         }
@@ -420,7 +417,7 @@ fn find_once(
         itup,
         key,
         blk,
-        page: Some(page),
+        page,
         bounds_valid: false,
         low: 0,
         stricthigh: 0,
@@ -550,8 +547,7 @@ impl Rel<'_> {
             ],
         )?;
         self.unlock(BTREE_METAPAGE)?;
-        let p = self.read(blk)?;
-        Ok(Some((blk, p, Vec::new())))
+        Ok(Some((blk, None, Vec::new())))
     }
 
     /// `_bt_binsrch_insert`: where on the leaf the new item goes, also
@@ -690,8 +686,7 @@ impl Rel<'_> {
             }
         }
         // heap_hot_search_buffer's all_dead: HeapTupleIsSurelyDead each
-        let oldest =
-            *horizon.get_or_insert_with(|| c.removable_horizon(heap, self.top_xid));
+        let oldest = *horizon.get_or_insert_with(|| c.removable_horizon(heap, self.top_xid));
         for (t, _) in &chain {
             if heap::satisfies_vacuum(t, c, oldest)? != heap::VacStatus::Dead {
                 return Ok(Err(false));
@@ -709,10 +704,20 @@ impl Rel<'_> {
         heap: RelFileLocator,
         dup: &dyn Fn() -> PgError,
     ) -> Result<Option<(TransactionId, u32)>> {
+        let ix = self.ix;
         let mut offset = self.binsrch_insert(st)?;
-        // The page being looked at: the insertion page, or one to its right.
+        // The page being looked at: the insertion page (held in place, or
+        // a copy), or one to its right.
         let mut nbuf: Option<Page> = None;
-        let mut maxoff = page::max_offset(st.page.as_deref().expect("a copy"));
+        macro_rules! page {
+            () => {
+                match (&nbuf, &st.page) {
+                    (Some(n), _) | (None, Some(n)) => &n[..],
+                    (None, None) => &self.held(st.blk)?[..],
+                }
+            };
+        }
+        let mut maxoff = page::max_offset(page!());
         let mut inposting = false;
         let mut curposti = 0usize;
         let mut curitup: Vec<u8> = Vec::new();
@@ -720,17 +725,14 @@ impl Rel<'_> {
         // at the end (stock marks those on later pages too)
         let (mut horizon, mut killed, mut prevalldead) = (None, Vec::new(), true);
         loop {
-            let p: &[u8] = match &nbuf {
-                Some(n) => &n[..],
-                None => st.page.as_deref().expect("a copy"),
-            };
             if offset <= maxoff {
+                let p: &[u8] = page!();
                 if nbuf.is_none() && offset == st.stricthigh {
                     break;
                 }
                 if inposting || !item_is_dead(p, offset) {
                     if !inposting {
-                        if compare(self.ix, &st.key, p, offset)? != 0 {
+                        if compare(ix, &st.key, p, offset)? != 0 {
                             break;
                         }
                         curitup = item(p, offset).to_vec();
@@ -798,7 +800,8 @@ impl Rel<'_> {
                 inposting = false;
                 offset += 1;
             } else {
-                if is_rightmost(p) || compare(self.ix, &st.key, p, P_HIKEY)? != 0 {
+                let p: &[u8] = page!();
+                if is_rightmost(p) || compare(ix, &st.key, p, P_HIKEY)? != 0 {
                     break;
                 }
                 let mut nblk = opaque_next(p);
