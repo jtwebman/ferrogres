@@ -872,7 +872,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: ddl loop <= 1.10x stock on Linux (two runs), stock tests for DDL unchanged.
 
 ### P5-103 session thread futex syscalls per statement
-- status: todo
+- status: doing (p5-103)
 - deps: none
 - owns: crates/server (session, xact commit path), crates/storage (xlog flush wakeups)
 - do: from P5-101: strace of the ddl loop shows the session thread making ~3.5 futex calls per statement (700 per 100 create/drop pairs) and an epoll_pwait before each recvfrom; a stock backend makes none (recvfrom, sendto, fdatasync only). Likely condvar wakeups (walwriter/bgwriter/committing lock) per commit. Find them (strace has no -k in the image; perf trace needs tracefs: try gdb breakpoints on syscall or a counter) and skip the wakeups nobody waits for (stock: SetLatch only on a hibernating walwriter). Also check select-only/tpcb, where per-statement syscalls weigh more.
