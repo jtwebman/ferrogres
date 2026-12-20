@@ -2495,6 +2495,11 @@ struct Solver<'s, 'a> {
     /// (`scansel_cache`): computed once, not per join pair.
     sel_cache: RefCell<HashMap<Vec<usize>, f64>>,
     scansel_cache: ScanselCache,
+    /// A hash clause's inner key's bucket stats by (clause, inner key is
+    /// its left arg): RestrictInfo's left/right_bucketsize and mcvfreq,
+    /// like stock kept from the first call though they depend on its
+    /// bucket count.
+    bucket_cache: RefCell<HashMap<(usize, bool), (f64, f64)>>,
     /// [`super::type_hashable`] by type (the typcache's).
     hashable: RefCell<HashMap<Oid, bool>>,
     /// A child join's solver: the problem's relations (outside semi joins'
@@ -4876,9 +4881,19 @@ impl<'a> Solver<'_, 'a> {
         }
         let rows = self.partial_rows(s.rows, ow);
         let sel = self.clause_sels(hash.iter().map(|h| h.0));
-        let (e, batches) = self
-            .est
-            .hashjoin_est(o.est, i.est, &hc, others, keys, rows, sc, sel, LVL);
+        let bucket = |k: usize, nb: f64| self.bucket_stats(hash[k], keys[k], nb);
+        let (e, batches) = (self.est).hashjoin_est(
+            o.est,
+            i.est,
+            &hc,
+            others,
+            keys,
+            rows,
+            sc,
+            sel,
+            LVL,
+            Some(&bucket),
+        );
         self.add_join(
             list,
             s,
@@ -4894,6 +4909,17 @@ impl<'a> Solver<'_, 'a> {
             !self.en.hashjoin as u32,
             &[],
         );
+    }
+
+    /// [`Solver::bucket_cache`]: hash clause `h`'s inner key `key`'s
+    /// bucket stats (first computed with `nbuckets`).
+    fn bucket_stats(&self, h: (usize, bool), key: &Expr, nbuckets: f64) -> (f64, f64) {
+        if let Some(v) = self.bucket_cache.borrow().get(&h) {
+            return *v;
+        }
+        let v = self.est.bucketsize(key, nbuckets, LVL);
+        self.bucket_cache.borrow_mut().insert(h, v);
+        v
     }
 
     /// A join's rows per worker of a partial path with `workers`.
@@ -8819,6 +8845,7 @@ impl Planner<'_, '_> {
                     ec_made: &ec_made,
                     sel_cache: RefCell::default(),
                     scansel_cache: RefCell::default(),
+                    bucket_cache: RefCell::default(),
                     hashable: RefCell::default(),
                     kid_param: RefCell::default(),
                 };
