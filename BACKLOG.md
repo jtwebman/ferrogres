@@ -865,11 +865,18 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: parity.md section written, README updated, every benchmark above 1.05x has an open task.
 
 ### P5-101 create/drop table loop 1.16-1.34x on Linux
-- status: doing (p5-101)
+- status: done (p5-101 2026-12-19: btree insert descent in place, unique check marks dead entries like _bt_check_unique, catalog btree descriptors cached; Linux ddl 0.75-0.90x stock, CPU 68 -> 60 ms vs stock 56; no WAL/fsync change). Linux `linux-bench.sh ddl 5`: base (main e9f2c77a binary) 0.085 vs stock 0.073 = 1.16; branch 0.097 vs 0.108 = 0.90, 0.077 vs 0.102 = 0.75 (stock's best swings 0.073-0.108 between runs: WAL fdatasync latency of the VM, 100-250 us/call depending on the data dir). Session CPU per 100 pairs (schedstat ns, fresh data dirs, 15 runs median): stock backend 56, base 68, branch 60 ms. Landed: btree insert descent reads internal pages in place and leaves the held leaf in place (was 3-4 whole-page copies + a zeroed page per catalog index insert: the libc memcpy/memset of the profile); unique check's heap fetch reads the HOT chain in place and marks entries dead to all LP_DEAD (stock `_bt_check_unique`; the profile loop recreates the same names, so dead duplicates piled up and each insert heap-fetched all of them); catalog index `BtIndex` descriptors kept across snapshots in `Rows::catalog_btrees` (checked against the locator; was 7.7% rebuilding them per insert); `Writer::insert` column lookup by position first. fsync/WAL pattern checked with strace: same as stock (one WAL fdatasync per commit, 200 per run, same pwrite count/bytes); no WAL or fsync change (the LP_DEAD marks are hints through `hint_held`, like stock's MarkBufferDirtyHint). Left: P5-103.
 - deps: none
 - owns: crates/catalog (ddl), crates/query/src/utility.rs, crates/storage/src/nbtree (catalog index inserts only if shared)
 - do: from P5-100 (Linux `linux-bench.sh ddl 5`: 100x `create table (a int primary key, b text); drop table`: stock 0.067-0.069 s, ours 0.080-0.090 s; P5-93 was 0.093 vs 0.103). Profile (`FERRO_PROFILE=ddl`): `create_relation_ext` 56.6% (`Writer::insert` 44.4%: catalog `index_insert` 34.1% -> `nbtree::insert_once` 28.4%; `create_toast` 16.1%; `define_index_with` 16.1%; `insert_row<PgAttribute>` 15.2%, `<PgClass>` 13.4%), `drop_table` 31.2% (`drop_type_objects` 24.8%, `index_tids` 13.6%); one libc routine (0x...a9210, a memcpy/memset-sized loop) is 12.3% self: find its caller (`perf report --no-children -g caller`), probably a whole-page copy or zero per catalog index insert; `nbtree::compare` 5.7%, alloc 5.7%, `HeldMap::find` 1.5%, std SipHash 0.7%. Compare with stock: it does the same catalog inserts with CatalogTupleInsert + index_insert at ~0.7 ms per create+drop.
 - done when: ddl loop <= 1.10x stock on Linux (two runs), stock tests for DDL unchanged.
+
+### P5-103 session thread futex syscalls per statement
+- status: todo
+- deps: none
+- owns: crates/server (session, xact commit path), crates/storage (xlog flush wakeups)
+- do: from P5-101: strace of the ddl loop shows the session thread making ~3.5 futex calls per statement (700 per 100 create/drop pairs) and an epoll_pwait before each recvfrom; a stock backend makes none (recvfrom, sendto, fdatasync only). Likely condvar wakeups (walwriter/bgwriter/committing lock) per commit. Find them (strace has no -k in the image; perf trace needs tracefs: try gdb breakpoints on syscall or a counter) and skip the wakeups nobody waits for (stock: SetLatch only on a hibernating walwriter). Also check select-only/tpcb, where per-statement syscalls weigh more.
+- done when: session thread futex calls per simple statement ~0 in the ddl loop and pgbench -S, no regressions.
 
 ## Phase 6 — Threads, embedded library, WASM
 

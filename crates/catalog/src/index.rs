@@ -847,9 +847,21 @@ impl CatalogSnapshot {
         })
     }
 
-    /// The btree descriptor of index `index` (its relcache entry).
-    pub fn btree(&self, c: &storage::Cluster, index: Oid) -> Result<BtIndex> {
-        self.btree_with(c, index, &|_| Ok(None))
+    /// The btree descriptor of index `index` (its relcache entry); a
+    /// catalog index's is kept across snapshots while its locator holds.
+    pub fn btree(&self, c: &storage::Cluster, index: Oid) -> Result<std::sync::Arc<BtIndex>> {
+        if index >= storage::xact::FIRST_NORMAL_OBJECT_ID {
+            return Ok(self.btree_with(c, index, &|_| Ok(None))?.into());
+        }
+        let cache = &self.rows.catalog_btrees.0;
+        if let Some(b) = cache.get(&index)
+            && b.loc == self.locator(c, index)?
+        {
+            return Ok(b);
+        }
+        let b: std::sync::Arc<BtIndex> = self.btree_with(c, index, &|_| Ok(None))?.into();
+        cache.insert(index, b.clone());
+        Ok(b)
     }
 
     /// [`Self::btree_with`] of a user index, kept for the next statement

@@ -242,15 +242,15 @@ fn insert_once(
             targets.forget(ix.loc);
         }
     }
-    // (a descent's copy of the leaf, kept for a unique check)
+    // (a descent's copy of the leaf, if it made one, for a unique check)
     let (blk, copy, stack) = match fast {
         Some(v) => v,
         None => loop {
-            if let Some((b, p, s)) = r.search(&key, true)? {
-                break (b, Some(p), s);
+            if let Some(d) = r.search(&key, true)? {
+                break d;
             }
-            if let Some((b, p, s)) = r.new_root()? {
-                break (b, Some(p), s);
+            if let Some(d) = r.new_root()? {
+                break d;
             }
         },
     };
@@ -272,11 +272,8 @@ fn insert_once(
         heap,
     };
     if checkingunique {
-        // (on a copy: the heap fetches go through the pool)
-        st.page = Some(match copy {
-            Some(p) => p,
-            None => r.read(st.blk)?,
-        });
+        // (the held leaf in place, or the copy a descent made)
+        st.page = copy;
         if let Some((xwait, token)) = r.check_unique(&mut st, x, heap, dup)? {
             return Ok(Err((xwait, token, st.conflict.unwrap_or(htid))));
         }
@@ -420,7 +417,7 @@ fn find_once(
         itup,
         key,
         blk,
-        page: Some(page),
+        page,
         bounds_valid: false,
         low: 0,
         stricthigh: 0,
@@ -550,8 +547,7 @@ impl Rel<'_> {
             ],
         )?;
         self.unlock(BTREE_METAPAGE)?;
-        let p = self.read(blk)?;
-        Ok(Some((blk, p, Vec::new())))
+        Ok(Some((blk, None, Vec::new())))
     }
 
     /// `_bt_binsrch_insert`: where on the leaf the new item goes, also
@@ -626,61 +622,77 @@ impl Rel<'_> {
     /// snapshot (`table_index_fetch_tuple_check` with `SnapshotDirty`):
     /// its running inserter and deleter, its own tid, and the inserter's
     /// speculative insertion token if it has one (`speculativeToken`).
+    /// None visible: whether every member of the chain is dead to every
+    /// transaction (`all_dead`; `horizon` caches `GlobalVisTestFor`'s).
     #[allow(clippy::type_complexity)]
     fn fetch_dirty(
         &mut self,
         x: &Transaction,
         heap: RelFileLocator,
         (blk, off): Tid,
-    ) -> Result<Option<((Option<TransactionId>, Option<TransactionId>), Tid, u32)>> {
+        horizon: &mut Option<TransactionId>,
+    ) -> Result<Result<((Option<TransactionId>, Option<TransactionId>), Tid, u32), bool>> {
         let c = self.c;
         if blk >= self.pool.nblocks(&c.smgr, heap, Fork::Main)? {
-            return Ok(None);
+            return Ok(Err(false));
         }
-        let mut p = new_page();
-        self.pool
-            .get(&c.smgr, c.checksums(), heap, Fork::Main, blk, &mut p)?;
-        let max = if page::is_new(&p[..]) {
-            0
-        } else {
-            page::max_offset(&p[..])
-        };
-        let mut off = off;
-        if off == 0 || off > max {
-            return Ok(None);
-        }
-        let lp = page::item_id(&p[..], off);
-        if lp.flags == page::LP_REDIRECT {
-            off = lp.off;
-        }
-        let mut prev_xmax: Option<TransactionId> = None;
-        for _ in 0..=max {
+        // the HOT chain's tuples, read in place (no page copy); their
+        // visibility is checked outside the frame's lock (hint bits)
+        let chain = self.pool.read_with(&c.smgr, heap, Fork::Main, blk, |p| {
+            let mut chain: Vec<(HeapTuple, u16)> = Vec::new();
+            let max = if page::is_new(&p[..]) {
+                0
+            } else {
+                page::max_offset(&p[..])
+            };
+            let mut off = off;
             if off == 0 || off > max {
-                break;
+                return Ok(chain);
             }
             let lp = page::item_id(&p[..], off);
-            let (s, l) = (lp.off as usize, lp.len as usize);
-            if lp.flags != page::LP_NORMAL || s + l > BLCKSZ || l < heap::HEADER_LEN {
-                break;
+            if lp.flags == page::LP_REDIRECT {
+                off = lp.off;
             }
-            let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
-            if let Some(px) = prev_xmax
-                && (t.infomask2 & HEAP_ONLY_TUPLE == 0 || t.xmin != px)
-            {
-                break;
+            let mut prev_xmax: Option<TransactionId> = None;
+            for _ in 0..=max {
+                if off == 0 || off > max {
+                    break;
+                }
+                let lp = page::item_id(&p[..], off);
+                let (s, l) = (lp.off as usize, lp.len as usize);
+                if lp.flags != page::LP_NORMAL || s + l > BLCKSZ || l < heap::HEADER_LEN {
+                    break;
+                }
+                let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
+                if let Some(px) = prev_xmax
+                    && (t.infomask2 & HEAP_ONLY_TUPLE == 0 || t.xmin != px)
+                {
+                    break;
+                }
+                let next = (t.infomask2 & HEAP_HOT_UPDATED != 0 && t.ctid.0 == blk)
+                    .then_some((t.xmax, t.ctid.1));
+                chain.push((t, off));
+                let Some((xmax, o)) = next else { break };
+                prev_xmax = Some(xmax);
+                off = o;
             }
-            if let Some(v) = heap::satisfies_dirty(&t, x)? {
+            Ok::<_, PgError>(chain)
+        })??;
+        for (t, off) in &chain {
+            if let Some(v) = heap::satisfies_dirty(t, x)? {
                 let spec = v.0.is_some() && t.ctid.1 == crate::heapam::SPEC_TOKEN_OFFSET;
                 let token = if spec { t.ctid.0 } else { 0 };
-                return Ok(Some((v, (blk, off), token)));
+                return Ok(Ok((v, (blk, *off), token)));
             }
-            if t.infomask2 & HEAP_HOT_UPDATED == 0 || t.ctid.0 != blk {
-                break;
-            }
-            prev_xmax = Some(t.xmax);
-            off = t.ctid.1;
         }
-        Ok(None)
+        // heap_hot_search_buffer's all_dead: HeapTupleIsSurelyDead each
+        let oldest = *horizon.get_or_insert_with(|| c.removable_horizon(heap, self.top_xid));
+        for (t, _) in &chain {
+            if heap::satisfies_vacuum(t, c, oldest)? != heap::VacStatus::Dead {
+                return Ok(Err(false));
+            }
+        }
+        Ok(Err(true))
     }
 
     /// `_bt_check_unique` (`UNIQUE_CHECK_YES`): look at every entry with
@@ -692,25 +704,35 @@ impl Rel<'_> {
         heap: RelFileLocator,
         dup: &dyn Fn() -> PgError,
     ) -> Result<Option<(TransactionId, u32)>> {
+        let ix = self.ix;
         let mut offset = self.binsrch_insert(st)?;
-        // The page being looked at: the insertion page, or one to its right.
+        // The page being looked at: the insertion page (held in place, or
+        // a copy), or one to its right.
         let mut nbuf: Option<Page> = None;
-        let mut maxoff = page::max_offset(st.page.as_deref().expect("a copy"));
+        macro_rules! page {
+            () => {
+                match (&nbuf, &st.page) {
+                    (Some(n), _) | (None, Some(n)) => &n[..],
+                    (None, None) => &self.held(st.blk)?[..],
+                }
+            };
+        }
+        let mut maxoff = page::max_offset(page!());
         let mut inposting = false;
         let mut curposti = 0usize;
         let mut curitup: Vec<u8> = Vec::new();
+        // entries found dead to all on the insertion page, marked LP_DEAD
+        // at the end (stock marks those on later pages too)
+        let (mut horizon, mut killed, mut prevalldead) = (None, Vec::new(), true);
         loop {
-            let p: &[u8] = match &nbuf {
-                Some(n) => &n[..],
-                None => st.page.as_deref().expect("a copy"),
-            };
             if offset <= maxoff {
+                let p: &[u8] = page!();
                 if nbuf.is_none() && offset == st.stricthigh {
                     break;
                 }
                 if inposting || !item_is_dead(p, offset) {
                     if !inposting {
-                        if compare(self.ix, &st.key, p, offset)? != 0 {
+                        if compare(ix, &st.key, p, offset)? != 0 {
                             break;
                         }
                         curitup = item(p, offset).to_vec();
@@ -719,13 +741,29 @@ impl Rel<'_> {
                         read_tid(&curitup, 0)
                     } else if !inposting {
                         inposting = true;
+                        prevalldead = true;
                         curposti = 0;
                         posting_tid(&curitup, 0)
                     } else {
                         posting_tid(&curitup, curposti)
                     };
-                    if Some(htid) != st.own
-                        && let Some(((xmin, xmax), at, token)) = self.fetch_dirty(x, heap, htid)?
+                    let found = if Some(htid) == st.own {
+                        Err(false)
+                    } else {
+                        self.fetch_dirty(x, heap, htid, &mut horizon)?
+                    };
+                    let all_dead = matches!(found, Err(true));
+                    if all_dead
+                        && nbuf.is_none()
+                        && st.writing
+                        && (!inposting || (prevalldead && curposti + 1 == nposting(&curitup)))
+                    {
+                        killed.push(offset);
+                    }
+                    if !all_dead && inposting {
+                        prevalldead = false;
+                    }
+                    if let Ok(((xmin, xmax), at, token)) = found
                         && Some(at) != st.own
                     {
                         // (the live member of a HOT chain: ON CONFLICT
@@ -752,7 +790,6 @@ impl Rel<'_> {
                         }
                         return Err(dup());
                     }
-                    // ponytail: dead entries aren't marked LP_DEAD.
                 }
             }
             if inposting && curposti + 1 < nposting(&curitup) {
@@ -763,7 +800,8 @@ impl Rel<'_> {
                 inposting = false;
                 offset += 1;
             } else {
-                if is_rightmost(p) || compare(self.ix, &st.key, p, P_HIKEY)? != 0 {
+                let p: &[u8] = page!();
+                if is_rightmost(p) || compare(ix, &st.key, p, P_HIKEY)? != 0 {
                     break;
                 }
                 let mut nblk = opaque_next(p);
@@ -787,6 +825,18 @@ impl Rel<'_> {
                 offset = first_data_key(&np[..]);
                 nbuf = Some(np);
             }
+        }
+        if !killed.is_empty() {
+            // a hint (MarkBufferDirtyHint): no record
+            let (c, loc) = (self.c, self.ix.loc);
+            (c.buffers).hint_held(self.pool, loc, Fork::Main, st.blk, true, |p| {
+                for &off in &killed {
+                    set_item_flags(p, off, page::LP_DEAD);
+                }
+                let f = opaque_flags(p);
+                set_flags(p, f | BTP_HAS_GARBAGE);
+                true
+            })?;
         }
         Ok(None)
     }

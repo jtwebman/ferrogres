@@ -99,9 +99,10 @@ pub(crate) const fn maxalign_down(n: usize) -> usize {
 }
 
 pub type Page = Box<[u8; BLCKSZ]>;
-/// A leaf page reached by a descent: its block, a copy, and the path
+/// A leaf page reached by a descent: its block, a copy (none for an
+/// insert's descent that found its leaf held in place), and the path
 /// (parent block, downlink offset), root first.
-pub(crate) type Descent = (u32, Page, Vec<(u32, u16)>);
+pub(crate) type Descent = (u32, Option<Page>, Vec<(u32, u16)>);
 
 pub(crate) fn new_page() -> Page {
     Box::new([0u8; BLCKSZ])
@@ -1598,7 +1599,83 @@ impl Rel<'_> {
         if m.root == P_NONE {
             return Ok(None);
         }
-        let mut blk = m.fastroot;
+        // The internal levels in place (no page copies); anything unusual
+        // (a half-dead or deleted page, an incomplete split to finish)
+        // starts over the copying way below.
+        enum Step {
+            Right(u32),
+            Down(u16, u32, bool),
+            Leaf,
+            Slow,
+        }
+        let (c, ix) = (self.c, self.ix);
+        let cmpval = if key.nextkey { 0 } else { 1 };
+        let (mut blk, mut leaf) = (m.fastroot, false);
+        let mut stack = Vec::new();
+        while !leaf {
+            let step = (self.pool).read_with(&c.smgr, ix.loc, Fork::Main, blk, |p| {
+                check_page(ix, blk, &p[..])?;
+                let p = &p[..];
+                if is_leaf(p) {
+                    return Ok(Step::Leaf);
+                }
+                if ignore(p) || (forupdate && opaque_flags(p) & BTP_INCOMPLETE_SPLIT != 0) {
+                    return Ok(Step::Slow);
+                }
+                if !is_rightmost(p) && compare(ix, key, p, P_HIKEY)? >= cmpval {
+                    return Ok(Step::Right(opaque_next(p)));
+                }
+                let off = binsrch(ix, key, p)?;
+                Ok::<_, PgError>(Step::Down(
+                    off,
+                    downlink(item(p, off)),
+                    opaque_level(p) == 1,
+                ))
+            })??;
+            match step {
+                Step::Right(next) => blk = next,
+                Step::Down(off, child, l) => {
+                    stack.push((blk, off));
+                    (blk, leaf) = (child, l);
+                }
+                Step::Leaf => break,
+                Step::Slow => return self.search_copying(key, forupdate, m.fastroot),
+            }
+        }
+        let mut p = new_page();
+        if forupdate {
+            // the leaf held for change, read in place when it is the one
+            // (moveright would stay): no copy
+            let lp = self.lock_in_place(blk)?;
+            let stays = !ignore(&lp[..])
+                && (is_rightmost(&lp[..])
+                    || (opaque_flags(&lp[..]) & BTP_INCOMPLETE_SPLIT == 0
+                        && compare(ix, key, &lp[..], P_HIKEY)? < cmpval));
+            if stays {
+                return Ok(Some((blk, None, stack)));
+            }
+            self.read_into(blk, &mut p)?;
+        } else {
+            self.read_into(blk, &mut p)?;
+        }
+        loop {
+            (blk, p) = self.moveright(key, blk, p, forupdate, &stack)?;
+            if forupdate && !self.pool.holds(self.ix.loc, Fork::Main, blk) {
+                self.lock_into(blk, &mut p)?;
+                continue;
+            }
+            return Ok(Some((blk, Some(p), stack)));
+        }
+    }
+
+    /// [`Rel::search`] copying every page on the way down.
+    fn search_copying(
+        &mut self,
+        key: &ScanInsert,
+        forupdate: bool,
+        fastroot: u32,
+    ) -> Result<Option<Descent>> {
+        let mut blk = fastroot;
         let mut p = self.read(blk)?;
         while ignore(&p[..]) {
             if is_rightmost(&p[..]) {
@@ -1619,7 +1696,7 @@ impl Rel<'_> {
                     self.lock_into(blk, &mut p)?;
                     continue;
                 }
-                return Ok(Some((blk, p, stack)));
+                return Ok(Some((blk, Some(p), stack)));
             }
             let off = binsrch(self.ix, key, &p[..])?;
             let child = downlink(item(&p[..], off));
