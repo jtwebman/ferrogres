@@ -100,13 +100,12 @@ impl IncSort {
     }
 
     /// A sort of `keys` like `tuplesort_begin_heap(..., work_mem, ...)`.
-    fn new_sort(keys: &[(SortKey, Support)], cx: &ExecCx) -> Result<Tuplesort> {
-        Ok(Tuplesort::with_mem(
-            keys,
-            spill::work_mem(cx) as i64,
-            Spill::new(cx)?,
-            false,
-        ))
+    fn new_sort(&self, keys: &[(SortKey, Support)], cx: &ExecCx) -> Result<Tuplesort> {
+        let mut s = Tuplesort::with_mem(keys, spill::work_mem(cx) as i64, Spill::new(cx)?, false);
+        if self.bound.is_some() {
+            s.allow_bounded(); // node->bounded
+        }
+        Ok(s)
     }
 
     /// The next row of a sort being read.
@@ -171,7 +170,7 @@ impl IncSort {
     fn switch_to_prefix(&mut self, cx: &ExecCx) -> Result<()> {
         let mut sort = match self.prefix_sort.take() {
             Some(s) => s,
-            None => Self::new_sort(&self.keys[self.presorted..], cx)?,
+            None => self.new_sort(&self.keys[self.presorted..], cx)?,
         };
         if let Some(b) = self.bound {
             sort.set_bound(Some(b - self.bound_done));
@@ -252,7 +251,7 @@ impl IncSort {
             }
         }
         if self.status == Status::LoadFull {
-            let mut sort = Self::new_sort(&self.keys, cx)?;
+            let mut sort = self.new_sort(&self.keys, cx)?;
             let min_group = match self.bound {
                 Some(b) => {
                     let cur = b - self.bound_done;

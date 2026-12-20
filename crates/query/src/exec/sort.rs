@@ -789,6 +789,7 @@ pub struct Tuplesort {
     abbrev: Option<Abbrev>,
     abbrev_next: usize,
     bound: Option<usize>,
+    allow_bounded: bool,
     /// `TSS_BOUNDED`: `tuples` is a heap of the `bound` smallest.
     heap: bool,
     /// The last sort used the bounded heap (top-N heapsort).
@@ -853,6 +854,7 @@ impl Tuplesort {
             }),
             abbrev_next: 10,
             bound: None,
+            allow_bounded: false,
             heap: false,
             top_n: false,
             tuples: Vec::new(),
@@ -870,6 +872,11 @@ impl Tuplesort {
             byval_datum: false,
             tys: RowTy::from(Vec::new()),
         }
+    }
+
+    /// `TUPLESORT_ALLOWBOUNDED`: tuples live in an AllocSet even if no bound is set.
+    pub(crate) fn allow_bounded(&mut self) {
+        self.allow_bounded = true;
     }
 
     /// `tuplesort_set_bound` (before any row): keep only the first `n`;
@@ -900,7 +907,7 @@ impl Tuplesort {
         } else {
             t.mlen as usize
         };
-        if self.bound.is_none() {
+        if !self.allow_bounded && self.bound.is_none() {
             maxalign(n) as i64
         } else {
             chunk_space(n)
@@ -1065,7 +1072,8 @@ impl Tuplesort {
             if heap.len() < bound {
                 self.cmp.heap_insert(scx, &mut heap, t)?;
             } else if self.cmp.cmp(scx, &t, &heap[0])? == Ordering::Greater {
-                self.avail += self.tuplen(&heap[0]);
+                // stock leaks the replaced top here: no FREEMEM
+                // matches tuplesort.c make_bounded_heap
                 self.cmp.heap_replace_top(scx, &mut heap, t)?;
             } else {
                 self.avail += self.tuplen(&t);

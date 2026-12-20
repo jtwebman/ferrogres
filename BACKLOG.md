@@ -695,7 +695,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
   Not done: Linux confirmation (lead's re-baseline).
 
 ### P5-104 Q10's external sort reports Disk 4608kB, stock 3544kB
-- status: doing (p5-104)
+- status: done (p5-104 2026-12-19: top-N heapsort keeps the replaced top counted like stock, incremental sort charges AllocSet chunks (ALLOWBOUNDED); SF1 Disk 4608kB not reproduced at SF0.1: next Linux re-baseline re-checks Q10 EXPLAIN ANALYZE at SF1)
 - deps: none
 - owns: crates/query/src/exec/sort.rs
 - do: serial TPC-H Q10 (SF1): `Sort (o_custkey; rows o_custkey int4, l_extendedprice, l_discount numeric) Sort Method: external
@@ -1170,3 +1170,4 @@ Newest first; the last 20 here, the full log in docs/backlog-done.md.
 - 2026-12-16 P5-37a: io_method=worker async seq-scan reads via I/O worker threads (storage aio.rs); flat in the container (cached reads), needs real disk; stock 557, isolation 139/139.
 - 2026-12-15 batch check green on 43b00715: regress 243/243, isolation 139/139, contrib 197/197, modules 8/8, ecpg 66/66.
 - 2026-12-15 P5-23: disabled nodes counted through Gather and upper paths; crashtest plan check fixed.
+- note: root cause of the Memory gaps: (1) stock's `make_bounded_heap` never FREEMEMs the tuple `replace_top` evicts (leak), ours freed it; (2) incremental sort's sorts are `TUPLESORT_ALLOWBOUNDED` (AllocSet chunks) even when `set_bound` isn't called (limit >= 32). Both fixed in sort.rs/incsort.rs (`allow_bounded`); sort_disk.sql has sort_mem cases. Disk: Q10-shaped external sorts at SF0.1 (work_mem 64kB..4MB, joins, numeric(15,2) rows) match stock to the kB, so the SF1 4608/3544 was not reproduced; re-check on SF1 by the lead.
