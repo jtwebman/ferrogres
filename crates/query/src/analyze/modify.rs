@@ -551,7 +551,7 @@ pub(crate) fn whole_row(
 pub(crate) fn whole_row_junk(
     rti: usize,
     attrs: &[PgAttribute],
-    set: Vec<(i16, Expr)>,
+    mut set: Vec<(i16, Expr)>,
     junk: Vec<Expr>,
     returning: &[TargetEntry],
 ) -> Vec<TargetEntry> {
@@ -560,8 +560,9 @@ pub(crate) fn whole_row_junk(
     tl.extend(attrs.iter().map(|a| {
         let expr = if a.attisdropped {
             null_const(UNKNOWN)
-        } else if let Some((_, e)) = set.iter().find(|s| s.0 == a.attnum) {
-            e.clone()
+        } else if let Some(i) = set.iter().position(|s| s.0 == a.attnum) {
+            // (each column is set once: moved, not copied)
+            set.swap_remove(i).1
         } else if a.attgenerated == b'v' {
             // a virtual column stores NULL
             null_const(a.atttypid)
