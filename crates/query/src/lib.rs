@@ -1515,9 +1515,7 @@ fn prepare_once(
             // plain statement reads them later, the columns are made here)
             early_columns = Some(match query.command_type {
                 CmdType::Select => Some(make_columns(&query.target_list)),
-                _ if !query.returning_list.is_empty() => {
-                    Some(make_columns(&query.returning_list))
-                }
+                _ if !query.returning_list.is_empty() => Some(make_columns(&query.returning_list)),
                 _ => None,
             });
             let tl = std::mem::take(&mut query.target_list);
