@@ -8340,6 +8340,9 @@ impl Planner<'_, '_> {
                     }
                 }
             }
+            for &m in &keys {
+                info.class.entry((m, ec.family(), ec.coll)).or_insert(k);
+            }
             info.keys.push(keys);
             info.ecs.push(ec);
         }
@@ -9402,6 +9405,8 @@ struct EcInfo {
     kept: HashMap<usize, Expr>,
     /// The foreign keys the join quals match (class indexes).
     fks: Vec<Fk<usize>>,
+    /// The first class with a member by (member, family, collation).
+    class: HashMap<(VarKey, Oid, Oid), usize>,
 }
 
 impl EcInfo {
@@ -9417,12 +9422,7 @@ impl EcInfo {
     ) -> Vec<VarKey> {
         let mut out: Vec<VarKey> = Vec::new();
         for &v in seed {
-            let class = (0..self.ecs.len()).find(|&k| {
-                self.ecs[k].family() == family
-                    && self.ecs[k].coll == coll
-                    && self.keys[k].contains(&v)
-            });
-            match class {
+            match self.class.get(&(v, family, coll)).copied() {
                 Some(k) => {
                     for &m in &self.keys[k] {
                         let inside = rels.is_none_or(|r| members.0[m].relids.is_subset(r));
