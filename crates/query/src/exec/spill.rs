@@ -225,8 +225,22 @@ pub(crate) fn write_run_end(f: &mut BufFile) -> Result<()> {
 /// The next row [`write_row`] wrote with a `prefix` of `N` bytes, or
 /// `None` at the end of the file or run.
 pub(crate) fn read_row<const N: usize>(f: &mut BufFile) -> Result<Option<([u8; N], Row)>> {
-    let mut b = Vec::new();
-    Ok(read_record(f, &mut b)?.then(|| decode_row(&b[4..])))
+    let mut len = [0; 4];
+    if !f.read(&mut len)? || len == [0; 4] {
+        return Ok(None);
+    }
+    // (a short record, most are: read on the stack, no allocation per row)
+    let n = u32::from_le_bytes(len) as usize;
+    let (mut small, mut big) = ([0; 256], Vec::new());
+    let b = match n <= small.len() {
+        true => &mut small[..n],
+        false => {
+            big.resize(n, 0);
+            &mut big[..]
+        }
+    };
+    f.read(b)?;
+    Ok(Some(decode_row(b)))
 }
 
 /// Append the next record [`write_row`] wrote, length word included, to

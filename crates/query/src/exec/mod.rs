@@ -2653,49 +2653,52 @@ impl<'a> Node {
                 // heap_beginscan: a seq (or sample) scan reads it all
                 storage::predicate::lock_relation(cx.xact, &scan.rel());
             }
-            let ext = match sample {
-                Some(s) if s.is_ext() => Some(s.next_ext(cx, scan)),
-                _ => None,
-            };
-            let more = match ext {
-                None => scan.advance(),
-                Some(_) => Ok(false),
-            };
-            let (h, r) = scan.take_blocks();
-            if h + r > 0 || !matches!(more, Ok(true)) {
-                let n = std::mem::take(&mut returned.n);
-                cx.stat(|s, _| {
-                    s.count_blocks(*relid, h, r);
-                    s.count_returned(*relid, n)
-                });
-            }
-            let pruned = scan.take_pruned();
-            if pruned > 0 {
-                cx.stat(|s, _| s.count_pruned(*relid, pruned));
-            }
-            *last = None;
-            let ext = ext.transpose()?;
-            let more = more?;
-            let t = match &ext {
-                Some(t) => t.as_ref().map(|t| t.view()),
-                None => more.then(|| scan.current()),
-            };
-            if let Some(s) = sample
-                && !s.is_ext()
-                && !s.keep(cx, t.as_ref().map(|t| t.tid))?
-            {
-                if t.is_none() {
-                    return Ok(None);
+            let ext;
+            let (t, all_visible) = match sample {
+                // the usual scan: its own small path (the sample
+                // machinery's moves of whole tuples stay out of it)
+                None => {
+                    let more = scan.advance();
+                    seq_stats(cx, *relid, scan, returned, !matches!(more, Ok(true)));
+                    *last = None;
+                    if !more? {
+                        return Ok(None);
+                    }
+                    (scan.current(), scan.page_all_visible())
                 }
-                continue;
-            }
-            let Some(t) = &t else {
-                return Ok(None);
+                Some(s) => {
+                    let next = match s.is_ext() {
+                        true => Some(s.next_ext(cx, scan)),
+                        false => None,
+                    };
+                    let more = match next {
+                        None => scan.advance(),
+                        Some(_) => Ok(false),
+                    };
+                    seq_stats(cx, *relid, scan, returned, !matches!(more, Ok(true)));
+                    *last = None;
+                    ext = next.transpose()?;
+                    let more = more?;
+                    let t = match &ext {
+                        Some(t) => t.as_ref().map(|t| t.view()),
+                        None => more.then(|| scan.current()),
+                    };
+                    if !s.is_ext() && !s.keep(cx, t.as_ref().map(|t| t.tid))? {
+                        if t.is_none() {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    let Some(t) = t else {
+                        return Ok(None);
+                    };
+                    (t, ext.is_none() && scan.page_all_visible())
+                }
             };
+            let t = &t;
             // The scan outlives its borrows (a portal resumes it), so
             // visibility is checked here.
-            let visible = (ext.is_none() && scan.page_all_visible())
-                || storage::heap::satisfies_mvcc(t, cx.snapshot, cx.xact)?;
+            let visible = all_visible || storage::heap::satisfies_mvcc(t, cx.snapshot, cx.xact)?;
             storage::predicate::check_conflict_out(cx.xact, visible, t)?;
             if !visible {
                 continue;
@@ -3833,6 +3836,30 @@ impl types::SupportCx for ExecCx<'_> {
         let params = a.iter().cloned().map(Some).collect();
         spi.eval(cat, &node, params)?
             .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "function %u returned NULL", proc))
+    }
+}
+
+/// A seq scan's statistics of the blocks read (after a page change, or at
+/// the end) and the tuples pruned.
+#[inline(always)]
+fn seq_stats(
+    cx: &ExecCx,
+    relid: Oid,
+    scan: &mut storage::heap::HeapScan,
+    returned: &mut Returned,
+    end: bool,
+) {
+    let (h, r) = scan.take_blocks();
+    if h + r > 0 || end {
+        let n = std::mem::take(&mut returned.n);
+        cx.stat(|s, _| {
+            s.count_blocks(relid, h, r);
+            s.count_returned(relid, n)
+        });
+    }
+    let pruned = scan.take_pruned();
+    if pruned > 0 {
+        cx.stat(|s, _| s.count_pruned(relid, pruned));
     }
 }
 

@@ -623,7 +623,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: Q17 within ~1.15x stock on Linux serial and default (scripts/linux-check.sh bench with FERRO_BENCH="tpch 3 17"), md5 = stock.
 
 ### P5-87 TPC-H residue on Linux (Q10, Q15, Q7, Q2, Q1, Q12, Q18, Q21)
-- status: doing (p5-87c, slice c: Q10/Q14/Q21 serial) (slice b done p5-87b 2026-12-19: by-value stage rule, Linux gap analysed, see slice-b note), slice a done p5-87a 2026-12-19: Q1 Linux serial 1.30 -> 1.04-1.13x, default 1.27 -> 1.07-1.13x, macOS 0.89x; numeric +,-,* chained unpacked (ExprState::Num, SmallNum), sum/avg in an i128; next: Q10, Q15, Q7, Q2 and Q1's agg overhead)
+- status: todo (slice c done p5-87c 2026-12-19: macOS CPU proxy (single-user stock vs ours, instructions) Q10 1.24 -> 1.19x, Q14 1.20 -> 1.16x, Q21 1.22 -> 1.19x of stock's instructions; seq scan's non-sample path lean, sort tuples carry their stock length, read_row on the stack; left: page copy + per-page collect (storage, P5-92 step 2), HeapTuple built per tuple, sort Disk mismatch -> P5-104) (slice b done p5-87b 2026-12-19: by-value stage rule, Linux gap analysed, see slice-b note), slice a done p5-87a 2026-12-19: Q1 Linux serial 1.30 -> 1.04-1.13x, default 1.27 -> 1.07-1.13x, macOS 0.89x; numeric +,-,* chained unpacked (ExprState::Num, SmallNum), sum/avg in an i128; next: Q10, Q15, Q7, Q2 and Q1's agg overhead)
 - deps: P5-86 (shares the scan/hash paths)
 - owns: crates/query/src/exec
 - do: from P5-32d: serial Q10 1.37, Q15 1.32, Q12 1.23, Q18 1.23, Q19 1.23, Q21 1.17, Q1 1.18 (largest: 0.42 s of the 1.52 s total serial gap); default Q7 1.32, Q2 1.31, Q10 1.36, Q8 1.28, Q11 1.38 (50 ms). Profile each on Linux (`FERRO_PROFILE=tpch:10:serial ...`) against stock's perf of the same query; split into one task per query where the causes differ. Q1 first (biggest absolute): per-row numeric/agg transition cost.
@@ -670,6 +670,40 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
   `#[inline(never)]` out of the hot frame); (3) try `-C target-cpu=neoverse-n1` on the container to see whether codegen explains
   the Linux-only gap; (4) Q10's join/sort/agg part (EXPLAIN ANALYZE Linux: hash join excl. scans 182 vs 127 ms, external sort
   47 vs 24 ms with 4.6 vs 3.5 MB on disk, merge join + incsort + group agg 164 vs 111 ms).
+- slice c (p5-87c, 2026-12-19, Q10/Q14/Q21 serial, macOS only; Mac load 8-26): **new macOS measure that tracks the Linux ratios**:
+  wall-clock on macOS has ours *faster* than stock (Q10 0.90, Q14 0.81, Q21 0.87: stock's server pays something on macOS it
+  doesn't on Linux), but CPU does not: stock in single-user mode (`postgres --single -D <stock data> -c
+  max_parallel_workers_per_gather=0 -j tpch < queries`, queries one per line) under `/usr/bin/time -l` vs ours started under
+  `/usr/bin/time -l` (whole process, run alone on its data dir), each query 3x, minus a `select 1` run (startup: ours 0.54G instr /
+  0.13G cycles, stock 0.32G / 0.09G). Per query before: instructions ours/stock Q10 9.64/7.77G (1.24), Q14 6.31/5.24 (1.20), Q21
+  9.44/7.76 (1.22); cycles 1.25 / 1.17 / 1.15 (= the Linux ratios; the Linux container runs on the same M4 cores, so instruction
+  savings carry over). Instruction counts repeat to ~0.3% (first run after a build can be off by 3%: take the min of 3); cycles
+  are load-noisy. Scripts were in the worktree's build/scratch (deleted): instr.sh/sinstr.sh are a few lines each, as above.
+  **Landed** (after: Q10 9.21G = 1.19x, Q14 6.09G = 1.16x, Q21 9.22G = 1.19x instructions; cycles -0.5..-2.5%; wall-clock best of 5
+  vs stock Q10 0.485 -> 0.458-0.474 s, Q14 0.289-0.297 -> 0.282-0.299, Q21 0.490-0.497 -> 0.488-0.490; md5 = stock throughout):
+  (1) `seq_next`'s usual (non-sample) path gets its own branch: the sample path's `Option<Result<Option<HeapTuple>>>` was
+  moving whole tuples through stack slots per tuple (~100 instructions per tuple in the prologue); block/prune statistics are
+  an `#[inline(always)] seq_stats` fn (as a closure it went out of line); `ScanPage::deref` `#[inline]` (storage, one line: it
+  was a call per tuple from `current()`). Q14 -3.4% instructions. (2) `SortTuple.mlen`: stock's minimal tuple length worked out
+  once per tuple (put / tape read) instead of in `tuplen` + `disk_len` per accounting step (`mintuple_len_ty`/`datum_end` were
+  ~3% of Q10's samples); `spill::read_row` reads records up to 256 bytes into a stack buffer (a Vec per row before). Q10 -1.8%.
+  **Where the rest is** (xctrace, leaf PCs mapped with `atos -i` after `dsymutil`): ~40-47% of `seq_next`+probe self samples
+  land on the filter-fail branch target (the qual's own mispredict, stock has it too); per-page work: `take_copy` + memmove
+  (8-9% of Q14's samples; stock reads the pinned page in place: P5-92 step 2, storage) and `collect`; the HeapTuple view built
+  and spilled to the stack per tuple (~20 stores: `deform_some` takes `&self`); the hash probe (`Tab::find` 5.5% in Q21) is at
+  par with stock's `ExecScanHashBucket` (7.8%). Q10's external sort shows `Disk: 4608kB` vs stock's 3544kB (P5-104).
+  Not done: Linux confirmation (lead's re-baseline).
+
+### P5-104 Q10's external sort reports Disk 4608kB, stock 3544kB
+- status: todo
+- deps: none
+- owns: crates/query/src/exec/sort.rs
+- do: serial TPC-H Q10 (SF1): `Sort (o_custkey; rows o_custkey int4, l_extendedprice, l_discount numeric) Sort Method: external
+  sort Disk: 4608kB` vs stock's 3544kB (~10 bytes more per tuple in our stock-length emulation, `mintuple_len_ty`/`disk_len`);
+  the top-N heapsort above shows Memory 30kB vs 33kB and the incremental sort 33/34kB vs 31kB. Check what row the sort gets from the
+  hash join (extra NULL placeholder columns would add a null bitmap and change hoff) and the numeric lengths; a wrong length also
+  moves the spill point. Add the case to sql/sort_disk.sql.
+- done when: those EXPLAIN ANALYZE figures equal stock's for Q10 (and the sort_disk test still passes).
 
 ### P5-88 per-statement overhead outside the planner (executor startup, session code, rewrite)
 - status: todo (slice d done p5-88d 2026-12-19: SeqScan page reused, exec Node 432 -> 96 B, Prepared.query boxed; macOS tpcb -0.6..1.9% / select-only -0.6..0.9% instr; Linux tpcb c=1 CPU/xact -3.5%, exec_init bucket 9.2 -> 7.7 us; next: Prepared drop (fewer analyzer/planner allocations), expr compile, open_indexes IndexInfo moves, see slice-d note), (slice c done p5-88c 2026-12-19; next slice d: Prepared drop, SeqScan page zeroing, node struct moves, keyword perfect hash; Linux after-numbers pending: per-message read/UTF-8/ps trims, no tx error per message, call args compiled in place, RETURNING layout and check_function_vars skipped when unused; macOS tpcb -1.2% / select-only -1.3% instr; macOS xctrace bucket scripts in baseline/p570/macos), (slice b done p5-88b 2026-12-19: shared tuple descs per snapshot, PerThread shard per thread, send_notices fast path, boxed Prepared, no utility clock read; macOS -1% instructions/xact; Linux after-numbers lost to a shared-volume collision. Next slice c: Prepared drop, expression compile, target-table setup, IndexKeys::new cache (see slice-b note)), slice a done p5-88a 2026-12-19: rewrite fast path, prune_opt not a bug; slice b p5-88b 2026-12-19: shared tuple descs, send_notices fast path, boxed Prepared, session per-statement trims (~1% instr/xact); next: Linux after-numbers on a quiet volume, then the gaps in the slice-b note)

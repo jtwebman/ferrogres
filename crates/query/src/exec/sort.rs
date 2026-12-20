@@ -54,6 +54,10 @@ struct SortTuple {
     curbyte: u8,
     /// The input tape it was read from (`srctape`).
     src: usize,
+    /// Stock's minimal tuple length of `row` ([`mintuple_len_ty`]), for a
+    /// sort of rows (not datums): its memory and tape accounting, worked
+    /// out once per tuple.
+    mlen: u32,
     row: Row,
 }
 
@@ -667,15 +671,15 @@ pub(crate) fn datum_end(off: usize, d: &Datum, ty: Option<ColTy>) -> usize {
 /// Bytes stock's `writetup_heap` / `writetup_datum` put on a tape for
 /// `row`: a length word, the tuple without its header padding (10 bytes
 /// of `MinimalTupleData`), and a second length word for random access.
-fn disk_len(datum_sort: bool, random: bool, tys: &[Option<ColTy>], row: &[Option<Datum>]) -> usize {
+fn disk_len(datum_sort: bool, random: bool, tys: &[Option<ColTy>], t: &SortTuple) -> usize {
     let body = if datum_sort {
-        match row.first() {
+        match t.row.first() {
             Some(Some(Datum::ByVal(_))) => 8,
             Some(Some(d)) => datum_end(0, d, tys.first().copied().flatten()),
             _ => 0,
         }
     } else {
-        mintuple_len_ty(row, tys) - 10
+        t.mlen as usize - 10
     };
     4 + body + if random { 4 } else { 0 }
 }
@@ -734,14 +738,16 @@ impl Tapes {
         ra: bool,
         tys: &[Option<ColTy>],
     ) {
-        let n = t.map_or(4, |t| disk_len(ds, ra, tys, &t.row));
+        let n = t.map_or(4, |t| disk_len(ds, ra, tys, t));
         self.sin[i].read(&mut self.set, n);
     }
 }
 
-/// A tuple for `row`, `datum1` set for an int-like leading key.
-fn make_tuple(cmp: &Cmp, lead: Lead, row: Row) -> SortTuple {
+/// A tuple for `row`, `datum1` set for an int-like leading key; `tys`:
+/// the row's columns in a sort of rows (`None`: of datums).
+fn make_tuple(cmp: &Cmp, lead: Lead, tys: Option<&[Option<ColTy>]>, row: Row) -> SortTuple {
     let mut t = SortTuple {
+        mlen: tys.map_or(0, |tys| mintuple_len_ty(&row, tys) as u32),
         row,
         ..SortTuple::default()
     };
@@ -760,10 +766,16 @@ fn make_tuple(cmp: &Cmp, lead: Lead, row: Row) -> SortTuple {
 
 /// The next tuple of the run on input tape `i` (`mergereadnext`), `None`
 /// at the run's end.
-fn read_tape(cmp: &Cmp, lead: Lead, f: &mut BufFile, i: usize) -> Result<Option<SortTuple>> {
+fn read_tape(
+    cmp: &Cmp,
+    lead: Lead,
+    tys: Option<&[Option<ColTy>]>,
+    f: &mut BufFile,
+    i: usize,
+) -> Result<Option<SortTuple>> {
     Ok(spill::read_row::<0>(f)?.map(|(_, row)| SortTuple {
         src: i,
-        ..make_tuple(cmp, lead, row)
+        ..make_tuple(cmp, lead, tys, row)
     }))
 }
 
@@ -879,14 +891,14 @@ impl Tuplesort {
 
     /// The memory stock charges for a tuple of `row` (`tuplen`): a bump
     /// context's MAXALIGNed size, an AllocSet chunk for bounded sorts.
-    fn tuplen(&self, row: &[Option<Datum>]) -> i64 {
+    fn tuplen(&self, t: &SortTuple) -> i64 {
         let n = if self.datum_sort {
-            match row.first() {
+            match t.row.first() {
                 Some(Some(Datum::ByVal(_))) | Some(None) | None => return 0,
                 Some(Some(d)) => datum_end(0, d, self.tys.first().copied().flatten()),
             }
         } else {
-            mintuple_len_ty(row, &self.tys)
+            t.mlen as usize
         };
         if self.bound.is_none() {
             maxalign(n) as i64
@@ -901,10 +913,15 @@ impl Tuplesort {
         if self.datum_sort && matches!(row.first(), Some(Some(Datum::ByVal(_)))) {
             self.byval_datum = true;
         }
-        let tuplen = self.tuplen(&row);
+        let mut t = make_tuple(
+            &self.cmp,
+            self.lead,
+            (!self.datum_sort).then_some(&self.tys[..]),
+            row,
+        );
+        let tuplen = self.tuplen(&t);
         self.avail -= tuplen;
         self.tuple_mem += tuplen;
-        let mut t = make_tuple(&self.cmp, self.lead, row);
         if let (Lead::Abbrev(kind), false) = (self.lead, t.isnull1) {
             // consider_abort_common, only while all rows are in memory
             let n = self.tuples.len();
@@ -931,7 +948,7 @@ impl Tuplesort {
                 // not among the `bound` smallest
                 self.avail += tuplen;
             } else {
-                self.avail += self.tuplen(&self.tuples[0].row);
+                self.avail += self.tuplen(&self.tuples[0]);
                 self.cmp.heap_replace_top(scx, &mut self.tuples, t)?;
             }
             return Ok(());
@@ -1027,7 +1044,7 @@ impl Tuplesort {
             spill::write_row(f, &[], &t.row)?;
             lt.write(
                 &mut tapes.set,
-                disk_len(self.datum_sort, self.random_access, &self.tys, &t.row),
+                disk_len(self.datum_sort, self.random_access, &self.tys, t),
             );
         }
         spill::write_run_end(f)?;
@@ -1048,10 +1065,10 @@ impl Tuplesort {
             if heap.len() < bound {
                 self.cmp.heap_insert(scx, &mut heap, t)?;
             } else if self.cmp.cmp(scx, &t, &heap[0])? == Ordering::Greater {
-                self.avail += self.tuplen(&heap[0].row);
+                self.avail += self.tuplen(&heap[0]);
                 self.cmp.heap_replace_top(scx, &mut heap, t)?;
             } else {
-                self.avail += self.tuplen(&t.row);
+                self.avail += self.tuplen(&t);
             }
         }
         self.tuples = heap;
@@ -1149,9 +1166,15 @@ impl Tuplesort {
             while !heap.is_empty() {
                 let i = heap[0].src;
                 spill::write_row(&mut tapes.outputs[tapes.dest], &[], &heap[0].row)?;
-                let n = disk_len(ds, ra, &tys, &heap[0].row);
+                let n = disk_len(ds, ra, &tys, &heap[0]);
                 tapes.sout[tapes.dest].write(&mut tapes.set, n);
-                let next = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)?;
+                let next = read_tape(
+                    &self.cmp,
+                    self.lead,
+                    (!self.datum_sort).then_some(&self.tys[..]),
+                    &mut tapes.inputs[i],
+                    i,
+                )?;
                 tapes.sim_read(i, next.as_ref(), ds, ra, &tys);
                 match next {
                     Some(t) => self.cmp.heap_replace_top(scx, &mut heap, t)?,
@@ -1190,7 +1213,13 @@ impl Tuplesort {
         let active = tapes.inputs.len().min(tapes.n_input_runs);
         let mut heap = Vec::with_capacity(active);
         for i in 0..active {
-            let t = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)?;
+            let t = read_tape(
+                &self.cmp,
+                self.lead,
+                (!self.datum_sort).then_some(&self.tys[..]),
+                &mut tapes.inputs[i],
+                i,
+            )?;
             {
                 tapes.sim_read(
                     i,
@@ -1214,7 +1243,13 @@ impl Tuplesort {
             Out::Mem(it) => Ok(it.next().map(|t| t.row)),
             Out::Tape => {
                 let tapes = self.tapes.as_mut().unwrap();
-                let t = read_tape(&self.cmp, self.lead, &mut tapes.inputs[0], 0)?;
+                let t = read_tape(
+                    &self.cmp,
+                    self.lead,
+                    (!self.datum_sort).then_some(&self.tys[..]),
+                    &mut tapes.inputs[0],
+                    0,
+                )?;
                 let (ds, ra) = (self.datum_sort, self.random_access);
                 tapes.sim_read(0, t.as_ref(), ds, ra, &self.tys);
                 Ok(t.map(|t| t.row))
@@ -1225,7 +1260,13 @@ impl Tuplesort {
                 }
                 let i = heap[0].src;
                 let tapes = self.tapes.as_mut().unwrap();
-                let next = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)?;
+                let next = read_tape(
+                    &self.cmp,
+                    self.lead,
+                    (!self.datum_sort).then_some(&self.tys[..]),
+                    &mut tapes.inputs[i],
+                    i,
+                )?;
                 let (ds, ra) = (self.datum_sort, self.random_access);
                 tapes.sim_read(i, next.as_ref(), ds, ra, &self.tys);
                 let top = take(&mut heap[0]);
