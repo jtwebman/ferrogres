@@ -236,7 +236,7 @@ impl Cluster {
                 .is_none()
             {
                 drop(map);
-                self.locks.changed.notify_all();
+                self.locks.wake();
                 return Ok(());
             }
             map.get_mut(&tag).unwrap().waiting = saved;
