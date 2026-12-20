@@ -1598,7 +1598,73 @@ impl Rel<'_> {
         if m.root == P_NONE {
             return Ok(None);
         }
-        let mut blk = m.fastroot;
+        // The internal levels in place (no page copies); anything unusual
+        // (a half-dead or deleted page, an incomplete split to finish)
+        // starts over the copying way below.
+        enum Step {
+            Right(u32),
+            Down(u16, u32, bool),
+            Leaf,
+            Slow,
+        }
+        let (c, ix) = (self.c, self.ix);
+        let cmpval = if key.nextkey { 0 } else { 1 };
+        let (mut blk, mut leaf) = (m.fastroot, false);
+        let mut stack = Vec::new();
+        while !leaf {
+            let step = (self.pool).read_with(&c.smgr, ix.loc, Fork::Main, blk, |p| {
+                check_page(ix, blk, &p[..])?;
+                let p = &p[..];
+                if is_leaf(p) {
+                    return Ok(Step::Leaf);
+                }
+                if ignore(p) || (forupdate && opaque_flags(p) & BTP_INCOMPLETE_SPLIT != 0) {
+                    return Ok(Step::Slow);
+                }
+                if !is_rightmost(p) && compare(ix, key, p, P_HIKEY)? >= cmpval {
+                    return Ok(Step::Right(opaque_next(p)));
+                }
+                let off = binsrch(ix, key, p)?;
+                Ok::<_, PgError>(Step::Down(
+                    off,
+                    downlink(item(p, off)),
+                    opaque_level(p) == 1,
+                ))
+            })??;
+            match step {
+                Step::Right(next) => blk = next,
+                Step::Down(off, child, l) => {
+                    stack.push((blk, off));
+                    (blk, leaf) = (child, l);
+                }
+                Step::Leaf => break,
+                Step::Slow => return self.search_copying(key, forupdate, m.fastroot),
+            }
+        }
+        let mut p = new_page();
+        if forupdate {
+            self.lock_into(blk, &mut p)?;
+        } else {
+            self.read_into(blk, &mut p)?;
+        }
+        loop {
+            (blk, p) = self.moveright(key, blk, p, forupdate, &stack)?;
+            if forupdate && !self.pool.holds(self.ix.loc, Fork::Main, blk) {
+                self.lock_into(blk, &mut p)?;
+                continue;
+            }
+            return Ok(Some((blk, p, stack)));
+        }
+    }
+
+    /// [`Rel::search`] copying every page on the way down.
+    fn search_copying(
+        &mut self,
+        key: &ScanInsert,
+        forupdate: bool,
+        fastroot: u32,
+    ) -> Result<Option<Descent>> {
+        let mut blk = fastroot;
         let mut p = self.read(blk)?;
         while ignore(&p[..]) {
             if is_rightmost(&p[..]) {

@@ -637,48 +637,54 @@ impl Rel<'_> {
         if blk >= self.pool.nblocks(&c.smgr, heap, Fork::Main)? {
             return Ok(None);
         }
-        let mut p = new_page();
-        self.pool
-            .get(&c.smgr, c.checksums(), heap, Fork::Main, blk, &mut p)?;
-        let max = if page::is_new(&p[..]) {
-            0
-        } else {
-            page::max_offset(&p[..])
-        };
-        let mut off = off;
-        if off == 0 || off > max {
-            return Ok(None);
-        }
-        let lp = page::item_id(&p[..], off);
-        if lp.flags == page::LP_REDIRECT {
-            off = lp.off;
-        }
-        let mut prev_xmax: Option<TransactionId> = None;
-        for _ in 0..=max {
+        // the HOT chain's tuples, read in place (no page copy); their
+        // visibility is checked outside the frame's lock (hint bits)
+        let chain = self.pool.read_with(&c.smgr, heap, Fork::Main, blk, |p| {
+            let mut chain: Vec<(HeapTuple, u16)> = Vec::new();
+            let max = if page::is_new(&p[..]) {
+                0
+            } else {
+                page::max_offset(&p[..])
+            };
+            let mut off = off;
             if off == 0 || off > max {
-                break;
+                return Ok(chain);
             }
             let lp = page::item_id(&p[..], off);
-            let (s, l) = (lp.off as usize, lp.len as usize);
-            if lp.flags != page::LP_NORMAL || s + l > BLCKSZ || l < heap::HEADER_LEN {
-                break;
+            if lp.flags == page::LP_REDIRECT {
+                off = lp.off;
             }
-            let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
-            if let Some(px) = prev_xmax
-                && (t.infomask2 & HEAP_ONLY_TUPLE == 0 || t.xmin != px)
-            {
-                break;
+            let mut prev_xmax: Option<TransactionId> = None;
+            for _ in 0..=max {
+                if off == 0 || off > max {
+                    break;
+                }
+                let lp = page::item_id(&p[..], off);
+                let (s, l) = (lp.off as usize, lp.len as usize);
+                if lp.flags != page::LP_NORMAL || s + l > BLCKSZ || l < heap::HEADER_LEN {
+                    break;
+                }
+                let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
+                if let Some(px) = prev_xmax
+                    && (t.infomask2 & HEAP_ONLY_TUPLE == 0 || t.xmin != px)
+                {
+                    break;
+                }
+                let next = (t.infomask2 & HEAP_HOT_UPDATED != 0 && t.ctid.0 == blk)
+                    .then_some((t.xmax, t.ctid.1));
+                chain.push((t, off));
+                let Some((xmax, o)) = next else { break };
+                prev_xmax = Some(xmax);
+                off = o;
             }
+            Ok::<_, PgError>(chain)
+        })??;
+        for (t, off) in chain {
             if let Some(v) = heap::satisfies_dirty(&t, x)? {
                 let spec = v.0.is_some() && t.ctid.1 == crate::heapam::SPEC_TOKEN_OFFSET;
                 let token = if spec { t.ctid.0 } else { 0 };
                 return Ok(Some((v, (blk, off), token)));
             }
-            if t.infomask2 & HEAP_HOT_UPDATED == 0 || t.ctid.0 != blk {
-                break;
-            }
-            prev_xmax = Some(t.xmax);
-            off = t.ctid.1;
         }
         Ok(None)
     }

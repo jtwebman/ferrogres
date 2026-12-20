@@ -180,8 +180,13 @@ impl Writer<'_> {
     /// `CatalogTupleInsert`; every column must be named in `vals`.
     pub(crate) fn insert(&self, relid: Oid, vals: Vals) -> Result<(Vec<Attr>, Vec<Option<Datum>>)> {
         let desc = self.snap.tuple_desc(relid);
-        let values: Option<Vec<Option<Datum>>> = (desc.iter())
-            .map(|a| Some(vals.iter().find(|v| v.0 == a.name)?.1.clone()))
+        // (callers mostly list the columns in order: try that slot first)
+        let values: Option<Vec<Option<Datum>>> = (desc.iter().enumerate())
+            .map(|(i, a)| {
+                let v = (vals.get(i).filter(|v| v.0 == a.name))
+                    .or_else(|| vals.iter().find(|v| v.0 == a.name))?;
+                Some(v.1.clone())
+            })
             .collect();
         let Some(values) = values.filter(|_| vals.len() == desc.len()) else {
             // a caller's bug or a broken catalog snapshot (P1-393): an
@@ -228,9 +233,12 @@ impl Writer<'_> {
     /// Insert and return the snapshot's typed row.
     pub(crate) fn insert_row<R: Row>(&self, vals: Vals) -> Result<R> {
         let (desc, values) = self.insert(R::RELID, vals)?;
-        let picked: Vec<Option<Datum>> = R::COLUMNS
-            .iter()
-            .map(|c| values[desc.iter().position(|a| a.name == *c).unwrap()].clone())
+        let picked: Vec<Option<Datum>> = (R::COLUMNS.iter().enumerate())
+            .map(|(i, c)| {
+                let at = (desc.get(i).filter(|a| a.name == *c).map(|_| i))
+                    .unwrap_or_else(|| desc.iter().position(|a| a.name == *c).unwrap());
+                values[at].clone()
+            })
             .collect();
         Ok(R::from_values(&picked).expect("row we just built"))
     }
