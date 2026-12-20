@@ -1764,12 +1764,15 @@ impl Drop for ScanPage {
 
 impl std::ops::Deref for ScanPage {
     type Target = [u8; BLCKSZ];
+    // (inline: a scan's per-tuple `current` goes through it)
+    #[inline]
     fn deref(&self) -> &[u8; BLCKSZ] {
         self.0.as_deref().expect("scan page")
     }
 }
 
 impl std::ops::DerefMut for ScanPage {
+    #[inline]
     fn deref_mut(&mut self) -> &mut [u8; BLCKSZ] {
         self.0.as_deref_mut().expect("scan page")
     }
