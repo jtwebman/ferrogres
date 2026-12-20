@@ -392,7 +392,7 @@ impl IndexKeys {
                 "cache lookup failed for index %u", spec.indexid
             )
         })?;
-        let mut quals = Vec::new();
+        let mut quals = Vec::with_capacity(spec.quals.len());
         for (col, e) in &spec.quals {
             let fam = cat
                 .opclass(ind.indclass[col - 1])

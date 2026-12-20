@@ -1696,7 +1696,7 @@ pub struct HeapScan<'a> {
     next_block: u32,
     /// The current page, copied out of its frame (see the bufmgr design
     /// note on reading in place).
-    page: Box<[u8; BLCKSZ]>,
+    page: ScanPage,
     /// The current page's normal tuples as [`Self::load`] found them
     /// (`rs_vistuples`), the next one to look at, and the one
     /// [`Self::advance`] reached (index + 1; 0: none).
@@ -1738,6 +1738,41 @@ pub struct HeapScan<'a> {
     /// start during recovery ([`Self::page_all_visible`]).
     all_visible: bool,
     in_recovery: bool,
+}
+
+/// A scan's page buffer, handed on to the thread's next scan when the scan
+/// drops: allocating and zeroing 8 kB per SeqScan was ~5% of executor startup
+/// per statement. Every read copies a whole page in before looking at it, so
+/// the stale contents are never seen.
+struct ScanPage(Option<Box<[u8; BLCKSZ]>>);
+
+thread_local!(static SPARE_PAGE: std::cell::Cell<Option<Box<[u8; BLCKSZ]>>> = const { std::cell::Cell::new(None) });
+
+impl ScanPage {
+    fn new() -> Self {
+        ScanPage(Some(
+            SPARE_PAGE.take().unwrap_or_else(|| Box::new([0; BLCKSZ])),
+        ))
+    }
+}
+
+impl Drop for ScanPage {
+    fn drop(&mut self) {
+        SPARE_PAGE.set(self.0.take());
+    }
+}
+
+impl std::ops::Deref for ScanPage {
+    type Target = [u8; BLCKSZ];
+    fn deref(&self) -> &[u8; BLCKSZ] {
+        self.0.as_deref().expect("scan page")
+    }
+}
+
+impl std::ops::DerefMut for ScanPage {
+    fn deref_mut(&mut self) -> &mut [u8; BLCKSZ] {
+        self.0.as_deref_mut().expect("scan page")
+    }
 }
 
 /// A normal tuple of a scan's current page as [`HeapScan::load`] found
@@ -1908,7 +1943,7 @@ impl<'a> HeapScan<'a> {
             rel,
             nblocks,
             next_block: 0,
-            page: Box::new([0; BLCKSZ]),
+            page: ScanPage::new(),
             items: Vec::new(),
             next_item: 0,
             cur: 0,
