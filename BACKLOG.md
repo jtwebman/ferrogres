@@ -695,7 +695,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
   Not done: Linux confirmation (lead's re-baseline).
 
 ### P5-104 Q10's external sort reports Disk 4608kB, stock 3544kB
-- status: todo
+- status: doing (p5-104)
 - deps: none
 - owns: crates/query/src/exec/sort.rs
 - do: serial TPC-H Q10 (SF1): `Sort (o_custkey; rows o_custkey int4, l_extendedprice, l_discount numeric) Sort Method: external
