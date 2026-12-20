@@ -1033,7 +1033,9 @@ pub struct QueryResult {
 /// An analyzed and planned statement.
 #[derive(Clone, Debug)]
 pub struct Prepared {
-    /// (boxed: analysis and rewrite pass it on in its box)
+    /// (boxed: analysis and rewrite pass it on in its box; without its
+    /// target list and WHERE for a plain statement from [`prepare`]: the
+    /// planner took them)
     pub query: Box<Query>,
     pub plan: plan::Planned,
     /// What the statement needs permission for (checked at execution).
@@ -1173,9 +1175,11 @@ pub fn handles(stmt: &Stmt) -> bool {
     ) && tablecmds::select_into(stmt).is_none()
 }
 
-/// Analyze and plan `stmt`, which came from the query string `sql`.
+/// Analyze and plan `stmt`, which came from the query string `sql`, to
+/// run it once (not kept: [`Prepared::query`] of a plain statement then
+/// lacks its target list and WHERE).
 pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
-    prepare_with(sql, stmt, ctx, false)
+    prepare_once(sql, stmt, ctx, false, None, None, None, true)
 }
 
 /// [`prepare_for_bind`] for a statement with `$n` parameters: `given` are
@@ -1355,6 +1359,21 @@ pub(crate) fn prepare_full(
     bound: Option<&[Option<types::Datum>]>,
     hooks: Option<&dyn analyze::ParamHooks>,
 ) -> Result<Prepared> {
+    prepare_once(sql, stmt, ctx, defer, pp, bound, hooks, false)
+}
+
+/// [`prepare_full`]; `one_shot`: see [`prepare`].
+#[allow(clippy::too_many_arguments)]
+fn prepare_once(
+    sql: &str,
+    stmt: &RawStmt,
+    ctx: &QueryCtx,
+    defer: bool,
+    pp: Option<&analyze::ParseParams>,
+    bound: Option<&[Option<types::Datum>]>,
+    hooks: Option<&dyn analyze::ParamHooks>,
+    one_shot: bool,
+) -> Result<Prepared> {
     let cx = analyze::Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
@@ -1441,6 +1460,35 @@ pub(crate) fn prepare_full(
     env.fdw = pcx.clone();
     let mut plan_error = None;
     let mut rls_used = false;
+    // (`one_shot`: made from the plain query before planning)
+    let mut early_columns = None;
+    // (one plain query: no rules, set operations or subqueries)
+    let one_shot = one_shot && plain && !defer;
+    // the RowDescription of target list `tl`; `setop_tms`: a set
+    // operation's planned typmods; `none`: no statement sets the tag
+    let columns_of = |tl: &[nodes::TargetEntry], setop_tms: &[i32], none: bool| -> Vec<Column> {
+        tl.iter()
+            .filter(|t| !t.resjunk)
+            .enumerate()
+            .map(|(i, t)| {
+                // RowDescription gives a domain's base type and typmod
+                let (typ, typmod) = ctx.catalog.base_type_and_typmod(
+                    t.expr.typ(),
+                    setop_tms.get(i).copied().unwrap_or_else(|| t.expr.typmod()),
+                );
+                Column {
+                    name: t.resname.clone().unwrap_or_default(),
+                    // (a rule's rows have no column origins)
+                    table_oid: if none { 0 } else { t.resorigtbl },
+                    column: if none { 0 } else { t.resorigcol },
+                    type_oid: typ,
+                    type_size: ctx.catalog.typ(typ).map_or(-1, |t| t.typlen),
+                    type_modifier: typmod,
+                }
+            })
+            .collect()
+    };
+    let make_columns = |tl: &[nodes::TargetEntry]| columns_of(tl, &[], false);
     // (query_rewrite inlined the SQL functions)
     let mut plan_one = |mut query: Box<Query>| -> Result<(Box<Query>, plan::Planned)> {
         // (stock plans at Bind: [`check_view_permissions`] there)
@@ -1461,7 +1509,25 @@ pub(crate) fn prepare_full(
             (Err(e), _) => return Err(e),
         }
         env.rows_nulled.set(nulled);
-        let planned = plan::plan_with(ctx.catalog, &query, Some(&env));
+        let planned = if one_shot {
+            // (run once: the planner takes the target list and WHERE, the
+            // bulk of the query, instead of a copy; nothing that runs a
+            // plain statement reads them later, the columns are made here)
+            early_columns = Some(match query.command_type {
+                CmdType::Select => Some(make_columns(&query.target_list)),
+                _ if !query.returning_list.is_empty() => {
+                    Some(make_columns(&query.returning_list))
+                }
+                _ => None,
+            });
+            let tl = std::mem::take(&mut query.target_list);
+            let quals = query.jointree.quals.take();
+            let mut owned = (*query).clone();
+            (owned.target_list, owned.jointree.quals) = (tl, quals);
+            plan::plan_owned(ctx.catalog, owned, Some(&env))
+        } else {
+            plan::plan_with(ctx.catalog, &query, Some(&env))
+        };
         env.rows_nulled.set(false);
         // (a remote estimate's error: stock raises it while planning)
         let planned = planned.and_then(|p| {
@@ -1523,33 +1589,14 @@ pub(crate) fn prepare_full(
         _ if !query.returning_list.is_empty() => Some(&query.returning_list),
         _ => rule_tl(),
     };
-    // A set operation's columns have the planner's typmods, not the parser's.
-    let setop_tms = if none {
-        Vec::new()
-    } else {
-        plan::query_plan_typmods(&query)
-    };
-    let columns = tl.map(|tl| {
-        tl.iter()
-            .filter(|t| !t.resjunk)
-            .enumerate()
-            .map(|(i, t)| {
-                // RowDescription gives a domain's base type and typmod
-                let (typ, typmod) = ctx.catalog.base_type_and_typmod(
-                    t.expr.typ(),
-                    setop_tms.get(i).copied().unwrap_or_else(|| t.expr.typmod()),
-                );
-                Column {
-                    name: t.resname.clone().unwrap_or_default(),
-                    // (a rule's rows have no column origins)
-                    table_oid: if none { 0 } else { t.resorigtbl },
-                    column: if none { 0 } else { t.resorigcol },
-                    type_oid: typ,
-                    type_size: ctx.catalog.typ(typ).map_or(-1, |t| t.typlen),
-                    type_modifier: typmod,
-                }
-            })
-            .collect()
+    let columns = early_columns.unwrap_or_else(|| {
+        // A set operation's columns have the planner's typmods, not the parser's.
+        let setop_tms = if none {
+            Vec::new()
+        } else {
+            plan::query_plan_typmods(&query)
+        };
+        tl.map(|tl| columns_of(tl, &setop_tms, none))
     });
     Ok(Prepared {
         query,

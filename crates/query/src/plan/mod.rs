@@ -91,6 +91,7 @@ use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use indxpath::ConstraintExclusion;
 use parser::ast::{BoolExprType, JoinType};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use storage::Oid;
 
@@ -681,8 +682,26 @@ pub fn plan_with(
     q: &Query,
     env: Option<&indxpath::Env<'_>>,
 ) -> Result<Planned> {
+    plan_cow(cat, Cow::Borrowed(q), env)
+}
+
+/// [`plan_with`] of a query nothing needs after planning: the planner
+/// works on it instead of a copy.
+pub fn plan_owned(
+    cat: &CatalogSnapshot,
+    q: Query,
+    env: Option<&indxpath::Env<'_>>,
+) -> Result<Planned> {
+    plan_cow(cat, Cow::Owned(q), env)
+}
+
+fn plan_cow(
+    cat: &CatalogSnapshot,
+    q: Cow<'_, Query>,
+    env: Option<&indxpath::Env<'_>>,
+) -> Result<Planned> {
     let env = env.map(|e| indxpath::Env {
-        expr_stats_denied: expr_stats_denied(cat, q, e),
+        expr_stats_denied: expr_stats_denied(cat, &q, e),
         ..e.clone()
     });
     let mut planned = plan_inner(cat, q, env.as_ref())?;
@@ -743,7 +762,7 @@ fn expr_stats_denied(cat: &CatalogSnapshot, q: &Query, env: &indxpath::Env) -> V
 
 fn plan_inner<'a>(
     cat: &'a CatalogSnapshot,
-    q: &Query,
+    q: Cow<'_, Query>,
     env: Option<&'a indxpath::Env<'a>>,
 ) -> Result<Planned> {
     let mut g = Glob {
@@ -784,7 +803,7 @@ fn plan_inner<'a>(
             .map(|e| (None, Some(Some(e.tuple_fraction)))),
         sort_by_group: false,
         sorted_by: Vec::new(),
-        parallel_ok: parallel::mode_ok(cat, env, q),
+        parallel_ok: parallel::mode_ok(cat, env, &q),
         param_log: Vec::new(),
         cte_params: Vec::new(),
         phv_cols: Vec::new(),
@@ -856,7 +875,7 @@ fn degenerate_sets(q: &Query) -> Option<usize> {
 
 /// Plan `q` as a new query level: its plan and its index in
 /// [`Planned::levels`].
-fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
+fn plan_query(g: &mut Glob, q: Cow<'_, Query>) -> Result<(Plan, usize)> {
     errors::check_stack_depth()?;
     g.levels.push(Vec::new());
     g.cte_levels.push(Vec::new());
@@ -869,6 +888,14 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         .take()
         .unwrap_or_else(|| plan_name.clone());
     g.plan_names.push(plan_name.clone());
+    // (of the unplanned query: plan_level takes it)
+    // replace_empty_jointree: SELECT without FROM reads an RTE_RESULT
+    let result_rte = q.command_type == CmdType::Select
+        && q.set_operations.is_none()
+        && q.jointree.fromlist.is_empty();
+    let degenerate_group = degenerate_grouping(&q);
+    let group_keys = q.group_clause.len();
+    let grouping_sets = !q.grouping_sets.is_empty();
     let r = plan_level(g, q);
     g.plan_names.pop();
     let dead_init = g.level_dead.pop().unwrap_or_default();
@@ -893,10 +920,6 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     let or_sels = std::mem::take(&mut g.last_or_sels);
     let pruned = std::mem::take(&mut g.last_pruned);
     let pruned_rtis = std::mem::take(&mut g.last_pruned_rtis);
-    // replace_empty_jointree: SELECT without FROM reads an RTE_RESULT
-    let result_rte = q.command_type == CmdType::Select
-        && q.set_operations.is_none()
-        && q.jointree.fromlist.is_empty();
     let foreign =
         (rtable.iter()).any(|r| matches!(r.kind, RteKind::Relation { relkind: b'f', .. }));
     g.done_levels.push(Level {
@@ -910,9 +933,9 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         phv_rels,
         dead_init,
         dead: false,
-        degenerate_group: degenerate_grouping(q),
-        group_keys: q.group_clause.len(),
-        grouping_sets: !q.grouping_sets.is_empty(),
+        degenerate_group,
+        group_keys,
+        grouping_sets,
         members,
         or_sels,
         pruned,
@@ -1096,7 +1119,7 @@ type Child = (Plan, Vec<(Expr, usize)>, usize);
 fn plan_child(g: &mut Glob, q: &Query) -> Result<Child> {
     let cur = g.level();
     let saved = std::mem::take(&mut g.levels[cur]);
-    let r = plan_query(g, q);
+    let r = plan_query(g, Cow::Borrowed(q));
     let pp = std::mem::replace(&mut g.levels[cur], saved);
     let (p, level) = r?;
     Ok((p, pp, level))
@@ -2389,13 +2412,13 @@ fn inline_ctes(g: &Glob, q: &mut Query) -> Result<()> {
 
 /// Plan one level: preprocessing (WITH, outer references, sublinks), then
 /// the set operation or the join tree, then the upper steps.
-fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
+fn plan_level(g: &mut Glob, q: Cow<'_, Query>) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let recursive = g.recursive.take();
     let run_conds = std::mem::take(&mut g.run_conds);
     let exists = std::mem::take(&mut g.exists);
     let limit_hint = std::mem::take(&mut g.limit_hint);
     let sort_by_group = std::mem::take(&mut g.sort_by_group);
-    let mut q = q.clone();
+    let mut q = q.into_owned();
     if cfg!(debug_assertions) {
         crate::nodes::nullingrels::check(&q)?;
     }
