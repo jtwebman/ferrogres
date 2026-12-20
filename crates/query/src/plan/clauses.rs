@@ -457,7 +457,20 @@ impl Ece<'_, '_> {
             // preprocess_relation_rtes: the NOT NULL columns of tables
             // without inheritance children
             let mut base = HashSet::default();
-            for (i, rte) in q.rtable.iter().enumerate() {
+            // (only the nodes below consult them: skip the catalog
+            // lookups for a query without any)
+            let consulted = {
+                let mut found = false;
+                walk_query(q, 0, &mut |e, _| {
+                    found |= matches!(
+                        e,
+                        Expr::NullTest(_) | Expr::BooleanTest(_) | Expr::Coalesce(_)
+                    ) || matches!(e, Expr::Op(o) if o.kind == OpKind::Distinct);
+                    !found
+                });
+                found
+            };
+            for (i, rte) in q.rtable.iter().enumerate().filter(|_| consulted) {
                 if let RteKind::Relation {
                     relid,
                     relkind,
@@ -622,8 +635,12 @@ impl Ece<'_, '_> {
         Ok(())
     }
 
-    fn fold_all(&mut self, args: Vec<Expr>) -> Result<Vec<Expr>> {
-        args.into_iter().map(|a| self.fold(a)).collect()
+    fn fold_all(&mut self, mut args: Vec<Expr>) -> Result<Vec<Expr>> {
+        // (in place: no collect through a fallible iterator per call)
+        for a in &mut args {
+            self.fold_mut(a)?;
+        }
+        Ok(args)
     }
 
     /// `evaluate_expr`: run `e` (all constant inputs) now. An expression
