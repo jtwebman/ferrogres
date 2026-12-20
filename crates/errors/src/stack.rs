@@ -32,7 +32,13 @@ fn set(v: (usize, usize, i32)) {
     STACK.with(|s| s.set(v));
     let (base, size, kb) = v;
     let limit = (kb.max(100) as usize * 1024 * FRAME_FACTOR).min(size.saturating_sub(MARGIN));
-    LOWEST.with(|l| l.set(if base == 0 { 0 } else { base.saturating_sub(limit) }));
+    LOWEST.with(|l| {
+        l.set(if base == 0 {
+            0
+        } else {
+            base.saturating_sub(limit)
+        })
+    });
 }
 
 fn here() -> usize {
