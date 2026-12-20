@@ -829,7 +829,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 
 
 ### P5-102 join search: costing caches and stock's initial-cost precheck (Q8 planning still 3.8x stock)
-- status: todo
+- status: doing (p5-102)
 - deps: P5-99
 - owns: crates/query/src/plan (joinpath), crates/query/src/explain (Estimator hashjoin_est/bucketsize)
 - do: from P5-99's profile (see its note): (a) hash join bucket stats (`Estimator::bucketsize`: col_stat + MCV/histogram slots per hash path) cached per (clause, side) like stock's RestrictInfo left/right_bucketsize and mcvfreq (careful: stock caches the first call's value although it depends on nbuckets; match that); (b) EcInfo::closure: a (member, family, collation) -> class map instead of a linear scan per call, or memoize single-seed closures per relation set; (c) split cost::Params nestloop/merge/hash costing into initial and final like stock (initial_cost_* then add_path_precheck, final_cost_* only for survivors) and add add_partial_path_precheck's check against the complete path list: both change which paths are built like stock does, so check plans against stock, not only before/after; (d) join_pathkeys/useful Vec<Pk> building per outer path, Solver::safe recomputed per call (cache per path). Plans byte-identical on all 22 TPC-H queries plus the planner stock tests.
@@ -864,7 +864,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - done when: parity.md section written, README updated, every benchmark above 1.05x has an open task.
 
 ### P5-101 create/drop table loop 1.16-1.34x on Linux
-- status: todo
+- status: doing (p5-101)
 - deps: none
 - owns: crates/catalog (ddl), crates/query/src/utility.rs, crates/storage/src/nbtree (catalog index inserts only if shared)
 - do: from P5-100 (Linux `linux-bench.sh ddl 5`: 100x `create table (a int primary key, b text); drop table`: stock 0.067-0.069 s, ours 0.080-0.090 s; P5-93 was 0.093 vs 0.103). Profile (`FERRO_PROFILE=ddl`): `create_relation_ext` 56.6% (`Writer::insert` 44.4%: catalog `index_insert` 34.1% -> `nbtree::insert_once` 28.4%; `create_toast` 16.1%; `define_index_with` 16.1%; `insert_row<PgAttribute>` 15.2%, `<PgClass>` 13.4%), `drop_table` 31.2% (`drop_type_objects` 24.8%, `index_tids` 13.6%); one libc routine (0x...a9210, a memcpy/memset-sized loop) is 12.3% self: find its caller (`perf report --no-children -g caller`), probably a whole-page copy or zero per catalog index insert; `nbtree::compare` 5.7%, alloc 5.7%, `HeldMap::find` 1.5%, std SipHash 0.7%. Compare with stock: it does the same catalog inserts with CatalogTupleInsert + index_insert at ~0.7 ms per create+drop.
