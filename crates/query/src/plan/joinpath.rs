@@ -1762,7 +1762,7 @@ fn same_member(a: &Expr, b: &Expr) -> bool {
 /// A path's sort order (`PathKey`): by btree `opfamily` under collation
 /// `coll`, ascending unless `reverse`, on each of `vars` (all equal in the
 /// path's relation: the members of its equivalence class there).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Pk {
     vars: Rc<[VarKey]>,
     opfamily: Oid,
@@ -2500,6 +2500,15 @@ struct Solver<'s, 'a> {
     /// like stock kept from the first call though they depend on its
     /// bucket count.
     bucket_cache: RefCell<HashMap<(usize, bool), (f64, f64)>>,
+    /// [`Solver::join_pathkeys`] by (join relation set, outer pathkeys)
+    /// (stock's are canonical: it only truncates them).
+    jpk_cache: RefCell<HashMap<(Relids, Vec<Pk>), Vec<Pk>>>,
+    /// Parallel safety of a base relation's plan (`(r, k)`), of a base
+    /// relation (`(r, usize::MAX)`): stock's RelOptInfo/Path parallel_safe,
+    /// set once.
+    safe_cache: RefCell<HashMap<(usize, usize), bool>>,
+    /// Parallel safety of a clause by index (RestrictInfo's).
+    clause_safe: RefCell<HashMap<usize, bool>>,
     /// [`super::type_hashable`] by type (the typcache's).
     hashable: RefCell<HashMap<Oid, bool>>,
     /// A child join's solver: the problem's relations (outside semi joins'
@@ -2815,6 +2824,10 @@ impl<'a> Solver<'_, 'a> {
         ) {
             return Vec::new();
         }
+        let key = (s.jrels.clone(), outer.to_vec());
+        if let Some(v) = self.jpk_cache.borrow().get(&key) {
+            return v.clone();
+        }
         let keys = outer
             .iter()
             .map(|pk| Pk {
@@ -2824,7 +2837,9 @@ impl<'a> Solver<'_, 'a> {
                 ..pk.clone()
             })
             .collect();
-        self.useful(s.jrels, keys)
+        let v = self.useful(s.jrels, keys);
+        self.jpk_cache.borrow_mut().insert(key, v.clone());
+        v
     }
 
     /// `select_mergejoin_clauses`: the merge clauses (with whether the
@@ -4947,7 +4962,9 @@ impl<'a> Solver<'_, 'a> {
     fn safe(&self, s: &Shape) -> bool {
         let cat = self.est.cat;
         match s {
-            Shape::Rel(r, k) => super::parallel::plan_safe(cat, self.plan_of(*r, *k)),
+            Shape::Rel(r, k) => self.cached_safe((*r, *k), || {
+                super::parallel::plan_safe(cat, self.plan_of(*r, *k))
+            }),
             // (the nested loop's parameters are the worker's own)
             Shape::Param(r, _) => self.rel_safe(*r),
             Shape::Memo(c, m) => self.safe(c) && super::parallel::safe(cat, &m.keys),
@@ -4963,15 +4980,13 @@ impl<'a> Solver<'_, 'a> {
                     && self.safe(inner)
                     && (conds.iter().map(|c| c.0).chain(joinqual.iter().copied()))
                         .chain(qual.iter().copied())
-                        .all(|c| super::parallel::safe(cat, [&self.clauses[c]]))
+                        .all(|c| self.clause_safe(c))
             }
             Shape::Gather { .. } | Shape::Foreign(..) => false,
             Shape::Dummy(..) => true,
             Shape::PwAppend(..) => false,
             Shape::Unique { child, .. } => self.safe(child),
-            Shape::Gate(child, qs) => {
-                self.safe(child) && super::parallel::safe(cat, qs.iter().map(|&c| &self.clauses[c]))
-            }
+            Shape::Gate(child, qs) => self.safe(child) && qs.iter().all(|&c| self.clause_safe(c)),
             Shape::PartialAgg { child, aggs, .. } => {
                 self.safe(child)
                     && (aggs.iter())
@@ -4982,8 +4997,30 @@ impl<'a> Solver<'_, 'a> {
 
     /// A base relation's `consider_parallel`.
     fn rel_safe(&self, r: usize) -> bool {
-        (self.plans.get(&r).into_iter().flatten())
-            .any(|p| super::parallel::plan_safe(self.est.cat, &p.0))
+        self.cached_safe((r, usize::MAX), || {
+            (self.plans.get(&r).into_iter().flatten())
+                .any(|p| super::parallel::plan_safe(self.est.cat, &p.0))
+        })
+    }
+
+    /// [`Solver::safe_cache`].
+    fn cached_safe(&self, key: (usize, usize), f: impl FnOnce() -> bool) -> bool {
+        if let Some(&v) = self.safe_cache.borrow().get(&key) {
+            return v;
+        }
+        let v = f();
+        self.safe_cache.borrow_mut().insert(key, v);
+        v
+    }
+
+    /// Clause `c`'s parallel safety ([`Solver::clause_safe`]).
+    fn clause_safe(&self, c: usize) -> bool {
+        if let Some(&v) = self.clause_safe.borrow().get(&c) {
+            return v;
+        }
+        let v = super::parallel::safe(self.est.cat, [&self.clauses[c]]);
+        self.clause_safe.borrow_mut().insert(c, v);
+        v
     }
 
     /// The partial paths of a join (`consider_parallel_nestloop`,
@@ -6373,9 +6410,7 @@ impl<'a> Solver<'_, 'a> {
     /// ([`Builder::gate`]): the relation isn't `consider_parallel`.
     fn gate_unsafe(&self, relids: &Relids) -> bool {
         *self.restricted.borrow() == *relids
-            || (self.scoped.iter()).any(|(c, s)| {
-                s.is_subset(relids) && !super::parallel::safe(self.est.cat, [&self.clauses[*c]])
-            })
+            || (self.scoped.iter()).any(|(c, s)| s.is_subset(relids) && !self.clause_safe(*c))
     }
 
     /// `join_is_legal`'s LATERAL checks of joining `a` and `b` (`m`: their
@@ -8849,6 +8884,9 @@ impl Planner<'_, '_> {
                     sel_cache: RefCell::default(),
                     scansel_cache: RefCell::default(),
                     bucket_cache: RefCell::default(),
+                    jpk_cache: RefCell::default(),
+                    safe_cache: RefCell::default(),
+                    clause_safe: RefCell::default(),
                     hashable: RefCell::default(),
                     kid_param: RefCell::default(),
                 };

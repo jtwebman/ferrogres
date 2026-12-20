@@ -885,6 +885,9 @@ impl<'s, 'a> Solver<'s, 'a> {
             sel_cache: RefCell::default(),
             scansel_cache: RefCell::default(),
             bucket_cache: RefCell::default(),
+            jpk_cache: RefCell::default(),
+            safe_cache: RefCell::default(),
+            clause_safe: RefCell::default(),
             hashable: RefCell::default(),
             kid_param: RefCell::default(),
         };
