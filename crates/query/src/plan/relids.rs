@@ -35,6 +35,11 @@ impl Relids {
         }
     }
 
+    /// The members as one bit word, if all are under 64.
+    pub fn word(&self) -> Option<u64> {
+        self.big.is_empty().then_some(self.bits)
+    }
+
     pub fn insert(&mut self, r: usize) -> bool {
         if r < 64 {
             let had = self.bits & (1 << r) != 0;

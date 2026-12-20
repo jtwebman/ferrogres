@@ -2592,9 +2592,10 @@ struct Solver<'s, 'a> {
     /// like stock kept from the first call though they depend on its
     /// bucket count.
     bucket_cache: RefCell<HashMap<(usize, bool), (f64, f64)>>,
-    /// [`Solver::join_pathkeys`] by (join relation set, outer pathkeys)
-    /// (stock's are canonical: it only truncates them).
-    jpk_cache: RefCell<HashMap<(Relids, Vec<Pk>), Vec<Pk>>>,
+    /// [`Solver::join_pathkeys`] by join relation set (as a bit word),
+    /// then outer pathkeys (stock's are canonical: it only truncates them).
+    #[allow(clippy::type_complexity)]
+    jpk_cache: RefCell<HashMap<u64, Vec<(Vec<Pk>, Vec<Pk>)>>>,
     /// Parallel safety of a base relation's plan (`(r, k)`), of a base
     /// relation (`(r, usize::MAX)`): stock's RelOptInfo/Path parallel_safe,
     /// set once.
@@ -2934,9 +2935,12 @@ impl<'a> Solver<'_, 'a> {
         ) {
             return Vec::new();
         }
-        let key = (s.jrels.clone(), outer.to_vec());
-        if let Some(v) = self.jpk_cache.borrow().get(&key) {
-            return v.clone();
+        let word = s.jrels.word();
+        if let Some(w) = word
+            && let Some(es) = self.jpk_cache.borrow().get(&w)
+            && let Some(e) = es.iter().find(|e| e.0 == outer)
+        {
+            return e.1.clone();
         }
         let keys = outer
             .iter()
@@ -2948,7 +2952,10 @@ impl<'a> Solver<'_, 'a> {
             })
             .collect();
         let v = self.useful(s.jrels, keys);
-        self.jpk_cache.borrow_mut().insert(key, v.clone());
+        if let Some(w) = word {
+            let mut c = self.jpk_cache.borrow_mut();
+            c.entry(w).or_default().push((outer.to_vec(), v.clone()));
+        }
         v
     }
 
