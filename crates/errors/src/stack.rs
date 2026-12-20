@@ -22,6 +22,17 @@ const MARGIN: usize = 4 << 20;
 thread_local! {
     /// (stack base address, thread stack size, max_stack_depth in kB)
     static STACK: Cell<(usize, usize, i32)> = const { Cell::new((0, 0, 2048)) };
+    /// The lowest stack address allowed (the stack grows down on every
+    /// target we build for): one compare per check (0: no base set, so
+    /// never too deep).
+    static LOWEST: Cell<usize> = const { Cell::new(0) };
+}
+
+fn set(v: (usize, usize, i32)) {
+    STACK.with(|s| s.set(v));
+    let (base, size, kb) = v;
+    let limit = (kb.max(100) as usize * 1024 * FRAME_FACTOR).min(size.saturating_sub(MARGIN));
+    LOWEST.with(|l| l.set(if base == 0 { 0 } else { base.saturating_sub(limit) }));
 }
 
 fn here() -> usize {
@@ -32,10 +43,8 @@ fn here() -> usize {
 /// `set_stack_base`: the calling frame is the base of a thread whose stack
 /// is `size` bytes.
 pub fn set_stack_base(size: usize) {
-    STACK.with(|s| {
-        let (_, _, kb) = s.get();
-        s.set((here(), size, kb));
-    });
+    let (_, _, kb) = STACK.with(Cell::get);
+    set((here(), size, kb));
 }
 
 /// Stack size of every server thread (connections, workers, background
@@ -68,23 +77,14 @@ pub fn spawn_server_thread<T: Send + 'static>(
 
 /// `assign_max_stack_depth`.
 pub fn set_max_stack_depth(kb: i32) {
-    STACK.with(|s| {
-        let (base, size, _) = s.get();
-        s.set((base, size, kb));
-    });
+    let (base, size, _) = STACK.with(Cell::get);
+    set((base, size, kb));
 }
 
 /// `stack_is_too_deep`.
 #[inline]
 pub fn stack_is_too_deep() -> bool {
-    let (base, size, kb) = STACK.with(Cell::get);
-    base != 0 && too_deep(base, size, kb)
-}
-
-#[inline(never)]
-fn too_deep(base: usize, size: usize, kb: i32) -> bool {
-    let limit = (kb.max(100) as usize * 1024 * FRAME_FACTOR).min(size.saturating_sub(MARGIN));
-    base.abs_diff(here()) > limit
+    here() < LOWEST.with(Cell::get)
 }
 
 /// `check_stack_depth`.
