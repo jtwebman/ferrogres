@@ -220,6 +220,10 @@ pub struct Rows {
     /// Keeps the files `class` names after a rewrite removes them, while
     /// these rows live ([`storage::CatalogPin`]).
     pub class_pin: storage::CatalogPin,
+    /// [`CatalogSnapshot::btree`]'s descriptors of catalog indexes, shared
+    /// by the snapshots these rows are carried into (stock's relcache
+    /// keeps them across commands); checked against the index's locator.
+    pub catalog_btrees: CatalogBtrees,
 }
 
 /// [`Rows::acls`]: shared between snapshots until changed, like [`Cat`].
@@ -506,6 +510,18 @@ impl<K: Hash + Eq, V: Clone> PerThread<K, V> {
 
     pub(crate) fn insert(&self, k: K, v: V) {
         self.shard().lock().unwrap().insert(k, v);
+    }
+}
+
+/// See [`Rows::catalog_btrees`].
+#[derive(Clone, Default)]
+pub struct CatalogBtrees(
+    pub(crate) std::sync::Arc<PerThread<Oid, std::sync::Arc<storage::nbtree::BtIndex>>>,
+);
+
+impl std::fmt::Debug for CatalogBtrees {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CatalogBtrees")
     }
 }
 
@@ -899,6 +915,7 @@ fn fill_from(
         libraries: _,
         pending_reindex: _,
         class_pin: _,
+        catalog_btrees: _,
     } = rows;
     macro_rules! changed {
         ($f:ident) => {
